@@ -329,9 +329,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   process reset the store to a new embedding model of the same dimension, a server, `mm web` or
   other process still running on the old model kept ranking the new vectors against its old
   queries, without a warning. Search now checks the store's recorded model after each such lookup.
-  On a difference it returns keyword results only and says to restart the process. It does not
-  suggest `mm embedding-reset` there, which would delete the new vectors. `GET /api/search`
-  reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
+  On a difference it leaves those vectors out, so only keyword results remain if keyword search is
+  on. The search notice of the CLI and MCP says to restart the process. It does not point at
+  `mm embedding-reset`, which would delete the new vectors. The web page shows no notice yet:
+  `GET /api/search` reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
   `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
 
 ### Security

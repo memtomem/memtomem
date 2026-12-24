@@ -32,6 +32,7 @@ from memtomem.config import (
 )
 from memtomem.embedding.identity import (
     EmbeddingIdentity,
+    bind_embedding_identity,
     embedding_reset_counts,
     embedding_vector_count,
     store_has_nothing_to_reset,
@@ -1860,6 +1861,9 @@ async def reset_embedding(
         policy_fingerprint=identity.policy_fingerprint,
         max_sequence_tokens=config.embedding.max_sequence_tokens,
     )
+    # The check above ignores spelling (the provider's case); searches compare
+    # the stamp verbatim, so the live embedder takes the spelling just stamped.
+    bind_embedding_identity(request.app.state.embedder, identity)
     message = (
         "Embedding metadata reset. No chunks or vectors were found before the reset."
         if was_empty

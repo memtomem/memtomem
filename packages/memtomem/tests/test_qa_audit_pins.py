@@ -477,6 +477,13 @@ class TestEmbeddingResetBm25Fallback:
         if handlers and ast.unparse(handlers[0].type or ast.Name("")) == "SearchDeadlineExceeded":
             assert [ast.unparse(s) for s in handlers[0].body] == ["raise"]
             handlers = handlers[1:]
+        # Then a store another process moved to a new model (#4439): the same
+        # keyword-only result, reported as a suppressed leg and not an error.
+        if handlers and ast.unparse(handlers[0].type or ast.Name("")) == "StaleQueryEmbeddingError":
+            stale = [ast.unparse(s) for s in handlers[0].body]
+            assert "use_dense = False" in stale and "dense_suppressed_mismatch = True" in stale
+            assert not any(isinstance(n, ast.Raise) for n in ast.walk(handlers[0]))
+            handlers = handlers[1:]
         handler = handlers[0]
         caught = "BaseException" if handler.type is None else ast.unparse(handler.type)
         assert caught in ("Exception", "BaseException"), (

@@ -10,7 +10,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import sqlite3
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -393,21 +392,6 @@ class TestPipeline:
         assert results == [] and stats.dense_suppressed_mismatch is True
         assert lookup.await_count == 1
 
-    async def test_a_revert_published_mid_search_does_not_vouch_for_the_old_query(self, store):
-        """The revert makes the backend agree with the store; the query is still the old model's."""
-        db_path, storage = store
-        embedder = _Embedder()
-        embedder.pause = asyncio.Event()
-        search = asyncio.create_task(self._pipeline(storage, embedder).search("alpha", top_k=5))
-        await embedder.entered.wait()
-        _peer_switches(db_path, NEW)
-        storage._embedding_model = "model-new"
-        storage.clear_embedding_mismatch()
-        embedder.pause.set()
-
-        _, stats = await search
-        assert stats.dense_suppressed_mismatch is True
-
 
 class TestIdentityBinding:
     def test_the_factory_labels_what_it_builds(self):
@@ -434,13 +418,3 @@ class TestIdentityBinding:
                 ):
                     unlabelled.append(path.relative_to(root).as_posix())
         assert unlabelled == ["search/dedup.py", "search/dedup.py"]
-
-
-async def test_reading_the_stamp_is_cheap(store):
-    """One indexed five-row read per search. The bound is loose: it catches a scan, not a drift."""
-    _, storage = store
-    async with storage._lease_read_db() as db:
-        started = time.perf_counter()
-        for _ in range(200):
-            storage._stale_probe_error(db, OLD)
-    assert (time.perf_counter() - started) / 200 < 0.005

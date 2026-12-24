@@ -1367,39 +1367,108 @@ async def test_revert_refuses_when_another_process_restamped_the_identity(
         await close_components(comp)
 
 
-async def test_a_revert_that_adopts_a_backfilled_policy_can_still_search(
+_MINILM_STAMP = {"provider": "onnx", "model": "all-MiniLM-L6-v2", "dimension": 384}
+_NARROW_VECTOR = [1.0] + [0.0] * 383
+
+
+class _NarrowEmbedder(_FakeEmbedder):
+    dimension = 384
+
+    async def embed_query(self, query: str) -> list[float]:
+        return _NARROW_VECTOR
+
+
+def _use_real_factory(monkeypatch) -> None:
+    """Fake models behind the real ``create_embedder``, so each carries its identity (#4439)."""
+    from memtomem.embedding import factory
+
+    monkeypatch.setattr(factory, "_build_embedder", lambda _config: _NarrowEmbedder())
+    monkeypatch.setattr("memtomem.runtime.components.create_embedder", factory.create_embedder)
+
+
+async def test_searches_are_not_refused_after_a_revert_or_a_later_apply(
     tmp_path, monkeypatch, budget_checks
 ):
-    """The revert keeps the stored policy as recorded, which the config would
-    spell differently. The new embedder must carry the adopted one, or every
-    search after the revert would be refused as stale (#4439)."""
-    from memtomem.config import embedding_policy_fingerprint
-    from memtomem.embedding.factory import create_embedder
+    """A revert keeps the stored policy as recorded; an apply stamps the config's.
+
+    The two can be spelled differently for one model. The embedder must carry
+    whichever was adopted, or a healthy store refuses its searches (#4439)."""
+    from helpers import make_chunk
 
     config = _degraded_config(tmp_path, monkeypatch)
-    stamp = {"provider": "onnx", "model": "all-MiniLM-L6-v2", "dimension": 384}
-    await _seed_store(config, vectors=1, **stamp)
+    await _seed_store(config, vectors=1, **_MINILM_STAMP)
     _set_meta(config, embedding_policy_fingerprint="none:v1")
-
-    class _Narrow(_FakeEmbedder):
-        dimension = 384
-
-        async def embed_query(self, query: str) -> list[float]:
-            return [1.0] + [0.0] * 383
-
-    monkeypatch.setattr("memtomem.embedding.factory._build_embedder", lambda _config: _Narrow())
-    monkeypatch.setattr("memtomem.runtime.components.create_embedder", create_embedder)
+    _use_real_factory(monkeypatch)
     comp = await create_components(config)
     try:
         app = _make_app(comp)
-        await mem_embedding_reset(mode="revert_to_stored", ctx=_StubCtx(app))  # type: ignore[arg-type]
+        ctx = _StubCtx(app)
+        await mem_embedding_reset(mode="revert_to_stored", ctx=ctx)  # type: ignore[arg-type]
         assert app.storage.embedding_mismatch is None
-        assert embedding_policy_fingerprint(app.config.embedding) != "none:v1"
-
+        assert _stored_meta(config, "embedding_policy_fingerprint") == "none:v1"
         _, stats = await app.search_pipeline.search("stored", top_k=3)
+        assert (stats.dense_suppressed_mismatch, stats.dense_candidates) == (False, 1)
 
-        assert stats.dense_suppressed_mismatch is False
-        assert stats.dense_candidates == 1
+        await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+        assert _stored_meta(config, "embedding_policy_fingerprint") != "none:v1"
+        await app.storage.upsert_chunks([make_chunk("again", embedding=_NARROW_VECTOR)])
+        _, stats = await app.search_pipeline.search("again", top_k=3)
+        assert (stats.dense_suppressed_mismatch, stats.dense_candidates) == (False, 1)
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.parametrize("paused", ["before the embedder", "inside the embedder"])
+async def test_a_search_paused_across_a_revert_is_refused(
+    tmp_path, monkeypatch, budget_checks, paused
+):
+    """The revert makes the backend agree with the store again, but the paused
+    search still holds the old model's embedder (#4439)."""
+    import asyncio
+
+    from helpers import make_chunk
+    from memtomem.errors import EmbeddingPolicyChangedError
+
+    config = _degraded_config(tmp_path, monkeypatch)
+    for name, value in _MINILM_STAMP.items():
+        setattr(config.embedding, name, value)
+    await _seed_store(config, vectors=1, **_MINILM_STAMP)
+    _use_real_factory(monkeypatch)
+    comp = await create_components(config)
+    try:
+        app = _make_app(comp)
+        assert app.storage.embedding_mismatch is None
+        old_pipeline = app.search_pipeline
+        entered, resume = asyncio.Event(), asyncio.Event()
+        owner, name = (
+            (old_pipeline, "_embed_query")
+            if paused == "before the embedder"
+            else (app.embedder, "embed_query")
+        )
+        real = getattr(owner, name)
+
+        async def pause(*args):
+            entered.set()
+            await resume.wait()
+            return await real(*args)
+
+        monkeypatch.setattr(owner, name, pause)
+        search = asyncio.create_task(old_pipeline.search("stored", top_k=3))
+        await entered.wait()
+
+        # Another process switches the store; a write here notices it.
+        _set_meta(config, embedding_model="BAAI/bge-small-en-v1.5")
+        with pytest.raises(EmbeddingPolicyChangedError):
+            await app.storage.upsert_chunks([make_chunk("late", embedding=_NARROW_VECTOR)])
+        await mem_embedding_reset(mode="revert_to_stored", ctx=_StubCtx(app))  # type: ignore[arg-type]
+        assert app.search_pipeline is not old_pipeline
+        assert app.storage.embedding_mismatch is None
+        resume.set()
+
+        _, stats = await search
+        assert stats.dense_suppressed_mismatch is True and stats.dense_candidates == 0
+        _, stats = await app.search_pipeline.search("stored", top_k=3)
+        assert stats.dense_suppressed_mismatch is False and stats.dense_candidates == 1
     finally:
         await close_components(comp)
 

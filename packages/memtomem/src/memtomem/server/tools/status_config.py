@@ -2216,7 +2216,8 @@ async def mem_embedding_reset(
         return "\n".join(lines)
 
     if mode == "apply_current":
-        from memtomem.config import embedding_policy_fingerprint, embedding_reset_refusal
+        from memtomem.config import embedding_reset_refusal
+        from memtomem.embedding.identity import EmbeddingIdentity
         from memtomem.errors import ConfigError
 
         # This server keeps the config it loaded at startup, so a fixed file
@@ -2228,13 +2229,16 @@ async def mem_embedding_reset(
             raise ConfigError(refusal)
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
+        applied = EmbeddingIdentity.from_config(config.embedding)
         await app.storage.reset_embedding_meta(
-            dimension=config.embedding.dimension,
-            provider=config.embedding.provider,
-            model=config.embedding.model,
-            policy_fingerprint=embedding_policy_fingerprint(config.embedding),
+            dimension=applied.dimension,
+            provider=applied.provider,
+            model=applied.model,
+            policy_fingerprint=applied.policy_fingerprint,
             max_sequence_tokens=config.embedding.max_sequence_tokens,
         )
+        # The live embedder may carry a policy an earlier revert adopted.
+        bind_embedding_identity(app.embedder, applied)
         # The mismatch is cleared, so the background loops a degraded startup
         # skipped can run again (#2181). Called unconditionally: on a context
         # that already recovered this no-ops, and it is also the retry path
