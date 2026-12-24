@@ -2010,6 +2010,9 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
     try:
         asyncio.run(_check_embedding_mismatch(state, interactive=interactive))
     except Exception as exc:
+        # The check may have recorded a switch before it failed (closing the
+        # store, say): it describes a store this run could not finish with.
+        state.pop("_embedding_switch", None)
         state["_active_db_status"] = _ActiveDbStatus("unverified", db_path, None)
         click.secho(
             f"  Warning: could not check DB embedding state ({exc.__class__.__name__}: {exc}). "
@@ -2170,6 +2173,21 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
         "MEMTOMEM_EMBEDDING__* variable),"
     )
     click.echo("  then run 'mm embedding-reset --mode status'.")
+
+
+@dataclass(frozen=True)
+class _EmbeddingSwitch:
+    """What a diagnosed embedding mismatch still needs when ``mm init`` ends.
+
+    ``reset_done`` is whether this run reset the vector index. ``reembed`` is
+    whether the chunks the store already holds need vectors under the new
+    config: the target is a dense provider and the store may hold chunks. A
+    plain ``mm index`` matches those chunks by content hash and writes no
+    vectors, so the summary names ``mm index --force`` for them (#3932).
+    """
+
+    reset_done: bool
+    reembed: bool
 
 
 @dataclass(frozen=True)
@@ -2402,6 +2420,8 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             click.echo("  This store holds no chunks or vectors, so a reset deletes nothing.")
         elif chunks is not None:
             click.echo(f"  {embedding_reset_cost(chunks, vectors)}")
+        # An unknown chunk count is not read as "nothing to re-embed".
+        reembed = embedding.dimension > 0 and (chunks is None or chunks > 0)
 
         if not interactive:
             apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
@@ -2410,6 +2430,7 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
                 "database to recreate its vector index with the new dimension.",
                 fg="yellow",
             )
+            state["_embedding_switch"] = _EmbeddingSwitch(reset_done=False, reembed=reembed)
             return
 
         click.echo()
@@ -2434,12 +2455,17 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
                 checked_db=checked_db,
                 reset_summary=new_label,
             )
+            # A reset that leaves nothing to re-embed (a keyword-only target,
+            # or a store without chunks) is finished: ordinary next steps.
+            if reembed:
+                state["_embedding_switch"] = _EmbeddingSwitch(reset_done=True, reembed=True)
         else:
             _echo_reset_followup(
                 state,
                 checked_db=checked_db,
                 reset_summary=None,
             )
+            state["_embedding_switch"] = _EmbeddingSwitch(reset_done=False, reembed=reembed)
     finally:
         await storage.close()
 
@@ -2668,6 +2694,8 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             "it can open with this provider. Keyword search may miss notes. Run in order:",
             fg="yellow",
         )
+        # The summary points at this list instead of numbering the reset twice.
+        state["_fts_recovery_listed"] = True
         click.secho(
             f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
             fg="yellow",
@@ -3950,6 +3978,51 @@ def _create_scripted_memory_dir(state: dict) -> None:
         ) from None
 
 
+def _read_init_base(config_path: Path) -> tuple[dict, str | None]:
+    """config.json as the base init merges into, and why it cannot be one.
+
+    The base is empty when the file is missing or cannot be used. The reason is
+    ``None`` for a missing file and for one that is a JSON object.
+    """
+    from memtomem.config import _ConfigFileSnapshot, _read_config_file
+
+    try:
+        # A file that may not be read is not a missing one: it has to be backed
+        # up like any other, and Path.exists() answers False for it on 3.14.
+        snapshot = _read_config_file(config_path, optional=True, require_access=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        # The shared reader lets a decoding error escape, and other commands
+        # stop on it. Init replaces the file, so it recovers instead (#4364).
+        snapshot = _ConfigFileSnapshot(config_path, error=exc)
+    if not snapshot.exists:
+        return {}, None
+    reason = snapshot.unusable_reason()
+    return ({}, reason) if reason else (snapshot.data, None)
+
+
+def _back_up_config(config_path: Path) -> Path:
+    """Copy config.json to a ``config.json.bak-<seconds>`` beside it that did not exist.
+
+    Raises ``OSError`` when no complete copy could be made; nothing is left behind.
+    """
+    stamp = int(time.time())
+    attempt = 0
+    while True:
+        suffix = f"-{attempt}" if attempt else ""
+        backup_path = config_path.with_name(f"{config_path.name}.bak-{stamp}{suffix}")
+        try:
+            os.close(os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            break
+        except FileExistsError:
+            attempt += 1
+    try:
+        shutil.copy2(config_path, backup_path)
+    except OSError:
+        backup_path.unlink(missing_ok=True)
+        raise
+    return backup_path
+
+
 def _env_vars_for_section(section_name: str) -> list[str]:
     """Return ``os.environ`` names belonging to *section_name* (case-insensitive)."""
     section_lower = f"memtomem_{section_name}".lower()
@@ -4105,9 +4178,15 @@ def _write_config_and_summary(
     When ``fresh=True``, drop wizard-untouched canonical settings whose
     value differs from the built-in default before merging the wizard's
     choices. The keys in :data:`_FRESH_PRESERVE_KEYS` and user-added custom
-    keys outside the canonical ``Mem2MemConfig`` shape are not dropped. The
-    ``--fresh`` backup is written first iff at least one key is going to be
-    dropped; an unreadable file is backed up separately."""
+    keys outside the canonical ``Mem2MemConfig`` shape are not dropped.
+
+    The file is backed up first whenever something in it is about to be lost:
+    it cannot be used, a section init writes is not an object,
+    ``namespace.rules`` that provider rules are added to is not a list of
+    objects, or ``--fresh`` drops at least one key. When that copy fails,
+    ``config.json`` stays as it is and the memory directory is not created.
+    Without such a loss there is no backup, and the config is written all
+    the same."""
     # Also covers direct callers and interactive choices before config writes.
     _preflight_mcp_choice(state["mcp_choice"])
     _validate_env_config()
@@ -4131,8 +4210,8 @@ def _write_config_and_summary(
     config_path = config_dir / "config.json"
 
     # Read existing config as merge base (preserves post-init user edits).
-    # If the file is unreadable we save a timestamped backup and start fresh —
-    # better than silently wiping what might be salvageable by hand.
+    # What cannot be merged into (the file, or a section init writes) starts
+    # over from empty, once a timestamped backup of the file has been made.
     from memtomem.config import (
         _atomic_write_json,
         _config_write_lock,
@@ -4145,26 +4224,7 @@ def _write_config_and_summary(
     # read the pre-merge file and clobber the wizard's write (issue #1567).
     try:
         with _config_write_lock(config_path):
-            existing: dict = {}
-            if config_path.exists():
-                try:
-                    existing = json.loads(config_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
-                    try:
-                        shutil.copy2(config_path, backup_path)
-                        click.secho(
-                            f"  Note: {config_path.name} was unreadable "
-                            f"({exc.__class__.__name__}); backed up to "
-                            f"{backup_path.name} and starting from empty.",
-                            fg="yellow",
-                        )
-                    except OSError as backup_exc:
-                        click.secho(
-                            f"  Warning: {config_path.name} unreadable and backup failed "
-                            f"({backup_exc}); proceeding with empty base.",
-                            fg="yellow",
-                        )
+            existing, unusable = _read_init_base(config_path)
             # Snapshot for the preserved-values summary below — must happen BEFORE
             # merge so we can diff pre-merge vs post-write.
             existing_before = copy.deepcopy(existing)
@@ -4216,6 +4276,24 @@ def _write_config_and_summary(
                     "model": state["rerank_model"],
                 }
 
+            # A section init writes into but cannot merge with starts over too.
+            malformed = [
+                section
+                for section in init_data
+                if section in existing and not isinstance(existing[section], dict)
+            ]
+            for section in malformed:
+                del existing[section]
+                del existing_before[section]
+            # Provider rules are added to the list that is there, so it has to be one.
+            rules = existing.get("namespace", {}).get("rules", [])
+            if state.get("provider_rules") and not (
+                isinstance(rules, list) and all(isinstance(rule, dict) for rule in rules)
+            ):
+                usable = rules if isinstance(rules, list) else []
+                existing["namespace"]["rules"] = [r for r in usable if isinstance(r, dict)]
+                malformed.append("namespace.rules")
+
             # Compute wizard-touched keys upfront — both --fresh drop logic and the
             # post-write Preserved block need them.
             wizard_touched_keys = _flatten_init_data_keys(init_data)
@@ -4235,24 +4313,36 @@ def _write_config_and_summary(
                 _validate_init_candidate(config_path, retained, init_data)
             except (ConfigError, OSError, RuntimeError, ValueError) as exc:
                 _refuse_init_candidate(config_path, retained, exc)
+            # One backup covers every reason to have one. It must be complete
+            # before anything is created or replaced: it is the only way back.
+            if unusable or malformed or fresh_drops:
+                try:
+                    backup_path = _back_up_config(config_path)
+                except OSError as exc:
+                    click.secho(
+                        f"  Error: {config_path.name} must be backed up before it is "
+                        f"replaced, and the copy failed ({exc}). "
+                        "Aborting to avoid data loss.",
+                        fg="red",
+                    )
+                    raise SystemExit(1) from exc
+                if unusable:
+                    click.secho(
+                        f"  Note: {config_path.name} was unreadable ({unusable}); backed up "
+                        f"to {backup_path.name} and starting from empty.",
+                        fg="yellow",
+                    )
+                elif malformed:
+                    names = ", ".join(f"[{section}]" for section in malformed)
+                    click.secho(
+                        f"  Note: {names} in {config_path.name} was not usable. The file was "
+                        f"backed up to {backup_path.name}, and that part was dropped.",
+                        fg="yellow",
+                    )
+                if fresh_drops:
+                    fresh_backup_path = backup_path
             _create_scripted_memory_dir(state)
-            if fresh:
-                if fresh_drops and config_path.exists():
-                    fresh_backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
-                    try:
-                        shutil.copy2(config_path, fresh_backup_path)
-                    except OSError as exc:
-                        # --fresh is destructive; refuse to drop without a recovery
-                        # path. The user can re-run without --fresh, or fix the
-                        # backup target (disk full / permission) and retry.
-                        click.secho(
-                            f"  Error: --fresh requires a successful backup but "
-                            f"copy to {fresh_backup_path} failed ({exc}). "
-                            "Aborting to avoid data loss.",
-                            fg="red",
-                        )
-                        raise SystemExit(1) from exc
-                    _drop_flat_keys(existing, fresh_drops)
+            _drop_flat_keys(existing, fresh_drops)
 
             # Namespace preset rules from accepted provider categories — append to
             # existing ``namespace.rules`` (dedup by ``path_glob``, user rules win
@@ -4612,7 +4702,14 @@ def _write_config_and_summary(
             continue
         seen_seed_keys.add(key)
         seed_paths.append(p)
+    # A diagnosed embedding switch the run did not finish (#3932). Indexing is
+    # refused until the reset runs, and after it a plain seed matches the
+    # surviving chunks by content hash and writes no vectors, so the seed is
+    # not offered: Next steps name the commands instead.
+    switch: _EmbeddingSwitch | None = state.get("_embedding_switch")
     if active_status is not None and active_status.status != "checked":
+        seeded = False
+    elif switch is not None:
         seeded = False
     else:
         seeded = _maybe_seed_initial_index(seed_paths, state)
@@ -4655,6 +4752,42 @@ def _write_config_and_summary(
             )
         click.echo(f"    2. {run_prefix}mm search 'your first query'")
         click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
+    elif switch is not None:
+        # The generic step 1 is wrong here: a plain `mm index` exits non-zero
+        # while the reset is pending, and writes no vectors for the surviving
+        # chunks after it (#3932). `mm index` takes one path and re-embeds only
+        # what was indexed from it, so several memory_dirs get the same command
+        # once each, and so does a path indexed from outside them (an earlier
+        # memory dir, say).
+        stop_first = "stop mm web, the MCP server and any running mm index first"
+        rows: list[str] = []
+        if not switch.reset_done:
+            if state.get("_fts_recovery_listed"):
+                rows.append(
+                    f'Run the two commands listed above under "Run in order"  ({stop_first})'
+                )
+            else:
+                apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
+                rows.append(f"{apply_cmd}  (finishes the embedding switch; {stop_first})")
+        notes: list[str] = []
+        if switch.reembed:
+            notes.append("re-embeds what was indexed from this directory")
+            if switch.reset_done:
+                notes.append("a plain index writes no vectors for it")
+        if len(seed_paths) > 1:
+            show_cmd = _cli_command(state, "config show")
+            notes.append(
+                f"repeat for each of the {len(seed_paths)} memory_dirs, listed by '{show_cmd}'"
+            )
+        if switch.reembed:
+            notes.append("repeat it for any other path you indexed")
+        force = "--force " if switch.reembed else ""
+        index_row = _cli_command(state, f"index {force}{state['memory_dir']}")
+        rows.append(f"{index_row}  ({'; '.join(notes)})" if notes else index_row)
+        rows.append(f"{run_prefix}mm search 'your first query'")
+        rows.append(f"{run_prefix}mm web  (browse & manage your memories)")
+        for number, row in enumerate(rows, 1):
+            click.echo(f"    {number}. {row}")
     elif seeded:
         click.echo(
             f"    1. {run_prefix}mm index {state['memory_dir']}"

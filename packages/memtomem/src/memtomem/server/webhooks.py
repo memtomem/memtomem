@@ -44,7 +44,8 @@ def _validate_webhook_url(url: str, *, enforce_host_policy: bool = True) -> str 
     except Exception:
         return "malformed URL"
     if parsed.scheme not in ("http", "https"):
-        return f"unsupported scheme '{parsed.scheme}' (must be http or https)"
+        # Not quoted: ``user:password@host`` parses with the user as its scheme.
+        return "unsupported scheme (must be http or https)"
     hostname = parsed.hostname or ""
     host_lower = hostname.lower().rstrip(".")
     if not host_lower:
