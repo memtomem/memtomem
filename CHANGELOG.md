@@ -53,6 +53,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Keyword search on a large store is faster for long queries (#3331).** The keyword index of a
+  new store now has a prefix index for prefixes of one to three characters. Every plain query
+  word is matched as a prefix, and without that index SQLite merged the entries of all words
+  under each prefix on every statement. On a 48,519-chunk store with 14-word queries, the median
+  search went from 604 to 307 ms; on a copy of a 72,493-chunk store with its recorded queries,
+  keyword matching went from 94 to 84 ms at the median and from 424 to 282 ms at the 90th
+  percentile. Rows and scores were identical in every comparison. The keyword index grows about
+  2.8 times (27 to 76 MB on the second store).
+
+  An existing store keeps its index as it is until the index is rebuilt, and searches as before
+  until then. A rebuild now creates the table again instead of emptying it, in the same time as
+  before (9 s for the 72,493 chunks with `unicode61`, 54 s with `kiwipiepy`), and it resets FTS5
+  settings stored in the table by hand. Before rebuilding, check that the process doing it opens
+  this store and shows neither `tokenizer_fallback` nor `tokenizer_switch_pending`. The ways to
+  rebuild, `POST /api/fts-rebuild` on `mm web` included, are in
+  [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
+
 - **An English-only reranker skips queries it cannot read.** With reranking on and an English-only
   model, including the default `Xenova/ms-marco-MiniLM-L-6-v2`, a query with letters from a
   non-Latin script now keeps the fused order, as with `rerank=false`. Before, the model reordered
