@@ -670,7 +670,7 @@ class SqliteBackend(
             return None
         error = StaleQueryEmbeddingError.vetted(
             "The stored embedding identity or policy differs from the one this query was "
-            "embedded with, so it was not compared with the stored vectors."
+            "embedded with, so its vector matches were discarded."
         )
         error.mismatch = {
             "dimension_mismatch": dim_differs,

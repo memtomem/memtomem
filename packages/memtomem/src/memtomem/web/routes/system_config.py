@@ -1863,7 +1863,10 @@ async def reset_embedding(
     )
     # The check above ignores spelling (the provider's case); searches compare
     # the stamp verbatim, so the live embedder takes the spelling just stamped.
-    bind_embedding_identity(request.app.state.embedder, identity)
+    # The vectors are already gone here, so a missing embedder must not fail the reset.
+    embedder = getattr(request.app.state, "embedder", None)
+    if embedder is not None:
+        bind_embedding_identity(embedder, identity)
     message = (
         "Embedding metadata reset. No chunks or vectors were found before the reset."
         if was_empty
