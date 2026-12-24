@@ -94,11 +94,15 @@ binding the main checkout from a worktree would replace the user-scope
 fallback those workflows have there with a stop. The server's own directory
 is judged the way a project-tier read judges it, linked worktrees included, so
 a bind still cannot move a server from one project to another. That includes
-D5: while a worktree list cannot be read, a bind on a server outside every
-registered root is refused, because a binding is never re-checked and would
-outlast the list becoming readable. A server directory that cannot be resolved
-at all is still judged by its spelling: a bind is the remedy the message of
-that refusal names (#4050).
+D5: while a worktree list, or a worktree it names, cannot be read, a bind on a
+server outside every registered root is refused, because a binding is never
+re-checked and would outlast the list becoming readable. The two questions a
+project-tier filter asks strictly are asked separately here. The worktree
+lookup is strict. The server's directory is not: one that cannot be resolved
+is judged by its spelling, since a bind is the remedy the message of that
+refusal names (#4050), and the lookup then refuses what it cannot place from
+the spelling, while a directory that is simply gone names no worktree and
+binds.
 
 ## Consequences
 

@@ -265,11 +265,18 @@ class ProjectContextUnresolved(RuntimeError):
         super().__init__(PROJECT_CONTEXT_UNRESOLVED_MESSAGE)
 
 
+# What could not be read may be the list itself, a record in it, a worktree it
+# names or that worktree's ``.git`` file, so the remedy names all of them.
+PROJECT_WORKTREES_UNREADABLE_REMEDY = (
+    "the .git directory of every registered project, and each linked worktree it lists with "
+    "the .git file in it, readable to memtomem and try again."
+)
+
 PROJECT_WORKTREES_UNREADABLE_MESSAGE = (
     "A registered project's list of git worktrees could not be read, so whether the working "
     "directory is one of that project's worktrees is unknown and a project-tier scope cannot "
     'be limited to it. Leave the project tiers out of scope (omit it, or pass "user"), or '
-    "make the .git directory of every registered project readable to memtomem and try again."
+    "make " + PROJECT_WORKTREES_UNREADABLE_REMEDY
 )
 
 

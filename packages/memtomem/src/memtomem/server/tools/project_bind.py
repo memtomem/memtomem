@@ -25,9 +25,11 @@ with their live Git root and stop on a difference, so binding the main checkout
 from a worktree would take away the user-scope fallback they have today. The
 server's own directory is judged the way a read judges it, linked worktrees
 included, so a bind cannot move a server out of the project its reads already
-resolve. While a registered repository's worktree list cannot be read, whether
-that directory is one of its worktrees is unknown, and the bind is refused: a
-binding is never re-checked, so it would outlast the list becoming readable.
+resolve. While a registered repository's worktree list, or a worktree it
+names, cannot be read, whether that directory is one of its worktrees is
+unknown, and the bind is refused: a binding is never re-checked, so it would
+outlast the list becoming readable. The directory itself is still judged by
+its spelling when it cannot be resolved, since a bind is the remedy for that.
 
 The binding is the memory context boundary (ADR-0011 §6) that
 ``_resolve_project_context_root`` serves. The context gateway's
@@ -39,7 +41,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from memtomem.errors import ProjectContextUnresolved, ProjectWorktreesUnreadable
+from memtomem.errors import PROJECT_WORKTREES_UNREADABLE_REMEDY, ProjectWorktreesUnreadable
 from memtomem.runtime.project_context import _resolve_project_context_from_dirs
 from memtomem.server import mcp
 from memtomem.server.client_paths import client_cwd_of
@@ -105,25 +107,21 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
             f"Error: no registered project tier covers {resolved}. Register one with: "
             f"cd {resolved} && mm mem init --scope project_local"
         )
-    server_cwd = client_cwd_of(app)
     try:
-        # A project-tier scope: ``None`` for "cannot tell" would let the bind
-        # through, and nothing looks at the server's directory again.
+        # ``None`` for "cannot tell" would let the bind through, and nothing
+        # looks at the server's directory again. Only the worktree lookup is
+        # strict: a directory that cannot be resolved is what a bind is the
+        # remedy for (#4050), and is judged by its spelling.
         cwd_root = _resolve_project_context_from_dirs(
-            app.config.indexing.project_memory_dirs, anchor=server_cwd, scope="project_local"
+            app.config.indexing.project_memory_dirs,
+            anchor=client_cwd_of(app),
+            strict_worktrees=True,
         )
     except ProjectWorktreesUnreadable:
         return (
             "Error: a registered project's list of git worktrees could not be read, so this "
             "server's working directory may be one of that project's worktrees, and "
-            f"{root} was not bound. Make the .git directory of every registered project "
-            "readable to memtomem and try again."
-        )
-    except ProjectContextUnresolved:
-        # A directory that cannot be resolved is what a bind is the remedy for
-        # (#4050): it is judged by its spelling, as before.
-        cwd_root = _resolve_project_context_from_dirs(
-            app.config.indexing.project_memory_dirs, anchor=server_cwd
+            f"{root} was not bound. Make " + PROJECT_WORKTREES_UNREADABLE_REMEDY
         )
     if cwd_root is not None and cwd_root != root:
         return (

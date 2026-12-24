@@ -698,6 +698,91 @@ async def test_bind_is_refused_while_a_worktree_list_cannot_be_read(
         assert app.bound_project_root == other
 
 
+def _server_in(directory: Path, bm25_only_components, dirs, monkeypatch) -> AppContext:
+    """A stdio server whose client directory is ``directory``, wherever the suite runs."""
+    comp, _mem_dir = bm25_only_components
+    comp.config.indexing.project_memory_dirs = dirs
+    monkeypatch.setattr(server_context, "_server_transport", "stdio")
+    app = AppContext.from_components(comp)
+    app.client_cwd = directory
+    return app
+
+
+@UNREADABLE
+@pytest.mark.asyncio
+async def test_bind_is_refused_when_the_server_s_worktree_cannot_be_reached(
+    bm25_only_components, base: Path, main: Path, tier: Path, sibling: Path, monkeypatch
+) -> None:
+    """Both at once: the directory does not resolve, and neither does the worktree.
+
+    A directory that cannot be resolved is judged by its spelling, so the
+    lookup still has to refuse what it cannot place.
+    """
+    other = make_repo(base, "other")
+    app = _server_in(sibling / "src", bm25_only_components, [tier, register(other)], monkeypatch)
+    parent = sibling.parent
+    parent.chmod(0)
+    try:
+        with pytest.raises(ProjectContextUnresolved) as strict:
+            resolve([tier], sibling / "src", scope="project_local")
+        refused = await mem_project_bind(project_root=str(other), ctx=StubCtx(app))
+    finally:
+        parent.chmod(0o755)
+
+    # The directory itself is what a project-tier read could not resolve.
+    assert not isinstance(strict.value, ProjectWorktreesUnreadable)
+    assert refused.startswith("Error: a registered project's list of git worktrees"), refused
+    assert app.bound_project_root is None
+
+    again = await mem_project_bind(project_root=str(other), ctx=StubCtx(app))
+    assert again.startswith("Error: this server's working directory is already in"), again
+    assert app.bound_project_root is None
+
+
+@pytest.mark.asyncio
+async def test_bind_is_refused_when_a_listed_worktree_cannot_be_examined_on_any_platform(
+    bm25_only_components, base: Path, main: Path, tier: Path, sibling: Path, monkeypatch
+) -> None:
+    other = make_repo(base, "other")
+    app = _server_in(sibling / "src", bm25_only_components, [tier, register(other)], monkeypatch)
+    real_resolve = Path.resolve
+
+    def guarded(self: Path, strict: bool = False) -> Path:
+        if strict and self == sibling:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_resolve(self, strict=strict)
+
+    with monkeypatch.context() as unreachable:
+        unreachable.setattr(Path, "resolve", guarded)
+        refused = await mem_project_bind(project_root=str(other), ctx=StubCtx(app))
+
+    assert refused.startswith("Error: a registered project's list of git worktrees"), refused
+    assert "each linked worktree it lists" in refused
+    assert str(main) not in refused and str(sibling) not in refused
+    assert app.bound_project_root is None
+
+
+@pytest.mark.asyncio
+async def test_a_server_whose_worktree_was_deleted_can_still_bind(
+    bm25_only_components, base: Path, main: Path, tier: Path, sibling: Path, monkeypatch
+) -> None:
+    """A directory that is gone is the state a bind is the remedy for (#4050).
+
+    The record git keeps for the deleted worktree names nothing, so nothing
+    here is unknown, and a project-tier read from that directory is refused.
+    """
+    other = make_repo(base, "other")
+    app = _server_in(sibling / "src", bm25_only_components, [tier, register(other)], monkeypatch)
+    shutil.rmtree(sibling)
+
+    with pytest.raises(ProjectContextUnresolved):
+        resolve([tier], sibling / "src", scope="project_local")
+    out = await mem_project_bind(project_root=str(other), ctx=StubCtx(app))
+
+    assert out.startswith("Bound project root:"), out
+    assert app.bound_project_root == other
+
+
 @pytest.mark.asyncio
 async def test_status_in_the_main_checkout_names_no_worktree(
     bm25_only_components, main: Path, tier: Path, sibling: Path, monkeypatch

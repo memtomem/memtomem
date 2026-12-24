@@ -43,6 +43,7 @@ def _resolve_project_context_from_dirs(
     *,
     scope: str | None = None,
     link_worktrees: bool = True,
+    strict_worktrees: bool = False,
 ) -> Path | None:
     """Same as :func:`_resolve_project_context_root` but takes the dirs
     list directly (no ``app`` / ``comp`` wrapper), and ignores any binding.
@@ -97,6 +98,12 @@ def _resolve_project_context_from_dirs(
     unresolvable cwd raises; otherwise the answer is ``None``, which also
     keeps a project-tier write from being placed in a project the path may
     not belong to.
+
+    ``strict_worktrees`` asks for that refusal without a project-tier filter
+    and changes nothing else: the cwd or ``anchor`` still resolves the way it
+    does without one. ``mem_project_bind`` passes it for the server's own
+    directory, because its answer outlasts the call, while a directory that
+    cannot be resolved is the state a bind is the remedy for (#4050).
     """
     from memtomem.config import resolve_registered_project_dir
     from memtomem.errors import ProjectContextUnresolved
@@ -143,7 +150,9 @@ def _resolve_project_context_from_dirs(
         from memtomem.indexing.dir_stats import WorktreeListUnreadable, linked_worktree_main_root
 
         try:
-            best_root = linked_worktree_main_root(cwd, project_roots, strict=names_project_tier)
+            best_root = linked_worktree_main_root(
+                cwd, project_roots, strict=names_project_tier or strict_worktrees
+            )
         except WorktreeListUnreadable:
             raise ProjectWorktreesUnreadable() from None
     return best_root
