@@ -1,0 +1,659 @@
+"""A registered project's linked git worktrees resolve to that project (#3948).
+
+Path containment is judged first. Only a path that no registered root contains is
+looked up in the worktree lists of the registered main checkouts, so a worktree
+beside its main checkout shares the main checkout's project memory. The fixtures
+run real ``git``: the rule reads what git writes.
+
+Tests under "The new answer" and "The trust boundary" fail on the revision before
+the change. Tests under "Answers that do not change" pass on both, and pin what
+the lookup must not grant.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from helpers import StubCtx
+from memtomem.errors import ProjectContextUnresolved, ProjectWorktreesUnreadable
+from memtomem.indexing import dir_stats
+from memtomem.indexing.dir_stats import _GITFILE_PREFIX, _marker_path, linked_worktree_main_root
+from memtomem.runtime.project_context import (
+    _resolve_project_context_from_dirs,
+    _resolve_project_context_root,
+)
+from memtomem.server import context as server_context
+from memtomem.server.context import AppContext
+from memtomem.server.health_checks import check_full_health_report
+from memtomem.server.tools.memory_crud import mem_add
+from memtomem.server.tools.project_bind import mem_project_bind
+from memtomem.server.tools.search import mem_search
+from memtomem.server.tools.status_config import collect_status_report, mem_status
+from memtomem.server.tools.update_coverage import mem_update_coverage
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs a git binary")
+
+POSIX_SYMLINKS = pytest.mark.skipif(sys.platform == "win32", reason="needs unprivileged symlinks")
+UNREADABLE = pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs an entry this user cannot read",
+)
+
+SHAS = [f"{i:040x}" for i in range(1, 4)]
+
+
+def run(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=60
+    )
+
+
+def make_repo(base: Path, name: str) -> Path:
+    """A checkout with one commit; returns its resolved root."""
+    root = base / name
+    root.mkdir(parents=True)
+    run("init", "-q", ".", cwd=root)
+    run("config", "user.email", "t@example.invalid", cwd=root)
+    run("config", "user.name", "t", cwd=root)
+    (root / "a.md").write_text("# main\n", encoding="utf-8")
+    run("add", "a.md", cwd=root)
+    run("commit", "-qm", "init", cwd=root)
+    return root.resolve()
+
+
+def register(root: Path, leaf: str = "memories.local") -> Path:
+    tier = root / ".memtomem" / leaf
+    tier.mkdir(parents=True, exist_ok=True)
+    return tier
+
+
+def add_worktree(repo: Path, path: Path, branch: str, *options: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    run("worktree", "add", "-q", *options, str(path), "-b", branch, cwd=repo)
+    return path.resolve()
+
+
+@pytest.fixture
+def base(tmp_path: Path) -> Path:
+    return tmp_path.resolve()
+
+
+@pytest.fixture
+def main(base: Path) -> Path:
+    return make_repo(base, "main")
+
+
+@pytest.fixture
+def tier(main: Path) -> Path:
+    return register(main)
+
+
+@pytest.fixture
+def sibling(base: Path, main: Path) -> Path:
+    """A linked worktree of ``main`` beside it, with a subdirectory."""
+    top = add_worktree(main, base / "trees" / "topic", "topic")
+    (top / "src").mkdir()
+    return top
+
+
+def resolve(dirs, anchor: Path, **kwargs) -> Path | None:
+    return _resolve_project_context_from_dirs(dirs, anchor=anchor, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# The new answer
+# ---------------------------------------------------------------------------
+
+
+def test_worktree_beside_a_registered_main_checkout_resolves_to_it(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert resolve([tier], sibling) == main
+    assert resolve([tier], sibling / "src") == main
+    assert resolve([tier], sibling, scope="project_local") == main
+
+    monkeypatch.chdir(sibling / "src")
+    assert _resolve_project_context_from_dirs([tier]) == main
+
+
+def test_worktree_written_with_relative_paths(base: Path, main: Path, tier: Path) -> None:
+    try:
+        top = add_worktree(main, base / "trees" / "rel", "rel", "--relative-paths")
+    except subprocess.CalledProcessError as exc:
+        # Skip only for the option this test is about; any other failure is a
+        # broken fixture.
+        if "--relative-paths" not in (exc.stderr or ""):
+            raise
+        pytest.skip("this git does not support worktree add --relative-paths")
+    backlink = (main / ".git" / "worktrees" / "rel" / "gitdir").read_text(encoding="utf-8")
+    assert not Path(backlink.strip()).is_absolute()
+
+    assert resolve([tier], top) == main
+
+
+def test_relative_backlink_and_marker_written_by_hand(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    """The relative form, for a git that cannot write it."""
+    admin = main / ".git" / "worktrees" / "topic"
+    (admin / "gitdir").write_text(
+        os.path.relpath(sibling / ".git", admin) + "\n", encoding="utf-8", newline=""
+    )
+    (sibling / ".git").write_text(
+        "gitdir: " + os.path.relpath(admin, sibling) + "\n", encoding="utf-8", newline=""
+    )
+
+    assert resolve([tier], sibling / "src") == main
+
+
+def test_worktree_made_from_a_worktree(base: Path, main: Path, tier: Path, sibling: Path) -> None:
+    second = add_worktree(sibling, base / "trees" / "second", "second")
+
+    assert resolve([tier], second) == main
+
+
+@POSIX_SYMLINKS
+def test_worktree_reached_through_a_symlinked_parent(base: Path, main: Path, tier: Path) -> None:
+    (base / "real").mkdir()
+    (base / "link").symlink_to(base / "real", target_is_directory=True)
+    run("worktree", "add", "-q", str(base / "link" / "wt"), "-b", "linked", cwd=main)
+
+    assert resolve([tier], base / "link" / "wt") == main
+    assert resolve([tier], base / "real" / "wt") == main
+
+
+def test_worktree_whose_path_is_not_ascii(base: Path, main: Path, tier: Path) -> None:
+    top = add_worktree(main, base / "나무 " / "가지", "named")
+
+    assert resolve([tier], top) == main
+
+
+def test_the_deepest_worktree_wins(base: Path, main: Path, tier: Path, sibling: Path) -> None:
+    """Another registered repository's worktree inside this one's worktree."""
+    other = make_repo(base, "other")
+    other_tier = register(other)
+    inner = add_worktree(other, sibling / "vendor" / "other", "inner")
+
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        assert resolve(dirs, inner) == other
+        assert resolve(dirs, sibling / "src") == main
+
+
+def test_a_reused_path_belongs_to_the_repository_whose_worktree_it_is_now(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    """Both repositories list the path; only one administration directory is named back."""
+    shutil.rmtree(sibling)
+    other = make_repo(base, "other")
+    other_tier = register(other)
+    add_worktree(other, sibling, "reuse")
+
+    assert resolve([tier, other_tier], sibling) == other
+    assert resolve([other_tier, tier], sibling) == other
+
+
+def test_a_path_that_does_not_exist_is_judged_by_its_spelling(
+    main: Path, tier: Path, sibling: Path
+) -> None:
+    """As under a registered root: non-strict by default, strict for a project-tier scope."""
+    missing = sibling / "gone" / "deeper"
+
+    assert resolve([tier], missing) == main
+    with pytest.raises(ProjectContextUnresolved):
+        resolve([tier], missing, scope="project_local")
+
+
+def test_both_tiers_of_one_project_read_its_worktree_list_once(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = register(main, "memories")
+    listed: list[str] = []
+    real_scandir = os.scandir
+
+    def counting(path):
+        listed.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(dir_stats.os, "scandir", counting)
+
+    assert resolve([tier, shared], sibling) == main
+    assert listed == [str(main / ".git" / "worktrees")]
+
+
+@pytest.fixture
+def sibling_app(bm25_only_components, main, tier, sibling, monkeypatch):
+    """An app whose cwd is the sibling worktree; yields (app, ctx)."""
+    comp, _mem_dir = bm25_only_components
+    comp.config.indexing.project_memory_dirs = [tier]
+    monkeypatch.chdir(sibling)
+    app = AppContext.from_components(comp)
+    return app, StubCtx(app)
+
+
+@pytest.mark.asyncio
+async def test_project_local_memory_is_shared_with_the_main_checkout(
+    sibling_app, main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, ctx = sibling_app
+    assert _resolve_project_context_root(app) == main
+
+    added = await mem_add(
+        content="the worktree records this decision about the ledger",
+        title="Worktree decision",
+        scope="project_local",
+        ctx=ctx,
+    )
+    assert not added.startswith("Error"), added
+    assert list(tier.rglob("*.md")), "the write did not land in the main checkout's tier"
+    assert not (sibling / ".memtomem").exists()
+
+    monkeypatch.chdir(main)
+    found = json.loads(
+        await mem_search(
+            query="worktree records decision ledger",
+            scope="project_local",
+            output_format="structured",
+            ctx=ctx,
+        )
+    )
+    assert [hit for hit in found["results"] if "ledger" in hit["content"]], found
+
+
+@pytest.mark.asyncio
+async def test_update_coverage_names_the_main_checkout(sibling_app, main: Path) -> None:
+    _app, ctx = sibling_app
+
+    out = await mem_update_coverage(shas=SHAS, ctx=ctx)
+
+    assert out.splitlines()[0] == f"project_root: {main}"
+
+
+@pytest.mark.asyncio
+async def test_status_names_the_worktree_on_its_own_line(sibling_app, main: Path) -> None:
+    app, ctx = sibling_app
+
+    data = await collect_status_report(app)
+    text = await mem_status(ctx=ctx)
+
+    assert data["runtime"]["project_context_root"] == str(main)
+    assert data["runtime"]["project_context_source"] == "linked_worktree"
+    [root_line] = [line for line in text.splitlines() if line.startswith("Project root:")]
+    # Workflows read this line as a path with at most a trailing `` (bound)``.
+    assert root_line.endswith(main.name), root_line
+    [worktree_line] = [line for line in text.splitlines() if line.startswith("Linked worktree:")]
+    assert "main checkout" in worktree_line
+
+
+@pytest.mark.asyncio
+async def test_health_snapshot_follows_the_worktree(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(sibling)
+    report = {"sessions": {"available": False}}
+    storage = SimpleNamespace(get_health_report=AsyncMock(return_value=report))
+    config = SimpleNamespace(indexing=SimpleNamespace(project_memory_dirs=[tier]))
+    app = SimpleNamespace(storage=storage, config=config, bound_project_root=None)
+
+    try:
+        await check_full_health_report(app)  # type: ignore[arg-type]
+    except (KeyError, TypeError):
+        # The stub report is not a full one; the lookup it was called with is
+        # what this test is about.
+        pass
+    assert storage.get_health_report.await_args.kwargs == {"project_context_root": main}
+
+
+@pytest.mark.asyncio
+async def test_bind_cannot_move_a_server_out_of_its_worktree_project(
+    bm25_only_components, base: Path, main: Path, tier: Path, sibling: Path, monkeypatch
+) -> None:
+    """The server's own directory is judged the way its reads judge it."""
+    comp, _mem_dir = bm25_only_components
+    other = make_repo(base, "other")
+    comp.config.indexing.project_memory_dirs = [tier, register(other)]
+    monkeypatch.setattr(server_context, "_server_transport", "stdio")
+    monkeypatch.chdir(sibling)
+    app = AppContext.from_components(comp)
+
+    out = await mem_project_bind(project_root=str(other), ctx=StubCtx(app))
+
+    assert out.startswith("Error: this server's working directory is already in project"), out
+    assert str(main) in out
+    assert app.bound_project_root is None
+
+
+# ---------------------------------------------------------------------------
+# Answers that do not change
+# ---------------------------------------------------------------------------
+
+
+def test_containment_decides_before_any_worktree_is_looked_up(
+    main: Path, tier: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nested = add_worktree(main, main / ".claude" / "worktrees" / "wt", "nested")
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the worktree lookup ran for a path a registered root contains")
+
+    monkeypatch.setattr(dir_stats, "linked_worktree_main_root", refuse)
+
+    assert resolve([tier], nested) == main
+    assert resolve([tier], main / "a.md") == main
+
+
+def test_no_registration_reads_nothing(sibling: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the worktree lookup ran with nothing registered")
+
+    monkeypatch.setattr(dir_stats, "linked_worktree_main_root", refuse)
+
+    assert resolve([], sibling) is None
+
+
+def test_a_worktree_with_its_own_tier_keeps_its_own_project(
+    main: Path, tier: Path, sibling: Path
+) -> None:
+    own = register(sibling)
+
+    assert resolve([tier, own], sibling / "src") == sibling
+    assert resolve([own, tier], sibling / "src") == sibling
+
+
+def test_a_registered_directory_that_contains_the_worktree_wins(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    trees = register(base / "trees")
+
+    assert resolve([tier, trees], sibling) == base / "trees"
+
+
+def test_a_registered_ancestor_of_an_unregistered_main_checkout_grants_nothing(
+    base: Path,
+) -> None:
+    workspace = base / "workspace"
+    repo = make_repo(workspace, "repo")
+    above = register(workspace)
+    top = add_worktree(repo, base / "scratch" / "topic", "topic")
+
+    assert resolve([above], repo) == workspace
+    assert resolve([above], top) is None
+
+
+def test_a_tier_registered_in_a_subdirectory_of_the_repository_grants_nothing(
+    base: Path, main: Path, sibling: Path
+) -> None:
+    (main / "pkg").mkdir()
+    inside = register(main / "pkg")
+
+    assert resolve([inside], sibling) is None
+
+
+def test_a_registered_worktree_does_not_answer_for_its_repository(
+    base: Path, main: Path, sibling: Path
+) -> None:
+    """Only a main checkout lists worktrees; ``sibling/.git`` is a file."""
+    own = register(sibling)
+    second = add_worktree(main, base / "trees" / "second", "second")
+
+    assert resolve([own], second) is None
+
+
+def test_link_worktrees_off_is_containment_alone(main: Path, tier: Path, sibling: Path) -> None:
+    assert resolve([tier], sibling, link_worktrees=False) is None
+    assert resolve([tier], main, link_worktrees=False) == main
+
+
+def test_a_deleted_worktree_whose_path_holds_something_else(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    """Not pruned, so git still lists the path; what is there now is not the worktree."""
+    shutil.rmtree(sibling)
+    assert (main / ".git" / "worktrees" / "topic" / "gitdir").is_file()
+
+    assert resolve([tier], sibling) is None
+
+    sibling.mkdir()
+    assert resolve([tier], sibling) is None
+
+    run("init", "-q", ".", cwd=sibling)
+    assert resolve([tier], sibling) is None
+
+
+def test_a_deleted_worktree_whose_path_is_now_another_repository_s_worktree(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    shutil.rmtree(sibling)
+    other = make_repo(base, "other")
+    add_worktree(other, sibling, "reuse")
+
+    assert resolve([tier], sibling) is None
+
+
+def test_a_moved_worktree_that_was_not_repaired(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    moved = base / "elsewhere"
+    shutil.move(str(sibling), str(moved))
+
+    assert resolve([tier], moved) is None
+    assert resolve([tier], sibling) is None
+
+
+def test_a_copied_git_file_claims_nothing(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    """The registered repository does not list the copy's directory."""
+    copy = base / "copy"
+    copy.mkdir()
+    shutil.copyfile(sibling / ".git", copy / ".git")
+
+    assert resolve([tier], copy) is None
+
+
+@POSIX_SYMLINKS
+def test_a_git_symlink_to_a_worktree_s_marker_claims_nothing(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    alias = base / "alias"
+    alias.mkdir()
+    (alias / ".git").symlink_to(sibling / ".git")
+
+    assert resolve([tier], alias) is None
+
+
+def test_what_is_certainly_not_a_worktree_is_no_project_under_a_project_tier_scope(
+    base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    """Absent is an answer; only "there, and unreadable" is not (see the next group)."""
+    copy = base / "copy"
+    copy.mkdir()
+    shutil.copyfile(sibling / ".git", copy / ".git")
+    plain = base / "plain"
+    plain.mkdir()
+    shutil.rmtree(sibling)
+    sibling.mkdir()
+
+    for directory in (copy, plain, sibling):
+        assert resolve([tier], directory, scope="project_local") is None
+
+    run("init", "-q", ".", cwd=sibling)
+    assert resolve([tier], sibling, scope="project_local") is None
+
+
+@pytest.mark.asyncio
+async def test_bind_names_its_target_by_containment_alone(
+    bm25_only_components, base: Path, main: Path, tier: Path, sibling: Path, monkeypatch
+) -> None:
+    """The workflows that bind compare the bound root with their live Git root.
+
+    Binding the main checkout from a worktree would make them stop where they
+    read user-scope memory today.
+    """
+    comp, _mem_dir = bm25_only_components
+    comp.config.indexing.project_memory_dirs = [tier]
+    monkeypatch.setattr(server_context, "_server_transport", "stdio")
+    plugin = base / "plugins" / "memtomem"
+    plugin.mkdir(parents=True)
+    monkeypatch.chdir(plugin)
+    app = AppContext.from_components(comp)
+
+    out = await mem_project_bind(project_root=str(sibling), ctx=StubCtx(app))
+
+    assert out.startswith("Error: no registered project tier covers"), out
+    assert app.bound_project_root is None
+
+
+# ---------------------------------------------------------------------------
+# The trust boundary, stated as tests
+# ---------------------------------------------------------------------------
+
+
+def test_a_directory_git_treats_as_the_worktree_is_the_worktree(
+    main: Path, tier: Path, sibling: Path
+) -> None:
+    """The rule is git's, not a stronger one.
+
+    A listed path that was deleted and recreated with a ``.git`` file naming the
+    listed administration directory is that worktree for ``git status`` too.
+    """
+    marker = (sibling / ".git").read_bytes()
+    shutil.rmtree(sibling)
+    sibling.mkdir()
+    (sibling / ".git").write_bytes(marker)
+
+    assert run("rev-parse", "--show-toplevel", cwd=sibling).stdout.strip()
+    assert resolve([tier], sibling) == main
+
+
+@POSIX_SYMLINKS
+def test_a_registered_root_s_git_directory_is_read_as_git_reads_it(
+    base: Path, main: Path, sibling: Path
+) -> None:
+    """``<root>/.git`` may be a symlink; whoever can change it controls that project."""
+    project = base / "project"
+    project.mkdir()
+    (project / ".git").symlink_to(main / ".git", target_is_directory=True)
+
+    assert resolve([register(project)], sibling) == project
+
+
+# ---------------------------------------------------------------------------
+# A list that is there and cannot be read
+# ---------------------------------------------------------------------------
+#
+# ADR-0011 §6: reading every project with an explicit project-tier filter
+# "requires knowing that the caller is outside every project".
+
+
+def _locked(target: str, main: Path, sibling: Path) -> Path:
+    return {
+        "list": main / ".git" / "worktrees",
+        "record": main / ".git" / "worktrees" / "topic" / "gitdir",
+        "marker": sibling / ".git",
+    }[target]
+
+
+@UNREADABLE
+@pytest.mark.parametrize("target", ["list", "record", "marker"])
+def test_an_unreadable_entry_refuses_a_project_tier_read(
+    base: Path, main: Path, tier: Path, sibling: Path, target: str
+) -> None:
+    elsewhere = base / "elsewhere"
+    elsewhere.mkdir()
+    locked = _locked(target, main, sibling)
+    mode = locked.stat().st_mode
+    locked.chmod(0)
+    try:
+        # No project-tier filter: the read stays in the user tier either way.
+        assert resolve([tier], sibling) is None
+        assert resolve([tier], sibling, scope="user") is None
+        with pytest.raises(ProjectWorktreesUnreadable) as refused:
+            resolve([tier], sibling, scope="project_local")
+        # A path a registered root contains never reaches the lookup.
+        assert resolve([tier], main, scope="project_local") == main
+        if target == "marker":
+            # Only a path under that worktree's top asks about its marker.
+            assert resolve([tier], elsewhere, scope="project_local") is None
+        else:
+            # The cost, accepted: which directories the list names is what
+            # cannot be read, so every directory outside the registered roots
+            # is refused until it can.
+            with pytest.raises(ProjectWorktreesUnreadable):
+                resolve([tier], elsewhere, scope="project_local")
+    finally:
+        locked.chmod(mode)
+
+    assert isinstance(refused.value, ProjectContextUnresolved)
+    assert str(base) not in str(refused.value)
+    assert "worktrees" in str(refused.value)
+
+
+@UNREADABLE
+@pytest.mark.asyncio
+async def test_the_refusal_reaches_a_tool_as_its_own_message(sibling_app, main: Path) -> None:
+    _app, ctx = sibling_app
+    worktrees = main / ".git" / "worktrees"
+    worktrees.chmod(0)
+    try:
+        scoped = await mem_search(query="anything", scope="project_local", ctx=ctx)
+        unscoped = await mem_search(query="anything", ctx=ctx)
+    finally:
+        worktrees.chmod(0o755)
+
+    assert scoped.startswith("Error"), scoped
+    assert "list of git worktrees could not be read" in scoped
+    assert str(main) not in scoped
+    assert not unscoped.startswith("Error"), unscoped
+
+
+# ---------------------------------------------------------------------------
+# The metadata reader keeps the path it was given
+# ---------------------------------------------------------------------------
+
+
+def test_marker_path_reads_one_path_and_nothing_else(tmp_path: Path) -> None:
+    base = tmp_path
+    absolute = str(tmp_path / "wt" / ".git").encode()
+
+    assert _marker_path(absolute + b"\n", base) == tmp_path / "wt" / ".git"
+    assert _marker_path(absolute + b"\r\n", base) == tmp_path / "wt" / ".git"
+    assert _marker_path(b"../wt/.git\n", base) == base / ".." / "wt" / ".git"
+    assert _marker_path(_GITFILE_PREFIX + absolute + b"\n", base, prefix=_GITFILE_PREFIX) == (
+        tmp_path / "wt" / ".git"
+    )
+
+    assert _marker_path(None, base) is None
+    assert _marker_path(b"", base) is None
+    assert _marker_path(b"\n", base) is None
+    assert _marker_path(absolute + b"\n" + absolute + b"\n", base) is None
+    assert _marker_path(absolute + b"\0\n", base) is None
+    assert _marker_path(absolute + b"\n", base, prefix=_GITFILE_PREFIX) is None
+    assert _marker_path(b"GITDIR: " + absolute + b"\n", base, prefix=_GITFILE_PREFIX) is None
+
+
+def test_marker_path_keeps_trailing_spaces_and_undecodable_names(tmp_path: Path) -> None:
+    spaced = _marker_path(b"/x/wt /.git\n", tmp_path)
+    assert spaced is not None and spaced.parent.name == "wt "
+
+    if sys.platform != "win32":
+        named = _marker_path(b"/x/caf\xe9/.git\n", tmp_path)
+        assert named is not None and os.fsencode(named) == b"/x/caf\xe9/.git"
+
+
+def test_lookup_ignores_an_entry_that_does_not_name_a_git_file(main: Path, sibling: Path) -> None:
+    """``<top>/HEAD`` has the worktree's top for a parent too, and is not what git writes."""
+    assert linked_worktree_main_root(sibling, [main]) == main
+    (main / ".git" / "worktrees" / "topic" / "gitdir").write_text(
+        str(sibling / "HEAD") + "\n", encoding="utf-8"
+    )
+
+    assert linked_worktree_main_root(sibling, [main]) is None

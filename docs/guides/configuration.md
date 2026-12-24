@@ -1249,6 +1249,53 @@ would be skipped, so new content would never become searchable and old text woul
 stay searchable. Remove the matching pattern, or register a nested worktree as
 its own memory dir, to write there.
 
+### Project memory from a git worktree
+
+The section above is about what gets indexed. Which project a memory call
+belongs to is a separate question, and a linked worktree answers it with its
+main checkout's project:
+
+| Where the worktree is | Its project |
+|---|---|
+| inside the main checkout (`<repo>/.claude/worktrees/x`) | the main checkout's, because that directory contains it |
+| anywhere else (`~/trees/x`), main checkout registered with `mm mem init` | the main checkout's |
+| anywhere, with a tier registered in the worktree itself | its own |
+
+So run `mm mem init` once, in the main checkout. An agent working in any
+worktree of that repository then reads and writes the same `project_local`
+memory. Running `mm mem init` inside a worktree gives that worktree a project
+of its own instead.
+
+`mem_status` shows it. In a worktree outside the main checkout the report has
+a `Linked worktree:` line under `Project root:`, and `mm status --json` gives
+`"project_context_source": "linked_worktree"`.
+
+What it rests on: git records each linked worktree in the main checkout's
+`.git/worktrees/`, and memtomem reads that record. A directory counts when the
+registered repository lists it and its own `.git` file points back, which is
+what makes it a worktree for git too. Not covered: a project registered above
+its repository or in a subdirectory of it, a bare repository, and a worktree
+that was moved without `git worktree repair`.
+
+Limits to know:
+
+- **`project_shared` writes land in the main checkout.** They are still
+  refused without `confirm_project_shared`, and a confirmed one is written to
+  the main checkout's working tree, on the branch checked out there, not to
+  the worktree's branch.
+- **An unreadable `.git/worktrees` refuses project-tier reads.** If a
+  registered repository's worktree list exists and memtomem cannot read it, a
+  call with a project-tier `scope` from outside every registered project is
+  refused with a message saying so, because the directory may be one of that
+  repository's worktrees. A call without a project-tier `scope` is not
+  affected.
+- **`mem_project_bind` does not follow worktrees.** On a host that starts the
+  server outside the project (the Antigravity and Cursor plugins), a worktree
+  outside the main checkout still has no project tier.
+- **The project workflows do not use this yet.** `brief`, `harvest` and
+  `handoff` still take the project's name from the worktree's directory
+  (#3948).
+
 ### Provider memory folders (opt-in via `mm init`)
 
 memtomem can index AI tool memory folders alongside `~/.memtomem/memories`,

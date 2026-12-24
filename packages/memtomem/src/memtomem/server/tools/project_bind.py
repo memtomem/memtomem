@@ -17,6 +17,16 @@ already landed). Registration is checked here; after an unregistration the
 binding stays until the server restarts, while the write paths that check
 registration themselves keep refusing adds to the tier.
 
+The target is named by containment alone. A path in a linked git worktree
+beside a registered main checkout is still answered "no registered project
+tier covers" here, although a server running in that worktree reads the main
+checkout's project (#3948): the workflows that call this compare the bound root
+with their live Git root and stop on a difference, so binding the main checkout
+from a worktree would take away the user-scope fallback they have today. The
+server's own directory is judged the way a read judges it, linked worktrees
+included, so a bind cannot move a server out of the project its reads already
+resolve.
+
 The binding is the memory context boundary (ADR-0011 §6) that
 ``_resolve_project_context_root`` serves. The context gateway's
 ``context_*`` actions resolve their project separately, from the working
@@ -69,8 +79,10 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
         return f"Error: project_root is not a directory: {project_root}"
 
     app = await _get_app_initialized(ctx)
+    # Containment alone names the target (see the module docstring); the
+    # server's own directory, below, is judged the way a read judges it.
     root = _resolve_project_context_from_dirs(
-        app.config.indexing.project_memory_dirs, anchor=resolved
+        app.config.indexing.project_memory_dirs, anchor=resolved, link_worktrees=False
     )
     # No await from here to the assignment, so two concurrent binds cannot both
     # pass the check.
