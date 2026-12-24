@@ -220,9 +220,8 @@ def config_set(key: str, value: str) -> None:
 
     # Even a repeated set can differ from what a running server loaded (#3103).
     if section_name == "rerank":
-        note = "Running MCP servers keep their current rerank settings until you restart them."
-        if field_name == "enabled" and coerced is False and cfg.rerank.provider == "cohere":
-            note += " They may still send search queries and candidate text to Cohere."
+        turned_off = field_name == "enabled" and coerced is False
+        note = _rerank_restart_note(cfg.rerank.provider if turned_off else None)
         click.echo(click.style(note, fg="yellow"))
 
     # Rebuild the FTS index on every ``search.tokenizer`` set — including one
@@ -334,6 +333,18 @@ def _rebuild_fts(
         )
     else:
         click.echo(f"FTS index rebuilt with {effective} ({count} chunks).")
+
+
+def _rerank_restart_note(turned_off_provider: str | None) -> str:
+    """What a ``rerank.*`` edit does not change: servers that are already running.
+
+    *turned_off_provider* is the effective provider when the edit turned
+    reranking off, else ``None``. The reranker factory ignores its case.
+    """
+    note = "Running MCP servers keep their current rerank settings until you restart them."
+    if turned_off_provider is not None and turned_off_provider.lower() == "cohere":
+        note += " They may still send search queries and candidate text to Cohere."
+    return note
 
 
 def _fresh_effective_config() -> Mem2MemConfig:
@@ -794,6 +805,7 @@ def config_unset(keys: tuple[str, ...]) -> None:
     lines: list[str] = []
     unpinned: list[tuple[int, str]] = []
     removed_extra_mutation = False
+    removed_rerank: set[str] = set()
     any_skip = False
 
     # Hold the sidecar lock across read→merge→write (incl. the empty-file
@@ -848,6 +860,8 @@ def config_unset(keys: tuple[str, ...]) -> None:
                     lines.append(f"Removed: {key}")
                     if field in _EXTRA_MUTATION_FIELDS.get(section, set()):
                         removed_extra_mutation = True
+                    if section == "rerank":
+                        removed_rerank.add(field)
                 else:
                     # Diagnosed after the lock: saying which layer supplies the
                     # value needs a config load, and that must not happen while
@@ -887,6 +901,18 @@ def config_unset(keys: tuple[str, ...]) -> None:
                 fg="yellow",
             )
         )
+
+    if removed_rerank:
+        turned_off_provider = None
+        if "enabled" in removed_rerank:
+            # The key is already removed, so a config that does not load must
+            # not turn the command into a failure.
+            try:
+                rerank = _fresh_effective_config().rerank
+                turned_off_provider = None if rerank.enabled else rerank.provider
+            except Exception:  # noqa: BLE001 - reporting only
+                turned_off_provider = None
+        click.echo(click.style(_rerank_restart_note(turned_off_provider), fg="yellow"))
 
     if any_skip:
         raise SystemExit(1)

@@ -83,6 +83,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
+  #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
+  say so, and when the change turns off reranking with Cohere, they add that those servers may still
+  send search queries and candidate text to Cohere.
+
 - **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
   logging on, each answered request wrote the full configured URL to the log of `mm` and of the
   servers, and a failed embedding put it into the output of `mm index` and the reply of
