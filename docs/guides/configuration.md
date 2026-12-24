@@ -144,7 +144,9 @@ The Web UI server re-reads `config.json` and `config.d/*.json` on every
   tries to reload it, the Web UI keeps the last-known-good in-memory
   config, surfaces a red banner on the Config tab, and refuses to save
   (HTTP 409) until the file is fixed. Run `mm init --fresh` or edit
-  the file by hand to recover.
+  the file by hand to recover. If the file could not be read, restore its
+  permissions; the next config read or save loads it. The banner names the
+  file without its directory, and the server log has the full path.
 - A section that parses but fails its cross-field validation, such as a
   stale `"dimension": 1024` left under an E5 model, is handled per layer when
   the Web UI re-reads:

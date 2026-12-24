@@ -372,6 +372,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   needs it. A configuration the loader refuses after the save ends `mm init` with a plain error
   instead of a traceback. The blocked-file, exemption and error lists of `mm index` and the
   warning about a different stored embedding model escape their text as well.
+- **The Web UI no longer shows the full path of a config file it cannot reload (#4365).**
+  `config_reload_error` in `GET /api/config` and the refusal of a save contained the directory of
+  `config.json`, and so the account name. They now name the file and the reason. For a file that
+  may not be read, the refusal says to restore access instead of suggesting `mm init --fresh`,
+  which cannot back such a file up. Restoring the permissions also takes effect without another
+  edit; before, saves stayed refused because the file's modification time had not changed.
 
 ### Security
 
