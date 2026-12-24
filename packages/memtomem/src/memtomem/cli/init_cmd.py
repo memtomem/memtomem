@@ -3854,25 +3854,53 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
     at startup: they can repair a value kept in the file, or break the new
     model on their own. Only the sections that depend on the model are judged.
 
-    Not judged when an environment variable sets the provider, model or
-    dimension: the server then embeds with something other than what this run
-    chose, and the reset check after the save reports the difference.
-    """
-    from memtomem.config import _ConfigFileSnapshot, env_var_owning
-    from memtomem.config_signature import _build_config
+    When an environment variable sets the provider, model or dimension, the
+    server may embed with something other than what this run chose. The embedding
+    settings are then not judged; with an existing database, the reset check
+    after the save can report a difference. An ``indexing`` section the server
+    would ignore is still refused: the memory directory chosen here would be
+    ignored with it.
 
-    if any(env_var_owning("embedding", key) for key in ("provider", "model", "dimension")):
-        return
-    sections: dict[str, object] = {}
+    A variable cannot excuse a read-only root that overlaps a writable one
+    (#4371). The roots in the file are compared with each other, and
+    ``memory_dirs`` with the read-only roots in effect. Not seen: any other
+    overlap that involves a root from ``config.d`` and that a variable hides.
+    """
+    from memtomem.config import (
+        IndexingConfig,
+        _ConfigFileSnapshot,
+        env_var_owning,
+        rejected_sections,
+    )
+    from memtomem.config_signature import _build_config
+    from memtomem.errors import ConfigError
+
+    sections: dict[str, dict] = {}
     for section in _model_coupled_fields():
         kept = existing.get(section) if isinstance(existing, dict) else None
         sections[section] = {**(kept if isinstance(kept, dict) else {}), **init_data[section]}
+
+    indexing = sections["indexing"]
+    root_fields = ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs")
+    IndexingConfig(**{key: indexing[key] for key in root_fields if key in indexing})
+
+    env_identity = any(
+        env_var_owning("embedding", key) for key in ("provider", "model", "dimension")
+    )
     cfg = _build_config(
         quiet=True,
-        strict_overrides=True,
+        strict_overrides=not env_identity,
+        validate_profile=not env_identity,
         _override_snapshot=_ConfigFileSnapshot(config_path, data=sections),
     )
-    _validate_runtime_embedding_and_budget(cfg)
+    if not env_identity:
+        _validate_runtime_embedding_and_budget(cfg)
+    elif "indexing" in (rejected := rejected_sections(cfg)):
+        raise ConfigError(f"Invalid config section [indexing]: {rejected['indexing']}")
+    IndexingConfig(
+        memory_dirs=indexing["memory_dirs"],
+        read_only_memory_dirs=cfg.indexing.read_only_memory_dirs,
+    )
 
 
 def _config_error_text(exc: BaseException) -> str:
