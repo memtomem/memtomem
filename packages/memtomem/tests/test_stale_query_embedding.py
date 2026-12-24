@@ -379,11 +379,19 @@ class TestPipeline:
         _, stats = await pipeline.search("alpha", top_k=5)
         assert stats.dense_suppressed_mismatch is False and stats.dense_candidates == 2
 
-    async def test_dense_only_search_returns_nothing(self, store):
+    async def test_dense_only_search_returns_nothing(self, store, monkeypatch):
+        """With no leg left, the rescue lookup does not run either."""
         db_path, storage = store
+        pipeline = self._pipeline(storage, enable_bm25=False)
+        lookup = AsyncMock(return_value=set())
+        monkeypatch.setattr(pipeline, "_session_summary_boost_sources", lookup)
+        await pipeline.search("alpha before", top_k=5)
+        assert lookup.await_count == 1
+
         _peer_switches(db_path, NEW)
-        results, stats = await self._pipeline(storage, enable_bm25=False).search("alpha", top_k=5)
+        results, stats = await pipeline.search("alpha", top_k=5)
         assert results == [] and stats.dense_suppressed_mismatch is True
+        assert lookup.await_count == 1
 
     async def test_a_revert_published_mid_search_does_not_vouch_for_the_old_query(self, store):
         """The revert makes the backend agree with the store; the query is still the old model's."""

@@ -2179,7 +2179,6 @@ class SearchPipeline:
                         mismatch_detail = exc.mismatch
                         use_dense = False
                         any_leg_active = use_bm25
-                        query_embedding = []
                     except Exception as exc:
                         logger.warning("Dense search unavailable: %s", exc)
                         dense_results = []
