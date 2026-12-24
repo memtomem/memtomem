@@ -81,9 +81,11 @@ def test_the_finding_orders_items_by_count_then_text():
         "3 also in another file of this directory",
         "1 also under /roots/c",
     ]
-    tied = mod._copied_chunks_finding(by_owner["C"], "C", labels)
+    # Equal counts go by the text shown, not by the order the partners were met in.
+    tied = mod._copied_chunks_finding(by_owner["C"], "C", {"A": "/roots/z", "B": "/roots/b"})
     assert tied is not None
-    assert tied.items == ["1 also under /roots/a", "1 also under /roots/b"]
+    assert list(by_owner["C"].partners) == ["A", "B"]
+    assert tied.items == ["1 also under /roots/b", "1 also under /roots/z"]
 
 
 def test_a_hash_repeated_in_one_source_counts_both_rows_and_no_local_partner():
@@ -107,21 +109,44 @@ def test_the_same_hash_twice_in_one_source_only_is_not_a_copy():
     assert mod._copied_chunks_finding(by_owner["A"], "A", {}) is None
 
 
-def test_a_hash_shared_by_many_sources_is_counted_in_linear_work():
-    files = 5000
-    groups = [("X", f"A/{n}", 1) for n in range(files)] + [("X", "B/b", 1)]
+def test_a_hash_shared_by_many_sources_costs_its_owners_not_its_files(monkeypatch):
+    owners, files = 20, 4000
+    groups = [("X", f"o{n % owners:02d}/f{n}", 1) for n in range(files)]
     lookups = 0
+    updates = 0
 
     def owner_of(source: str) -> str | None:
         nonlocal lookups
         lookups += 1
         return source.split("/")[0]
 
+    class Counted(mod.Counter):
+        def __setitem__(self, key, value):
+            nonlocal updates
+            updates += 1
+            super().__setitem__(key, value)
+
+    class Entry(mod._CopiedChunks):
+        def __init__(self):
+            super().__init__(partners=Counted())
+
+    monkeypatch.setattr(mod, "_CopiedChunks", Entry)
     by_owner = mod._copied_chunks_by_owner(groups, owner_of)
-    assert (by_owner["A"].copies, dict(by_owner["A"].partners)) == (files, {"A": files, "B": files})
-    assert (by_owner["B"].copies, dict(by_owner["B"].partners)) == (1, {"A": 1})
-    # Two per (hash, source); pairing every source with every other would be files².
-    assert lookups == 2 * len(groups)
+    per_owner = files // owners
+    assert {
+        owner: (entry.copies, entry.eligible, set(entry.partners.values()), len(entry.partners))
+        for owner, entry in by_owner.items()
+    } == {f"o{n:02d}": (per_owner, per_owner, {per_owner}, owners) for n in range(owners)}
+    assert lookups <= 2 * files
+    # One update per owner and partner; going file by file would be files × owners.
+    assert updates == owners * owners
+
+
+def test_only_the_wanted_owners_get_a_result_and_partners_stay_store_wide():
+    by_owner = mod._copied_chunks_by_owner(_WEIGHTED, lambda s: s.split("/")[0], {"C"})
+    assert {k: (v.copies, v.eligible, dict(v.partners)) for k, v in by_owner.items()} == {
+        "C": (1, 1, {"A": 1, "B": 1})
+    }
 
 
 # ── Reader and wiring ───────────────────────────────────────────────
@@ -502,12 +527,9 @@ def test_a_store_that_disappears_after_the_signals_gets_no_finding(tmp_path, mon
             for f in r.findings
         ]
 
-    # The rows name files that are not on disk, which the signals alone report.
     present = checks()
-    assert [c for c in present if c[1] in ("copied_chunks", "stale_source")] == [
-        (_label(a), "stale_source"),
+    assert [c for c in present if c[1] == "copied_chunks"] == [
         (_label(a), "copied_chunks"),
-        (_label(b), "stale_source"),
         (_label(b), "copied_chunks"),
     ]
 
@@ -521,10 +543,8 @@ def test_a_store_that_disappears_after_the_signals_gets_no_finding(tmp_path, mon
     monkeypatch.setattr(mod, "_read_source_signals", signals_then_gone)
     gone = checks()
     assert not db_path.exists()  # not created again by a later reader
-    assert [c for c in gone if c[1] in ("copied_chunks", "stale_source")] == [
-        (_label(a), "stale_source"),
-        (_label(b), "stale_source"),
-    ]
+    # Everything else the report said is still said.
+    assert gone == [c for c in present if c[1] != "copied_chunks"]
 
 
 def test_a_missing_database_is_not_created(tmp_path):
@@ -585,7 +605,9 @@ def test_the_reader_is_read_only_and_closes_its_connection(tmp_path, monkeypatch
 _DOCS = Path(__file__).resolve().parents[3] / "docs" / "guides"
 
 
-async def test_the_documented_pattern_excludes_one_directory_among_siblings(store, tmp_path):
+async def test_the_documented_pattern_excludes_the_matching_directories_and_keeps_siblings(
+    store, tmp_path
+):
     """``configuration.md`` says a pattern is matched against the absolute path too."""
     section = (_DOCS / "configuration.md").read_text(encoding="utf-8")
     section = section.split("### Exclude patterns", 1)[1].split("\n### ", 1)[0]

@@ -155,7 +155,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -1617,33 +1617,39 @@ def _read_copy_groups(db_path: Path) -> list[tuple[str, str, int]] | None:
 def _copied_chunks_by_owner(
     groups: Sequence[tuple[str, str, int]],
     owner_of: Callable[[str], str | None],
+    wanted: Collection[str] | None = None,
 ) -> dict[str, _CopiedChunks]:
     """Count each owning dir's rows that another source also holds.
 
-    A source is one stored ``source_file`` string, compared as stored.
-    ``owner_of`` gives the key of the dir that owns one, or ``None``.
+    A source is one stored ``source_file`` string, compared as stored, and
+    ``groups`` holds each (hash, source) once. ``owner_of`` gives the key of
+    the dir that owns a source, or ``None``. ``wanted`` limits which owners
+    get a result; their partners are still looked for among all of them.
     """
-    # ``groups`` holds each (hash, source) once, so this counts the sources of
-    # a hash per owner. Going from those counts, not from the sources
-    # themselves, keeps a hash that thousands of files share linear.
-    sources_by_hash: dict[str, Counter[str | None]] = {}
-    for content_hash, source, _ in groups:
-        sources_by_hash.setdefault(content_hash, Counter())[owner_of(source)] += 1
-    by_owner: dict[str, _CopiedChunks] = {}
+    # Per hash and owner: how many sources hold it, and how many rows. The
+    # second pass goes owner by owner, so a hash that thousands of files share
+    # costs its number of owners squared and not its number of files.
+    sources: dict[str, Counter[str | None]] = {}
+    weights: dict[str, Counter[str | None]] = {}
     for content_hash, source, rows in groups:
         owner = owner_of(source)
-        if owner is None:
-            continue
-        entry = by_owner.setdefault(owner, _CopiedChunks())
-        entry.eligible += rows
-        holders = sources_by_hash[content_hash]
-        if holders.total() < 2:
-            continue
-        entry.copies += rows
-        for partner, sources in holders.items():
-            # The owner's own count includes this source.
-            if partner != owner or sources > 1:
-                entry.partners[partner] += rows
+        sources.setdefault(content_hash, Counter())[owner] += 1
+        weights.setdefault(content_hash, Counter())[owner] += rows
+    by_owner: dict[str, _CopiedChunks] = {}
+    for content_hash, holders in sources.items():
+        copied = holders.total() > 1
+        for owner, rows in weights[content_hash].items():
+            if owner is None or (wanted is not None and owner not in wanted):
+                continue
+            entry = by_owner.setdefault(owner, _CopiedChunks())
+            entry.eligible += rows
+            if not copied:
+                continue
+            entry.copies += rows
+            for partner, held in holders.items():
+                # An owner is its own partner only through a second source.
+                if partner != owner or held > 1:
+                    entry.partners[partner] += rows
     return by_owner
 
 
@@ -2431,7 +2437,8 @@ def _gather_reports(
                 owners[source] = None if owning is None else norm_path(owning)
             return owners[source]
 
-        copied = _copied_chunks_by_owner(copy_groups, owner_of)
+        inspected = {norm_path(d.expanduser()) for d in inspect_dirs}
+        copied = _copied_chunks_by_owner(copy_groups, owner_of, inspected)
         partner_keys = {key for entry in copied.values() for key in entry.partners}
         copy_labels = {
             key: str(resolve_path(root.expanduser()))
