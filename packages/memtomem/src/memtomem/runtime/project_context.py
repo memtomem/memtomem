@@ -94,7 +94,9 @@ def _resolve_project_context_from_dirs(
     leaves it unknown whether the path is one of its worktrees. For a filter
     that reaches a project tier that raises
     :class:`~memtomem.errors.ProjectWorktreesUnreadable`, for the reason an
-    unresolvable cwd raises; otherwise the entry is passed over.
+    unresolvable cwd raises; otherwise the answer is ``None``, which also
+    keeps a project-tier write from being placed in a project the path may
+    not belong to.
     """
     from memtomem.config import resolve_registered_project_dir
     from memtomem.errors import ProjectContextUnresolved

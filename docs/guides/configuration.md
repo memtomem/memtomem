@@ -1252,8 +1252,7 @@ its own memory dir, to write there.
 ### Project memory from a git worktree
 
 The section above is about what gets indexed. Which project a memory call
-belongs to is a separate question, and a linked worktree answers it with its
-main checkout's project:
+belongs to is a separate question. For a linked worktree the answer is:
 
 | Where the worktree is | Its project |
 |---|---|
@@ -1264,21 +1263,24 @@ main checkout's project:
 Containment is judged first: the main checkout answers only for a worktree
 that no registered project directory contains.
 
-So run `mm mem init` once, in the main checkout. An agent working in any
+So run `mm mem init` once, in the main checkout. An agent working in a
 worktree of that repository then reads and writes the same `project_local`
-memory. Running `mm mem init` inside a worktree gives that worktree a project
-of its own instead.
+memory, unless the worktree has a tier of its own or sits inside another
+registered project directory, as the table says. Running `mm mem init` inside
+a worktree gives that worktree a project of its own.
 
-`mem_status` shows it. In a worktree outside the main checkout the report has
-a `Linked worktree:` line under `Project root:`, and `mm status --json` gives
+`mem_status` shows which case applies. `Project root:` names the project. When
+it was reached through the second row of the table, the report also has a
+`Linked worktree:` line under it and `mm status --json` gives
 `"project_context_source": "linked_worktree"`.
 
 What it rests on: git records each linked worktree in the main checkout's
 `.git/worktrees/`, and memtomem reads that record. A directory counts when the
 registered repository lists it and its own `.git` file points back, which is
 what makes it a worktree for git too. Not covered: a project registered above
-its repository or in a subdirectory of it, a bare repository, and a worktree
-that was moved without `git worktree repair`.
+its repository or in a subdirectory of it, a bare repository, a main checkout
+whose `.git` is a symlink, and a worktree that was moved without
+`git worktree repair`.
 
 Limits to know:
 
@@ -1288,10 +1290,11 @@ Limits to know:
   the worktree's branch.
 - **An unreadable `.git/worktrees` refuses project-tier reads.** If a
   registered repository's worktree list exists and memtomem cannot read it, a
-  call with a project-tier `scope` from outside every registered project is
-  refused with a message saying so, because the directory may be one of that
-  repository's worktrees. A call without a project-tier `scope` is not
-  affected.
+  read with a project-tier `scope` from outside every registered project
+  directory is refused with a message saying so, because the
+  directory may be one of that repository's worktrees. Other calls there
+  behave as they do outside any project: a default read covers the user tier,
+  and a `project_local` write is refused for want of a project.
 - **`mem_project_bind` does not follow worktrees.** On a host that starts the
   server outside the project (the Antigravity and Cursor plugins), a worktree
   outside the main checkout still has no project tier.

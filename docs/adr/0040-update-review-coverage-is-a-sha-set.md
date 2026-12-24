@@ -73,8 +73,9 @@ not the uniqueness guarantee.
 
 Coverage identity is the registered project root. A separately registered
 worktree of the same repository has its own set — the boundary project
-memories already use. A linked worktree that no registered root contains
-resolves to its main checkout's root (ADR-0049) and shares that set.
+memories already use. A linked worktree that no registered root contains,
+and that a registered main checkout's repository lists, resolves to that
+checkout's root (ADR-0049) and shares its set.
 
 ### The tool declares itself a writer
 

@@ -39,9 +39,14 @@ second half only removes a stale listing: a worktree deleted without
 A directory that git itself treats as that repository's worktree is that
 project's. The rule is not stronger than that. A directory put at a listed
 path, with a `.git` file naming the listed administration directory, passes;
-`git log` run there already shows the whole repository. `R/.git` and what is
-under it are read as git reads them, symlinks followed: whoever can change
-them already controls the registered project.
+`git log` run there already shows the whole repository.
+
+On the registered side the rule is narrower than git's. `R/.git`,
+`R/.git/worktrees` and each record directory must be directories in their own
+right; a symlink or a junction there lists nothing, although git follows it.
+Two registered roots that reach one administration directory would both be
+confirmed for the same worktree, and the order of registration would pick the
+project. Read from each root's own directories, a worktree has one owner.
 
 ### D4. Only a main checkout that is itself registered lists worktrees
 
@@ -49,8 +54,8 @@ A project registered above its repository (`/workspace` registered, the
 repository at `/workspace/repo`) has no `/workspace/.git`, so a worktree of
 that repository elsewhere gets no project, as before. The same holds for a
 tier registered in a subdirectory of the repository, a bare repository, a
-checkout whose git directory is elsewhere, and a registered worktree asked
-about its repository's other worktrees.
+checkout whose git directory is elsewhere (a `.git` file or symlink, see D3),
+and a registered worktree asked about its repository's other worktrees.
 
 ### D5. "Cannot be read" is not "is not a worktree"
 
@@ -69,8 +74,11 @@ could not be read might change the answer:
 
 A confirmed worktree is the answer whatever could not be read above it, so
 the result does not depend on the order the projects are registered in.
-Without a project-tier filter what could not be read is passed over, and the
-read covers the user tier and the project found, if any.
+Without a project-tier filter the same condition answers "no project", not
+the shallower worktree that was confirmed. A default read then covers the
+user tier only, and a `project_local` write is refused for want of a project,
+as it was before this change: writes are placed by the same answer, and must
+not land in a project the directory may not belong to.
 
 The cost is accepted: while one registered repository's worktree list cannot
 be read, a project-tier read from any directory outside the registered roots

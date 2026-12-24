@@ -256,6 +256,20 @@ def _marker_path(raw: bytes | None, base: Path, *, prefix: bytes = b"") -> Path 
     return named if named.is_absolute() else base / named
 
 
+def _is_own_directory(path: Path) -> bool | None:
+    """Whether ``path`` is a directory in its own right: not a symlink, not a junction.
+
+    ``None`` when it cannot be examined. Absent answers False.
+    """
+    try:
+        status = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        return None
+    return stat_module.S_ISDIR(status.st_mode) and not os.path.isjunction(path)
+
+
 class WorktreeListUnreadable(Exception):
     """A registered repository's record of its worktrees is there and could not be read."""
 
@@ -328,12 +342,14 @@ def linked_worktree_main_root(
     listed administration directory, is the worktree as far as git and this
     function can tell.
 
-    ``<root>/.git`` and what is under it are read as git reads them, symlinks
-    followed: whoever can change them already controls the registered project.
-
     A root that is not a main checkout lists nothing: a project registered
     above its repository or in a subdirectory of it, a bare repository, a
-    checkout whose git directory is elsewhere.
+    checkout whose git directory is elsewhere. So does one whose ``.git``,
+    ``.git/worktrees`` or record directory is a symlink or a junction. Git
+    follows those; this does not, because two registered roots that reach one
+    administration directory would both be confirmed for the same worktree,
+    and which of them answered would depend on the order they are listed in.
+    Read from each root's own directories, a worktree has one owner.
 
     A list, a record or a worktree's ``.git`` file that is there and cannot be
     read is a different case from one that is absent: ``path`` may or may not
@@ -344,8 +360,10 @@ def linked_worktree_main_root(
     (the list, a record, or the directory a record names), and when it is the
     ``.git`` file of a worktree deeper than the deepest one confirmed. A
     confirmed worktree is the answer whatever could not be read above it, so
-    the order of ``main_roots`` never matters. Without ``strict`` what could
-    not be read is passed over.
+    the order of ``main_roots`` never matters. Without ``strict`` the same
+    condition answers ``None``, not the shallower worktree that was confirmed:
+    a write is placed by this answer too, and must not land in a project the
+    directory may not belong to.
 
     ``path`` must already be resolved. The deepest worktree top wins, as the
     deepest registered root does for containment.
@@ -362,11 +380,20 @@ def linked_worktree_main_root(
             continue
         seen.add(root)
         worktrees = root / ".git" / "worktrees"
+        own = _is_own_directory(root / ".git")
+        if own:
+            own = _is_own_directory(worktrees)
+        if own is None:
+            unplaced = True
+        if not own:
+            continue
         try:
-            # Fails unless ``<root>/.git`` is a directory, which is the whole
-            # main-checkout test: no separate probe to disagree with it.
             with os.scandir(worktrees) as entries:
-                names = sorted(entry.name for entry in entries)
+                names = sorted(
+                    entry.name
+                    for entry in entries
+                    if not entry.is_symlink() and not entry.is_junction()
+                )
         except (FileNotFoundError, NotADirectoryError):
             continue
         except (OSError, ValueError):
@@ -402,8 +429,10 @@ def linked_worktree_main_root(
             elif confirmed and depth > best_depth:
                 best_root = root
                 best_depth = depth
-    if strict and (unplaced or unreadable_depth > best_depth):
-        raise WorktreeListUnreadable
+    if unplaced or unreadable_depth > best_depth:
+        if strict:
+            raise WorktreeListUnreadable
+        return None
     return best_root
 
 

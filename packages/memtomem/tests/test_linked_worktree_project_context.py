@@ -526,27 +526,58 @@ def test_a_directory_git_treats_as_the_worktree_is_the_worktree(
     """The rule is git's, not a stronger one.
 
     A listed path that was deleted and recreated with a ``.git`` file naming the
-    listed administration directory is that worktree for ``git status`` too.
+    listed administration directory is that worktree for git too.
     """
     marker = (sibling / ".git").read_bytes()
     shutil.rmtree(sibling)
     sibling.mkdir()
     (sibling / ".git").write_bytes(marker)
 
-    assert run("rev-parse", "--show-toplevel", cwd=sibling).stdout.strip()
+    top = run("rev-parse", "--show-toplevel", cwd=sibling).stdout.strip()
+    git_dir = run("rev-parse", "--absolute-git-dir", cwd=sibling).stdout.strip()
+    assert Path(top).resolve() == sibling
+    assert Path(git_dir).resolve() == (main / ".git" / "worktrees" / "topic").resolve()
     assert resolve([tier], sibling) == main
 
 
 @POSIX_SYMLINKS
-def test_a_registered_root_s_git_directory_is_read_as_git_reads_it(
-    base: Path, main: Path, sibling: Path
+def test_a_root_whose_git_directory_is_a_symlink_lists_nothing(
+    base: Path, main: Path, tier: Path, sibling: Path
 ) -> None:
-    """``<root>/.git`` may be a symlink; whoever can change it controls that project."""
+    """Git follows it. Followed here, two roots would own one worktree, the first listed winning."""
     project = base / "project"
     project.mkdir()
     (project / ".git").symlink_to(main / ".git", target_is_directory=True)
+    alias_tier = register(project)
+    assert run("rev-parse", "--absolute-git-dir", cwd=project).stdout.strip()
 
-    assert resolve([register(project)], sibling) == project
+    assert resolve([alias_tier], sibling) is None
+    assert resolve([alias_tier], sibling, scope="project_local") is None
+    for dirs in ([tier, alias_tier], [alias_tier, tier]):
+        assert resolve(dirs, sibling) == main
+        assert resolve(dirs, sibling, scope="project_local") == main
+
+
+@POSIX_SYMLINKS
+@pytest.mark.parametrize("level", ["worktrees", "record"])
+def test_a_symlinked_list_or_record_directory_lists_nothing(
+    base: Path, main: Path, tier: Path, sibling: Path, level: str
+) -> None:
+    other = make_repo(base, "other")
+    other_tier = register(other)
+    if level == "worktrees":
+        (other / ".git" / "worktrees").symlink_to(
+            main / ".git" / "worktrees", target_is_directory=True
+        )
+    else:
+        (other / ".git" / "worktrees").mkdir()
+        (other / ".git" / "worktrees" / "topic").symlink_to(
+            main / ".git" / "worktrees" / "topic", target_is_directory=True
+        )
+
+    assert resolve([other_tier], sibling) is None
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        assert resolve(dirs, sibling) == main
 
 
 # ---------------------------------------------------------------------------
@@ -672,15 +703,101 @@ def test_an_unreadable_worktree_above_a_confirmed_one_changes_nothing(
 def test_an_unreadable_worktree_below_a_confirmed_one_refuses(
     main: Path, tier: Path, sibling: Path, overlapping, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """It may be the deeper answer, so the shallower one is not given under a project tier."""
+    """It may be the deeper answer, so the shallower one is not given, with a scope or without."""
     _other, other_tier, inner = overlapping
     _unreadable_marker_of(inner, monkeypatch)
 
     for dirs in ([tier, other_tier], [other_tier, tier]):
         with pytest.raises(ProjectWorktreesUnreadable):
             resolve(dirs, inner, scope="project_local")
-        assert resolve(dirs, inner) == main
+        assert resolve(dirs, inner) is None
         assert resolve(dirs, sibling / "src", scope="project_local") == main
+
+
+def test_one_level_below_a_confirmed_worktree_is_deep_enough_to_refuse(
+    base: Path, main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other_tier = register(make_repo(base, "other"))
+    direct = add_worktree(base / "other", sibling / "direct", "direct")
+    _unreadable_marker_of(direct, monkeypatch)
+
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        with pytest.raises(ProjectWorktreesUnreadable):
+            resolve(dirs, direct, scope="project_local")
+        assert resolve(dirs, direct) is None
+
+
+@pytest.mark.asyncio
+async def test_a_write_is_not_placed_in_the_shallower_project(
+    bm25_only_components, main: Path, tier: Path, sibling: Path, overlapping, monkeypatch
+) -> None:
+    """Writers resolve without a scope; "no project" is what refuses them."""
+    other, other_tier, inner = overlapping
+    comp, _mem_dir = bm25_only_components
+    comp.config.indexing.project_memory_dirs = [tier, other_tier]
+    monkeypatch.chdir(inner)
+    app = AppContext.from_components(comp)
+    ctx = StubCtx(app)
+    _unreadable_marker_of(inner, monkeypatch)
+
+    added = await mem_add(content="must not land in main", scope="project_local", ctx=ctx)
+    coverage = await mem_update_coverage(shas=SHAS, ctx=ctx)
+
+    assert added.startswith("Error"), added
+    assert coverage.startswith("Error: no project context"), coverage
+    assert not list(tier.rglob("*.md")) and not list(other_tier.rglob("*.md"))
+
+
+def test_a_marker_that_cannot_be_read_is_not_an_absent_one(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The failure is injected at the read; the classifier under test is the real one."""
+    marker = sibling / ".git"
+    admin = main / ".git" / "worktrees" / "topic"
+    real_read = dir_stats._read_git_marker_bytes
+
+    def denied(path: Path) -> bytes | None:
+        return None if path == marker else real_read(path)
+
+    monkeypatch.setattr(dir_stats, "_read_git_marker_bytes", denied)
+
+    assert dir_stats._worktree_names_admin(sibling, admin) is None
+    assert resolve([tier], sibling) is None
+    with pytest.raises(ProjectWorktreesUnreadable):
+        resolve([tier], sibling, scope="project_local")
+
+    marker.unlink()
+    assert dir_stats._worktree_names_admin(sibling, admin) is False
+    assert resolve([tier], sibling, scope="project_local") is None
+
+
+def test_a_git_directory_that_cannot_be_examined_refuses(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = dir_stats._is_own_directory
+
+    def unknown(path: Path) -> bool | None:
+        return None if path == main / ".git" else real(path)
+
+    monkeypatch.setattr(dir_stats, "_is_own_directory", unknown)
+
+    assert resolve([tier], sibling) is None
+    with pytest.raises(ProjectWorktreesUnreadable):
+        resolve([tier], sibling, scope="project_local")
+
+
+def test_own_directory_is_told_from_a_link_and_from_nothing(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+
+    assert dir_stats._is_own_directory(real) is True
+    assert dir_stats._is_own_directory(tmp_path / "absent") is False
+    assert dir_stats._is_own_directory(tmp_path / "file") is False
+    assert dir_stats._is_own_directory(Path("with\0nul")) is False
+    if sys.platform != "win32":
+        (tmp_path / "link").symlink_to(real, target_is_directory=True)
+        assert dir_stats._is_own_directory(tmp_path / "link") is False
 
 
 @UNREADABLE
