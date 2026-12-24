@@ -3943,19 +3943,16 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
 def _config_error_text(exc: BaseException) -> str:
     """*exc* on one line, naming the fields a pydantic report rejects.
 
-    The loader's ``ConfigError`` keeps only the messages; "Input should be a
-    valid list" alone does not say which setting to correct.
+    "Input should be a valid list" alone does not say which setting to correct.
+    The loader's ``ConfigError`` names them already.
     """
     from pydantic import ValidationError
 
     from memtomem.config import validation_error_message
 
-    report = exc if isinstance(exc, ValidationError) else exc.__cause__
-    if not isinstance(report, ValidationError):
-        return str(exc)
-    text = validation_error_message(report) if report is exc else str(exc)
-    fields = dict.fromkeys(".".join(map(str, e["loc"])) for e in report.errors() if e["loc"])
-    return f"{text} ({', '.join(fields)})" if fields else text
+    if isinstance(exc, ValidationError):
+        return validation_error_message(exc, fields=True)
+    return str(exc)
 
 
 def _kept_model_settings(existing: dict) -> list[tuple[str, object]]:
@@ -4016,7 +4013,17 @@ def _refuse_init_candidate(config_path: Path, existing: dict, exc: Exception) ->
     kept = _kept_model_settings(existing)
     if kept:
         lines.append("  Kept from the existing config.json, and dependent on the embedding model:")
-        lines.extend(f"    - {name} = {_fmt_config_value(value)}" for name, value in kept)
+        # Each takes a number, a word or a switch. A list or an object is wrong, and is
+        # named by its type because it can hold a credential.
+        lines.extend(
+            f"    - {name} = "
+            + (
+                type(value).__name__
+                if isinstance(value, (dict, list))
+                else _fmt_config_value(value)
+            )
+            for name, value in kept
+        )
         # Not `mm config unset`: it accepts only fields that can change at runtime.
         lines.append("  Correct or remove the ones that do not fit the new model in that file.")
     outside = _model_settings_outside_config_json({name for name, _ in kept})
