@@ -83,6 +83,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
+  logging on, each answered request wrote the full configured URL to the log of `mm` and of the
+  servers, and a failed embedding put it into the output of `mm index` and the reply of
+  `mem_index`. A credential in that URL, such as `https://user:password@host`, `?api_key=...` or
+  the path of a webhook, was shown with it. They now show `https://host`, and the standard phrase
+  for the status code instead of the server's own. An API key copied with its line break was
+  quoted by the error it caused, which now says what is wrong with it instead; such a key, and a
+  `base_url` without `http://` or `https://` and a host, are refused before anything is sent.
+  Other requests are sent as before. If you use such a URL, treat the credential as
+  exposed to whoever can read those logs. Applications that use memtomem as a library keep their
+  own logging of requests.
+
+- **`mm init` ends with commands that work after an embedding switch (#3932).** Re-running
+  `mm init` over a database whose recorded embedding differs from the new configuration reported
+  the mismatch, but "Next steps" still began with a plain `mm index <memory dir>`. That command
+  exits 1 while the reset is pending, and after a reset accepted in the wizard it reports the
+  existing chunks as unchanged and writes no vectors. "Next steps" now names
+  `mm embedding-reset --mode apply-current` and then `mm index --force <memory dir>` while the
+  reset is pending, and `mm index --force <memory dir>` after an accepted reset that left chunks
+  to re-embed. A switch to the Minimal preset keeps the plain `mm index` after the reset. When
+  init has already printed the ordered keyword-index recovery (Minimal to Korean-optimized), step
+  1 points at that list. The `mm index --force` step says that it re-embeds what was indexed from
+  that directory and is to be repeated for any other indexed path. With several memory
+  directories it also says to repeat it for each and names `mm config show` as the place that
+  lists them. The wizard no longer offers to index existing files while the reset is pending,
+  where that run was refused, or after a reset that left chunks to re-embed, where it wrote no
+  vectors for them.
+
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
   JSON: the file is backed up, the reason is shown, and the settings start from empty. A section

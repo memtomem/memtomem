@@ -533,9 +533,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     from memtomem._instance_registry import BarrierTimeout
     from memtomem.indexing.watcher import FileWatcher
     from memtomem.server.background import stop_loop_task
+    from memtomem._http_urls import log_request_origins_only
     from memtomem.server.component_factory import close_components, create_components
     from memtomem.web import hot_reload
 
+    # Here, where the server starts, and not in ``main()``: a uvicorn worker
+    # imports the app without running ``main()``, and ``mm web`` never calls it.
+    log_request_origins_only()
     comp = None
     barrier: HeldBarrier | None = None
     registration: RegisteredInstance | None = None
