@@ -83,6 +83,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
+  (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
+  writer, and a file that grew after its size was checked was read whole. The report now reads
+  each memory file with the indexer's reader and skips one that is not a regular file or is over
+  the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
+  is read separately and is not covered.
+
 - **`mm init` ends with commands that work after an embedding switch (#3932).** Re-running
   `mm init` over a database whose recorded embedding differs from the new configuration reported
   the mismatch, but "Next steps" still began with a plain `mm index <memory dir>`. That command
