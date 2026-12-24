@@ -57,6 +57,18 @@ from memtomem.storage.sqlite_helpers import norm_path
 from test_pre_image_bounded_read import _release_a_blocked_reader, needs_fifo
 
 
+def _fail_the_open(monkeypatch, path: Path, error: OSError) -> None:
+    """Make every ``os.open`` of *path* raise *error*; other opens are untouched."""
+    real_open = os.open
+
+    def opening(target, *args, **kwargs):
+        if not isinstance(target, int) and Path(os.fsdecode(target)) == path:
+            raise error
+        return real_open(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+
+
 # ── Pure: parser ────────────────────────────────────────────────────
 
 
@@ -2913,14 +2925,7 @@ class TestCli:
         self._patch_loader(monkeypatch, config)
         index = (mem_dir / "MEMORY.md").resolve()
 
-        real_read_bytes = Path.read_bytes
-
-        def deny_index(self):
-            if self.resolve() == index:
-                raise PermissionError(13, "Permission denied")
-            return real_read_bytes(self)
-
-        monkeypatch.setattr(Path, "read_bytes", deny_index)
+        _fail_the_open(monkeypatch, index, PermissionError(13, "Permission denied"))
 
         result = CliRunner().invoke(cli, ["memory", "doctor", "--json"])
 
@@ -2941,14 +2946,7 @@ class TestCli:
         self._patch_loader(monkeypatch, config)
         index = (mem_dir / "MEMORY.md").resolve()
 
-        real_read_bytes = Path.read_bytes
-
-        def deny_index(self):
-            if self.resolve() == index:
-                raise OSError()
-            return real_read_bytes(self)
-
-        monkeypatch.setattr(Path, "read_bytes", deny_index)
+        _fail_the_open(monkeypatch, index, OSError())
 
         result = CliRunner().invoke(cli, ["memory", "doctor", "--json"])
 
@@ -4556,14 +4554,7 @@ class TestFixCli:
         self._patch_loader(monkeypatch, config)
         index = (mem_dir / "MEMORY.md").resolve()
 
-        real_read_bytes = Path.read_bytes
-
-        def deny_index(self):
-            if self.resolve() == index:
-                raise PermissionError(13, "Permission denied")
-            return real_read_bytes(self)
-
-        monkeypatch.setattr(Path, "read_bytes", deny_index)
+        _fail_the_open(monkeypatch, index, PermissionError(13, "Permission denied"))
 
         result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--json"])
 
@@ -4583,14 +4574,7 @@ class TestFixCli:
         self._patch_loader(monkeypatch, config)
         index = (mem_dir / "MEMORY.md").resolve()
 
-        real_read_bytes = Path.read_bytes
-
-        def deny_index(self):
-            if self.resolve() == index:
-                raise OSError()
-            return real_read_bytes(self)
-
-        monkeypatch.setattr(Path, "read_bytes", deny_index)
+        _fail_the_open(monkeypatch, index, OSError())
 
         result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--json"])
 
@@ -5203,3 +5187,326 @@ class TestReadIndexableContent:
 
         assert content == text
         assert caplog.records == []  # the indexer warns about bytes that are not UTF-8
+
+
+def _make_directory(path: Path) -> None:
+    path.unlink()
+    path.mkdir()
+
+
+def _make_pipe(path: Path) -> None:
+    path.unlink()
+    os.mkfifo(path)
+
+
+def _make_loop(path: Path) -> None:
+    path.unlink()
+    path.symlink_to(path.name)
+
+
+def _make_too_large(path: Path) -> None:
+    import memtomem.cli.memory_doctor_cmd as mod
+
+    path.write_bytes(b"x" * (mod._INDEX_READ_LIMIT_BYTES + 1))
+
+
+def _make_too_large_not_utf8(path: Path) -> None:
+    _make_too_large(path)
+    path.write_bytes(path.read_bytes() + b"\xff")
+
+
+class TestIndexFileRead:
+    """The index file is read without waiting and within a limit (#4434)."""
+
+    _BODY = "- [Ok](exists.md) — keep\n- [Dead](gone.md) — drop\n"
+
+    @pytest.fixture
+    def env(self, tmp_path, monkeypatch):
+        """Two fixable dirs; the first one's index is what a test breaks."""
+        import memtomem.cli.memory_doctor_cmd as mod
+
+        config, bad_dir = _fix_env(tmp_path, monkeypatch, body=self._BODY)
+        good_dir = tmp_path / ".claude" / "projects" / "-fix-proj-b" / "memory"
+        good_dir.mkdir(parents=True)
+        (good_dir / "exists.md").write_text("x", encoding="utf-8")
+        (good_dir / "MEMORY.md").write_text(self._BODY, encoding="utf-8")
+        config.indexing.memory_dirs = [bad_dir, good_dir]
+        monkeypatch.setattr(mod, "_load_config_read_only", lambda: config)
+        return config, bad_dir / "MEMORY.md", good_dir / "MEMORY.md"
+
+    def _run(self, *args):
+        result = CliRunner().invoke(cli, ["memory", "doctor", *args, "--json"])
+        return result, json.loads(result.stdout)
+
+    def _index_findings(self, payload, index: Path):
+        entry = next(d for d in payload["dirs"] if Path(d["path"]) == index.parent.resolve())
+        return {f["check"]: f for f in entry["findings"]}
+
+    def _assert_one_error(self, result, payload, bad: Path, good: Path, *, applied: bool):
+        assert result.exit_code == 1
+        assert payload["status"] == "error"
+        files = {Path(f["path"]): f for f in payload["files"]}
+        failed = files[bad.parent.resolve()]
+        assert failed["error"]
+        assert failed["removed"] == [] and failed["skipped"] == []
+        # The other dir is still handled.
+        healthy = files[good.parent.resolve()]
+        assert healthy["error"] is None
+        assert healthy["removed"] == [{"line": 2, "text": "- [Dead](gone.md) — drop"}]
+        kept = "- [Ok](exists.md) — keep\n"
+        assert good.read_text(encoding="utf-8") == (kept if applied else self._BODY)
+        return failed["error"]
+
+    # ── the report ──
+
+    @needs_fifo
+    def test_a_pipe_is_reported_without_waiting(self, env):
+        _, index, _ = env
+        _make_pipe(index)
+        with _release_a_blocked_reader(index) as rescues:
+            result, payload = self._run()
+
+        assert rescues == []
+        assert result.exit_code == 1  # the healthy dir's broken link
+        finding = self._index_findings(payload, index)["index_missing"]
+        assert finding["severity"] == "warn"
+        assert finding["summary"] == "could not read MEMORY.md: not a regular file"
+
+    def test_a_directory_is_reported(self, env):
+        _, index, _ = env
+        _make_directory(index)
+        _, payload = self._run()
+
+        summary = self._index_findings(payload, index)["index_missing"]["summary"]
+        if sys.platform == "win32":  # the open itself is refused, in the system's words
+            assert summary.startswith("could not read MEMORY.md: ")
+        else:
+            assert summary == "could not read MEMORY.md: not a regular file"
+
+    @pytest.mark.parametrize("tail", [b"", b"\xff"], ids=["utf8", "not-utf8"])
+    def test_an_index_over_the_limit_is_too_large_and_not_checked(self, env, tail):
+        import memtomem.cli.memory_doctor_cmd as mod
+
+        _, index, _ = env
+        limit = mod._INDEX_READ_LIMIT_BYTES
+        body = self._BODY.encode()
+        index.write_bytes(body + b"x" * (limit + 1 - len(body) - len(tail)) + tail)
+        _, payload = self._run()
+
+        findings = self._index_findings(payload, index)
+        assert findings["budget"]["severity"] == "warn"
+        assert "MEMORY.md is too large to check" in findings["budget"]["summary"]
+        assert f"at least {limit + 1:,} bytes" in findings["budget"]["summary"]
+        assert not {"index_missing", "broken_link", "index_orphan"} & set(findings)
+
+    def test_an_index_at_the_limit_is_checked(self, env):
+        import memtomem.cli.memory_doctor_cmd as mod
+
+        _, index, _ = env
+        body = self._BODY.encode()
+        index.write_bytes(body + b"x" * (mod._INDEX_READ_LIMIT_BYTES - len(body)))
+        _, payload = self._run()
+
+        findings = self._index_findings(payload, index)
+        assert "broken_link" in findings
+        assert "over budget" in findings["budget"]["summary"]
+
+    def test_an_index_inside_the_line_caps_is_under_the_limit(self):
+        import memtomem.cli.memory_doctor_cmd as mod
+
+        text = ("\U0001f600" * mod._INDEX_MAX_LINE_CHARS + "\r\n") * mod._INDEX_MAX_LINES
+        assert len(text.encode()) <= mod._INDEX_READ_LIMIT_BYTES
+        # The docs name this number.
+        assert mod._INDEX_READ_LIMIT_BYTES == 256 * 1024
+
+    # ── the reader ──
+
+    @pytest.mark.parametrize(
+        ("hide_size", "taken"), [(False, 0), (True, 11)], ids=["known-size", "stale-size"]
+    )
+    def test_no_more_than_one_byte_past_the_limit_is_read(
+        self, tmp_path, monkeypatch, hide_size, taken
+    ):
+        import memtomem.cli.memory_doctor_cmd as mod
+
+        index = tmp_path / "MEMORY.md"
+        index.write_bytes(b"x" * 100)
+        real_fstat, real_read = os.fstat, os.read
+        blocks: list[int] = []
+
+        def emptied(descriptor):
+            fields = list(real_fstat(descriptor))
+            fields[6] = 0  # st_size
+            return os.stat_result(fields)
+
+        def counted(descriptor, size):
+            block = real_read(descriptor, size)
+            blocks.append(len(block))
+            return block
+
+        with monkeypatch.context() as m:
+            m.setattr(mod, "_INDEX_READ_LIMIT_BYTES", 10)
+            if hide_size:
+                m.setattr(os, "fstat", emptied)
+            m.setattr(os, "read", counted)
+            with pytest.raises(mod._IndexTooLarge):
+                mod._read_index_text(index)
+
+        assert sum(blocks) == taken
+
+    def test_the_text_keeps_its_newlines(self, tmp_path):
+        from memtomem.cli.memory_doctor_cmd import _read_index_text
+
+        index = tmp_path / "MEMORY.md"
+        index.write_bytes(b"a\r\nb\rc\n")
+        assert _read_index_text(index) == "a\r\nb\rc\n"
+
+    # ── --fix: what is at the path but cannot be read is an error ──
+
+    @pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+    @pytest.mark.parametrize(
+        ("breaking", "message"),
+        [
+            pytest.param(_make_pipe, "not a regular file", marks=needs_fifo, id="pipe"),
+            pytest.param(_make_directory, "", id="directory"),
+            pytest.param(_make_loop, "", marks=pytest.mark.requires_symlinks, id="loop"),
+            pytest.param(_make_too_large, "at least", id="too-large"),
+            pytest.param(_make_too_large_not_utf8, "at least", id="too-large-not-utf8"),
+        ],
+    )
+    def test_fix_reports_an_index_it_cannot_read(self, env, breaking, message, apply):
+        _, index, good = env
+        breaking(index)
+        args = ["--fix", "--apply"] if apply else ["--fix"]
+        if breaking is _make_pipe:
+            with _release_a_blocked_reader(index) as rescues:
+                result, payload = self._run(*args)
+            assert rescues == []
+        else:
+            result, payload = self._run(*args)
+
+        assert message in self._assert_one_error(result, payload, index, good, applied=apply)
+
+    def _refuse_the_stat(self, monkeypatch, index: Path) -> None:
+        real_stat = Path.stat
+
+        def refusing(self, **kwargs):
+            if self == index:
+                raise PermissionError(13, "Permission denied")
+            return real_stat(self, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", refusing)
+
+    def test_fix_reports_an_index_whose_stat_and_open_are_refused(self, env, monkeypatch):
+        _, index, good = env
+        self._refuse_the_stat(monkeypatch, index.resolve())
+        _fail_the_open(monkeypatch, index.resolve(), PermissionError(13, "Permission denied"))
+        result, payload = self._run("--fix")
+
+        error = self._assert_one_error(result, payload, index, good, applied=False)
+        assert "Permission denied" in error
+
+    def test_fix_goes_by_the_read_when_only_the_stat_was_refused(self, env, monkeypatch):
+        _, index, _ = env
+        self._refuse_the_stat(monkeypatch, index.resolve())
+        result, payload = self._run("--fix")
+
+        assert result.exit_code == 0
+        assert payload["status"] == "would-fix"
+        assert payload["summary"]["lines"] == 2
+
+    @pytest.mark.parametrize(
+        "dangling",
+        [False, pytest.param(True, marks=pytest.mark.requires_symlinks)],
+        ids=["absent", "dangling"],
+    )
+    def test_fix_skips_a_dir_with_no_index(self, env, dangling):
+        _, index, _ = env
+        index.unlink()
+        if dangling:
+            index.symlink_to(index.parent / "nowhere.md")
+        result, payload = self._run("--fix")
+
+        assert result.exit_code == 0
+        assert payload["summary"]["files"] == 1
+        assert payload["summary"]["errors"] == 0
+
+    @needs_fifo
+    def test_a_pipe_under_a_read_only_root_is_refused_unopened(self, env, monkeypatch):
+        config, index, good = env
+        _make_pipe(index)
+        config.indexing.memory_dirs = [good.parent]
+        config.indexing.read_only_memory_dirs = [index.parent]
+        opened: list[Path] = []
+        real_open = os.open
+
+        def recording(target, *args, **kwargs):
+            if not isinstance(target, int):
+                opened.append(Path(os.fsdecode(target)))
+            return real_open(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", recording)
+        with _release_a_blocked_reader(index) as rescues:
+            result, payload = self._run("--fix")
+
+        assert rescues == []
+        assert result.exit_code == 1
+        assert payload["summary"]["read_only_refused"] == 1
+        assert payload["summary"]["errors"] == 0
+        assert good.resolve() in opened  # the recorder sees index opens
+        assert index.resolve() not in opened
+
+    # ── --fix: the path changes while the run is going ──
+
+    @pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+    def test_an_index_gone_before_the_first_read_is_an_error(self, env, monkeypatch, apply):
+        import memtomem.cli.memory_doctor_cmd as mod
+
+        _, index, good = env
+        real_collect = mod._collect_fixable
+
+        def collect_then_unlink(*args, **kwargs):
+            found = real_collect(*args, **kwargs)
+            index.unlink()
+            return found
+
+        monkeypatch.setattr(mod, "_collect_fixable", collect_then_unlink)
+        result, payload = self._run(*(["--fix", "--apply"] if apply else ["--fix"]))
+
+        self._assert_one_error(result, payload, index, good, applied=apply)
+        assert not index.exists()
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param(_make_pipe, marks=needs_fifo, id="pipe"),
+            pytest.param(Path.unlink, id="gone"),
+            pytest.param(_make_too_large, id="too-large"),
+        ],
+    )
+    def test_an_index_that_changed_before_the_locked_read_is_an_error(
+        self, env, monkeypatch, change
+    ):
+        import memtomem.cli.memory_doctor_cmd as mod
+
+        _, index, good = env
+        real_apply = mod._apply_fix
+        rescued: list[int] = []
+
+        def change_then_apply(index_path, *args, **kwargs):
+            if index_path != index.resolve():
+                return real_apply(index_path, *args, **kwargs)
+            change(index)
+            if change is not _make_pipe:
+                return real_apply(index_path, *args, **kwargs)
+            with _release_a_blocked_reader(index) as rescues:
+                try:
+                    return real_apply(index_path, *args, **kwargs)
+                finally:
+                    rescued.extend(rescues)
+
+        monkeypatch.setattr(mod, "_apply_fix", change_then_apply)
+        result, payload = self._run("--fix", "--apply")
+
+        assert rescued == []
+        self._assert_one_error(result, payload, index, good, applied=True)

@@ -109,7 +109,9 @@ Checks (per configured ``memory_dir``):
   reported for a human instead of being link-checked, counted as listed, or
   offered to ``--fix``.
 * **budget** — the index file exceeds its UTF-16-unit / line / per-line-char budget
-  (the hot cache loaded into the agent's context each session).
+  (the hot cache loaded into the agent's context each session), or is larger than
+  this command accepts (``_INDEX_READ_LIMIT_BYTES``), in which case its content was
+  not checked at all.
 * **cold_candidate** — indexed files never accessed since indexing
   (``access_count`` sum 0 and ``last_accessed_at`` NULL). Informational.
 * **copied_chunks** — chunks of this dir whose content hash is also stored
@@ -186,6 +188,11 @@ if TYPE_CHECKING:
 _INDEX_MAX_UNITS = 24_400
 _INDEX_MAX_LINES = 200
 _INDEX_MAX_LINE_CHARS = 200
+# The largest index file this command accepts. The time goes into parsing and
+# link checks, and ``--fix`` compares every dead line with every entry, so a
+# limit on the read is what bounds them. A file inside the two line caps above
+# is about 160 KB at most (four bytes a character), so it is always read.
+_INDEX_READ_LIMIT_BYTES = 256 * 1024
 
 Severity = Literal["error", "warn", "info"]
 
@@ -2215,10 +2222,10 @@ def _analyze_index_file(
     the TOC file."""
     index_path = root / index_file_name
     try:
-        # Bytes, not ``read_text``: the budget must see the file the way Claude Code
-        # does, with CRLF intact. ``text`` below is the universal-newline view every
-        # other check has always used.
-        raw = index_path.read_bytes().decode("utf-8")
+        # The budget must see the file the way Claude Code does, with CRLF
+        # intact. ``text`` below is the universal-newline view every other check
+        # has always used.
+        raw = _read_index_text(index_path)
         text = raw.replace("\r\n", "\n").replace("\r", "\n")
     except FileNotFoundError:
         report.findings.append(
@@ -2229,16 +2236,26 @@ def _analyze_index_file(
             )
         )
         return
-    except (OSError, UnicodeDecodeError) as exc:
-        # UnicodeDecodeError is a ValueError, not an OSError — without this arm
-        # an undecodable index takes the whole command down (#1769). Bare
-        # ValueError stays uncaught: parse bugs must not masquerade as an
-        # unreadable file.
+    except _IndexTooLarge as exc:
+        # Says only what was seen: the size. The budget's own units were not
+        # measured, and no other index-file check ran.
+        report.findings.append(
+            Finding(
+                check="budget",
+                severity="warn",
+                summary=(
+                    f"{index_file_name} is too large to check: {exc} — its links, wikilinks, "
+                    "unlisted files and line budget were not checked"
+                ),
+            )
+        )
+        return
+    except _IndexUnreadable as exc:
         report.findings.append(
             Finding(
                 check="index_missing",
                 severity="warn",
-                summary=f"could not read {index_file_name}: {_read_error_message(exc)}",
+                summary=f"could not read {index_file_name}: {exc}",
             )
         )
         return
@@ -2603,15 +2620,52 @@ def _emit_json(reports: list[DirReport]) -> None:
 
 
 class _IndexUnreadable(Exception):
-    """The locked fresh read inside :func:`_apply_fix` could not decode the index.
+    """An index file could not be read; the message says why and is never empty.
 
-    Raised so ``_run_fix`` can report the file as a per-file error instead of
-    letting the traceback corrupt the ``--json`` payload. Deliberately narrow:
-    only the read raises this — lock, ``stat`` and write failures keep
-    propagating, so an exception after the atomic replace can never be
-    misreported as ``removed=[]`` (ADR-0020 §5, every removed line is
+    The report turns it into a finding and ``--fix`` into a per-file error,
+    instead of letting the traceback corrupt the ``--json`` payload.
+    Deliberately narrow: only the read raises this — lock, ``stat`` and write
+    failures keep propagating, so an exception after the atomic replace can
+    never be misreported as ``removed=[]`` (ADR-0020 §5, every removed line is
     auditable).
     """
+
+
+class _IndexTooLarge(_IndexUnreadable):
+    """An index file holds more than ``_INDEX_READ_LIMIT_BYTES``."""
+
+
+def _read_index_text(index_path: Path) -> str:
+    """The index file's text, verbatim: CRLF is kept, which the budget and the splice need.
+
+    Regular files only, opened without waiting on a pipe, and no more than one
+    byte past ``_INDEX_READ_LIMIT_BYTES`` read (#4434). A missing file raises
+    ``FileNotFoundError``, which the report words differently from the rest;
+    every other failure is an :class:`_IndexUnreadable`.
+    """
+    from memtomem.indexing.engine import (
+        _read_source_bytes,
+        _SourceNotRegular,
+        _SourceTooLarge,
+    )
+
+    try:
+        return _read_source_bytes(index_path, limit=_INDEX_READ_LIMIT_BYTES).decode("utf-8")
+    except FileNotFoundError:
+        raise
+    except _SourceNotRegular as exc:
+        raise _IndexUnreadable("not a regular file") from exc
+    except _SourceTooLarge as exc:
+        raise _IndexTooLarge(
+            f"it holds at least {exc.size:,} bytes, and this command accepts at most "
+            f"{_INDEX_READ_LIMIT_BYTES:,}"
+        ) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError is a ValueError, not an OSError — without it an
+        # undecodable index takes the whole command down (#1769). Bare
+        # ValueError stays uncaught: other bugs must not masquerade as an
+        # unreadable file.
+        raise _IndexUnreadable(_read_error_message(exc)) from exc
 
 
 @dataclass
@@ -2823,8 +2877,8 @@ def _apply_fix(
     residual sub-``os.replace`` race remains and is accepted as bounded — see
     the ADR.
 
-    1. **Fresh, newline-preserving re-read** (``read_bytes().decode`` — NOT
-       ``read_text``, which would normalize CRLF→LF before the splice could
+    1. **Fresh, newline-preserving re-read** (:func:`_read_index_text` — NOT
+       ``Path.read_text``, which would normalize CRLF→LF before the splice could
        preserve it).
     2. **Re-validate** each candidate against the fresh content + current disk,
        on two axes.
@@ -2878,10 +2932,10 @@ def _apply_fix(
 
     removed: list[tuple[int, str]] = []
     with writable_memory_file_lock(index_path):
-        # §5.1 — fresh, newline-preserving read (NOT read_text()).
+        # §5.1 — fresh, newline-preserving read.
         try:
-            fresh_text = index_path.read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            fresh_text = _read_index_text(index_path)
+        except FileNotFoundError as exc:
             # Only the read is wrapped: nothing has been written yet, so the
             # caller can report error + removed=[] without hiding a write.
             # Failures past this point (stat, atomic replace, lock teardown)
@@ -2940,9 +2994,16 @@ def _collect_fixable(
 ) -> tuple[list[tuple[Path, Path, str]], list[Path]]:
     """Split inspected dirs into fixable ``(dir, index_path, name)`` and refused.
 
-    Only providers with a TOC convention (``provider_index_file``) and an index
-    file actually on disk are fixable; everything else is skipped silently
-    (there is nothing for a subtractive fix to act on).
+    Only providers with a TOC convention (``provider_index_file``) and something
+    at the index file's path are fixable; everything else is skipped silently
+    (there is nothing for a subtractive fix to act on). What is there need not
+    be readable: a pipe, a directory or a path whose ``stat`` was refused is
+    kept, and the read in :func:`_run_fix` decides, so a file the run could not
+    look at is reported instead of passing for a clean one (#4434). A dir that
+    is itself a symlink loop holds no file: it is a dir that does not exist
+    (#2843), and is skipped like one. That is asked of the path as configured,
+    before it is resolved: a non-strict resolution can cancel the looping part
+    against a later ``..`` and name another dir, whose index is not ours to edit.
 
     A dir under ``indexing.read_only_memory_dirs`` is refused instead, and
     returned rather than dropped: ``--fix`` rewrites the provider's index file
@@ -2953,18 +3014,24 @@ def _collect_fixable(
     silently because the user asked for a repair that will not happen.
     """
     from memtomem.config import categorize_memory_dir, provider_index_file
-    from memtomem.storage.sqlite_helpers import is_under_any_root, resolve_path
+    from memtomem.storage.sqlite_helpers import is_link_loop, is_under_any_root, resolve_path
 
     out: list[tuple[Path, Path, str]] = []
     refused: list[Path] = []
     for d in inspect_dirs:
+        if is_link_loop(d.expanduser()):
+            continue
         resolved = resolve_path(d.expanduser())
         index_file_name = provider_index_file(categorize_memory_dir(d))
         if not index_file_name:
             continue
         index_path = resolved / index_file_name
-        if not index_path.is_file():
-            continue
+        try:
+            index_path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # absent, or a link to nothing
+        except OSError:
+            pass
         if is_under_any_root(index_path, read_only_roots):
             refused.append(resolved)
             continue
@@ -2998,8 +3065,8 @@ def _run_fix(
         try:
             # T1 (analysis snapshot). Terminator-stripped ``raw`` is CRLF-agnostic,
             # so this read need not be newline-preserving — only the apply splice is.
-            text = index_path.read_bytes().decode("utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+            text = _read_index_text(index_path)
+        except (FileNotFoundError, _IndexUnreadable) as exc:
             # An unread index supports no claim — dropping it here made the run
             # report "clean" about a file it never opened (#1769). Report it as
             # a per-file error instead; the other dirs still get their report.
@@ -3035,8 +3102,8 @@ def _run_fix(
                     _AnalysisSnapshot.of(parsed, candidates=candidates, eligible=eligible),
                 )
             except _IndexUnreadable as exc:
-                # The file decoded at T1 but not under the lock — an agent
-                # rewrote it to non-UTF-8 in between. Same accounting as the
+                # The file was read at T1 but not under the lock: it changed
+                # or went away in between. Same accounting as the
                 # T1 read failure: nothing was written (only the fresh read
                 # raises this), so error + removed=[] is the truth.
                 results.append(
