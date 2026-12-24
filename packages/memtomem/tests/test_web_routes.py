@@ -2711,17 +2711,23 @@ class TestSimilarChunks:
         app.state.embedder.embed_query.assert_not_awaited()
         assert app.state.storage.dense_search.await_args.args[0] == self.PROBED
 
-    async def test_unvectorised_chunk_under_a_model_mismatch_is_a_conflict(self, app, client):
+    @pytest.mark.parametrize("model", ["bge-m3", ""])
+    async def test_unvectorised_chunk_under_a_model_mismatch_is_a_conflict(
+        self, app, client, model
+    ):
         # Width is not part of the decision: ``dense_search`` would reject a
         # different width on its own but accept a same-width model swap.
-        self._wire(app, stored={}, mismatch={"stored": {}, "configured": {}})
+        configured = {"provider": "onnx", "model": model}
+        self._wire(app, stored={}, mismatch={"stored": {}, "configured": configured})
 
         resp = await client.get(f"/api/chunks/{CHUNK_ID}/similar")
 
         assert resp.status_code == 409
         detail = resp.json()["detail"]
-        assert "mm embedding-reset --mode apply-current" in detail
-        assert "mm index --force <path>" in detail
+        # A reset is refused while the model is missing (#4354).
+        assert ("mm embedding-reset --mode apply-current" in detail) is bool(model)
+        assert ("mm index --force <path>" in detail) is bool(model)
+        assert ("set embedding.model in your configuration" in detail) is not bool(model)
         self._assert_no_embedding(app)
         app.state.storage.dense_search.assert_not_awaited()
 

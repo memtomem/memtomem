@@ -25,6 +25,7 @@ from memtomem._instance_registry import (
 from memtomem.embedding.identity import (
     bind_embedding_identity,
     embedder_identity,
+    embedding_mismatch_config_fix,
     embedding_reset_cost,
     embedding_reset_counts,
     store_has_nothing_to_reset,
@@ -40,7 +41,6 @@ from memtomem.server.background import track_task
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.server.helpers import (
-    _embedding_mismatch_config_fix,
     _set_config_key,
     mcp_saved_fields,
 )
@@ -184,7 +184,7 @@ async def mem_stats(
     if mismatch is not None:
         stored = mismatch["stored"]
         cfg = mismatch["configured"]
-        config_fix = _embedding_mismatch_config_fix(mismatch)
+        config_fix = embedding_mismatch_config_fix(mismatch)
         fix = (
             f"To repair, {config_fix}."
             if config_fix
@@ -680,7 +680,7 @@ async def collect_status_report(app: AppContext) -> dict:
                 "chunks": chunks,
                 "vectors": vectors,
                 "detail": detail,
-                "fix": _embedding_mismatch_config_fix(mismatch)
+                "fix": embedding_mismatch_config_fix(mismatch)
                 or "uv run mm embedding-reset --mode apply-current",
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
