@@ -1228,24 +1228,29 @@ def _read_chunk_states(
 
 
 def _read_indexable_content(path: Path) -> str | None:
-    """Read ``path`` the way ``IndexEngine._index_file`` reads it, or ``None``.
+    """The text of ``path`` under the indexer's read limits, or ``None``.
 
-    Mirrors the indexer's guards (size ceiling, UTF-8 with a replace fallback,
-    null-byte binary sniff) so a file the indexer would decline is one the
-    doctor declines too — reporting a file as stale that ``mm index`` would
-    never rewrite is a remediation that cannot work.
+    The same reader as ``IndexEngine._index_file``: regular files only, opened
+    without waiting on a pipe, no more than one byte past the size limit read,
+    and the same decoding. A file the indexer would decline for its type, size
+    or null bytes is one the doctor declines too: reporting a file as stale
+    that ``mm index`` would never rewrite is a remediation that cannot work.
+
+    Opened by path, with no earlier ``stat`` to compare: a link that moves to
+    another regular file before the open is read as that file.
     """
-    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
+    from memtomem.indexing.engine import (
+        _read_source_bytes,
+        _SourceNotRegular,
+        _SourceTooLarge,
+    )
+    from memtomem.indexing.redaction_exemption import indexer_text
 
     try:
-        if path.stat().st_size > _MAX_INDEX_FILE_BYTES:
-            return None
-        try:
-            content = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            content = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        data = _read_source_bytes(path)
+    except (OSError, _SourceNotRegular, _SourceTooLarge):
         return None
+    content = indexer_text(data, errors="replace")
     if "\x00" in content[:8192]:
         return None
     return content

@@ -72,7 +72,9 @@ def get_trace_config(*, force_reload: bool = False) -> Any:
 
             cfg = Mem2MemConfig()
             load_config_d(cfg, quiet=True)
-            load_config_overrides(cfg)
+            # Only the resulting ``session_trace`` section is used, so this
+            # load must not write config.json (#4388).
+            load_config_overrides(cfg, migrate=False)
             _trace_config = getattr(cfg, "session_trace", None)
         except Exception:
             # Fall through to DummyConfig (tracing disabled). Loud once so

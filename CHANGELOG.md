@@ -86,6 +86,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
+  (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
+  writer, and a file that grew after its size was checked was read whole. The report now reads
+  each memory file with the indexer's reader and skips one that is not a regular file or is over
+  the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
+  is read separately and is not covered.
+
 - **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
   logging on, each answered request wrote the full configured URL to the log of `mm` and of the
   servers, and a failed embedding put it into the output of `mm index` and the reply of
@@ -162,6 +169,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mem_config` tool and the Web UI did the same. The saved value now stays unless the save is of
   that field. A value that an older version copied from a variable also stays while the variable is
   set; remove it with `mm config unset`.
+
+- **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
+  `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
+  directories, so they were gone once the variable was unset. The migration now waits for a start
+  without the variable. Until then `memory_dirs` is the variable's value alone; the first start used
+  to add the provider directories, such as `~/.codex/memories`, to it. Loading the session-trace
+  settings, as `mm session start` does, no longer runs the migration.
 
 - **`mm init` no longer saves a configuration the server cannot use when the embedding model
   changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
@@ -297,6 +311,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   It called the built-in default the new value of a removed setting, but `config.d`, an environment
   variable or the embedding profile can supply another one. The summary also masks a value nested
   under a secret key.
+
+- **The rest of `mm init` shows paths, rule globs, stored model names and errors with escapes
+  (#4390).** A line break or control character in one of them could still forge an output line or
+  send a terminal control sequence. The `mm index <path>` commands it suggests quote a path that
+  needs it. A configuration the loader refuses after the save ends `mm init` with a plain error
+  instead of a traceback. The blocked-file, exemption and error lists of `mm index` and the
+  warning about a different stored embedding model escape their text as well.
 
 ### Security
 

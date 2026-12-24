@@ -4047,6 +4047,10 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
         # The flag and the list are what was left without the rejected section,
         # so migrating would write them over the user's own (#4363).
         return
+    if env_var_owning("indexing", "memory_dirs") is not None:
+        # The list is the variable's, not the file's. Leave the flag set, so a
+        # load without the variable migrates the saved list (#4388).
+        return
 
     config_path = _override_path()
     if not config_path.exists():
