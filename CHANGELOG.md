@@ -417,6 +417,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   which cannot back such a file up. Restoring the permissions also takes effect without another
   edit; before, saves stayed refused because the file's modification time had not changed.
 
+- **More embedding-mismatch messages name a missing model setting instead of a reset (#4354).** With
+  a real provider and no model name, the reset is refused, but `mm index`, `mem_watchdog`, the
+  similar-chunks error of the Web UI and the storage recovery message still recommended it. They now
+  say which setting to add. The Web UI banner says so too, and hides its reset button in that case.
+
 - **A search no longer compares a query with another model's vectors (#4439).** When another
   process reset the store to a new embedding model of the same dimension, a server, `mm web` or
   other process still running on the old model kept ranking the new vectors against its old

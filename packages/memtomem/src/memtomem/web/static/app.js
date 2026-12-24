@@ -2840,7 +2840,11 @@ function renderEmbMismatchBanner() {
       config: data.configured.max_sequence_tokens ?? t('common.model_limit'),
     }));
   }
-  msgEl.textContent = t('banner.emb_mismatch', { details: parts.join(' / ') });
+  let text = t('banner.emb_mismatch', { details: parts.join(' / ') });
+  if (data.missing_setting) {
+    text += ` ${t('banner.emb_missing_setting', { setting: data.missing_setting })}`;
+  }
+  msgEl.textContent = text;
 }
 
 async function checkEmbeddingMismatch() {
@@ -2856,6 +2860,8 @@ async function checkEmbeddingMismatch() {
     // Cache + render now; re-rendered on langchange if init wins the race.
     _embMismatchData = data;
     renderEmbMismatchBanner();
+    // The server refuses a reset while the configured identity is incomplete.
+    qs('emb-reset-btn').hidden = Boolean(data.missing_setting);
     show(banner);
 
     // Dismiss button

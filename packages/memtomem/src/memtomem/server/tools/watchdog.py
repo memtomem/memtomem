@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from memtomem.embedding.identity import embedding_mismatch_config_fix
 from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
@@ -36,10 +37,20 @@ async def mem_watchdog(
         # "still degraded" from "recovered but the start failed".
         if not app.config.health_watchdog.enabled:
             return "Health watchdog is not enabled. Set MEMTOMEM_HEALTH_WATCHDOG__ENABLED=true"
-        if getattr(app.storage, "embedding_mismatch", None) is not None:
-            return (
+        mismatch = getattr(app.storage, "embedding_mismatch", None)
+        if mismatch is not None:
+            suppressed = (
                 "Health watchdog is enabled but suppressed: the server started in "
-                'degraded embedding mode. Run mem_embedding_reset(mode="apply_current") '
+                "degraded embedding mode. "
+            )
+            config_fix = embedding_mismatch_config_fix(mismatch)
+            if config_fix:
+                return (
+                    f"{suppressed}To recover, {config_fix}, or run "
+                    'mem_embedding_reset(mode="revert_to_stored").'
+                )
+            return (
+                f'{suppressed}Run mem_embedding_reset(mode="apply_current") '
                 'or mem_embedding_reset(mode="revert_to_stored") to recover — the '
                 "watchdog starts as part of that recovery."
             )

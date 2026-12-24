@@ -38,7 +38,7 @@ from memtomem.config import (
 )
 from memtomem import privacy
 from memtomem import __version__ as _memtomem_version
-from memtomem.embedding.identity import embedder_identity
+from memtomem.embedding.identity import embedder_identity, embedding_mismatch_config_fix
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import (
     EmbeddingError,
@@ -3099,6 +3099,13 @@ class IndexEngine:
 
         mismatch = getattr(self._storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):
+            config_fix = embedding_mismatch_config_fix(mismatch)
+            fix = (
+                f"To fix it, {config_fix}."
+                if config_fix
+                else "Run 'mm embedding-reset --mode apply-current', then "
+                "'mm index --force <path>' (or mem_index(force=true))."
+            )
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3106,8 +3113,7 @@ class IndexEngine:
                 "deleted": 0,
                 "errors": [
                     "Embedding configuration differs from stored vectors; indexing is "
-                    "disabled. Run 'mm embedding-reset --mode apply-current', then "
-                    "'mm index --force <path>' (or mem_index(force=true))."
+                    f"disabled. {fix}"
                 ],
             }
 

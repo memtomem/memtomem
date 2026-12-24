@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from memtomem._settlement import drain_thread_write, settle_thread_write
 
-from memtomem.embedding.identity import embedder_identity
+from memtomem.embedding.identity import embedder_identity, embedding_mismatch_config_fix
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import NamespaceResolutionError, StaleQueryEmbeddingError
 from memtomem.indexing.scope_guard import path_changed_detail, scope_held_notice
@@ -107,13 +107,22 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/chunks", tags=["chunks"])
 
-_SIMILAR_MISMATCH_DETAIL = (
-    "This chunk has no stored vector, and the configured embedding model does not "
-    "match the stored index, so similar chunks cannot be computed. "
-    "Run 'mm embedding-reset' to compare them, then either return to the stored "
-    "model or run 'mm embedding-reset --mode apply-current' followed by "
-    "'mm index --force <path>'."
-)
+
+def _similar_mismatch_detail(mismatch: dict) -> str:
+    config_fix = embedding_mismatch_config_fix(mismatch)
+    if config_fix:
+        fix = f"To fix it, {config_fix}."
+    else:
+        fix = (
+            "Run 'mm embedding-reset' to compare them, then either return to the stored "
+            "model or run 'mm embedding-reset --mode apply-current' followed by "
+            "'mm index --force <path>'."
+        )
+    return (
+        "This chunk has no stored vector, and the configured embedding model does not "
+        f"match the stored index, so similar chunks cannot be computed. {fix}"
+    )
+
 
 _SIMILAR_STALE_DETAIL = (
     "This chunk has no stored vector, and another process changed the index's embedding "
@@ -1302,8 +1311,9 @@ async def similar_chunks(
         # space than the table holds, and ``dense_search`` only checks width,
         # so a same-width mismatch would return confident nonsense. The search
         # pipeline suppresses dense retrieval for the same condition.
-        if isinstance(getattr(storage, "embedding_mismatch", None), dict):
-            raise HTTPException(status_code=409, detail=_SIMILAR_MISMATCH_DETAIL)
+        mismatch = getattr(storage, "embedding_mismatch", None)
+        if isinstance(mismatch, dict):
+            raise HTTPException(status_code=409, detail=_similar_mismatch_detail(mismatch))
         # Embed what ingress embeds, on the document side (#2461).
         probe_identity = embedder_identity(embedder)
         embedding = await embed_document_probe(embedder, chunk.retrieval_content)
