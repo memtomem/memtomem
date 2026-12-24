@@ -116,3 +116,25 @@ describe('embedding reset confirmation (#3295)', () => {
     window.close();
   });
 });
+
+describe('incomplete configured identity (#4354)', () => {
+  it.each([
+    ['en', 'set embedding.model in your configuration'],
+    ['ko', '설정에서 embedding.model 값을 지정'],
+  ])('%s names the missing setting and offers no reset', async (lang, expected) => {
+    const status = {
+      ...MISMATCH,
+      configured: { dimension: 384, provider: 'onnx', model: '' },
+      missing_setting: 'embedding.model',
+    };
+    const { window } = await bootApp({ apiResponses: { '/api/embedding-status': status } });
+    await flush(window);
+    await window.I18N.setLang(lang);
+    await flush(window);
+    const { document } = window;
+    expect(document.getElementById('embedding-mismatch-banner').hidden).toBe(false);
+    expect(document.getElementById('emb-banner-msg').textContent).toContain(expected);
+    expect(document.getElementById('emb-reset-btn').hidden).toBe(true);
+    window.close();
+  });
+});

@@ -34,6 +34,7 @@ from memtomem.embedding.identity import (
     EmbeddingIdentity,
     embedding_reset_counts,
     embedding_vector_count,
+    missing_identity_setting,
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
@@ -1684,6 +1685,9 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
             }
         ),
         configured=EmbeddingConfigInfo(**mismatch["configured"]),
+        missing_setting=missing_identity_setting(
+            mismatch["configured"].get("provider"), mismatch["configured"].get("model")
+        ),
         coverage=coverage_out,
         vector_count=vector_count,
     )

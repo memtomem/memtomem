@@ -379,6 +379,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   which cannot back such a file up. Restoring the permissions also takes effect without another
   edit; before, saves stayed refused because the file's modification time had not changed.
 
+- **More embedding-mismatch messages name a missing model setting instead of a reset (#4354).** With
+  a real provider and no model name, the reset is refused, but `mm index`, `mem_watchdog`, the
+  similar-chunks error of the Web UI and the storage recovery message still recommended it. They now
+  say which setting to add. The Web UI banner says so too, and hides its reset button in that case.
+
 ### Security
 
 - Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0

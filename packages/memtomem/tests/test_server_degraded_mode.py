@@ -2473,6 +2473,7 @@ async def test_mem_embedding_reset_refuses_real_provider_without_model(
     import os
 
     from memtomem.config import StorageConfig
+    from memtomem.server.tools.watchdog import mem_watchdog
     from memtomem.storage.sqlite_backend import SqliteBackend
 
     from .helpers import make_chunk, set_home
@@ -2525,7 +2526,14 @@ async def test_mem_embedding_reset_refuses_real_provider_without_model(
         # The degraded-mode hints must not recommend the reset refused above.
         stats, report = await mem_stats(ctx=ctx), await mem_status(ctx=ctx)  # type: ignore[arg-type]
         blocked, hint = _check_embedding_mismatch(app), _dim_mismatch_hint(app)
-        for text in (stats, report, blocked, hint):
+        note = tmp_path / "note.md"
+        note.write_text("# Note\n\nBody.\n", encoding="utf-8")
+        indexed = await comp.index_engine.index_file(note)
+        assert indexed.indexed_chunks == 0
+        app.config.health_watchdog.enabled = True
+        watchdog = await mem_watchdog(ctx=ctx)  # type: ignore[arg-type]
+        assert 'mem_embedding_reset(mode="revert_to_stored")' in watchdog
+        for text in (stats, report, blocked, hint, " ".join(indexed.errors), watchdog):
             assert text is not None
             assert "set embedding.model in your configuration" in text
             assert "apply_current" not in text and "apply-current" not in text

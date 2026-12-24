@@ -217,6 +217,9 @@ class EmbeddingStatusResponse(BaseModel):
     policy_mismatch: bool = False
     stored: EmbeddingConfigInfo | None = None
     configured: EmbeddingConfigInfo | None = None
+    # The config key to set before a reset can work, when the configured
+    # identity is incomplete; the reset route refuses it (#4354).
+    missing_setting: str | None = None
     coverage: EmbeddingCoverage | None = None
     vector_count: int | None = None
 

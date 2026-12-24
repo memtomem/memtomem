@@ -423,6 +423,8 @@ async def test_a_real_provider_without_a_model_is_refused(site, provider: str) -
         status = (await server.client.get("/api/embedding-status")).json()
         assert status["has_mismatch"] is True
         assert status["model_mismatch"] is True
+        # The banner names this instead of offering the reset refused below (#4354).
+        assert status["missing_setting"] == "embedding.model"
 
         resp = await server.client.post("/api/embedding-reset")
         assert (resp.status_code, _stamp(server), _vectors(server)) == (
