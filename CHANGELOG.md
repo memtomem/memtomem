@@ -80,8 +80,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm collection search slack "incident review" --json` and `mm collection disconnect slack`.
   The `search` summary named a `NAME` argument the usage line does not show; it now reads
   "Search one collection for QUERY and show links to the original results."
+- **`mem_do` help no longer redirects the `advanced` and `ingest` categories.** 0.7.16 split them
+  up and answered the old names with where each action had moved. Asking for either name now lists
+  the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
+
+- **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
+  logging on, each answered request wrote the full configured URL to the log of `mm` and of the
+  servers, and a failed embedding put it into the output of `mm index` and the reply of
+  `mem_index`. A credential in that URL, such as `https://user:password@host`, `?api_key=...` or
+  the path of a webhook, was shown with it. They now show `https://host`, and the standard phrase
+  for the status code instead of the server's own. An API key copied with its line break was
+  quoted by the error it caused, which now says what is wrong with it instead; such a key, and a
+  `base_url` without `http://` or `https://` and a host, are refused before anything is sent.
+  Other requests are sent as before. If you use such a URL, treat the credential as
+  exposed to whoever can read those logs. Applications that use memtomem as a library keep their
+  own logging of requests.
 
 - **`mm init` ends with commands that work after an embedding switch (#3932).** Re-running
   `mm init` over a database whose recorded embedding differs from the new configuration reported
