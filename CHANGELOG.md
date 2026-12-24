@@ -130,7 +130,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   or word in `config.json` is still quoted, and so is a pattern or prefix that its own check refuses.
 - **An object given for `indexing.supported_extensions` in `config.d` is refused (#4379).** With
   `{"md": false, "py": true}` both extensions were turned on. As with any other wrong value, that
-  file's `[indexing]` section is now ignored with a warning.
+  file's `[indexing]` section is now ignored with a warning, or, when it also sets
+  `read_only_memory_dirs`, the config does not load, so that the protection is not lost unnoticed.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback

@@ -27,7 +27,8 @@ MARK = "credentialmark"
 _RULE = {"path_glob": 5, "namespace": "x", "api_key": MARK}
 
 # The settings that hold a credential, or a URL that can hold one, and that the section
-# validation refuses. The Langfuse ones are converted before it; see their own test.
+# validation refuses. In config.json the Langfuse ones are refused earlier, when they are
+# converted, so they have their own test.
 CREDENTIAL_SETTINGS = [
     ("embedding", "api_key"),
     ("embedding", "base_url"),
