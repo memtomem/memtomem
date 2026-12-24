@@ -93,7 +93,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **The configuration guide says which paths an exclude pattern is matched against (#4411).** It
   said only the path relative to the `memory_dirs` root. A pattern is also matched against the
   file's resolved absolute path, which is what tells apart two roots that hold the same file
-  names; the guide now says so and gives a pattern for one directory among siblings.
+  names; the guide now says so and gives a pattern that excludes some sibling directories and
+  keeps the others.
 
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid

@@ -1084,15 +1084,13 @@ such a pattern verbatim, wrap it in a JSON array of its own:
 >   already in the index stay until you remove them with
 >   `mem_do(action="delete", params={"source_file": "<path>"})`. Force re-index
 >   alone (`mem_index force=true`) does not prune.
-> - **Two paths are tried.** A pattern is matched against the file's resolved
->   absolute path and against `path.relative_to(memory_dir)` for each root that
->   contains the file, so `**/*.json` matches through either. A pattern that
->   names a directory above the root, such as `**/.claude/**/*.json` when a
->   Claude Code per-project memory dir is itself the `memory_dir` root, can
->   only match through the absolute path. That is also how to exclude one
->   directory among siblings that hold the same file names: name the part of
->   the absolute path that differs, as in
->   `**/.claude/projects/-Users-olduser-*/**`.
+> - **Several paths are tried.** A pattern is matched against the file's
+>   resolved absolute path and against `path.relative_to(memory_dir)` for each
+>   root that contains the file, so `**/*.json` matches through any of them.
+>   To exclude some directories and keep siblings that hold the same file
+>   names, name the part of the absolute path that differs:
+>   `**/.claude/projects/-Users-olduser-*/**` excludes every project folder
+>   whose name starts with `-Users-olduser-` and none of the others.
 
 ### Nested git worktrees
 

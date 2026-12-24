@@ -107,6 +107,23 @@ def test_the_same_hash_twice_in_one_source_only_is_not_a_copy():
     assert mod._copied_chunks_finding(by_owner["A"], "A", {}) is None
 
 
+def test_a_hash_shared_by_many_sources_is_counted_in_linear_work():
+    files = 5000
+    groups = [("X", f"A/{n}", 1) for n in range(files)] + [("X", "B/b", 1)]
+    lookups = 0
+
+    def owner_of(source: str) -> str | None:
+        nonlocal lookups
+        lookups += 1
+        return source.split("/")[0]
+
+    by_owner = mod._copied_chunks_by_owner(groups, owner_of)
+    assert (by_owner["A"].copies, dict(by_owner["A"].partners)) == (files, {"A": files, "B": files})
+    assert (by_owner["B"].copies, dict(by_owner["B"].partners)) == (1, {"A": 1})
+    # Two per (hash, source); pairing every source with every other would be files².
+    assert lookups == 2 * len(groups)
+
+
 # ── Reader and wiring ───────────────────────────────────────────────
 
 
@@ -229,16 +246,17 @@ async def test_the_weighted_fixture_through_the_reader(store, tmp_path):
 
 
 async def test_199_characters_are_not_compared_and_200_are(store, tmp_path):
-    a, b = tmp_path / "a", tmp_path / "b"
-    comp = await store([a, b])
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    comp = await store([a, b, c])
+    # The short pair is in a and b, the long one in a and c.
     _add(comp, a / "short.md", "S", chars=199)
     _add(comp, b / "short.md", "S", chars=199)
     _add(comp, a / "long.md", "L", chars=200)
-    _add(comp, b / "long.md", "L", chars=200)
+    _add(comp, c / "long.md", "L", chars=200)
     assert _rows(comp) == 4
-    assert _copied(comp, [a, b]) == {
-        _label(a): (1, 1, {f"under {_label(b)}": 1}),
-        _label(b): (1, 1, {f"under {_label(a)}": 1}),
+    assert _copied(comp, [a, b, c]) == {
+        _label(a): (1, 1, {f"under {_label(c)}": 1}),
+        _label(c): (1, 1, {f"under {_label(a)}": 1}),
     }
 
 
@@ -430,18 +448,23 @@ def test_unreadable_signals_mean_the_comparison_is_not_made(tmp_path, monkeypatc
     assert calls == []
 
 
-async def test_no_inspected_directory_does_not_read_the_store(store, tmp_path, monkeypatch):
+async def test_no_configured_directory_does_not_read_the_store(store, tmp_path, monkeypatch):
     a, b = tmp_path / "a", tmp_path / "b"
     comp = await store([a, b])
     _add(comp, a / "n.md", "X")
     _add(comp, b / "n.md", "X")
     assert set(_copied(comp, [a, b])) == {_label(a), _label(b)}
 
-    before = _other_checks(comp, [])
+    comp.config.indexing.memory_dirs = []
+    monkeypatch.setattr(mod, "_load_config_read_only", lambda: comp.config)
     calls = _spy_reader(monkeypatch)
-    assert _copied(comp, []) == {}
+    result = CliRunner().invoke(cli, ["memory", "doctor", "--json"])
+    payload = json.loads(result.stdout)
     assert calls == []
-    assert _other_checks(comp, []) == before
+    # The store-wide notes are still reported: both sources are now unowned.
+    assert [(d["path"], f["check"]) for d in payload["dirs"] for f in d["findings"]] == [
+        ("(unowned)", "unowned_chunks")
+    ]
 
 
 async def test_a_store_without_the_hold_tables_gets_no_finding(store, tmp_path):
@@ -458,17 +481,50 @@ async def test_a_store_without_the_hold_tables_gets_no_finding(store, tmp_path):
     assert _other_checks(comp, [a, b]) == before
 
 
-async def test_a_store_that_cannot_be_reopened_gets_no_finding(store, tmp_path, monkeypatch):
-    a, b = tmp_path / "a", tmp_path / "b"
-    comp = await store([a, b])
-    _add(comp, a / "n.md", "X")
-    _add(comp, b / "n.md", "X")
-    assert set(_copied(comp, [a, b])) == {_label(a), _label(b)}
+def test_a_store_that_disappears_after_the_signals_gets_no_finding(tmp_path, monkeypatch):
+    from helpers import isolate_memtomem_env
 
-    # The signals are read on their own connection; every later open fails.
-    monkeypatch.setattr(mod, "_open_readonly_db", lambda db_path: None)
-    assert mod._read_source_signals(comp.config.storage.sqlite_path) is not None
-    assert _copied(comp, [a, b]) == {}
+    isolate_memtomem_env(monkeypatch)
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    db_path = tmp_path / "bare.db"
+    _bare_store(db_path, signal_columns=True)
+    _bare_pair(db_path, a, b)
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = db_path
+    config.indexing.memory_dirs = [a, b]
+
+    def checks() -> list[tuple[str, str]]:
+        return [
+            (r.path, f.check)
+            for r in mod._gather_reports(config=config, inspect_dirs=[a, b])
+            for f in r.findings
+        ]
+
+    # The rows name files that are not on disk, which the signals alone report.
+    present = checks()
+    assert [c for c in present if c[1] in ("copied_chunks", "stale_source")] == [
+        (_label(a), "stale_source"),
+        (_label(a), "copied_chunks"),
+        (_label(b), "stale_source"),
+        (_label(b), "copied_chunks"),
+    ]
+
+    real = mod._read_source_signals
+
+    def signals_then_gone(path: Path):
+        rows = real(path)
+        db_path.unlink()
+        return rows
+
+    monkeypatch.setattr(mod, "_read_source_signals", signals_then_gone)
+    gone = checks()
+    assert not db_path.exists()  # not created again by a later reader
+    assert [c for c in gone if c[1] in ("copied_chunks", "stale_source")] == [
+        (_label(a), "stale_source"),
+        (_label(b), "stale_source"),
+    ]
 
 
 def test_a_missing_database_is_not_created(tmp_path):
@@ -496,10 +552,10 @@ def test_the_reader_is_read_only_and_closes_its_connection(tmp_path, monkeypatch
         opened.append((database, conn))
         return conn
 
-    monkeypatch.setattr(mod.sqlite3, "connect", spy_connect)
     before = db_path.read_bytes()
-    groups = mod._read_copy_groups(db_path)
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr(mod.sqlite3, "connect", spy_connect)
+        groups = mod._read_copy_groups(db_path)
 
     assert (groups is None) is fails
     if not fails:
@@ -537,12 +593,14 @@ async def test_the_documented_pattern_excludes_one_directory_among_siblings(stor
 
     projects = tmp_path / ".claude" / "projects"
     old = projects / "-Users-olduser-app" / "memory"
+    old_too = projects / "-Users-olduser-site" / "memory"
     kept = projects / "-Users-me-app" / "memory"
-    comp = await store([old, kept], exclude_patterns=[pattern])
-    for root in (old, kept):
+    comp = await store([old, old_too, kept], exclude_patterns=[pattern])
+    for root in (old, old_too, kept):
         (root / "note.md").write_text("# n\n", encoding="utf-8")
-    # The same root-relative name under both roots: only the absolute path differs.
+    # The same root-relative name under every root: only the absolute path differs.
     assert comp.index_engine.is_excluded(old / "note.md")
+    assert comp.index_engine.is_excluded(old_too / "note.md")
     assert not comp.index_engine.is_excluded(kept / "note.md")
 
     row = (_DOCS / "reference" / "organization-maintenance.md").read_text(encoding="utf-8")

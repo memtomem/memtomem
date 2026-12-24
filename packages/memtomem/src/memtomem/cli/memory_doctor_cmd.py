@@ -1623,9 +1623,12 @@ def _copied_chunks_by_owner(
     A source is one stored ``source_file`` string, compared as stored.
     ``owner_of`` gives the key of the dir that owns one, or ``None``.
     """
-    sources_by_hash: dict[str, set[str]] = {}
+    # ``groups`` holds each (hash, source) once, so this counts the sources of
+    # a hash per owner. Going from those counts, not from the sources
+    # themselves, keeps a hash that thousands of files share linear.
+    sources_by_hash: dict[str, Counter[str | None]] = {}
     for content_hash, source, _ in groups:
-        sources_by_hash.setdefault(content_hash, set()).add(source)
+        sources_by_hash.setdefault(content_hash, Counter())[owner_of(source)] += 1
     by_owner: dict[str, _CopiedChunks] = {}
     for content_hash, source, rows in groups:
         owner = owner_of(source)
@@ -1633,12 +1636,14 @@ def _copied_chunks_by_owner(
             continue
         entry = by_owner.setdefault(owner, _CopiedChunks())
         entry.eligible += rows
-        others = sources_by_hash[content_hash] - {source}
-        if not others:
+        holders = sources_by_hash[content_hash]
+        if holders.total() < 2:
             continue
         entry.copies += rows
-        for partner in {owner_of(other) for other in others}:
-            entry.partners[partner] += rows
+        for partner, sources in holders.items():
+            # The owner's own count includes this source.
+            if partner != owner or sources > 1:
+                entry.partners[partner] += rows
     return by_owner
 
 
