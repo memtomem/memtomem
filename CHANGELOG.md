@@ -404,6 +404,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   which cannot back such a file up. Restoring the permissions also takes effect without another
   edit; before, saves stayed refused because the file's modification time had not changed.
 
+- **A search no longer compares a query with another model's vectors (#4439).** When another
+  process reset the store to a new embedding model of the same dimension, a server, `mm web` or
+  other process still running on the old model kept ranking the new vectors against its old
+  queries, without a warning. Search now checks the store's recorded model after each such lookup.
+  On a difference it leaves those vectors out, so only keyword results remain if keyword search is
+  on. The search notice of the CLI and MCP says to restart the process. It does not point at
+  `mm embedding-reset`, which would delete the new vectors. The web page shows no notice yet:
+  `GET /api/search` reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
+  `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
+
 ### Security
 
 - Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0

@@ -67,6 +67,9 @@ class RetrievalStatsOut(BaseModel):
     final_total: int = 0
     bm25_error: str | None = None
     dense_error: str | None = None
+    # The dense leg was skipped or refused because the store's embedding model
+    # is not the one in use; ``dense_error`` stays empty then (#4439).
+    dense_suppressed_mismatch: bool = False
     query_run_id: str | None = None
     cache_hit: bool = False
     latency_ms: float | None = None
