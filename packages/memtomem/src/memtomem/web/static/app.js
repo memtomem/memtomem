@@ -2641,6 +2641,28 @@ function _syncTabOrientation() {
 _syncTabOrientation();
 _topBarQuery?.addEventListener?.('change', _syncTabOrientation);
 
+// A resize that stays inside one layout fires no change event above, yet it
+// can still push the selected tab out of the box that scrolls.
+function _keepActiveMainTabInView() {
+  const btn = document.querySelector('.tab-btn.active');
+  const port = document.querySelector(_topBarQuery?.matches ? '.tab-nav' : '.tab-nav-landmark');
+  if (!btn || !port) return;
+  const b = btn.getBoundingClientRect();
+  const p = port.getBoundingClientRect();
+  if (!b.width) return;
+  const outside = b.left < p.left - 1 || b.right > p.right + 1
+    || b.top < p.top - 1 || b.bottom > p.bottom + 1;
+  if (outside) _centerActiveMainTab(btn, true);
+}
+let _tabViewFrame = 0;
+window.addEventListener('resize', () => {
+  if (_tabViewFrame) return;
+  _tabViewFrame = requestAnimationFrame(() => {
+    _tabViewFrame = 0;
+    _keepActiveMainTabInView();
+  });
+});
+
 document.querySelector('.tab-nav')?.addEventListener('keydown', (e) => {
   // Up/Down belong to the tablist only while it is vertical; in the top bar
   // they keep scrolling the page.
