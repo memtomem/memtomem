@@ -308,7 +308,8 @@ contract) are **unchanged**: no flag, no write, no behavior change.
   leaves a directory out only when nothing is at the index's path (a dangling
   link counts as nothing, and so does a directory that is itself a symlink
   loop); a pipe, a directory, a looping link or a file over
-  the limit gets the per-file `error` above. The limit is there for the
+  the limit gets the per-file `error` above, unless a read-only root refuses the
+  directory first. The limit is there for the
   analysis and not for the read: `--fix` compares each dead line with every
   entry. A file within the 200-line and 200-character caps is always under it.
 

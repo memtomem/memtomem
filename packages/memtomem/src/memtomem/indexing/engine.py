@@ -378,9 +378,10 @@ def _read_source_bytes(
     bound_to: Path | None = None,
     limit: int | None = None,
 ) -> bytes:
-    """Read the source at ``path`` without waiting on a pipe, no further than ``limit``.
+    """Read the source at ``path`` without waiting on a pipe, if it holds at most ``limit``.
 
-    ``limit`` is in bytes, ``_MAX_INDEX_FILE_BYTES`` when not given.
+    ``limit`` is in bytes, ``_MAX_INDEX_FILE_BYTES`` when not given; at most one
+    byte past it is read.
 
     A symlink is followed. With ``expected``, a different file raises
     :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or

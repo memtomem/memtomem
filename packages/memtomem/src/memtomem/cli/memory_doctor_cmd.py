@@ -3000,7 +3000,9 @@ def _collect_fixable(
     kept, and the read in :func:`_run_fix` decides, so a file the run could not
     look at is reported instead of passing for a clean one (#4434). A dir that
     is itself a symlink loop holds no file: it is a dir that does not exist
-    (#2843), and is skipped like one.
+    (#2843), and is skipped like one. That is asked of the path as configured,
+    before it is resolved: a non-strict resolution can cancel the looping part
+    against a later ``..`` and name another dir, whose index is not ours to edit.
 
     A dir under ``indexing.read_only_memory_dirs`` is refused instead, and
     returned rather than dropped: ``--fix`` rewrites the provider's index file
@@ -3016,6 +3018,8 @@ def _collect_fixable(
     out: list[tuple[Path, Path, str]] = []
     refused: list[Path] = []
     for d in inspect_dirs:
+        if is_link_loop(d.expanduser()):
+            continue
         resolved = resolve_path(d.expanduser())
         index_file_name = provider_index_file(categorize_memory_dir(d))
         if not index_file_name:
@@ -3026,8 +3030,7 @@ def _collect_fixable(
         except (FileNotFoundError, NotADirectoryError):
             continue  # absent, or a link to nothing
         except OSError:
-            if is_link_loop(resolved):
-                continue
+            pass
         if is_under_any_root(index_path, read_only_roots):
             refused.append(resolved)
             continue

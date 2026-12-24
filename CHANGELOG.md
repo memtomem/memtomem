@@ -106,6 +106,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   code 1; it used to leave a pipe or a directory out and could print
   `No missing_target links to remove.`
 
+- **`mm memory doctor --fix` no longer edits another directory's `MEMORY.md` through a looping link
+  (#4434).** A configured memory directory such as `memory -> memory/../other` cannot be opened, but
+  its path resolves to `other`, and `--fix --apply` removed lines from the index there. It now skips
+  a configured directory that is a symlink loop.
+
 - **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
   (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
   writer, and a file that grew after its size was checked was read whole. The report now reads
