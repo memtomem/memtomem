@@ -151,6 +151,9 @@ def test_relative_backlink_and_marker_written_by_hand(
     (admin / "gitdir").write_text(
         os.path.relpath(sibling / ".git", admin) + "\n", encoding="utf-8", newline=""
     )
+    # Replaced, not rewritten: git hides this file on Windows, and a hidden
+    # file cannot be opened there for writing.
+    (sibling / ".git").unlink()
     (sibling / ".git").write_text(
         "gitdir: " + os.path.relpath(admin, sibling) + "\n", encoding="utf-8", newline=""
     )
@@ -175,7 +178,9 @@ def test_worktree_reached_through_a_symlinked_parent(base: Path, main: Path, tie
 
 
 def test_worktree_whose_path_is_not_ascii(base: Path, main: Path, tier: Path) -> None:
-    top = add_worktree(main, base / "나무 " / "가지", "named")
+    # The trailing space is for POSIX only: git refuses such a name on Windows.
+    parent = "나무" if sys.platform == "win32" else "나무 "
+    top = add_worktree(main, base / parent / "가지", "named")
 
     assert resolve([tier], top) == main
 
@@ -647,6 +652,50 @@ async def test_the_refusal_reaches_a_tool_as_its_own_message(sibling_app, main: 
     assert "list of git worktrees could not be read" in scoped
     assert str(main) not in scoped
     assert not unscoped.startswith("Error"), unscoped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_dir", ["worktree", "elsewhere"])
+async def test_bind_is_refused_while_a_worktree_list_cannot_be_read(
+    bm25_only_components, base: Path, main: Path, tier: Path, sibling: Path, monkeypatch, server_dir
+) -> None:
+    """A binding is never re-checked, so "cannot tell" must not let one through.
+
+    The cost, accepted: which directories the list names is what cannot be
+    read, so a server anywhere outside the registered roots is refused too.
+    """
+    comp, _mem_dir = bm25_only_components
+    other = make_repo(base, "other")
+    comp.config.indexing.project_memory_dirs = [tier, register(other)]
+    monkeypatch.setattr(server_context, "_server_transport", "stdio")
+    elsewhere = base / "plugins" / "memtomem"
+    elsewhere.mkdir(parents=True)
+    monkeypatch.chdir(sibling if server_dir == "worktree" else elsewhere)
+    app = AppContext.from_components(comp)
+    real_scandir = os.scandir
+
+    def denied(path):
+        if Path(path) == main / ".git" / "worktrees":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(dir_stats.os, "scandir", denied)
+        refused = await mem_project_bind(project_root=str(other), ctx=StubCtx(app))
+
+    assert refused.startswith("Error: a registered project's list of git worktrees"), refused
+    assert str(main) not in refused
+    assert app.bound_project_root is None
+
+    # Readable again: the server is where it was, not in the project it asked for.
+    again = await mem_project_bind(project_root=str(other), ctx=StubCtx(app))
+    if server_dir == "worktree":
+        assert again.startswith("Error: this server's working directory is already in"), again
+        assert str(main) in again
+        assert app.bound_project_root is None
+    else:
+        assert again.startswith("Bound project root:"), again
+        assert app.bound_project_root == other
 
 
 @pytest.mark.asyncio

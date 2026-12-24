@@ -92,8 +92,13 @@ A bind from a path in a worktree beside the main checkout is answered
 compare the bound root with their live Git root and stop on a difference, so
 binding the main checkout from a worktree would replace the user-scope
 fallback those workflows have there with a stop. The server's own directory
-is judged the way a read judges it, linked worktrees included, so a bind still
-cannot move a server from one project to another.
+is judged the way a project-tier read judges it, linked worktrees included, so
+a bind still cannot move a server from one project to another. That includes
+D5: while a worktree list cannot be read, a bind on a server outside every
+registered root is refused, because a binding is never re-checked and would
+outlast the list becoming readable. A server directory that cannot be resolved
+at all is still judged by its spelling: a bind is the remedy the message of
+that refusal names (#4050).
 
 ## Consequences
 

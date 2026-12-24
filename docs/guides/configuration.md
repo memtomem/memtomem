@@ -1288,11 +1288,13 @@ Limits to know:
   refused without `confirm_project_shared`, and a confirmed one is written to
   the main checkout's working tree, on the branch checked out there, not to
   the worktree's branch.
-- **An unreadable `.git/worktrees` refuses project-tier reads.** If a
+- **An unreadable `.git/worktrees` refuses project-tier reads and binds.** If a
   registered repository's worktree list exists and memtomem cannot read it, a
   read with a project-tier `scope` from outside every registered project
   directory is refused with a message saying so, because the
-  directory may be one of that repository's worktrees. Other calls there
+  directory may be one of that repository's worktrees. `mem_project_bind` on a
+  server running in such a directory is refused for the same reason, since a
+  binding lasts until the server restarts. Other calls there
   behave as they do outside any project: a default read covers the user tier,
   and a `project_local` write is refused for want of a project.
 - **`mem_project_bind` does not follow worktrees.** On a host that starts the

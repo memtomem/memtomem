@@ -67,7 +67,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     working tree, as it already was from a worktree inside the main checkout.
   - If a registered repository's `.git/worktrees` exists and cannot be read, a read with a
     project-tier `scope` from outside every registered project directory is refused, where it
-    used to read every project. Other calls there behave as they do outside any project.
+    used to read every project, and so is `mem_project_bind` on a server running there. Other
+    calls there behave as they do outside any project.
   - `mem_project_bind` still names its target by path containment, so the Antigravity and
     Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
     still take the project's name from the worktree's directory.
