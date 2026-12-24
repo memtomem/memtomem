@@ -80,6 +80,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm collection search slack "incident review" --json` and `mm collection disconnect slack`.
   The `search` summary named a `NAME` argument the usage line does not show; it now reads
   "Search one collection for QUERY and show links to the original results."
+- **`mem_do` help no longer redirects the `advanced` and `ingest` categories.** 0.7.16 split them
+  up and answered the old names with where each action had moved. Asking for either name now lists
+  the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
 
@@ -152,6 +155,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   **Changed:** the Web UI (HTTP 409) and the MCP `mem_config` tool no longer save a change to such a
   section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
   no longer drops an `indexing` value that equals a default.
+
+- **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
+  `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
+  directories, so they were gone once the variable was unset. The migration now waits for a start
+  without the variable. Until then `memory_dirs` is the variable's value alone; the first start used
+  to add the provider directories, such as `~/.codex/memories`, to it. Loading the session-trace
+  settings, as `mm session start` does, no longer runs the migration.
 
 - **`mm init` no longer saves a configuration the server cannot use when the embedding model
   changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or

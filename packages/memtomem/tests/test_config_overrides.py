@@ -953,6 +953,76 @@ def test_migration_env_var_false_skips(
     assert cfg.indexing.auto_discover is False
 
 
+def _env_memory_dirs(monkeypatch: pytest.MonkeyPatch, shape: str, dirs: list[str]) -> str:
+    """Set ``memory_dirs`` through one of the two env shapes; return the name."""
+    if shape == "field":
+        name, value = "MEMTOMEM_INDEXING__MEMORY_DIRS", json.dumps(dirs)
+    else:
+        name, value = "MEMTOMEM_INDEXING", json.dumps({"memory_dirs": dirs})
+    monkeypatch.setenv(name, value)
+    return name
+
+
+@pytest.mark.parametrize("shape", ["field", "section"])
+@pytest.mark.parametrize("env_names", [["from-env"], []], ids=["one-dir", "index-nothing"])
+@pytest.mark.parametrize("saved", [True, False], ids=["saved-list", "no-saved-list"])
+def test_migration_waits_while_env_sets_memory_dirs(
+    override_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    shape: str,
+    env_names: list[str],
+    saved: bool,
+) -> None:
+    """The list in effect is the variable's, so it must not reach config.json;
+    the first load without the variable migrates the saved list (#4388)."""
+    _clear_all_memtomem_env(monkeypatch)
+    provider = tmp_path / "provider"
+    vault = tmp_path / "vault"
+    env_dirs = [tmp_path / name for name in env_names]
+    monkeypatch.setattr(_cfg, "_canonical_provider_dirs", lambda: [provider])
+    indexing = {"memory_dirs": [str(vault)]} if saved else {}
+    override_path.write_text(json.dumps({"indexing": indexing}), encoding="utf-8")
+    content = override_path.read_bytes()
+    name = _env_memory_dirs(monkeypatch, shape, [str(d) for d in env_dirs])
+
+    cfg = Mem2MemConfig()
+    load_config_overrides(cfg)
+
+    assert override_path.read_bytes() == content
+    assert [Path(d) for d in cfg.indexing.memory_dirs] == env_dirs
+    assert cfg.indexing.auto_discover is True
+
+    monkeypatch.delenv(name)
+    base = [vault] if saved else [Path(d) for d in Mem2MemConfig().indexing.memory_dirs]
+    load_config_overrides(Mem2MemConfig())
+
+    persisted = json.loads(override_path.read_text(encoding="utf-8"))["indexing"]
+    assert [Path(d).expanduser() for d in persisted["memory_dirs"]] == [
+        d.expanduser() for d in [*base, provider]
+    ]
+    assert persisted["auto_discover"] is False
+
+
+def test_migration_runs_when_env_section_does_not_set_memory_dirs(
+    override_path: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Another key in ``MEMTOMEM_INDEXING`` does not hold the migration back."""
+    _clear_all_memtomem_env(monkeypatch)
+    vault, provider = tmp_path / "vault", tmp_path / "provider"
+    monkeypatch.setattr(_cfg, "_canonical_provider_dirs", lambda: [provider])
+    monkeypatch.setenv("MEMTOMEM_INDEXING", json.dumps({"max_chunk_tokens": 600}))
+    override_path.write_text(
+        json.dumps({"indexing": {"memory_dirs": [str(vault)]}}), encoding="utf-8"
+    )
+
+    load_config_overrides(Mem2MemConfig())
+
+    persisted = json.loads(override_path.read_text(encoding="utf-8"))["indexing"]
+    assert [Path(d).expanduser() for d in persisted["memory_dirs"]] == [vault, provider]
+    assert persisted["auto_discover"] is False
+
+
 # ---------------------------------------------------------------------------
 # _detect_provider_dirs / _canonical_provider_dirs scope (narrowed per
 # official provider docs).

@@ -1246,6 +1246,9 @@ The corresponding compatibility environment variable is
   `auto_discover: false` and do nothing.
 - If `config.json` cannot be used (see [Saving over a broken file](#saving-over-a-broken-file)), the
   file is left as it is, a warning is logged, and the next startup tries again.
+- While an environment variable sets `memory_dirs` (`MEMTOMEM_INDEXING__MEMORY_DIRS`, or
+  `MEMTOMEM_INDEXING` with that key), the migration waits: it adds no provider directories to
+  `memory_dirs` and leaves `config.json` as it is. The next startup without the variable runs it.
 - Brand-new installs (no `config.json` yet) skip migration entirely —
   the wizard is the only path that adds provider dirs.
 
