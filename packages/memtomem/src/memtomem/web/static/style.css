@@ -369,7 +369,7 @@ body.help-hidden #help-toggle { opacity: 0.5; }
   .app-sidebar .cmd-trigger-btn { grid-area: cmd; }
   .header-info-bar { grid-area: info; flex-wrap: nowrap; padding: 0; }
   .header-sys-info,
-  .header-info-bar .help-tip { display: none; }
+  .app-sidebar .header-info-bar .help-tip { display: none; }
   .header-actions { grid-area: actions; flex-wrap: nowrap; padding: 10px var(--space-3) 10px 0; border-top: 0; }
   .header-actions .btn-icon { flex: 0 0 auto; width: 36px; height: 36px; }
   .app-mode-toggle { flex: 0 0 auto; }
@@ -3380,8 +3380,8 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
  */
 .badge-tier { font-family: var(--mono); font-size: 0.65rem; letter-spacing: 0.02em; }
 .badge-tier--user           { background: rgba(var(--accent-rgb), 0.15); color: var(--accent-text, var(--accent)); }
-.badge-tier--project_shared { background: rgba(var(--warning-rgb), 0.18); color: var(--warning); }
-.badge-tier--project_local  { background: color-mix(in srgb, var(--muted) 16%, transparent); color: var(--muted); }
+.badge-tier--project_shared { background: rgba(var(--warning-rgb), 0.13); color: var(--warning); }
+.badge-tier--project_local  { background: var(--fill); color: var(--muted); }
 .tier-fanout-annotation { font-size: 0.65rem; color: var(--muted); margin-left: 4px; font-style: italic; }
 
 /* ── Namespaces Tab ── */

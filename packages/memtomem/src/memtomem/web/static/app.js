@@ -2393,12 +2393,12 @@ function activateTab(tabName, opts = {}) {
   if (['search', 'timeline'].includes(tabName) && typeof loadNamespaceDropdowns === 'function') loadNamespaceDropdowns();
 }
 
-function _centerActiveMainTab(btn) {
+function _centerActiveMainTab(btn, instant = false) {
   if (!btn || typeof btn.scrollIntoView !== 'function') return;
   // An explicit ``behavior`` wins over the reduced-motion CSS, so ask here.
   const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   requestAnimationFrame(() => {
-    btn.scrollIntoView({ block: 'nearest', inline: 'center', behavior: reduced ? 'auto' : 'smooth' });
+    btn.scrollIntoView({ block: 'nearest', inline: 'center', behavior: instant || reduced ? 'auto' : 'smooth' });
   });
 }
 
@@ -2635,6 +2635,8 @@ function _syncTabOrientation() {
   const focused = nav.contains(document.activeElement) ? document.activeElement : null;
   nav.parentElement.insertBefore(nav, before);
   focused?.focus({ preventScroll: true });
+  // The tab list now scrolls along the other axis, from the start.
+  _centerActiveMainTab(focused || document.querySelector('.tab-btn.active'), true);
 }
 _syncTabOrientation();
 _topBarQuery?.addEventListener?.('change', _syncTabOrientation);

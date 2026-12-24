@@ -128,10 +128,11 @@ def _theme_tokens(css: str) -> dict[str, dict[str, str]]:
 
 
 def _resolve(tokens: dict[str, str], name: str) -> str:
-    value = tokens[name]
-    while alias := re.fullmatch(r"var\((--[\w-]+)\)", value):
-        value = tokens[alias.group(1)]
-    return value
+    chain = [name]
+    while alias := re.fullmatch(r"var\((--[\w-]+)\)", tokens[chain[-1]]):
+        assert alias.group(1) not in chain, f"alias cycle: {chain}"
+        chain.append(alias.group(1))
+    return tokens[chain[-1]]
 
 
 def test_each_theme_defines_its_tokens_once() -> None:

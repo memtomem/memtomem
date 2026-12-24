@@ -18,6 +18,7 @@ from .test_context_gateway_lists import (
     _stub_projects,
     _stub_skills,
 )
+from .test_l5_btn_danger_contrast import _disable_transitions
 
 pytestmark = pytest.mark.browser
 
@@ -247,19 +248,64 @@ def test_drag_and_keyboard_stop_at_the_layout_limit(page, mm_web_url: str) -> No
 def test_tab_key_follows_the_screen_in_both_layouts(page, mm_web_url: str) -> None:
     """The top bar shows the tabs last; the sidebar shows them before the utilities."""
     _boot(page, mm_web_url, width=1280)
-    for width in (1280, 900, 1280):
+    for width in (1280, 900, 640, 1280):
         page.set_viewport_size({"width": width, "height": 800})
         order = "horizontal" if width <= 900 else "vertical"
         page.wait_for_function(
             "o => document.querySelector('.tab-nav').getAttribute('aria-orientation') === o",
             arg=order,
         )
-        rows = page.evaluate(
-            """() => [...document.querySelectorAll('header button')]
-                .filter(b => b.offsetParent && b.tabIndex === 0)
-                .map(b => Math.round(b.getBoundingClientRect().top / 20))"""
+        page.evaluate("document.activeElement.blur()")
+        page.focus(".skip-link")
+        stops = []
+        while True:
+            page.keyboard.press("Tab")
+            stop = page.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    if (!el.closest('header')) return null;
+                    const r = el.getBoundingClientRect();
+                    // Controls in one row differ by a few pixels in height.
+                    return [Math.round((r.top + r.bottom) / 24), Math.round(r.left), el.id];
+                }"""
+            )
+            if stop is None:
+                break
+            stops.append(stop)
+        assert len(stops) >= 7, (width, stops)
+        assert stops == sorted(stops), (width, stops)
+
+
+@pytest.mark.parametrize("width", [900, 760, 521])
+def test_top_bar_drops_the_units_tip(page, mm_web_url: str, width: int) -> None:
+    _boot(page, mm_web_url, width=width)
+    page.evaluate("document.body.classList.remove('help-hidden')")
+    assert not page.locator(".header-info-bar .help-tip").is_visible()
+
+
+@pytest.mark.parametrize("focus", [True, False])
+def test_folding_the_shell_keeps_the_current_tab_in_view(
+    page, mm_web_url: str, focus: bool
+) -> None:
+    """Folding swaps the axis the tab list scrolls along."""
+    _boot(page, mm_web_url, width=1280)
+    page.click('.tab-btn[data-tab="settings"]')
+    if focus:
+        page.focus('.tab-btn[data-tab="settings"]')
+    for width, height, port in ((390, 800, ".tab-nav"), (1280, 420, ".tab-nav-landmark")):
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_function(
+            """port => {
+                const r = document.getElementById('tabbtn-settings').getBoundingClientRect();
+                const p = document.querySelector(port).getBoundingClientRect();
+                return r.width > 0 && r.left >= p.left - 1 && r.right <= p.right + 1
+                  && r.top >= p.top - 1 && r.bottom <= p.bottom + 1;
+            }""",
+            arg=port,
+            timeout=3_000,
         )
-        assert rows == sorted(rows), (width, rows)
+        if focus:
+            assert page.evaluate(_FOCUSED) == "settings"
 
 
 def test_moving_the_tabs_keeps_keyboard_focus(page, mm_web_url: str) -> None:
@@ -395,29 +441,42 @@ def test_rendered_buttons_keep_a_focus_outline(page, mm_web_url: str, cls: str, 
 
 
 @pytest.mark.parametrize("theme", ["dark", "light"])
-def test_expired_badge_is_readable(page, mm_web_url: str, theme: str) -> None:
+def test_result_labels_are_readable_on_a_selected_row(page, mm_web_url: str, theme: str) -> None:
+    """The first result is selected on its own, which darkens what is behind them."""
     _boot(page, mm_web_url)
+    _disable_transitions(page)
     page.evaluate("t => document.documentElement.setAttribute('data-theme', t)", theme)
-    ratio = page.evaluate(
+    ratios = page.evaluate(
         """() => {
-            const el = document.createElement('span');
-            el.className = 'badge badge-validity badge-validity--expired';
-            document.body.append(el);
+            const row = document.createElement('div');
+            row.className = 'result-item selected';
+            document.body.append(row);
             const ctx = Object.assign(document.createElement('canvas'), {width: 1, height: 1})
               .getContext('2d', {willReadFrequently: true});
-            const page = getComputedStyle(document.body).backgroundColor, s = getComputedStyle(el);
-            const lum = (...layers) => {
-              ctx.globalAlpha = 1;
-              layers.forEach(([c, a]) => { ctx.globalAlpha = a; ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1); });
+            const lum = layers => {
+              for (const [colour, alpha] of layers) {
+                ctx.globalAlpha = alpha; ctx.fillStyle = colour; ctx.fillRect(0, 0, 1, 1);
+              }
               const [r, g, b] = [...ctx.getImageData(0, 0, 1, 1).data].map(v => {
                 v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
               return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
-            const o = Number(s.opacity), back = [[page, 1], [s.backgroundColor, o]];
-            const [a, b] = [lum(...back), lum(...back, [s.color, o])].sort((x, y) => y - x);
-            return (a + 0.05) / (b + 0.05);
+            const bg = el => getComputedStyle(el).backgroundColor;
+            return Object.fromEntries([
+              'badge badge-validity badge-validity--expired', 'badge badge-ns', 'badge badge-gray',
+              'badge badge-tier badge-tier--user', 'badge badge-tier badge-tier--project_shared',
+              'badge badge-tier badge-tier--project_local', 'result-tag-chip', 'result-item-meta',
+            ].map(cls => {
+              const el = document.createElement('span');
+              el.className = cls;
+              row.append(el);
+              const s = getComputedStyle(el), fade = Number(s.opacity);
+              const back = [[bg(document.body), 1], [bg(row), 1], [s.backgroundColor, fade]];
+              const [a, b] = [lum(back), lum([...back, [s.color, fade]])].sort((x, y) => y - x);
+              return [cls, Math.round((a + 0.05) / (b + 0.05) * 100) / 100];
+            }));
         }"""
     )
-    assert ratio >= 4.5
+    assert {cls: r for cls, r in ratios.items() if r < 4.5} == {}
 
 
 def test_buttons_do_not_fade_on_hover_or_press(page, mm_web_url: str) -> None:
@@ -452,13 +511,25 @@ def test_tab_activation_scroll_honours_reduced_motion(
     page, mm_web_url: str, motion: str, behavior: str
 ) -> None:
     page.emulate_media(reduced_motion=motion)
-    _boot(page, mm_web_url)
+    _boot(page, mm_web_url, width=390)
+    in_view = """() => {
+        const r = document.getElementById('tabbtn-tags').getBoundingClientRect();
+        return r.left >= 0 && r.right <= innerWidth;
+    }"""
+    assert not page.evaluate(in_view)
     page.evaluate(
-        "() => { window.__b = []; Element.prototype.scrollIntoView ="
-        " function (o) { window.__b.push(o.behavior); }; activateTab('tags'); }"
+        """() => {
+            const tab = document.getElementById('tabbtn-tags'), scroll = tab.scrollIntoView;
+            window.__behaviors = [];
+            tab.scrollIntoView = function (o) {
+                window.__behaviors.push(o.behavior);
+                return scroll.call(this, o);
+            };
+            activateTab('tags');
+        }"""
     )
-    page.wait_for_function("() => window.__b.length > 0")
-    assert page.evaluate("window.__b[0]") == behavior
+    page.wait_for_function(in_view)
+    assert page.evaluate("window.__behaviors") == [behavior]
 
 
 @pytest.mark.parametrize("lang", ["en", "ko"])
@@ -474,9 +545,9 @@ def test_tab_icons_survive_translation(page, mm_web_url: str, lang: str) -> None
 @pytest.mark.parametrize("theme", ["dark", "light"])
 def test_primary_button_renders_with_readable_contrast(page, mm_web_url: str, theme: str) -> None:
     _boot(page, mm_web_url)
+    _disable_transitions(page)
     page.evaluate("t => document.documentElement.setAttribute('data-theme', t)", theme)
     page.click('.tab-btn[data-tab="home"]')
-    page.wait_for_timeout(200)  # let the colour transition finish
     ratio = page.evaluate(
         """() => {
             const s = getComputedStyle(document.getElementById('home-search-go'));
