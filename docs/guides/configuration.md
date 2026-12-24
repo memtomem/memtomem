@@ -198,6 +198,9 @@ only the delta. Three kinds of silent leftovers this prevents:
   `config.json` already holds for that field stays there when you save
   another field. Once the variable is unset it applies again, if it is valid
   with the rest of its section.
+  There is one exception: if you changed that field at runtime without
+  persisting it, saving another field writes the runtime value over the saved
+  one ([#4431](https://github.com/memtomem/memtomem/issues/4431)).
 - **Fragment leftovers.** Saving an unrelated field does not copy
   `config.d/` fragment values into `config.json`. Fragment edits stay
   the source of truth and take effect on the next load.
