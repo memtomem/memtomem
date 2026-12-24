@@ -447,9 +447,17 @@ def _load_config_safely() -> tuple[Path, str | None]:
     raises :class:`_StorePathRefused` instead (:func:`_configured_db_path`).
     """
     try:
-        from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
+        from memtomem.config import (
+            Mem2MemConfig,
+            dropped_store_variable,
+            load_config_d,
+            load_config_overrides,
+            unknown_store_reasons,
+        )
 
         cfg = Mem2MemConfig()
+        # Before the files are applied; see ``dropped_store_variable``.
+        dropped = dropped_store_variable(cfg)
         load_config_d(cfg, quiet=True)
         # migrate=False: uninstall only reads the db path — it must not run the
         # auto_discover migration, which would rewrite config.json (and create
@@ -462,7 +470,15 @@ def _load_config_safely() -> tuple[Path, str | None]:
         if _is_directory_target(default_db):
             raise _StorePathRefused(_DIRECTORY) from exc
         return default_db, f"{type(exc).__name__}: {exc}"
-    return _configured_db_path(configured), None
+    try:
+        # The loader reports a file it cannot use and goes on without it.
+        reasons = unknown_store_reasons(cfg)
+    except OSError as exc:
+        # Outside the fallback above: the path that was read stays the one in use.
+        reasons = [f"{type(exc).__name__}: {exc}"]
+    if dropped is not None:
+        reasons.insert(0, f"{dropped} is set, but the path in effect does not come from it")
+    return _configured_db_path(configured), "; ".join(reasons) or None
 
 
 def _refuse_store_path(kind: str) -> None:
@@ -1500,7 +1516,9 @@ def uninstall(keep_config: bool, keep_data: bool, force: bool, yes: bool) -> Non
         return
 
     if config_error is not None:
-        click.secho(f"  Warning: config unreadable, using defaults: {config_error}", fg="yellow")
+        fallback = db_path == (_DEFAULT_STATE_DIR / _DEFAULT_DB_NAME).expanduser()
+        used = "config unreadable, using defaults" if fallback else "part of the config is unusable"
+        click.secho(f"  Warning: {used}: {config_error}", fg="yellow")
     reported_probe_warnings: list[str] = []
     record_narrowed_inventory_warning(
         reported_probe_warnings,

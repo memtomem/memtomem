@@ -1037,7 +1037,9 @@ class TestConfigMaskingAndSecretsSecurity:
 
         monkeypatch.setattr(_hr, "reload_if_stale", AsyncMock(return_value=False))
         # Mock save_config_overrides to be noop
-        monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", lambda cfg: None)
+        monkeypatch.setattr(
+            "memtomem.web.routes.system.save_config_overrides", lambda cfg, **_: None
+        )
 
         res = await patch_config(
             request=request_mock,

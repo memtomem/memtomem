@@ -32,6 +32,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm memory doctor` reports what a rebuild from the files would not restore (#4343).**
+  `rebuild_namespace` lists the files stored in a namespace that `mm index` into an empty database
+  would not give them, with both names. `db_only_state` counts working state that is in no file:
+  access and use counts, importance scores, cross-reference edges, policy summaries, sessions,
+  schedules and memory policies. Both are informational and do not change the exit code.
+
 - **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
   Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
   memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
@@ -48,6 +54,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   before, and reranking stays off by default. When `rerank=true` has no effect, the search hint now
   names both possible reasons. The `mm init` reranker step says which queries the English model
   skips and shows the command for a larger candidate pool.
+
+- **Searches are faster on a store with no session summary (part of #3331).** A search that names no
+  namespace also looks for matching session summaries. That lookup matched the query against the
+  whole store even when there was no summary to find; it now checks for one first. The
+  results and their order stay the same. A query the keyword index cannot parse no longer counts as
+  a failed summary lookup on such a store.
 
 - **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
   index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
@@ -87,6 +99,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   to index existing files while the reset is pending, where that run was refused, or after a
   reset that left chunks to re-embed, where it wrote no vectors for them.
 
+- **`mm reset` no longer deletes the default store when the config names another one it cannot
+  read (#4389).** With a `config.json` or `config.d` file that was not valid JSON, or whose `storage`
+  section was rejected, or that was a link to a missing file, the reset fell back to `~/.memtomem/memtomem.db`, deleted what it held and
+  reported success. It now refuses and names the file; `--yes` and `--force` do not override that.
+  A config file it may not read refuses the same way, where the reset ended in a traceback or, on
+  Python 3.14, went on to the default store. When `MEMTOMEM_STORAGE__SQLITE_PATH` sets the path the
+  files do not decide it, and one that cannot be used does not stop the reset, though a config
+  path it may not read still does. The reset also refuses if that variable is set but the path in
+  effect is not its value, as with `MEMTOMEM_STORAGE=null`. `mm uninstall` still works with a
+  broken config: it uses the path the usable part names, or else the default one, and now prints a
+  warning in these cases.
+
+- **`mem_dedup_remove` rechecks the kept member after removing the duplicate lines (#3425).**
+  A change to the kept file or its index rows between the two checks now triggers rollback,
+  even if an indexing pass already certified the new content.
+
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
@@ -95,6 +123,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   commands such as `mm status`, leaves such a file alone too and tries again at the next start. A
   server that started while the file was broken also refuses to save until it has loaded the
   repaired file, because it would write its fallback values over it.
+
+- **Saving a setting no longer removes a `config.json` section that failed validation (#4363).** Such
+  a section is ignored when the file is loaded. The next save of any setting then removed its values
+  from the file, and the `auto_discover` migration, which `mm status` can run too, replaced its
+  `memory_dirs`. Saves and the migration now leave the section as it is. `mm config set` can still
+  repair it, keeps the section's other values, and exits 1 when the section would stay invalid.
+  **Changed:** the Web UI (HTTP 409) and the MCP `mem_config` tool no longer save a change to such a
+  section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
+  no longer drops an `indexing` value that equals a default.
 
 - **`mm init` no longer saves a configuration the server cannot use when the embedding model
   changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
@@ -107,6 +144,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   still ends a `--non-interactive` run before the save. The check does not run when an
   environment variable sets the provider, model or dimension, and it does not open a relative
   tokenizer or artifact path, or any tokenizer file when `tokenizers` is not installed.
+
+- **`mm memory doctor` no longer writes text the redaction guard refuses to the debug log.** For a
+  file with a key spelled with escapes (`api\u005fkey`) in malformed YAML, the parser error in the
+  DEBUG log quoted the line. The doctor now silences that log with the same scan the guard uses.
+
+- **`mm memory doctor` no longer stops when a registered project directory is a symlink loop.** It
+  exited with an error as soon as an indexed file lay in a `.memtomem/memories` directory. It now
+  skips the staleness and namespace checks for that file and finishes the report. A file whose chunks are deleted
+  while the report runs is now counted under `db_coverage` and not also under `cold_candidate`.
 
 - **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
   configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid

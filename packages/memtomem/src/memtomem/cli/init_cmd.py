@@ -1841,9 +1841,9 @@ def _compute_fresh_drops(
     keys ``--fresh`` will remove from ``config.json``.
 
     A key is a drop candidate iff ALL hold:
-      - present in ``Mem2MemConfig().model_dump()`` flat-key set — keys
-        outside this canonical shape are user custom extensions and are
-        preserved unconditionally;
+      - present in ``Mem2MemConfig.without_environment().model_dump()``
+        flat-key set — keys outside this canonical shape are user custom
+        extensions and are preserved unconditionally;
       - NOT in ``wizard_touched`` — those get overwritten by ``init_data``
         anyway, no need to drop them first;
       - NOT in :data:`_FRESH_PRESERVE_KEYS` — credentials, endpoints,
@@ -1853,7 +1853,7 @@ def _compute_fresh_drops(
     """
     from memtomem.config import Mem2MemConfig
 
-    defaults_flat = _flatten_config(Mem2MemConfig().model_dump(mode="json"))
+    defaults_flat = _flatten_config(Mem2MemConfig.without_environment().model_dump(mode="json"))
     existing_flat = _flatten_config(existing)
     drops: list[tuple[str, object, object]] = []
     for key, value in existing_flat.items():
@@ -1950,7 +1950,7 @@ def _emit_preserved_block(
     cheapest way to close that loop."""
     from memtomem.config import Mem2MemConfig
 
-    defaults_flat = _flatten_config(Mem2MemConfig().model_dump(mode="json"))
+    defaults_flat = _flatten_config(Mem2MemConfig.without_environment().model_dump(mode="json"))
     before_flat = _flatten_config(existing_before)
     written_flat = _flatten_config(written)
 
@@ -3978,6 +3978,149 @@ def _create_scripted_memory_dir(state: dict) -> None:
         ) from None
 
 
+def _env_vars_for_section(section_name: str) -> list[str]:
+    """Return ``os.environ`` names belonging to *section_name* (case-insensitive)."""
+    section_lower = f"memtomem_{section_name}".lower()
+    prefix_lower = f"{section_lower}__"
+    return [
+        name
+        for name in os.environ
+        if name.lower() == section_lower or name.lower().startswith(prefix_lower)
+    ]
+
+
+def _all_config_env_vars() -> list[str]:
+    """Return ``os.environ`` names bound to any ``Mem2MemConfig`` section."""
+    from memtomem.config import Mem2MemConfig
+
+    prefixes = tuple(f"memtomem_{sec}".lower() for sec in Mem2MemConfig.model_fields)
+    return [
+        name
+        for name in os.environ
+        if any(
+            name.lower() == prefix or name.lower().startswith(f"{prefix}__") for prefix in prefixes
+        )
+    ]
+
+
+def _is_complex_annotation(ann: object) -> bool:
+    """Whether pydantic-settings decodes *ann* as JSON from a delimiter env var."""
+    import typing
+
+    from pydantic import BaseModel
+
+    origin = typing.get_origin(ann)
+    if origin is None:
+        return isinstance(ann, type) and issubclass(ann, (list, dict, set, tuple, BaseModel))
+    if origin in (list, dict, set, tuple, frozenset):
+        return True
+    return any(_is_complex_annotation(arg) for arg in typing.get_args(ann))
+
+
+def _unparseable_env_vars_for_section(section_name: str) -> list[str]:
+    """Pinpoint ``MEMTOMEM_*`` variables in *section_name* whose JSON failed to parse."""
+    from pydantic import BaseModel
+
+    from memtomem.config import Mem2MemConfig, _decode_section_payload
+
+    section_field = Mem2MemConfig.model_fields.get(section_name)
+    section_cls = section_field.annotation if section_field is not None else None
+    section_model = (
+        section_cls
+        if isinstance(section_cls, type) and issubclass(section_cls, BaseModel)
+        else None
+    )
+    section_lower = f"memtomem_{section_name}".lower()
+    prefix_lower = f"{section_lower}__"
+
+    bad: list[str] = []
+    for name in os.environ:
+        lowered = name.lower()
+        if lowered == section_lower:
+            if _decode_section_payload(name) is None:
+                bad.append(name)
+        elif lowered.startswith(prefix_lower) and section_model is not None:
+            field_lower = lowered[len(prefix_lower) :]
+            field_info = next(
+                (fi for fn, fi in section_model.model_fields.items() if fn.lower() == field_lower),
+                None,
+            )
+            if field_info is not None and _is_complex_annotation(field_info.annotation):
+                try:
+                    json.loads(os.environ[name])
+                except (ValueError, RecursionError):
+                    bad.append(name)
+    return bad or _env_vars_for_section(section_name)
+
+
+def _format_env_validation_error(exc: Exception) -> str:
+    """Format a ``Mem2MemConfig()`` failure naming the invalid ``MEMTOMEM_*`` variable(s)."""
+    from pydantic import ValidationError
+    from pydantic_settings import SettingsError
+
+    from memtomem.config import env_bindings_for
+
+    if isinstance(exc, ValidationError):
+        items: list[str] = []
+        for err in exc.errors():
+            msg = err.get("msg", "")
+            if msg.startswith("Value error, "):
+                msg = msg[len("Value error, ") :]
+            loc = err.get("loc", ())
+            if len(loc) >= 2:
+                section, field = str(loc[0]), str(loc[1])
+                bindings = env_bindings_for(section, field)
+                if bindings:
+                    source = (
+                        f"{bindings[0].name} ({section}.{field})"
+                        if bindings[0].whole_section
+                        else bindings[0].name
+                    )
+                else:
+                    vars_ = _env_vars_for_section(section)
+                    source = ", ".join(vars_) if vars_ else ".".join(map(str, loc))
+            elif len(loc) == 1:
+                section = str(loc[0])
+                vars_ = _env_vars_for_section(section)
+                source = ", ".join(vars_) if vars_ else section
+            else:
+                vars_ = _all_config_env_vars()
+                source = ", ".join(vars_) if vars_ else "MEMTOMEM_*"
+            items.append(f"{source}: {msg}")
+        deduped = list(dict.fromkeys(items))
+        if len(deduped) == 1:
+            label, _, detail = deduped[0].partition(": ")
+            return scrub_text(f"Invalid environment configuration ({label}): {detail}")
+        lines = ["Invalid environment configuration:", *(f"  - {item}" for item in deduped)]
+        return "\n".join(scrub_text(line) for line in lines)
+
+    if isinstance(exc, SettingsError):
+        match = re.search(r'for field "([^"]+)"', str(exc))
+        section = match.group(1) if match else ""
+        vars_ = _unparseable_env_vars_for_section(section) if section else _all_config_env_vars()
+        label = ", ".join(vars_) if vars_ else "MEMTOMEM_*"
+        cause = str(exc.__cause__) if exc.__cause__ is not None else str(exc)
+        return scrub_text(f"Invalid environment configuration ({label}): {cause}")
+
+    # No field is attached, so name every variable that could be the cause.
+    label = ", ".join(_all_config_env_vars()) or "MEMTOMEM_*"
+    return scrub_text(f"Invalid environment configuration ({label}): {exc}")
+
+
+def _validate_env_config() -> None:
+    """Fail cleanly with the offending ``MEMTOMEM_*`` name if the environment is invalid."""
+    from pydantic import ValidationError
+    from pydantic_settings import SettingsError
+
+    from memtomem.config import Mem2MemConfig
+
+    try:
+        Mem2MemConfig()
+    except (ValidationError, SettingsError, ValueError, RuntimeError) as exc:
+        # RuntimeError: a path that starts with a ``~user`` that does not exist.
+        raise click.ClickException(_format_env_validation_error(exc)) from None
+
+
 def _write_config_and_summary(
     state: dict,
     base_dir: Path | None = None,
@@ -3995,6 +4138,7 @@ def _write_config_and_summary(
     dropped; an unreadable file is backed up separately."""
     # Also covers direct callers and interactive choices before config writes.
     _preflight_mcp_choice(state["mcp_choice"])
+    _validate_env_config()
     if base_dir is None:
         base_dir = Path.home()
     config_dir = base_dir / ".memtomem"
@@ -5253,6 +5397,8 @@ def init(
             "Non-interactive terminal detected. Pass --non-interactive "
             "(optionally with --preset <name>)."
         )
+
+    _validate_env_config()
 
     if non_interactive:
         # `mm init --non-interactive` alone behaves as `--preset minimal

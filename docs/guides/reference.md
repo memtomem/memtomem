@@ -104,8 +104,14 @@ The rest of what the database recorded is in no file, and a rebuild starts it ov
   when the redaction guard refuses the file.
 - **Creation time, for text without a `> created:` line of its own.** A hand-written section
   and an entry whose header a full-replacement edit removed are dated by the re-index.
-- **Working state:** access and usage counts, importance scores, links made with `mem_link`,
-  summaries made by consolidation policies, sessions, schedules, and memory policies.
+- **Working state.** `mm memory doctor` reports it as `db_only_state`. It counts chunks with
+  access counts, chunks with use counts, chunks with importance scores, cross-reference edges
+  (links made with `mem_link` and the ones consolidation writes), policy summaries (written by
+  consolidation policies), sessions, schedules, and memory policies. Other tables that exist only
+  in the database, such as the share links between copies, are not counted.
+
+`mm memory doctor` also lists the files whose stored namespace a rebuild would not give them, with
+both names, under `rebuild_namespace`. Run it before you delete a database.
 
 [Pinned Context](pinned-context.md) blocks are read from their own files, not from the index, so a
 rebuild does not touch them.

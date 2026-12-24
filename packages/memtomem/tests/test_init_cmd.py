@@ -5586,6 +5586,204 @@ class TestFreshFlag:
         ]
         assert not orphans, f"orphan tmp file(s) after failed atomic write: {orphans}"
 
+    def test_fresh_ignores_valid_env_when_comparing_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Valid ``MEMTOMEM_*`` env vars must not redefine schema defaults in ``--fresh`` (#4356)."""
+        from memtomem.cli.init_cmd import _compute_fresh_drops, _write_config_and_summary
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_MMR__ENABLED", "true")
+        monkeypatch.setenv("MEMTOMEM_SEARCH__RRF_K", "120")
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        existing = {"mmr": {"enabled": True}, "search": {"rrf_k": 120}}
+        config_path.write_text(json.dumps(existing), encoding="utf-8")
+
+        drops = dict(
+            (k, (cur, default)) for k, cur, default in _compute_fresh_drops(existing, set())
+        )
+        assert drops == {
+            "mmr.enabled": (True, False),
+            "search.rrf_k": (120, 60),
+        }
+
+        state = _make_init_state(tmp_path)
+        _write_config_and_summary(state, tmp_path, fresh=True)
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        assert "mmr" not in data
+        assert "rrf_k" not in data.get("search", {})
+
+    def test_preserved_block_ignores_valid_env_when_comparing_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``_emit_preserved_block`` must compare against schema defaults, not env (#4356)."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_MMR__ENABLED", "true")
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        config_path.write_text(json.dumps({"mmr": {"enabled": True}}), encoding="utf-8")
+
+        state = _make_init_state(tmp_path)
+        _write_config_and_summary(state, tmp_path, fresh=False)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "mmr.enabled = true" in out
+        assert "(built-in default: false)" in out
+
+    @pytest.mark.parametrize(
+        ("env_name", "env_value", "expected_name"),
+        [
+            ("MEMTOMEM_EMBEDDING__DIMENSION", "-1", "MEMTOMEM_EMBEDDING__DIMENSION"),
+            ("MEMTOMEM_EMBEDDING__TYPO", "bad", "MEMTOMEM_EMBEDDING__TYPO"),
+            ("MEMTOMEM_EMBEDDING", '{"dimension": -1}', "MEMTOMEM_EMBEDDING"),
+            ("MEMTOMEM_INDEXING__MEMORY_DIRS", "~/notes", "MEMTOMEM_INDEXING__MEMORY_DIRS"),
+            ("MEMTOMEM_EMBEDDING", "notjson", "MEMTOMEM_EMBEDDING"),
+            pytest.param(
+                "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS",
+                '["~mm-no-such-user-4356/notes"]',
+                "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="Windows can expand an unknown ~user"
+                ),
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("fresh", [True, False])
+    def test_invalid_env_var_reports_clean_error_naming_variable(
+        self,
+        fresh: bool,
+        env_name: str,
+        env_value: str,
+        expected_name: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Invalid ``MEMTOMEM_*`` env vars fail cleanly with the variable name (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv(env_name, env_value)
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        original = json.dumps({"mmr": {"enabled": True}})
+        config_path.write_text(original, encoding="utf-8")
+        mem_dir = tmp_path / "mem"
+
+        result = CliRunner().invoke(
+            init,
+            [
+                *(["--fresh"] if fresh else []),
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(mem_dir),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)  # else Python prints a traceback
+        assert expected_name in result.output
+        assert config_path.read_text(encoding="utf-8") == original
+        assert list(config_dir.glob("config.json.bak-*")) == []
+        assert not mem_dir.exists()
+
+    def test_fresh_multiple_invalid_env_vars_names_each(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Multiple invalid ``MEMTOMEM_*`` env vars each appear in the error (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__DIMENSION", "-1")
+        monkeypatch.setenv("MEMTOMEM_SEARCH__DEFAULT_TOP_K", "0")
+
+        set_home(monkeypatch, tmp_path)
+        result = CliRunner().invoke(
+            init,
+            [
+                "--fresh",
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)  # else Python prints a traceback
+        assert "MEMTOMEM_EMBEDDING__DIMENSION" in result.output
+        assert "MEMTOMEM_SEARCH__DEFAULT_TOP_K" in result.output
+
+    def test_fresh_invalid_env_var_escapes_control_chars(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Control characters from env error formatting are scrubbed (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        # The message repeats an unknown field name, so the characters reach it.
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING", json.dumps({"bad\x07\nFORGED": 1}))
+
+        set_home(monkeypatch, tmp_path)
+        result = CliRunner().invoke(
+            init,
+            [
+                "--fresh",
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "embedding.bad\\x07\\x0aFORGED" in result.output
+        assert "\x07" not in result.output
+        assert not any(line.startswith("FORGED") for line in result.output.splitlines())
+
     def test_fresh_keeps_read_only_protection_and_refuses_overlapping_dir(
         self,
         tmp_path: Path,
