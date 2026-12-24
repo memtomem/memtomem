@@ -93,6 +93,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
+  #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
+  say so, and when the change turns off reranking with Cohere, they add that those servers may still
+  send search queries and candidate text to Cohere.
+
 - **The configuration guide says which paths an exclude pattern is matched against (#4411).** It
   said only the path relative to the `memory_dirs` root. A pattern is also matched against the
   file's resolved absolute path, which is what tells apart two roots that hold the same file
