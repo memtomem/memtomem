@@ -289,7 +289,7 @@ async def test_a_rebuild_during_a_save_that_rolls_back_does_not_use_its_tokenize
         validating.set()
         await release.wait()
 
-    def refuse_save(_config, *_args):
+    def refuse_save(_config, *_args, **_kwargs):
         raise ValueError("refused for the test")
 
     monkeypatch.setattr(system_mod, "create_reranker", lambda _cfg: object())
