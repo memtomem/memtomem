@@ -36,12 +36,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memtomem.config import (
+    _config_d_path,
     _override_path,
 )
 from memtomem.config_signature import (
@@ -105,6 +109,58 @@ class ReloadError:
     #: released. Defaulted so an error recorded without one still behaves as
     #: it did before — mtime decides.
     at_signature: Signature | None = None
+    #: The file this attempt was not allowed to read. Restoring its permissions
+    #: moves neither axis above, so :func:`reload_if_stale` tries it directly.
+    unreadable_path: Path | None = None
+
+
+def _reload_error_message(exc: Exception) -> str:
+    """*exc* for the Web UI, which must not show a directory of the config files.
+
+    The log line next to each use keeps the full path.
+    """
+    override = _override_path()
+    if isinstance(exc, OSError) and exc.filename is not None:
+        name = Path(os.fsdecode(exc.filename)).name
+        text = f"{name} could not be read: {exc.strerror or type(exc).__name__}"
+    elif isinstance(exc, json.JSONDecodeError):
+        # Only the override file is parsed strictly here.
+        text = f"{override.name} is not valid JSON: {exc}"
+    else:
+        text = str(exc).replace(str(override), override.name)
+        fragments = _config_d_path()
+        text = text.replace(f"{fragments}{os.sep}", f"{fragments.name}/")
+    return f"{type(exc).__name__}: {text}"
+
+
+def _unreadable_path(exc: Exception) -> Path | None:
+    denied = exc if isinstance(exc, PermissionError) else exc.__cause__
+    if isinstance(denied, PermissionError) and denied.filename is not None:
+        return Path(os.fsdecode(denied.filename))
+    return None
+
+
+def _reload_error(
+    exc: Exception, *, at_mtime_ns: int, at_signature: Signature | None
+) -> ReloadError:
+    return ReloadError(
+        message=_reload_error_message(exc),
+        at_mtime_ns=at_mtime_ns,
+        timestamp=time.time(),
+        at_signature=at_signature,
+        unreadable_path=_unreadable_path(exc),
+    )
+
+
+def _access_restored(err: ReloadError) -> bool:
+    """Whether the file *err* could not read can be opened now."""
+    if err.unreadable_path is None:
+        return False
+    try:
+        with err.unreadable_path.open("rb"):
+            return True
+    except OSError:
+        return False
 
 
 def get_reload_error(app: FastAPI) -> ReloadError | None:
@@ -253,12 +309,7 @@ def record_save_failure(app: FastAPI) -> None:
         )
         _set_reload_error(
             app,
-            ReloadError(
-                message=f"{type(exc).__name__}: {exc}",
-                at_mtime_ns=attempted_mtime_ns,
-                timestamp=time.time(),
-                at_signature=attempted_sig,
-            ),
+            _reload_error(exc, at_mtime_ns=attempted_mtime_ns, at_signature=attempted_sig),
         )
 
 
@@ -302,9 +353,16 @@ async def reload_if_stale(
         # signature moved), or the file vanished (mtime == -1). If neither
         # axis moved, the error is still live — leave it.
         err = get_reload_error(app)
-        if err is not None and reload_error_is_stale(err):
-            _set_reload_error(app, None)
-        return False
+        if err is None:
+            return False
+        if not _access_restored(err):
+            if reload_error_is_stale(err):
+                _set_reload_error(app, None)
+            return False
+        # The file can be read again, and the failed attempt never saw what it
+        # holds. Load it rather than only clear the error: a save from the old
+        # config would write over it. ``_check_reload_block`` keeps refusing
+        # writes until this succeeds.
 
     # What the error below is bound to. Seeded here so a failure inside the
     # rebuild still describes the disk it read.
@@ -345,12 +403,7 @@ async def reload_if_stale(
         if get_reload_error(app) is None or not superseded:
             _set_reload_error(
                 app,
-                ReloadError(
-                    message=f"{type(exc).__name__}: {exc}",
-                    at_mtime_ns=attempted_mtime_ns,
-                    timestamp=time.time(),
-                    at_signature=attempted_sig,
-                ),
+                _reload_error(exc, at_mtime_ns=attempted_mtime_ns, at_signature=attempted_sig),
             )
         # Update the signature we've seen so we don't re-try on every hit;
         # we only retry once disk mtime changes again. Mirror of the

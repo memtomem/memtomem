@@ -155,12 +155,19 @@ class _ConfigSnapshot:
             self._config.__pydantic_fields_set__.update(self._config_fields_set)
 
 
+def _reload_error_advice(err: _hot_reload.ReloadError) -> str:
+    if err.unreadable_path is not None:
+        # `mm init` cannot back up a file it may not read, so it stops too.
+        return "Restore read access to the file before saving from the UI."
+    return "Fix it (or run `mm init --fresh`) before saving from the UI."
+
+
 def _check_reload_block(request: Request) -> None:
     """Reject writes while a reload error is live for the current disk state.
 
     Writing would call :func:`save_config_overrides`, overwriting the broken
     disk file and destroying any recovery trail. User must fix disk first
-    (``mm init --fresh`` or manual edit).
+    (``mm init --fresh``, a manual edit, or the file's permissions).
     """
     hr = getattr(_sys(), "_hot_reload", _hot_reload)
     err = hr.get_reload_error(request.app)
@@ -173,8 +180,7 @@ def _check_reload_block(request: Request) -> None:
         return
     raise HTTPException(
         status_code=409,
-        detail=f"Config file invalid on disk: {err.message}. "
-        "Fix it (or run `mm init --fresh`) before saving from the UI.",
+        detail=f"Config file invalid on disk: {err.message}. {_reload_error_advice(err)}",
     )
 
 
@@ -182,8 +188,7 @@ def _record_save_failure(request: Request, hr: Any, exc: Exception) -> None:
     """Record the disk state after a failed save, unless the save judged it.
 
     :class:`UnusableConfigFileError` already names the problem and every save
-    checks the file again, so a stored reload error would add nothing but the
-    full path in the next refusal.
+    checks the file again, so a stored reload error would add nothing.
     """
     if not isinstance(exc, UnusableConfigFileError):
         hr.record_save_failure(request.app)
