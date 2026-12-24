@@ -149,23 +149,23 @@ class TestA11yBackgroundInert:
         _goto_with_stubs(mm_web_url, page)
         page.evaluate(_open_modal_js(modal_id))
         page.wait_for_selector(f"#{modal_id}:not([hidden])", timeout=2_000)
-        # ``<header>`` is the first body-level element (index.html:13) and is
-        # not a modal — it must be inerted while any modal is up so SR + Tab
-        # cannot escape into background chrome.
+        # ``.app-shell`` is the body-level element that holds the sidebar and
+        # the page; it must be inerted while any modal is up so SR + Tab
+        # cannot escape into the background.
         header_inert_open = page.evaluate(
-            "document.querySelector('body > header').hasAttribute('inert')"
+            "document.querySelector('body > .app-shell').hasAttribute('inert')"
         )
         assert header_inert_open, (
-            f"<header> not inerted while #{modal_id} was open — apply "
+            f".app-shell not inerted while #{modal_id} was open — apply "
             f"inert to body-level siblings (A11Y-3.2, issue #1053)"
         )
         page.keyboard.press("Escape")
         page.wait_for_selector(f"#{modal_id}", state="hidden", timeout=2_000)
         header_inert_closed = page.evaluate(
-            "document.querySelector('body > header').hasAttribute('inert')"
+            "document.querySelector('body > .app-shell').hasAttribute('inert')"
         )
         assert not header_inert_closed, (
-            f"<header> remained inert after #{modal_id} closed — release "
+            f".app-shell remained inert after #{modal_id} closed — release "
             f"inert when the modal stack empties (A11Y-3.2, issue #1053)"
         )
 
@@ -200,7 +200,7 @@ class TestA11yStackedModalInertSurvives:
         # (the refcount design holds) and settings-modal itself must NOT be
         # inert (a snapshot-based design would have un-inerted it).
         header_still_inert = page.evaluate(
-            "document.querySelector('body > header').hasAttribute('inert')"
+            "document.querySelector('body > .app-shell').hasAttribute('inert')"
         )
         assert header_still_inert, (
             "closing the inner confirm-modal un-inerted the outer "

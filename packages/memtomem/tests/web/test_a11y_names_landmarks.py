@@ -93,14 +93,17 @@ def test_results_divider_value_never_exceeds_max(page, mm_web_url: str) -> None:
     divider.focus()
     now = int(divider.get_attribute("aria-valuenow") or "0")
     assert now <= int(divider.get_attribute("aria-valuemax") or "0")
-    page.set_viewport_size({"width": 900, "height": 800})
-    page.wait_for_function(
-        "() => { const d = document.getElementById('results-divider');"
-        " return +d.getAttribute('aria-valuemax') === Math.max(250, Math.round(innerWidth * 0.6)); }"
-    )
-    assert int(divider.get_attribute("aria-valuenow") or "0") <= int(
-        divider.get_attribute("aria-valuemax") or "0"
-    )
+    # The limit follows the layout, which the sidebar narrows above 900px.
+    for width in (901, 900):
+        page.set_viewport_size({"width": width, "height": 800})
+        page.wait_for_function(
+            "() => { const d = document.getElementById('results-divider');"
+            " const w = document.querySelector('.results-layout').clientWidth;"
+            " return +d.getAttribute('aria-valuemax') === Math.max(250, Math.round(w * 0.6)); }"
+        )
+        assert int(divider.get_attribute("aria-valuenow") or "0") <= int(
+            divider.get_attribute("aria-valuemax") or "0"
+        )
 
 
 def test_activity_heatmap_is_a_group_not_an_image(page, mm_web_url: str) -> None:
