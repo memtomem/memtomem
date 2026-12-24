@@ -138,10 +138,14 @@ def test_an_index_install_and_its_digests_do_not_import_the_server(tmp_path: Pat
         os.environ.pop("PYTHONPATH", None)
         site = Path({str(site)!r})
         found = importlib.metadata.distributions(path=[str(site)])
+        inventory = _admission.take_inventory(found)
         field = _admission.index_install(
-            _admission.take_inventory(found), package_dir=site / "memtomem", version="1.0"
+            inventory, package_dir=site / "memtomem", version="1.0"
         )
         assert field is not None and field[0] == "index"
+        # Not the packages of the environment the suite runs in: those may
+        # include one without a version, which is an unknown inventory.
+        _admission._inventory = lambda: inventory
         assert _admission.dependency_digest() is not None
         """,
         tmp_path,

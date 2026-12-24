@@ -862,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     from memtomem._instance_registry import acquire_server_lifecycle_barrier
     from memtomem._runtime_paths import ensure_runtime_dir, server_pid_path
     import memtomem.server as server_package
-    from memtomem._admission import dependency_digest, local_fields
+    from memtomem._admission import dependency_digest, local_fields, package_on_disk
     from memtomem.config import refuse_relative_config_paths
     from memtomem.server import (
         _claim_store_pid_file,
@@ -881,6 +881,9 @@ def main(argv: list[str] | None = None) -> int:
         with _sigterm_deferred():
             _install_sigterm_handler(targets)
             db_path, frozen = _resolve_frozen_store()
+            # Before the fields: the locks and the barrier below can wait, and an
+            # install replaced meanwhile must not pass for the one they describe.
+            package = package_on_disk()
             admission = local_fields(tools=list(server_package._TOOL_SURFACE_REQUEST), store=frozen)
             runtime = ensure_runtime_dir()
             check_socket_path(socket_path(runtime, name))
@@ -904,6 +907,7 @@ def main(argv: list[str] | None = None) -> int:
         sigterm_targets=targets,
         admission=admission,
         dependencies=dependency_digest(),
+        package=package,
         barrier=barrier,
     )
     if args.log_to_runtime:

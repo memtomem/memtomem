@@ -8,6 +8,7 @@ memory directory set in ``config.json`` and BM25-only search.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -1371,6 +1372,59 @@ def test_a_daemon_whose_package_is_not_the_one_it_loaded_turns_equal_sessions_aw
     change(package)
 
     assert daemon._differences({"install": ["index"]}) == [
+        "install (the daemon's was removed or replaced)"
+    ]
+
+
+def test_a_package_replaced_while_the_daemon_starts_turns_equal_sessions_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the admission fields and the daemon, where the locks can wait."""
+    import memtomem
+    import memtomem._admission as admission
+    import memtomem._instance_registry as registry
+    import memtomem._runtime_paths as runtime_paths
+    import memtomem.config as config
+    import memtomem.server as server
+    import memtomem.server.daemon as daemon_mod
+    import memtomem.server.lifespan as lifespan
+
+    package = tmp_path / "memtomem" / "__init__.py"
+    package.parent.mkdir()
+    package.touch()
+    store = tmp_path / "store.db"
+    built: list[daemon_mod.Daemon] = []
+    build = daemon_mod.Daemon
+
+    class Built(Exception):
+        pass
+
+    def capture(**kwargs: object) -> None:
+        built.append(build(**kwargs))  # type: ignore[arg-type]
+        raise Built
+
+    def nothing(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(memtomem, "__file__", str(package))
+    monkeypatch.setattr(admission, "local_fields", lambda **_: {"install": ["index"]})
+    monkeypatch.setattr(lifespan, "_load_dotenv", nothing)
+    monkeypatch.setattr(lifespan, "_setup_logging", nothing)
+    monkeypatch.setattr(config, "refuse_relative_config_paths", nothing)
+    monkeypatch.setattr(server, "_sigterm_deferred", contextlib.nullcontext)
+    monkeypatch.setattr(server, "_install_sigterm_handler", nothing)
+    monkeypatch.setattr(server, "_claim_store_pid_file", nothing)
+    monkeypatch.setattr(runtime_paths, "ensure_runtime_dir", lambda: tmp_path)
+    monkeypatch.setattr(registry, "acquire_server_lifecycle_barrier", nothing)
+    monkeypatch.setattr(daemon_mod, "_resolve_frozen_store", lambda: (store, store))
+    monkeypatch.setattr(daemon_mod, "check_socket_path", nothing)
+    monkeypatch.setattr(daemon_mod, "_lock_lifetime", lambda *_: _replaced(package))
+    monkeypatch.setattr(daemon_mod, "Daemon", capture)
+
+    with pytest.raises(Built):
+        daemon_mod.main(["t"])
+
+    assert built[0]._differences({"install": ["index"]}) == [
         "install (the daemon's was removed or replaced)"
     ]
 

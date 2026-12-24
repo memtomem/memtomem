@@ -51,9 +51,6 @@ def _fields(**overrides: object) -> dict:
         (_fields(home="/home/v"), ["home"]),
         (_fields(install=["/venv", "/other/memtomem", "1.0"]), ["install"]),
         (_fields(install=["/venv", "/venv/lib/memtomem", "1.1"]), ["install"]),
-        # The untagged list of 0.8.0 and earlier, against either form.
-        (_fields(install=["path", "/venv", "/venv/lib/memtomem", "1.0"]), ["install"]),
-        (_fields(install=["index", "1.0", "r", "/python", "arm64", "n"]), ["install"]),
         (_fields(store="/s/other.db"), ["store"]),
         (_fields(env=[["MEMTOMEM_A", "h9"], ["LANGFUSE_HOST", "h2"]]), ["env (MEMTOMEM_A)"]),
         (_fields(env=[["MEMTOMEM_A", "h1"]]), ["env (LANGFUSE_HOST)"]),

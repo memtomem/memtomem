@@ -297,6 +297,26 @@ def test_the_path_form_keeps_the_three_paths_and_version(
     ]
 
 
+def test_neither_form_equals_the_untagged_list_of_earlier_releases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0.8.0 and earlier sent ``[prefix, package directory, version]``."""
+    import memtomem
+
+    site, _ = _site(tmp_path / "site")
+    monkeypatch.setattr(memtomem, "__file__", str(site / "memtomem" / "__init__.py"))
+    monkeypatch.setattr(memtomem, "__version__", "1.0")
+    legacy = {"install": [sys.prefix, str((site / "memtomem").resolve()), "1.0"]}
+    inventory = _admission.take_inventory(importlib.metadata.distributions(path=[str(site)]))
+
+    for form, found in (("index", inventory), ("path", None)):
+        monkeypatch.setattr(_admission, "_inventory", lambda found=found: found)
+        ours = {"install": _admission.install_fields()}
+        assert ours["install"][0] == form
+        assert _admission.differences(ours, legacy) == ["install"]
+        assert _admission.differences(legacy, ours) == ["install"]
+
+
 # ── the dependency digest ────────────────────────────────────────────────────
 
 
