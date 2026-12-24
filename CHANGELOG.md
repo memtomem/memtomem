@@ -83,6 +83,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` ends with commands that work after an embedding switch (#3932).** Re-running
+  `mm init` over a database whose recorded embedding differs from the new configuration reported
+  the mismatch, but "Next steps" still began with a plain `mm index <memory dir>`. That command
+  exits 1 while the reset is pending, and after a reset accepted in the wizard it reports the
+  existing chunks as unchanged and writes no vectors. "Next steps" now names
+  `mm embedding-reset --mode apply-current` and then `mm index --force <memory dir>` while the
+  reset is pending, and `mm index --force <memory dir>` after an accepted reset that left chunks
+  to re-embed. A switch to the Minimal preset keeps the plain `mm index` after the reset. When
+  init has already printed the ordered keyword-index recovery (Minimal to Korean-optimized), step
+  1 points at that list. The `mm index --force` step says that it re-embeds what was indexed from
+  that directory and is to be repeated for any other indexed path. With several memory
+  directories it also says to repeat it for each and names `mm config show` as the place that
+  lists them. The wizard no longer offers to index existing files while the reset is pending,
+  where that run was refused, or after a reset that left chunks to re-embed, where it wrote no
+  vectors for them.
+
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
   JSON: the file is backed up, the reason is shown, and the settings start from empty. A section

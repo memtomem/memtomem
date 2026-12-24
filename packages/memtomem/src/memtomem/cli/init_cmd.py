@@ -2010,6 +2010,9 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
     try:
         asyncio.run(_check_embedding_mismatch(state, interactive=interactive))
     except Exception as exc:
+        # The check may have recorded a switch before it failed (closing the
+        # store, say): it describes a store this run could not finish with.
+        state.pop("_embedding_switch", None)
         state["_active_db_status"] = _ActiveDbStatus("unverified", db_path, None)
         click.secho(
             f"  Warning: could not check DB embedding state ({exc.__class__.__name__}: {exc}). "
@@ -2170,6 +2173,21 @@ def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) ->
         "MEMTOMEM_EMBEDDING__* variable),"
     )
     click.echo("  then run 'mm embedding-reset --mode status'.")
+
+
+@dataclass(frozen=True)
+class _EmbeddingSwitch:
+    """What a diagnosed embedding mismatch still needs when ``mm init`` ends.
+
+    ``reset_done`` is whether this run reset the vector index. ``reembed`` is
+    whether the chunks the store already holds need vectors under the new
+    config: the target is a dense provider and the store may hold chunks. A
+    plain ``mm index`` matches those chunks by content hash and writes no
+    vectors, so the summary names ``mm index --force`` for them (#3932).
+    """
+
+    reset_done: bool
+    reembed: bool
 
 
 @dataclass(frozen=True)
@@ -2402,6 +2420,8 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             click.echo("  This store holds no chunks or vectors, so a reset deletes nothing.")
         elif chunks is not None:
             click.echo(f"  {embedding_reset_cost(chunks, vectors)}")
+        # An unknown chunk count is not read as "nothing to re-embed".
+        reembed = embedding.dimension > 0 and (chunks is None or chunks > 0)
 
         if not interactive:
             apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
@@ -2410,6 +2430,7 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
                 "database to recreate its vector index with the new dimension.",
                 fg="yellow",
             )
+            state["_embedding_switch"] = _EmbeddingSwitch(reset_done=False, reembed=reembed)
             return
 
         click.echo()
@@ -2434,12 +2455,17 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
                 checked_db=checked_db,
                 reset_summary=new_label,
             )
+            # A reset that leaves nothing to re-embed (a keyword-only target,
+            # or a store without chunks) is finished: ordinary next steps.
+            if reembed:
+                state["_embedding_switch"] = _EmbeddingSwitch(reset_done=True, reembed=True)
         else:
             _echo_reset_followup(
                 state,
                 checked_db=checked_db,
                 reset_summary=None,
             )
+            state["_embedding_switch"] = _EmbeddingSwitch(reset_done=False, reembed=reembed)
     finally:
         await storage.close()
 
@@ -2668,6 +2694,8 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
             "it can open with this provider. Keyword search may miss notes. Run in order:",
             fg="yellow",
         )
+        # The summary points at this list instead of numbering the reset twice.
+        state["_fts_recovery_listed"] = True
         click.secho(
             f"      1. {_cli_command(state, 'embedding-reset --mode apply-current')}",
             fg="yellow",
@@ -4674,7 +4702,14 @@ def _write_config_and_summary(
             continue
         seen_seed_keys.add(key)
         seed_paths.append(p)
+    # A diagnosed embedding switch the run did not finish (#3932). Indexing is
+    # refused until the reset runs, and after it a plain seed matches the
+    # surviving chunks by content hash and writes no vectors, so the seed is
+    # not offered: Next steps name the commands instead.
+    switch: _EmbeddingSwitch | None = state.get("_embedding_switch")
     if active_status is not None and active_status.status != "checked":
+        seeded = False
+    elif switch is not None:
         seeded = False
     else:
         seeded = _maybe_seed_initial_index(seed_paths, state)
@@ -4717,6 +4752,42 @@ def _write_config_and_summary(
             )
         click.echo(f"    2. {run_prefix}mm search 'your first query'")
         click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
+    elif switch is not None:
+        # The generic step 1 is wrong here: a plain `mm index` exits non-zero
+        # while the reset is pending, and writes no vectors for the surviving
+        # chunks after it (#3932). `mm index` takes one path and re-embeds only
+        # what was indexed from it, so several memory_dirs get the same command
+        # once each, and so does a path indexed from outside them (an earlier
+        # memory dir, say).
+        stop_first = "stop mm web, the MCP server and any running mm index first"
+        rows: list[str] = []
+        if not switch.reset_done:
+            if state.get("_fts_recovery_listed"):
+                rows.append(
+                    f'Run the two commands listed above under "Run in order"  ({stop_first})'
+                )
+            else:
+                apply_cmd = _cli_command(state, "embedding-reset --mode apply-current")
+                rows.append(f"{apply_cmd}  (finishes the embedding switch; {stop_first})")
+        notes: list[str] = []
+        if switch.reembed:
+            notes.append("re-embeds what was indexed from this directory")
+            if switch.reset_done:
+                notes.append("a plain index writes no vectors for it")
+        if len(seed_paths) > 1:
+            show_cmd = _cli_command(state, "config show")
+            notes.append(
+                f"repeat for each of the {len(seed_paths)} memory_dirs, listed by '{show_cmd}'"
+            )
+        if switch.reembed:
+            notes.append("repeat it for any other path you indexed")
+        force = "--force " if switch.reembed else ""
+        index_row = _cli_command(state, f"index {force}{state['memory_dir']}")
+        rows.append(f"{index_row}  ({'; '.join(notes)})" if notes else index_row)
+        rows.append(f"{run_prefix}mm search 'your first query'")
+        rows.append(f"{run_prefix}mm web  (browse & manage your memories)")
+        for number, row in enumerate(rows, 1):
+            click.echo(f"    {number}. {row}")
     elif seeded:
         click.echo(
             f"    1. {run_prefix}mm index {state['memory_dir']}"
