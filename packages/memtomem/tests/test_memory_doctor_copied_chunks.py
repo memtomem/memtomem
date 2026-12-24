@@ -179,13 +179,21 @@ async def store(tmp_path, monkeypatch):
         await close_components(comp)
 
 
-def _add(comp, source: Path, content_hash: str, *, line: int = 0, chars: int = 200) -> str:
+def _add(
+    comp,
+    source: Path,
+    content_hash: str,
+    *,
+    line: int = 0,
+    chars: int = 200,
+    content: str | None = None,
+) -> str:
     """Insert one row; returns the stored ``source_file`` key."""
     _insert_chunk(
         comp.storage,
         chunk_id=f"row-{next(_ids)}",
         source_file=source,
-        content="x" * chars,
+        content="x" * chars if content is None else content,
         content_hash=content_hash,
         start_line=line,
     )
@@ -283,6 +291,63 @@ async def test_199_characters_are_not_compared_and_200_are(store, tmp_path):
         _label(a): (1, 1, {f"under {_label(c)}": 1}),
         _label(c): (1, 1, {f"under {_label(a)}": 1}),
     }
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [pytest.param("x\0", id="embedded-nul"), pytest.param("\ud55c", id="multibyte")],
+)
+async def test_the_threshold_counts_characters_whatever_they_are(store, tmp_path, unit):
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    comp = await store([a, b, c])
+    text = unit * 200
+    for root, name, content_hash, chars in (
+        (a, "short.md", "S", 199),
+        (b, "short.md", "S", 199),
+        (a, "long.md", "L", 200),
+        (c, "long.md", "L", 200),
+    ):
+        _add(comp, root / name, content_hash, content=text[:chars])
+    stored = comp.storage._get_db().execute("SELECT content FROM chunks").fetchall()
+    assert sorted(len(row[0]) for row in stored) == [199, 199, 200, 200]
+    assert _copied(comp, [a, b, c]) == {
+        _label(a): (1, 1, {f"under {_label(c)}": 1}),
+        _label(c): (1, 1, {f"under {_label(a)}": 1}),
+    }
+
+
+async def test_a_source_with_many_hashes_is_resolved_once(store, tmp_path, monkeypatch):
+    import memtomem.indexing.engine as engine_mod
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    comp = await store([a, b])
+    hashes = 5
+    for root in (a, b):
+        for n in range(hashes):
+            _add(comp, root / "n.md", f"H{n}", line=n)
+
+    calls: list[tuple[str, object]] = []
+    real = engine_mod.resolve_owning_memory_dir
+
+    def spy(source, memory_dirs, *, root_prefixes=None):
+        calls.append((str(source), root_prefixes))
+        return real(source, memory_dirs, root_prefixes=root_prefixes)
+
+    monkeypatch.setattr(engine_mod, "resolve_owning_memory_dir", spy)
+    signals = len(mod._read_source_signals(comp.config.storage.sqlite_path))
+    assert signals == 2
+    assert _copied(comp, [a, b]) == {
+        _label(a): (hashes, hashes, {f"under {_label(b)}": hashes}),
+        _label(b): (hashes, hashes, {f"under {_label(a)}": hashes}),
+    }
+    # The report's own lookup takes no prefixes and runs once per signal row.
+    # The comparison adds one per source, all on the prefixes computed once.
+    with_prefixes = [(source, prefixes) for source, prefixes in calls if prefixes is not None]
+    assert sorted(source for source, _ in with_prefixes) == sorted(
+        [norm_path(a / "n.md"), norm_path(b / "n.md")]
+    )
+    assert len({id(prefixes) for _, prefixes in with_prefixes}) == 1
+    assert len(calls) == signals + len(with_prefixes)
 
 
 @pytest.mark.parametrize("hidden", ["held", "pending"])
@@ -520,18 +585,15 @@ def test_a_store_that_disappears_after_the_signals_gets_no_finding(tmp_path, mon
     config.storage.sqlite_path = db_path
     config.indexing.memory_dirs = [a, b]
 
-    def checks() -> list[tuple[str, str]]:
+    def findings() -> list[tuple[str, mod.Finding]]:
         return [
-            (r.path, f.check)
+            (r.path, f)
             for r in mod._gather_reports(config=config, inspect_dirs=[a, b])
             for f in r.findings
         ]
 
-    present = checks()
-    assert [c for c in present if c[1] == "copied_chunks"] == [
-        (_label(a), "copied_chunks"),
-        (_label(b), "copied_chunks"),
-    ]
+    present = findings()
+    assert [path for path, f in present if f.check == "copied_chunks"] == [_label(a), _label(b)]
 
     real = mod._read_source_signals
 
@@ -541,10 +603,21 @@ def test_a_store_that_disappears_after_the_signals_gets_no_finding(tmp_path, mon
         return rows
 
     monkeypatch.setattr(mod, "_read_source_signals", signals_then_gone)
-    gone = checks()
+    gone = findings()
     assert not db_path.exists()  # not created again by a later reader
-    # Everything else the report said is still said.
-    assert gone == [c for c in present if c[1] != "copied_chunks"]
+    # ``db_only_state`` reads the store later, so it names more it could not read.
+    unread = {
+        name: [f.summary.split("(not read: ")[1] for _, f in found if f.check == "db_only_state"]
+        for name, found in (("present", present), ("gone", gone))
+    }
+    assert [len(notes) for notes in unread.values()] == [1, 1]
+    assert "chunks with access counts" not in unread["present"][0]
+    assert "chunks with access counts" in unread["gone"][0]
+    # Everything else the report said is still said, word for word.
+    changed = ("copied_chunks", "db_only_state")
+    assert [(path, f) for path, f in gone if f.check != "db_only_state"] == [
+        (path, f) for path, f in present if f.check not in changed
+    ]
 
 
 def test_a_missing_database_is_not_created(tmp_path):

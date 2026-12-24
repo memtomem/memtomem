@@ -1601,9 +1601,11 @@ def _read_copy_groups(db_path: Path) -> list[tuple[str, str, int]] | None:
     if conn is None:
         return None
     try:
+        # SQLite's ``length`` stops at the first NUL, which a chunk may contain.
+        conn.create_function("char_count", 1, len)
         rows = conn.execute(
             "SELECT c.content_hash, c.source_file, COUNT(*) FROM chunks c"
-            " WHERE length(c.content) >= ? AND (c.origin IS NULL OR c.origin <> ?)"
+            " WHERE char_count(c.content) >= ? AND (c.origin IS NULL OR c.origin <> ?)"
             " AND " + VISIBLE_SOURCE_C + " GROUP BY c.content_hash, c.source_file",  # nosec B608
             (_COPY_MIN_CHARS, ORIGIN_CONSOLIDATION_POLICY),
         ).fetchall()
