@@ -1,6 +1,6 @@
 """Custom exceptions for memtomem."""
 
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 if TYPE_CHECKING:
     from memtomem.tools.memory_writer import RestoreOutcome
@@ -135,6 +135,19 @@ class EmbeddingPolicyChangedError(StorageError):
     is refused and the backend enters the policy-mismatch degraded mode an
     open-time mismatch does (#2620).
     """
+
+
+class StaleQueryEmbeddingError(StorageError):
+    """Raised instead of ranking stored vectors against another model's query.
+
+    The store's embedding identity is not the one the query vector was made
+    under, usually because another process reset the store to a new model while
+    this one kept running (#4439). ``mismatch`` has the shape of
+    ``SqliteBackend.embedding_mismatch``, plus ``changed_while_open``: True
+    when this backend had recorded no mismatch before.
+    """
+
+    mismatch: dict[str, Any]
 
 
 class SchemaDowngradeError(StorageError):
