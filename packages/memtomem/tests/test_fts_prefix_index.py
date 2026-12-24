@@ -183,13 +183,22 @@ class TestAFailedPassLeavesTheTableItFound:
         ddl_before = _ddl(store._get_db())
         before = _fts_rows(store._get_db())
 
-        def boom(text, **kwargs):
-            raise RuntimeError("tokenizer broke mid-rebuild")
+        real = fts_tokenizer.tokenize_for_fts
+        tokenized: list[str] = []
+
+        def fail_on_the_second_row(text, **kwargs):
+            tokenized.append(text)
+            if len(tokenized) == 2:
+                raise RuntimeError("tokenizer broke mid-rebuild")
+            return real(text, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(sqlite_backend_mod._fts, "tokenize_for_fts", boom)
+            # One row per batch, so the first row is inserted before the failure.
+            patch.setattr(sqlite_backend_mod, "_REBUILD_FTS_BATCH_SIZE", 1)
+            patch.setattr(sqlite_backend_mod._fts, "tokenize_for_fts", fail_on_the_second_row)
             with pytest.raises(RuntimeError, match="mid-rebuild"):
                 await store.rebuild_fts()
+        assert len(tokenized) == 2
 
         db = store._get_db()
         assert _ddl(db) == ddl_before

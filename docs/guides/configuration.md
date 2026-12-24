@@ -686,6 +686,8 @@ table again and fills it from the stored chunks. To rebuild:
 
    A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured
    there. It accepts requests from this machine only, and they need the Web UI's CSRF token.
+   Step 2 does not check the `mm web` process, so for either tokenizer prefer the MCP client or
+   the shell you checked.
    Saving an unchanged tokenizer in the Web UI does not rebuild.
 4. Read the reply. It must say `FTS index rebuilt with` the tokenizer you expect, with no
    fallback warning; the web endpoint returns the same in `tokenizer` and `warning`.
