@@ -80,6 +80,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm collection search slack "incident review" --json` and `mm collection disconnect slack`.
   The `search` summary named a `NAME` argument the usage line does not show; it now reads
   "Search one collection for QUERY and show links to the original results."
+- **`mem_do` help no longer redirects the `advanced` and `ingest` categories.** 0.7.16 split them
+  up and answered the old names with where each action had moved. Asking for either name now lists
+  the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
 
@@ -89,6 +92,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   each memory file with the indexer's reader and skips one that is not a regular file or is over
   the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
   is read separately and is not covered.
+
+- **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
+  logging on, each answered request wrote the full configured URL to the log of `mm` and of the
+  servers, and a failed embedding put it into the output of `mm index` and the reply of
+  `mem_index`. A credential in that URL, such as `https://user:password@host`, `?api_key=...` or
+  the path of a webhook, was shown with it. They now show `https://host`, and the standard phrase
+  for the status code instead of the server's own. An API key copied with its line break was
+  quoted by the error it caused, which now says what is wrong with it instead; such a key, and a
+  `base_url` without `http://` or `https://` and a host, are refused before anything is sent.
+  Other requests are sent as before. If you use such a URL, treat the credential as
+  exposed to whoever can read those logs. Applications that use memtomem as a library keep their
+  own logging of requests.
 
 - **`mm init` ends with commands that work after an embedding switch (#3932).** Re-running
   `mm init` over a database whose recorded embedding differs from the new configuration reported
@@ -147,6 +162,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   **Changed:** the Web UI (HTTP 409) and the MCP `mem_config` tool no longer save a change to such a
   section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
   no longer drops an `indexing` value that equals a default.
+
+- **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
+  `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
+  directories, so they were gone once the variable was unset. The migration now waits for a start
+  without the variable. Until then `memory_dirs` is the variable's value alone; the first start used
+  to add the provider directories, such as `~/.codex/memories`, to it. Loading the session-trace
+  settings, as `mm session start` does, no longer runs the migration.
 
 - **`mm init` no longer saves a configuration the server cannot use when the embedding model
   changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
