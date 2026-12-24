@@ -3586,6 +3586,24 @@ class TestDocsParity:
         # Reordering a frontmatter tag list in the file changes a content hash and is listed.
         assert "tag order" not in row
 
+    def test_stale_index_blocked_row_matches_what_the_commands_do(self):
+        """#4348: the exit code, the limits of the declaration, and what the report holds.
+
+        ``test_declared_exemption_with_a_real_token_stays_blocked`` pins the limit
+        itself; the exit code is ``cli/indexing.py``'s.
+        """
+        ref = self._REF_DOC.read_text(encoding="utf-8")
+        row = next(
+            line for line in ref.splitlines() if line.startswith("| `stale_index_blocked` |")
+        )
+        assert "without reporting a failure" not in row
+        assert "lists it as blocked, indexes the other files of the run and exits 1" in row
+        assert "A Markdown note outside `project_shared` that declares" in row
+        assert "the declaration can waive every match" in row
+        assert "a match the declaration cannot waive, such as a provider token" in row
+        assert "match counts" not in row
+        assert "how many files are affected and their paths, never the matched text" in row
+
     def test_stale_index_row_does_not_claim_the_indexer_s_comparison(self):
         """The doctor's diff reads five stored fields and the indexer's six."""
         ref = self._REF_DOC.read_text(encoding="utf-8")
