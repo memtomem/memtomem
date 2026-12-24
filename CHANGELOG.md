@@ -99,6 +99,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   names; the guide now says so and gives a pattern that excludes some sibling directories and
   keeps the others.
 
+- **`mm memory doctor` no longer waits on a named pipe at `MEMORY.md` (#4434).** The report waited
+  until something wrote to the pipe. It now says the index file is not a regular file and goes on.
+  An index file over 256 KiB is reported as too large to check instead of being read whole.
+  `mm memory doctor --fix` reports either one, or a directory at that path, as an error with exit
+  code 1; it used to leave a pipe or a directory out and could print
+  `No missing_target links to remove.`
+
 - **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
   (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
   writer, and a file that grew after its size was checked was read whole. The report now reads
