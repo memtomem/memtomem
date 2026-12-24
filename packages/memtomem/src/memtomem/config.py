@@ -2341,24 +2341,29 @@ class ConfigLoadDiagnostic:
         }
 
 
-def rejected_embedding_sections(config: object) -> list[str]:
-    """One line per file whose embedding settings could not be used.
+def _rejected_sections(config: object, section: str) -> list[str]:
+    """One line per file whose *section* settings could not be used.
 
-    ``[embedding] in <file>: <reason>`` for a rejected section, and
+    ``[section] in <file>: <reason>`` for a rejected section, and
     ``<file>: <reason>`` for a file that was unusable as a whole: it may have
-    held embedding settings, and nothing here can tell (#4336).
+    held settings for *section*, and nothing here can tell (#4336).
 
     The file is named without its directory, because the Web UI must not
     show one; the loader's own warning and ``mm config show`` print the full path.
     """
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
-        if entry.section in (None, "embedding"):
+        if entry.section in (None, section):
             name = Path(entry.path).name
             label = f"config.d/{name}" if entry.layer == "config.d" else name
-            prefix = "" if entry.section is None else "[embedding] in "
+            prefix = "" if entry.section is None else f"[{section}] in "
             lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
     return lines
+
+
+def rejected_embedding_sections(config: object) -> list[str]:
+    """One line per file whose embedding settings could not be used."""
+    return _rejected_sections(config, "embedding")
 
 
 def incomplete_embedding_identity_reason(config: object) -> str | None:
@@ -2375,6 +2380,66 @@ def incomplete_embedding_identity_reason(config: object) -> str | None:
     if not (provider or "").strip():
         return "Missing embedding.provider."
     return scrub_text(f"Missing embedding.model for provider {provider!r}.")
+
+
+def _unseen_entry_reason(entry: Path) -> str | None:
+    """Why the loaders saw no file at *entry* although something is there.
+
+    They take a link whose target is missing for a missing file, and on Python
+    3.14 a file they may not reach, or that an I/O error hides, as well.
+    ``lstat`` answers the same on every version. Only real absence gives no
+    reason.
+    """
+    try:
+        # A Windows junction is a directory to ``lstat``, and redirects like a link.
+        if not (stat.S_ISLNK(os.lstat(entry).st_mode) or entry.is_junction()):
+            return None
+        return None if stat_if_present(entry) is not None else "a link to a file that is missing"
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except PermissionError:
+        return "may not be read"
+    except OSError as exc:
+        return f"could not be checked: {exc.strerror or type(exc).__name__}"
+
+
+def dropped_store_variable(config: object) -> str | None:
+    """The variable said to own ``storage.sqlite_path`` that did not set it, or ``None``.
+
+    ``MEMTOMEM_STORAGE=null`` makes the settings drop
+    ``MEMTOMEM_STORAGE__SQLITE_PATH``: the default path is in effect, and the
+    loaders still leave the path to the variable. Ask before a file layer is
+    applied: a section the loaders rebuild no longer shows which of its values
+    the environment set.
+    """
+    owner = env_var_owning("storage", "sqlite_path")
+    storage = getattr(config, "storage", None)
+    if owner and storage is not None and "sqlite_path" not in storage.model_fields_set:
+        return owner
+    return None
+
+
+def unknown_store_reasons(config: object) -> list[str]:
+    """Why ``storage.sqlite_path`` may not be the path the user configured.
+
+    One entry for each config file, or ``storage`` section in one, that could not
+    be used. The value in effect then comes from what was left, often the default
+    path, so a command that deletes a store must not take it for the user's. Empty
+    when an environment variable sets the path, since that one wins over the files.
+    """
+    if env_var_owning("storage", "sqlite_path"):
+        return []
+    fragments = _config_d_path()
+    entries = [("", _override_path()), ("", fragments)]
+    if fragments.is_dir():
+        # The names the fragment loader would read, labelled as its diagnostics are.
+        entries += [("config.d/", p) for p in sorted(fragments.iterdir()) if p.suffix == ".json"]
+    unseen = [
+        scrub_text(f"{layer}{entry.name}: {reason}")
+        for layer, entry in entries
+        if (reason := _unseen_entry_reason(entry)) is not None
+    ]
+    return [*_rejected_sections(config, "storage"), *unseen]
 
 
 def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:

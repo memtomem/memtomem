@@ -3987,6 +3987,51 @@ def _create_scripted_memory_dir(state: dict) -> None:
         ) from None
 
 
+def _read_init_base(config_path: Path) -> tuple[dict, str | None]:
+    """config.json as the base init merges into, and why it cannot be one.
+
+    The base is empty when the file is missing or cannot be used. The reason is
+    ``None`` for a missing file and for one that is a JSON object.
+    """
+    from memtomem.config import _ConfigFileSnapshot, _read_config_file
+
+    try:
+        # A file that may not be read is not a missing one: it has to be backed
+        # up like any other, and Path.exists() answers False for it on 3.14.
+        snapshot = _read_config_file(config_path, optional=True, require_access=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        # The shared reader lets a decoding error escape, and other commands
+        # stop on it. Init replaces the file, so it recovers instead (#4364).
+        snapshot = _ConfigFileSnapshot(config_path, error=exc)
+    if not snapshot.exists:
+        return {}, None
+    reason = snapshot.unusable_reason()
+    return ({}, reason) if reason else (snapshot.data, None)
+
+
+def _back_up_config(config_path: Path) -> Path:
+    """Copy config.json to a ``config.json.bak-<seconds>`` beside it that did not exist.
+
+    Raises ``OSError`` when no complete copy could be made; nothing is left behind.
+    """
+    stamp = int(time.time())
+    attempt = 0
+    while True:
+        suffix = f"-{attempt}" if attempt else ""
+        backup_path = config_path.with_name(f"{config_path.name}.bak-{stamp}{suffix}")
+        try:
+            os.close(os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            break
+        except FileExistsError:
+            attempt += 1
+    try:
+        shutil.copy2(config_path, backup_path)
+    except OSError:
+        backup_path.unlink(missing_ok=True)
+        raise
+    return backup_path
+
+
 def _env_vars_for_section(section_name: str) -> list[str]:
     """Return ``os.environ`` names belonging to *section_name* (case-insensitive)."""
     section_lower = f"memtomem_{section_name}".lower()
@@ -4142,9 +4187,15 @@ def _write_config_and_summary(
     When ``fresh=True``, drop wizard-untouched canonical settings whose
     value differs from the built-in default before merging the wizard's
     choices. The keys in :data:`_FRESH_PRESERVE_KEYS` and user-added custom
-    keys outside the canonical ``Mem2MemConfig`` shape are not dropped. The
-    ``--fresh`` backup is written first iff at least one key is going to be
-    dropped; an unreadable file is backed up separately."""
+    keys outside the canonical ``Mem2MemConfig`` shape are not dropped.
+
+    The file is backed up first whenever something in it is about to be lost:
+    it cannot be used, a section init writes is not an object,
+    ``namespace.rules`` that provider rules are added to is not a list of
+    objects, or ``--fresh`` drops at least one key. When that copy fails,
+    ``config.json`` stays as it is and the memory directory is not created.
+    Without such a loss there is no backup, and the config is written all
+    the same."""
     # Also covers direct callers and interactive choices before config writes.
     _preflight_mcp_choice(state["mcp_choice"])
     _validate_env_config()
@@ -4168,8 +4219,8 @@ def _write_config_and_summary(
     config_path = config_dir / "config.json"
 
     # Read existing config as merge base (preserves post-init user edits).
-    # If the file is unreadable we save a timestamped backup and start fresh —
-    # better than silently wiping what might be salvageable by hand.
+    # What cannot be merged into (the file, or a section init writes) starts
+    # over from empty, once a timestamped backup of the file has been made.
     from memtomem.config import (
         _atomic_write_json,
         _config_write_lock,
@@ -4182,26 +4233,7 @@ def _write_config_and_summary(
     # read the pre-merge file and clobber the wizard's write (issue #1567).
     try:
         with _config_write_lock(config_path):
-            existing: dict = {}
-            if config_path.exists():
-                try:
-                    existing = json.loads(config_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
-                    try:
-                        shutil.copy2(config_path, backup_path)
-                        click.secho(
-                            f"  Note: {config_path.name} was unreadable "
-                            f"({exc.__class__.__name__}); backed up to "
-                            f"{backup_path.name} and starting from empty.",
-                            fg="yellow",
-                        )
-                    except OSError as backup_exc:
-                        click.secho(
-                            f"  Warning: {config_path.name} unreadable and backup failed "
-                            f"({scrub_text(str(backup_exc))}); proceeding with empty base.",
-                            fg="yellow",
-                        )
+            existing, unusable = _read_init_base(config_path)
             # Snapshot for the preserved-values summary below — must happen BEFORE
             # merge so we can diff pre-merge vs post-write.
             existing_before = copy.deepcopy(existing)
@@ -4253,6 +4285,24 @@ def _write_config_and_summary(
                     "model": state["rerank_model"],
                 }
 
+            # A section init writes into but cannot merge with starts over too.
+            malformed = [
+                section
+                for section in init_data
+                if section in existing and not isinstance(existing[section], dict)
+            ]
+            for section in malformed:
+                del existing[section]
+                del existing_before[section]
+            # Provider rules are added to the list that is there, so it has to be one.
+            rules = existing.get("namespace", {}).get("rules", [])
+            if state.get("provider_rules") and not (
+                isinstance(rules, list) and all(isinstance(rule, dict) for rule in rules)
+            ):
+                usable = rules if isinstance(rules, list) else []
+                existing["namespace"]["rules"] = [r for r in usable if isinstance(r, dict)]
+                malformed.append("namespace.rules")
+
             # Compute wizard-touched keys upfront — both --fresh drop logic and the
             # post-write Preserved block need them.
             wizard_touched_keys = _flatten_init_data_keys(init_data)
@@ -4272,25 +4322,36 @@ def _write_config_and_summary(
                 _validate_init_candidate(config_path, retained, init_data)
             except (ConfigError, OSError, RuntimeError, ValueError) as exc:
                 _refuse_init_candidate(config_path, retained, exc)
+            # One backup covers every reason to have one. It must be complete
+            # before anything is created or replaced: it is the only way back.
+            if unusable or malformed or fresh_drops:
+                try:
+                    backup_path = _back_up_config(config_path)
+                except OSError as exc:
+                    click.secho(
+                        f"  Error: {config_path.name} must be backed up before it is "
+                        f"replaced, and the copy failed ({scrub_text(str(exc))}). "
+                        "Aborting to avoid data loss.",
+                        fg="red",
+                    )
+                    raise SystemExit(1) from exc
+                if unusable:
+                    click.secho(
+                        f"  Note: {config_path.name} was unreadable ({unusable}); backed up "
+                        f"to {backup_path.name} and starting from empty.",
+                        fg="yellow",
+                    )
+                elif malformed:
+                    names = ", ".join(f"[{section}]" for section in malformed)
+                    click.secho(
+                        f"  Note: {names} in {config_path.name} was not usable. The file was "
+                        f"backed up to {backup_path.name}, and that part was dropped.",
+                        fg="yellow",
+                    )
+                if fresh_drops:
+                    fresh_backup_path = backup_path
             _create_scripted_memory_dir(state)
-            if fresh:
-                if fresh_drops and config_path.exists():
-                    fresh_backup_path = config_path.with_suffix(f".json.bak-{int(time.time())}")
-                    try:
-                        shutil.copy2(config_path, fresh_backup_path)
-                    except OSError as exc:
-                        # --fresh is destructive; refuse to drop without a recovery
-                        # path. The user can re-run without --fresh, or fix the
-                        # backup target (disk full / permission) and retry.
-                        click.secho(
-                            f"  Error: --fresh requires a successful backup but "
-                            f"copy to {scrub_text(str(fresh_backup_path))} failed "
-                            f"({scrub_text(str(exc))}). "
-                            "Aborting to avoid data loss.",
-                            fg="red",
-                        )
-                        raise SystemExit(1) from exc
-                    _drop_flat_keys(existing, fresh_drops)
+            _drop_flat_keys(existing, fresh_drops)
 
             # Namespace preset rules from accepted provider categories — append to
             # existing ``namespace.rules`` (dedup by ``path_glob``, user rules win
