@@ -1670,6 +1670,8 @@ button:disabled { cursor: not-allowed; }
   border-bottom: 1px solid var(--border);
   padding: 0 4px;
   flex-shrink: 0;
+  /* Large counts outgrow the pane just above the sidebar breakpoint. */
+  flex-wrap: wrap;
 }
 .sources-vendor-tab {
   background: none; border: none; cursor: pointer;

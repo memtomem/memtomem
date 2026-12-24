@@ -324,21 +324,44 @@ def test_top_bar_keeps_its_logo_while_indexing_a_large_store(
     page, mm_web_url: str, width: int
 ) -> None:
     _boot(page, mm_web_url, width=width)
-    logo = page.evaluate(
+    state = """indexing => {
+        document.getElementById('indexing-indicator').hidden = !indexing;
+        document.getElementById('stat-chunks').textContent = '128,456 chunks';
+        document.getElementById('stat-sources').textContent = '12,345 sources';
+        const h1 = document.querySelector('header h1');
+        return [h1.scrollWidth <= h1.clientWidth,
+                document.getElementById('indexing-indicator').checkVisibility(),
+                document.getElementById('stat-chunks').checkVisibility(),
+                document.getElementById('stat-sources').checkVisibility()];
+    }"""
+    # Whether the logo is clipped depends on the platform font; that the counts
+    # give up their space does not. Narrow bars never show the counts.
+    counts = width > 760
+    assert page.evaluate(state, False) == [True, False, counts, counts]
+    assert page.evaluate(state, True) == [True, True, False, False]
+    assert page.evaluate(state, False) == [True, False, counts, counts]
+
+
+def test_source_vendor_tabs_fit_a_narrow_pane(page, mm_web_url: str) -> None:
+    """Large counts make one row wider than the pane just above the breakpoint."""
+    _boot(page, mm_web_url, width=901)
+    page.click('.tab-btn[data-tab="sources"]')
+    # A fixed badge width, because the source list loads late and rewrites the
+    # counts, and because the text width depends on the platform font.
+    page.add_style_tag(
+        content=".sources-vendor-tab-count { display: inline-block !important; width: 60px; }"
+    )
+    seen = page.evaluate(
         """() => {
-            document.getElementById('indexing-indicator').hidden = false;
-            document.getElementById('stat-chunks').textContent = '128,456 chunks';
-            document.getElementById('stat-sources').textContent = '12,345 sources';
-            const h1 = document.querySelector('header h1');
-            return [h1.scrollWidth <= h1.clientWidth,
-                    document.getElementById('indexing-indicator').checkVisibility(),
-                    document.getElementById('stat-chunks').checkVisibility(),
-                    document.getElementById('stat-sources').checkVisibility()];
+            const row = document.querySelector('.sources-vendor-tabs');
+            const box = row.getBoundingClientRect();
+            const tabs = [...row.children].map(t => t.getBoundingClientRect());
+            return {tooWideForOneLine: tabs.reduce((sum, t) => sum + t.width, 0) > box.width,
+                    inside: tabs.map(t => t.left >= box.left && t.right <= box.right
+                                       && t.top >= box.top && t.bottom <= box.bottom)};
         }"""
     )
-    # Whether the logo is clipped depends on the platform font; that the counts
-    # give up their space does not.
-    assert logo == [True, True, False, False]
+    assert seen == {"tooWideForOneLine": True, "inside": [True, True, True]}
 
 
 def test_units_tip_stays_inside_the_sidebar_when_counts_wrap(page, mm_web_url: str) -> None:
@@ -391,19 +414,31 @@ def test_keyboard_focus_is_a_two_pixel_outline(
     assert seen["shadow"] == "none", seen
 
 
-def test_selected_tab_is_marked_without_relying_on_tint(page, mm_web_url: str) -> None:
+@pytest.mark.parametrize(("width", "thin"), [(1280, "width"), (900, "height")])
+def test_selected_tab_is_marked_without_relying_on_tint(
+    page, mm_web_url: str, width: int, thin: str
+) -> None:
     """Forced colors flattens tints, so selection keeps a shape of its own."""
     page.emulate_media(forced_colors="active")
-    _boot(page, mm_web_url)
+    _boot(page, mm_web_url, width=width)
     bar = """tab => {
         const s = getComputedStyle(document.querySelector(`.tab-btn[data-tab="${tab}"]`), '::after');
-        return s.content === 'none' ? null : [s.width, s.backgroundColor];
+        return s.content === 'none' ? null : {
+            width: parseFloat(s.width), height: parseFloat(s.height), color: s.backgroundColor,
+            shown: s.display !== 'none' && s.visibility === 'visible' && s.opacity === '1'};
     }"""
     page.click('.tab-btn[data-tab="home"]')
     selected = page.evaluate(bar, "home")
-    assert selected and selected[0] == "2px"
-    canvas = page.evaluate("getComputedStyle(document.body).backgroundColor")
-    assert selected[1] != canvas
+    length = "height" if thin == "width" else "width"
+    assert selected and selected["shown"], selected
+    assert selected[thin] == 2 and selected[length] >= 12, selected
+    # The marker sits on the tab, whose own background is transparent or a
+    # system colour, over the bar and the page.
+    behind = page.evaluate(
+        """() => ['.tab-btn[data-tab="home"]', '.app-sidebar', 'body'].map(
+            s => getComputedStyle(document.querySelector(s)).backgroundColor)"""
+    )
+    assert selected["color"] not in behind
     assert page.evaluate(bar, "search") is None
 
     # Focus looks different from selection, on a tab that is not selected.
