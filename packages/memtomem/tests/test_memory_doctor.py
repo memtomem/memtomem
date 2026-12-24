@@ -54,6 +54,7 @@ from memtomem.cli.memory_doctor_cmd import (
 from memtomem.config import Mem2MemConfig
 from memtomem.storage.sqlite_backend import SqliteBackend
 from memtomem.storage.sqlite_helpers import norm_path
+from test_pre_image_bounded_read import _release_a_blocked_reader, needs_fifo
 
 
 # ── Pure: parser ────────────────────────────────────────────────────
@@ -5134,3 +5135,71 @@ class TestWikilinkMatcherIsLinear:
         parsed = parse_memory_index("- [[memo]](note) then [[a&#10;b|c&#10;d]]\n")
         assert parsed.entries == ()
         assert parsed.wikilinks == ((1, "memo"),)
+
+
+class TestReadIndexableContent:
+    """The doctor's reader has the indexer's file type check, read limit and decoding (#4382)."""
+
+    @needs_fifo
+    def test_a_pipe_with_no_writer_is_declined_without_waiting(self, tmp_path):
+        from memtomem.cli.memory_doctor_cmd import _read_indexable_content
+
+        pipe = tmp_path / "note.md"
+        os.mkfifo(pipe)
+        with _release_a_blocked_reader(pipe) as rescues:
+            content = _read_indexable_content(pipe)
+
+        assert rescues == []
+        assert content is None
+
+    def test_a_file_that_outgrew_its_stat_is_read_no_further_than_the_limit(
+        self, tmp_path, monkeypatch
+    ):
+        import memtomem.indexing.engine as engine_mod
+        from memtomem.cli.memory_doctor_cmd import _read_indexable_content
+
+        note = tmp_path / "note.md"
+        note.write_bytes(b"x" * 100)
+        taken: list[int] = []
+        real_stat, real_fstat, real_read = Path.stat, os.fstat, os.read
+
+        def emptied(info):
+            fields = list(info)
+            fields[6] = 0  # st_size
+            return os.stat_result(fields)
+
+        def counted_read(descriptor, size):
+            block = real_read(descriptor, size)
+            taken.append(len(block))
+            return block
+
+        with monkeypatch.context() as m:
+            m.setattr(engine_mod, "_MAX_INDEX_FILE_BYTES", 10)
+            m.setattr(Path, "stat", lambda self, **kw: emptied(real_stat(self, **kw)))
+            m.setattr(os, "fstat", lambda fd: emptied(real_fstat(fd)))
+            m.setattr(os, "read", counted_read)
+            content = _read_indexable_content(note)
+
+        assert content is None
+        assert sum(taken) == 11
+
+    @pytest.mark.parametrize(
+        ("data", "text"),
+        [
+            (b"a\r\nb\rc\n", "a\nb\nc\n"),
+            (b"\xef\xbb\xbfa\n", "\ufeffa\n"),
+            (b"a\xff\r\nb", "a\ufffd\nb"),
+            (b"", ""),
+        ],
+        ids=["newlines", "bom", "not-utf8", "empty"],
+    )
+    def test_the_text_is_decoded_as_the_indexer_decodes_it(self, tmp_path, caplog, data, text):
+        from memtomem.cli.memory_doctor_cmd import _read_indexable_content
+
+        note = tmp_path / "note.md"
+        note.write_bytes(data)
+        with caplog.at_level(logging.WARNING):
+            content = _read_indexable_content(note)
+
+        assert content == text
+        assert caplog.records == []  # the indexer warns about bytes that are not UTF-8
