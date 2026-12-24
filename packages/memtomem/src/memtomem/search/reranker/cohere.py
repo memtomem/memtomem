@@ -31,15 +31,16 @@ class CohereReranker:
         if self._closed:
             raise RuntimeError("CohereReranker is closed")
         if self._client is None:
-            import httpx
+            from memtomem._http_urls import open_client
 
             announce_url("rerank", "cohere", rerank_base_url("cohere"))
-            self._client = httpx.AsyncClient(timeout=30.0)
+            self._client = open_client(timeout=30.0)
         return self._client
 
     async def rerank(
         self, query: str, results: list[SearchResult], top_k: int
     ) -> list[SearchResult]:
+        from memtomem._http_urls import check_headers
         from memtomem.models import SearchResult as SR
 
         if not results:
@@ -57,10 +58,12 @@ class CohereReranker:
                     "documents": documents,
                     "top_n": min(top_k, len(documents)),
                 },
-                headers={
-                    "Authorization": f"Bearer {self._config.api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=check_headers(
+                    {
+                        "Authorization": f"Bearer {self._config.api_key}",
+                        "Content-Type": "application/json",
+                    }
+                ),
             )
             resp.raise_for_status()
             data = resp.json()
