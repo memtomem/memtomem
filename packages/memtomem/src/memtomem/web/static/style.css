@@ -846,6 +846,7 @@ mark {
 .sources-layout { display: flex; height: 100%; }
 .sources-layout .sources-sidebar { width: clamp(200px, var(--sources-width, min(420px, 45%)), 60%); flex-shrink: 0; min-height: 0; }
 .sources-sidebar {
+  background: var(--surface);
   border-right: none;
   overflow: hidden;
   padding: 16px;
@@ -854,9 +855,9 @@ mark {
   gap: 8px;
   min-height: 0;
 }
-.sources-header { display: flex; align-items: center; justify-content: space-between; }
+.sources-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .sources-header h2 { font-size: 0.95rem; font-weight: 600; }
-.sources-filter-row { display: flex; align-items: center; gap: 8px; }
+.sources-filter-row { display: flex; align-items: center; gap: var(--space-2); }
 .sources-filter-row input { flex: 1; }
 .sources-ns-chip {
   display: inline-flex; align-items: center; gap: 4px;
@@ -867,6 +868,8 @@ mark {
   background: none; border: none; color: var(--accent); cursor: pointer; font-size: 0.72rem; padding: 0 2px; line-height: 1;
 }
 .sources-ns-chip-clear:hover { color: var(--text); }
+/* Shown only while a narrow window swaps the list for the detail pane. */
+.sources-mobile-back { display: none; }
 
 /* ── Source tree view (D) ── */
 /* ``.source-group-memory`` is a disclosure: ``.source-group-header`` is a
@@ -906,7 +909,7 @@ mark {
   padding: 8px 10px; background: var(--surface);
   border: 1px solid var(--border); border-radius: var(--radius);
   margin-bottom: 4px; cursor: pointer; transition: border-color 0.15s;
-  margin-left: 8px;
+  margin-left: 8px; min-height: 44px;
 }
 .source-item:hover { border-color: var(--accent); }
 .source-item.active { border-color: var(--accent); background: rgba(var(--accent-rgb),0.08); }
@@ -1038,7 +1041,7 @@ mark {
 }
 
 /* Sources sort row */
-.sources-sort-row { display: flex; gap: 2px; margin-bottom: 6px; }
+.sources-sort-row { display: flex; gap: var(--space-2); margin-bottom: 6px; }
 .sources-sort-btn {
   flex: 1; background: none; border: 1px solid transparent;
   border-radius: var(--radius); padding: 3px 0;
@@ -1055,9 +1058,8 @@ mark {
   padding-right: 2px;
 }
 
-/* Chunks browser */
+/* Chunks browser (its header row is declared with the header controls below) */
 .chunks-browser { flex: 1; min-width: 0; overflow-y: auto; padding: 16px; }
-.chunks-browser-header { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
 .chunk-card {
   background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); padding: 12px 14px; margin-bottom: 8px;
@@ -1101,37 +1103,50 @@ mark {
 .chunk-card-collapsible:has(.chunk-card-content.expanded):hover::after { opacity: 0.9; }
 
 /* ── Index Tab ── */
-/* Mode toggle reads as a sub-tab strip (folder / upload / compose), subordinate
-   to the main ``.tab-nav`` row above. Active state mirrors ``.sources-vendor-tab``
-   (bottom-border) rather than the global ``.btn-ghost.btn-active`` outline, so
-   the visual hierarchy between main tabs and mode toggle stays distinct. */
+/* The mode toggle (compose / folder / upload) is a segmented control: a track
+   with the selected mode raised on it, distinct from the main tabs. */
 .index-mode-toggle {
   display: flex; gap: 4px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  width: fit-content;
+  max-width: calc(100% - 40px);
+  margin: var(--space-5) var(--space-5) 0;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
 }
 .index-mode-toggle .btn-ghost {
-  background: none; border: none;
-  border-bottom: 2px solid transparent; border-radius: 0;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
   color: var(--muted);
-  font-size: 0.82rem; padding: 4px 12px;
+  font-size: 0.82rem;
+  min-height: 40px;
+  padding: var(--space-2) var(--space-4);
   transition: color 0.15s, border-color 0.15s;
 }
 .index-mode-toggle .btn-ghost:hover { color: var(--text); }
 .index-mode-toggle .btn-ghost.btn-active {
-  color: var(--accent); border-bottom-color: var(--accent);
+  color: var(--text);
+  border: 0;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
 }
 .index-mode-guide {
-  padding: 0 20px 10px;
+  padding: var(--space-2) var(--space-5) 0;
   color: var(--muted);
   font-size: 0.82rem;
 }
-.index-layout { display: flex; flex-direction: column; gap: 20px; padding: 20px 0 20px; overflow-y: auto; }
+.index-layout { display: flex; flex-direction: column; gap: 20px; padding: var(--space-3) 0 20px; overflow-y: auto; }
 /* min-height keeps the panel container stable across mode switches; floor
    chosen so the folder panel's empty-on-first-visit area stays modest while
    compose still looks anchored. */
-.index-panels { margin: 0 20px; min-height: 320px; }
+.index-panels { margin: 0 20px; min-height: 320px; box-shadow: var(--shadow-md); }
+/* The element is also a ``.card``, whose radius is declared later. */
+.card.index-panels { border-radius: var(--radius-lg); }
+.index-panel { max-width: 840px; margin-inline: auto; }
+.index-panel > .btn-primary { min-height: 44px; min-width: 120px; }
 .index-panel input[type="text"] { width: 100%; box-sizing: border-box; }
 
 /* Upload */
@@ -1170,6 +1185,12 @@ textarea#add-content {
   padding: 10px 12px; resize: vertical; line-height: 1.6; margin-top: 4px;
 }
 textarea#add-content:focus { border-color: var(--accent); }
+.compose-content-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+.compose-content-header .field-label { margin: 0; }
+.compose-mode-toggle { display: inline-flex; gap: 4px; }
+.compose-preview { min-height: 150px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle); overflow-y: auto; line-height: 1.55; }
+.compose-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; font-size: 0.76rem; color: var(--muted); }
+.compose-shortcut-hint { font-family: var(--mono); font-size: 0.72rem; }
 .stats-cards { display: flex; flex-direction: row; gap: 12px; }
 .field-label { display: block; font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; margin-top: 12px; }
 .checkbox-row { display: flex; gap: 20px; margin-top: 12px; margin-bottom: 16px; flex-wrap: wrap; }
@@ -1177,6 +1198,27 @@ textarea#add-content:focus { border-color: var(--accent); }
 /* ADR-0006 PR-B: the privacy-gate bypass toggle is a caution affordance —
    tint it so it reads as distinct from the routine Recursive/Force options. */
 .checkbox-warn { color: var(--danger); }
+.index-risk-disclosure {
+  margin: 0 0 var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--yellow) 45%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--yellow) 7%, var(--surface));
+}
+.index-risk-disclosure > summary {
+  padding: var(--space-3) var(--space-4);
+  color: var(--yellow);
+  font-weight: 650;
+  cursor: pointer;
+}
+.index-risk-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 0 var(--space-4) var(--space-4);
+  color: var(--muted);
+  font-size: .82rem;
+}
+.index-risk-content label { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; }
 .index-result { margin-top: 16px; }
 .index-result table { border-collapse: collapse; width: 100%; }
 .index-result td { padding: 5px 0; font-size: 0.85rem; }
@@ -1313,6 +1355,11 @@ button:disabled { cursor: not-allowed; }
   line-height: 1.45;
 }
 
+/* ── Page header (Tags, Timeline) ── */
+.feature-page-header { display: flex; align-items: center; justify-content: space-between; padding: var(--space-5); border-bottom: 1px solid var(--border); }
+.feature-page-header h2 { margin: 0; font-size: 1.2rem; }
+.feature-page-header p { margin: 4px 0 0; color: var(--muted); }
+
 /* ── Tags Tab ── */
 .tags-layout { display: grid; grid-template-columns: 1fr 320px; gap: 20px; align-items: start; }
 .tags-left h2, .tags-right h2 { margin: 0 0 6px; font-size: 1.05rem; font-weight: 700; }
@@ -1329,7 +1376,8 @@ button:disabled { cursor: not-allowed; }
 }
 #tags-search::placeholder { color: var(--muted); }
 .tags-sort-row {
-  display: flex; gap: 4px; margin-bottom: 10px;
+  display: flex; gap: 2px; margin-bottom: 10px;
+  padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-subtle);
 }
 .tags-sort-btn { font-size: 0.75rem; padding: 4px 10px; border-radius: var(--radius); }
 .tags-stats {
@@ -1411,7 +1459,33 @@ button:disabled { cursor: not-allowed; }
 /* No brightness filter on hover: lightening the text took light-theme tags
    below 4.5:1. The border change on button.tag-cloud-item marks hover. */
 .tag-cloud-item:hover { transform: scale(1.15) rotate(0deg) !important; }
-.tags-view-toggle { display: flex; gap: 2px; margin-left: auto; }
+.tags-view-toggle {
+  display: flex; gap: 2px; margin-left: auto;
+  padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-subtle);
+}
+.tags-view-toggle button, .tags-sort-row button { min-height: 44px; }
+button.tag-cloud-item {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 12px;
+  cursor: pointer;
+  line-height: 1.3;
+  transition: border-color var(--motion-fast), background var(--motion-fast), transform var(--motion-fast);
+}
+button.tag-cloud-item:hover,
+button.tag-cloud-item:focus-visible {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+  transform: translateY(-1px);
+}
+/* Tag text sits at the 4.5:1 floor, so de-emphasise with colour or type, not
+   opacity, which would take it below. */
+.tag-cloud-count { font-size: 0.72em; color: var(--muted); margin-left: 2px; }
+.tags-system-toggle { margin-left: auto; }
+button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-style: dashed; }
+.tag-row-system .tag-name { font-family: var(--mono); }
+.tags-empty-show-system { margin-top: 8px; }
 
 /* Auto-Tag form */
 .tags-right { position: sticky; top: 20px; }
@@ -1440,9 +1514,10 @@ button:disabled { cursor: not-allowed; }
 
 .autotag-samples { margin-top: 14px; }
 .autotag-samples-title {
-  display: flex; gap: 6px; align-items: baseline;
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
   font-size: 0.78rem; font-weight: 600; color: var(--muted); margin-bottom: 6px;
 }
+#autotag-apply-btn { margin-left: auto; }
 .autotag-samples-count { font-weight: 400; }
 .autotag-samples-list {
   display: flex; flex-direction: column; gap: 6px;
@@ -1807,6 +1882,8 @@ button:disabled { cursor: not-allowed; }
   font-size: 0.72rem;
   font-family: var(--mono);
 }
+/* ``button`` lifts this above ``.btn-xs``, which is declared later and sets its own size. */
+button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; font-size: 0.76rem; justify-content: center; }
 .source-dir-tree-node {
   margin-left: calc(var(--tree-depth, 0) * 12px);
 }
@@ -2072,10 +2149,10 @@ kbd {
   min-width: min-content;
 }
 .tl-heatmap-col {
+  position: relative;
   flex: 0 0 28px; display: flex; flex-direction: column; align-items: center;
   height: 100%; cursor: pointer;
 }
-.tl-heatmap-col.active .tl-heatmap-bar { opacity: 1; background: var(--green); }
 .tl-heatmap-bar {
   width: 18px; min-height: 2px;
   background: var(--accent); border-radius: 2px 2px 0 0;
@@ -2122,14 +2199,15 @@ kbd {
   white-space: nowrap;
 }
 .timeline-item-time { font-size: 0.72rem; color: var(--muted); }
-.timeline-item-snippet { font-size: 0.83rem; color: var(--text); line-height: 1.45; }
 .timeline-item-tags { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
 .timeline-tag { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 1px 7px; font-size: 0.7rem; color: var(--muted); }
 
 /* Timeline view toggle */
 .tl-view-toggle {
-  display: flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; flex-shrink: 0;
+  display: flex; gap: 2px; padding: 3px; flex-shrink: 0; overflow: hidden;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-subtle);
 }
+.tl-view-toggle button { min-height: 44px; }
 .tl-view-btn {
   padding: 4px 12px; font-size: 0.78rem; background: none; border: none;
   color: var(--muted); cursor: pointer; transition: background 0.15s, color 0.15s;
@@ -2197,6 +2275,7 @@ kbd {
 
 /* Timeline: Chunk Card Inline Expansion (C) */
 .timeline-item-snippet {
+  font-size: 0.83rem; color: var(--text); line-height: 1.45;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden;
 }
@@ -2216,7 +2295,6 @@ kbd {
 .tl-expand-actions .tl-btn-open { border-color: var(--accent); color: var(--accent); }
 
 /* Timeline: Heatmap Interaction Enhancement (D) */
-.tl-heatmap-col { position: relative; }
 .tl-heatmap-col[data-tooltip]::after {
   bottom: calc(100% + 4px);
 }
@@ -2245,6 +2323,34 @@ kbd {
 }
 .tl-file-open-source:hover {
   background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+.timeline-item-toggle { cursor: pointer; }
+.timeline-item-toggle:focus-visible { border-radius: var(--radius-sm); }
+.timeline-file-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.timeline-file-toggle:focus-visible { border-radius: var(--radius-sm); }
+.tl-date-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  margin-left: 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text);
+  font-size: 0.74rem;
+}
+.tl-truncated-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  margin-left: 8px;
+  border-radius: 999px;
+  border: 1px solid var(--warning);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 0.74rem;
+  font-weight: 500;
 }
 
 /* Source-tab chunk card flash for Timeline → Source navigation. The
@@ -5168,64 +5274,7 @@ button.ctx-runtime-chip--greyed:focus-visible {
 .home-orientation-step.is-complete .home-orientation-step-text::after { content: " ✓"; color: var(--success); font-weight: 700; }
 .editor-label-group { display: inline-flex; align-items: center; gap: 8px; }
 #results-panel.is-loading #results-list { opacity: 0.55; transition: opacity var(--motion-fast); pointer-events: none; }
-.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; font-size: 0.76rem; justify-content: center; }
 
-.sources-header,
-.sources-filter-row,
-.sources-sort-row { gap: var(--space-2); }
-.sources-sidebar { background: var(--surface); }
-.source-item { min-height: 44px; }
-.sources-mobile-back { display: none; }
-.index-mode-toggle {
-  width: fit-content;
-  max-width: calc(100% - 40px);
-  margin: var(--space-5) var(--space-5) 0;
-  padding: var(--space-1);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface-subtle);
-}
-.index-mode-toggle .btn-ghost {
-  min-height: 40px;
-  padding: var(--space-2) var(--space-4);
-  border: 0;
-  border-radius: var(--radius-sm);
-}
-.index-mode-toggle .btn-ghost.btn-active {
-  color: var(--text);
-  border: 0;
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
-}
-.index-mode-guide { padding: var(--space-2) var(--space-5) 0; }
-.index-layout { padding-top: var(--space-3); }
-.index-panels {
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-md);
-}
-.index-panel { max-width: 840px; margin-inline: auto; }
-.index-panel > .btn-primary { min-height: 44px; min-width: 120px; }
-.index-risk-disclosure {
-  margin: 0 0 var(--space-4);
-  border: 1px solid color-mix(in srgb, var(--yellow) 45%, var(--border));
-  border-radius: var(--radius);
-  background: color-mix(in srgb, var(--yellow) 7%, var(--surface));
-}
-.index-risk-disclosure > summary {
-  padding: var(--space-3) var(--space-4);
-  color: var(--yellow);
-  font-weight: 650;
-  cursor: pointer;
-}
-.index-risk-content {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  padding: 0 var(--space-4) var(--space-4);
-  color: var(--muted);
-  font-size: .82rem;
-}
-.index-risk-content label { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; }
 .settings-nav { background: var(--bg); padding: var(--space-3) var(--space-2); }
 .settings-nav-btn { min-height: 44px; border-radius: var(--radius-sm); border-left: 0; padding: var(--space-2) var(--space-3); align-items: center; }
 .settings-nav-btn.active { box-shadow: inset 3px 0 0 var(--accent); }
@@ -5277,9 +5326,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
 .cmd-item--empty { color: var(--muted); cursor: default; }
 #tab-context-gateway:not(.ctx-simple) .ctx-simple-active-chip { display: none; }
 .ctx-simple-empty-hint { flex-wrap: wrap; }
-.feature-page-header { display: flex; align-items: center; justify-content: space-between; padding: var(--space-5); border-bottom: 1px solid var(--border); }
-.feature-page-header h2 { margin: 0; font-size: 1.2rem; }
-.feature-page-header p { margin: 4px 0 0; color: var(--muted); }
 .page-state { min-height: 160px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-6); text-align: center; border: 1px dashed var(--border); border-radius: var(--radius); color: var(--muted); background: var(--surface-subtle); }
 .page-state--error { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
 .page-state-details { width: min(100%, 720px); text-align: left; }
@@ -5287,8 +5333,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
 .page-state-details pre { max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; padding: var(--space-3); border-radius: var(--radius-sm); background: var(--bg); color: var(--muted); }
 .ctx-import-item { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
 .ctx-import-source, .ctx-import-duplicates { color: var(--muted); font-size: .78rem; }
-.tags-view-toggle, .tags-sort-row, .tl-view-toggle { display: flex; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-subtle); }
-.tags-view-toggle button, .tags-sort-row button, .tl-view-toggle button { min-height: 44px; }
 
 @media (max-width: 760px) {
   button,
@@ -5384,66 +5428,8 @@ button.ctx-runtime-chip--greyed:focus-visible {
   .ctx-control-bar > * { max-width: 100%; }
 }
 
-/* Phase 4 tab polish: Index Compose, Tags pills, Timeline, Connections, Settings */
-.compose-content-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
-.compose-content-header .field-label { margin: 0; }
-.compose-mode-toggle { display: inline-flex; gap: 4px; }
-.compose-preview { min-height: 150px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-subtle); overflow-y: auto; line-height: 1.55; }
-.compose-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; font-size: 0.76rem; color: var(--muted); }
-.compose-shortcut-hint { font-family: var(--mono); font-size: 0.72rem; }
-button.tag-cloud-item {
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 4px 12px;
-  cursor: pointer;
-  line-height: 1.3;
-  transition: border-color var(--motion-fast), background var(--motion-fast), transform var(--motion-fast);
-}
-button.tag-cloud-item:hover,
-button.tag-cloud-item:focus-visible {
-  border-color: var(--accent);
-  background: var(--surface-hover);
-  transform: translateY(-1px);
-}
-/* Tag text sits at the 4.5:1 floor, so de-emphasise with colour or type, not
-   opacity, which would take it below. */
-.tag-cloud-count { font-size: 0.72em; color: var(--muted); margin-left: 2px; }
-.tags-system-toggle { margin-left: auto; }
-button.tag-cloud-item.tag-cloud-item--system { font-family: var(--mono); border-style: dashed; }
-.tag-row-system .tag-name { font-family: var(--mono); }
-.tags-empty-show-system { margin-top: 8px; }
-.autotag-samples-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-#autotag-apply-btn { margin-left: auto; }
+/* Connections and Settings polish */
 
-.timeline-item-toggle { cursor: pointer; }
-.timeline-item-toggle:focus-visible { border-radius: var(--radius-sm); }
-.timeline-file-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; cursor: pointer; }
-.timeline-file-toggle:focus-visible { border-radius: var(--radius-sm); }
-.tl-date-filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  margin-left: 8px;
-  border-radius: 999px;
-  border: 1px solid var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--text);
-  font-size: 0.74rem;
-}
-.tl-truncated-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  margin-left: 8px;
-  border-radius: 999px;
-  border: 1px solid var(--warning);
-  background: var(--warning-bg);
-  color: var(--warning);
-  font-size: 0.74rem;
-  font-weight: 500;
-}
 
 #ctx-control-bar:not([hidden]) {
   position: sticky;
