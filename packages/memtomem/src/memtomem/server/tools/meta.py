@@ -204,33 +204,6 @@ that can call the server can read it.
 
 _LIST_ALL = "Use action='help' to list all."
 
-#: Categories that no longer exist, mapped to where each of their actions went,
-#: so a caller who learned the old name is told where to look instead of getting
-#: a bare "Unknown category". Remove an entry one release after the release that
-#: first ships it. A retired name must not become a live category again
-#: (``test_no_retired_category_is_live``): the live one would be unreachable.
-_RETIRED_CATEGORIES: dict[str, dict[str, list[str]]] = {
-    "advanced": {
-        "admin": ["config", "embedding_reset", "reset", "version"],
-        "data": ["export", "import"],
-        "analytics": ["conflict_check"],
-        "maintenance": ["importance_scan"],
-    },
-    "ingest": {"importers": ["hermes_mirror_apply", "ingest"]},
-}
-
-
-def _retired_category(name: str) -> str | None:
-    """Where the actions of retired category *name* went, or ``None``."""
-    moved = _RETIRED_CATEGORIES.get(name)
-    if moved is None:
-        return None
-    parts = [
-        f'{", ".join(actions)} in mem_do(action="help", params={{"category": "{dest}"}})'
-        for dest, actions in moved.items()
-    ]
-    return f"'{name}' is no longer a category; its actions moved: {'; '.join(parts)}."
-
 
 #: A one-line pointer, on a category's help page, to an action registered in
 #: another category whose name suggests it belongs here. The target's category
@@ -317,9 +290,6 @@ def _unknown_action_hint(action: str) -> str:
             f" '{name}' is a category: use action='help' with "
             f'params={{"category": "{name}"}} to see its actions.'
         )
-    retired = _retired_category(name)
-    if retired:
-        notes.append(f" {retired}")
     if notes:
         return "".join(notes)
     suggestions = _similar_actions(name) if name else []
@@ -376,9 +346,6 @@ def _help(category: str | None = None, *, action: str | None = None) -> str:
         if len(category) > _MAX_NAME_LEN:
             return f"Unknown category {_too_long(category)} {_LIST_ALL}"
         name = _normalize(category)
-        retired = _retired_category(name)
-        if retired:
-            return retired
         actions = {k: v for k, v in ACTIONS.items() if v.category == name}
         if not actions:
             cats = sorted({v.category for v in ACTIONS.values()})
