@@ -483,6 +483,7 @@ Which doctor to run:
 | manual MCP entries for the update coverage tool | `mm doctor` checks Claude user and local settings, `./.mcp.json`, Kimi Code and Codex. A warning means the entry does not explicitly list `mem_update_coverage` in `MEMTOMEM_EXTRA_TOOLS`. Inherited settings or full tool mode may still expose it. |
 | a store's disk / index / DB drift | `mm memory doctor` |
 | the private multi-device sync repo | `mm sync-doctor` |
+| memories that cite code that has since moved or gone | `mm memory verify` |
 | client hook settings across tiers & unportable commands | `mm context settings-doctor` |
 | Claude Code MCP registrations and plugin conflicts | `mm doctor --claude-mcp` — exits 0 when clear, 1 on a risk, 2 when the check was incomplete; see [Claude Code](../integrations/claude-code.md#option-a-install-the-safe-base-plugin) |
 
@@ -550,6 +551,57 @@ ownership or permissions, or replaced by a symlink). Accumulated servers and an
 incomplete scan are warnings, not failures — a count alone cannot tell an
 abandoned server from a busy machine. CI should read `--json` rather than the
 exit code.
+
+### Check cited code — `mm memory verify`
+
+A note that names `src/old.py` was right when you wrote it. `mm memory verify`
+finds the file citations in your newest memories and asks Git what has happened
+to each since. Run it inside the repository. Agents call the same check as
+`mem_do(action="verify_code")`.
+
+```bash
+mm memory verify                 # the newest 50 memories; lists what needs attention
+mm memory verify --all -l 200    # more memories, and the ones with nothing wrong
+mm memory verify --json          # structured output
+mm memory verify --exit-code     # exit 1 when a memory is stale
+```
+
+```text
+Checked 3 memories against /work/app at 7b5f6b0139dc: 2 cite code.
+Stale: 1 (gone 0, moved 1, symbol gone 0) · changed: 0 · ok: 1 · not checkable: 0
+
+➜ moved — Old module
+  /work/app/.memtomem/memories/n.md:1-5 (chunk 0d9c…, written 2026-01-02, baseline 41c2f0a9be13)
+  - src/old.py: ➜ moved — now src/parser.py [9e107d9d372b]
+```
+
+It reads `src/a.py`, `src/a.py:10-20`, `src/a.py#L10-L20` and `src/a.py::name`
+anywhere in a note, and a bare `config.py` in backticks. A path may leave out
+leading directories if only one file matches. Directories and files without an
+extension are not read.
+
+| Status | Meaning |
+|--------|---------|
+| `gone` | The file was deleted. The commit is shown when there is one. |
+| `moved` | The file was renamed. The current path is shown. |
+| `symbol gone` | The file is there but no longer mentions the name after `::`. |
+| `changed` | The file was edited since the memory was written or, when lines are cited, those lines were. Re-read the memory; it may still be right. |
+| `ok` | Unchanged. If only other lines were edited, the new line numbers are shown. |
+| `not checkable` | Nothing to compare with: the path was never in this branch, was already gone when the memory was written, matches several files, is outside the worktree or inside a submodule, is a symbolic link, is left out by a sparse checkout, is converted by a Git attribute and differs from the committed copy, had its name used again after a rename or deletion, did not have the cited lines, was compared with a `git-head-<sha>` commit that is not in the repository, was moved or deleted only while resolving a merge, or the run reached its limit (60 seconds or 1000 citations). |
+
+Only the first three count as stale and set `--exit-code`. The comparison starts
+from the commit in the memory's `git-head-<sha>` tag, which `harvest` writes, or
+else from the newest commit when the memory was created. A memory you save just
+before committing the work it describes can therefore show as `changed`.
+
+The check covers citations, not whether the note is true. It calls no model,
+sends nothing anywhere, and changes no memory, configuration or repository file.
+Git filters and other commands configured in the repository are not run. The command
+never creates or upgrades the store, so one written by an older release has to be
+upgraded first, for example by `mm status`; SQLite may leave `-wal` and `-shm`
+files next to it. The MCP tool runs in the server, which opens the store as
+usual, and checks the registered project root; to check a linked worktree, run the
+command inside it, where it reads the memories of the main worktree's project ([ADR-0049](../../adr/0049-code-citations-verified-at-read-time.md)).
 
 ### Memory hygiene — `mm memory doctor`
 

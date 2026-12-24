@@ -32,6 +32,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
+  there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
+  of your newest memories and compare each with the commit the memory was written against. A
+  renamed file is reported with its current path and a deleted one with the commit that deleted
+  it. An edit elsewhere in a file does not flag a memory that cites specific lines. A path that was
+  never in the branch, or was already gone when the memory was written, is reported as not
+  checkable, not as stale. No model is called, no memory, configuration or repository file is
+  changed, and no Git filter or other command configured in the repository is run. The command
+  also never creates or upgrades the store. `--exit-code` exits 1 when a memory is stale. In
+  `core` mode agents reach it as `mem_do(action="verify_code")`; `full` mode now has 97 tools. See
+  [Check cited code](docs/guides/reference/organization-maintenance.md#check-cited-code--mm-memory-verify)
+  and [ADR-0049](docs/adr/0049-code-citations-verified-at-read-time.md).
+
 - **`mm memory doctor` reports chunks that a directory also stores under another source (#4411).**
   `copied_chunks` gives, for each configured directory, how many of its chunks of 200 or more
   characters have the same content hash as a chunk under another source file, and how many of

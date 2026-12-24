@@ -32,6 +32,7 @@ class TestToolRegistry:
             "crud",
             "namespace",
             "tags",
+            "verification",
             "sessions",
             "scratch",
             "relations",
