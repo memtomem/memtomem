@@ -48,6 +48,7 @@ from typing import Any, Literal
 
 import click
 
+from memtomem._runtime_paths import scrub_text
 from memtomem.constants import default_system_prefixes
 from memtomem.models import has_namespace_prefix
 
@@ -217,11 +218,11 @@ async def run_with_progress(
             return ""
         if isinstance(item, tuple):
             file, done, total = item
-            return f"{Path(file).name} ({done}/{total})"[:60]
+            return f"{scrub_text(Path(file).name)} ({done}/{total})"[:60]
         # Legacy str case: the existing ``progress`` branch passes a path str.
         # ``Path(...).name`` (not ``rsplit("/", 1)``) handles Windows
         # backslash paths correctly.
-        return Path(str(item)).name[:40]
+        return scrub_text(Path(str(item)).name)[:40]
 
     def _ensure_bar(length: int) -> None:
         # Lazy creation. Callers pass the file-unit length they know about
@@ -386,7 +387,7 @@ def print_blocked_summary(
     bypassable = blocked - blocked_project_shared
     click.secho(f"  {blocked} file(s) blocked by redaction guard:", fg="yellow")
     for p in blocked_paths:
-        click.secho(f"    {p}", fg="yellow")
+        click.secho(f"    {scrub_text(str(p))}", fg="yellow")
     if bypassable:
         click.secho(f"  → {bypass_hint}", fg="yellow")
         # #2076: the standing alternative to the one-shot valve. Only for
@@ -432,7 +433,7 @@ def print_exempted_summary(
         fg="yellow",
     )
     for p in exempted_paths:
-        click.secho(f"    {p}", fg="yellow")
+        click.secho(f"    {scrub_text(str(p))}", fg="yellow")
 
 
 def print_missing_vector_advisory(*, chunks_missing_vectors: int, force_hint: str) -> None:
@@ -571,10 +572,10 @@ def print_index_errors(
         if _REDACTION_BLOCKED_RE.search(err):
             continue
         if err in retryable_set:
-            click.echo(click.style(f"  ERROR (retryable): {err}", fg="yellow"))
+            click.echo(click.style(f"  ERROR (retryable): {scrub_text(err)}", fg="yellow"))
             rendered_retryable = True
         else:
-            click.echo(click.style(f"  ERROR: {err}", fg="red"))
+            click.echo(click.style(f"  ERROR: {scrub_text(err)}", fg="red"))
     if rendered_retryable:
         click.secho(f"  → {retry_hint}", fg="yellow")
 

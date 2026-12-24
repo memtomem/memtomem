@@ -138,6 +138,7 @@ def config_set(key: str, value: str) -> None:
     from memtomem.config import (
         _migrate_auto_discover_once,
         assign_section_fields,
+        rejected_sections,
         save_config_overrides,
         validation_error_message,
     )
@@ -184,12 +185,14 @@ def config_set(key: str, value: str) -> None:
     # Only an accepted proposal may trigger the legacy migration. Apply it to
     # the pre-edit config, preserving the old ordering (including an explicit
     # auto_discover edit), then apply the already-validated requested value.
-    _migrate_auto_discover_once(cfg)
+    # A repair can still be refused below, and then the file must be unchanged.
+    if section_name not in rejected_sections(cfg):
+        _migrate_auto_discover_once(cfg)
     section_obj = getattr(cfg, section_name)
     old_val = assign_section_fields(section_obj, {field_name: coerced})[field_name]
 
     try:
-        receipt = save_config_overrides(cfg)
+        receipt = save_config_overrides(cfg, changed={key}, repair=True)
     except ValueError as e:
         click.echo(click.style(f"{key}: {e}", fg="red"))
         raise SystemExit(1)
@@ -283,7 +286,8 @@ def _rebuild_fts(
         retry_cmd = retry_command or f"mm config set search.tokenizer {requested}"
         click.echo(
             click.style(
-                f"error: search.tokenizer was saved, but the FTS index rebuild failed: {e}",
+                f"error: search.tokenizer was saved, but the FTS index rebuild failed: "
+                f"{scrub_text(str(e))}",
                 fg="red",
             )
         )

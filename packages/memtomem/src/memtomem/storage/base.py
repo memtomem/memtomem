@@ -330,6 +330,7 @@ class StorageBackend(Protocol):
         metadata_filter: SearchMetadataFilter | None = None,
         source_filter: str | None = None,
         *,
+        probe_namespace: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]: ...
     async def dense_search(

@@ -54,6 +54,7 @@ from memtomem.cli.memory_doctor_cmd import (
 from memtomem.config import Mem2MemConfig
 from memtomem.storage.sqlite_backend import SqliteBackend
 from memtomem.storage.sqlite_helpers import norm_path
+from test_pre_image_bounded_read import _release_a_blocked_reader, needs_fifo
 
 
 # ── Pure: parser ────────────────────────────────────────────────────
@@ -1040,7 +1041,9 @@ async def test_a_missing_source_under_a_retain_dir_is_archived_not_stale(doctor_
         await backend.close()
 
     (report,) = [
-        r for r in _gather_reports(config=config, inspect_dirs=[mem_dir]) if r.path != "(unowned)"
+        r
+        for r in _gather_reports(config=config, inspect_dirs=[mem_dir])
+        if not r.path.startswith("(")
     ]
     by = _findings_by_check(report)
     ghost = [norm_path(mem_dir / "ghost.md")]
@@ -1080,7 +1083,9 @@ async def test_an_unreadable_source_under_a_retain_dir_stays_stale(doctor_env, m
     )
 
     (report,) = [
-        r for r in _gather_reports(config=config, inspect_dirs=[mem_dir]) if r.path != "(unowned)"
+        r
+        for r in _gather_reports(config=config, inspect_dirs=[mem_dir])
+        if not r.path.startswith("(")
     ]
     by = _findings_by_check(report)
     assert "archived_source" not in by
@@ -1107,7 +1112,9 @@ async def test_a_source_that_is_a_symlink_loop_is_reported_stale(doctor_env):
         pytest.skip(f"symlinks unavailable: {exc}")
 
     (report,) = [
-        r for r in _gather_reports(config=config, inspect_dirs=[mem_dir]) if r.path != "(unowned)"
+        r
+        for r in _gather_reports(config=config, inspect_dirs=[mem_dir])
+        if not r.path.startswith("(")
     ]
     by = _findings_by_check(report)
     assert "archived_source" not in by
@@ -1129,7 +1136,7 @@ async def test_present_but_held_source_is_reported(doctor_env):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = next(r for r in reports if r.path != "(unowned)")
+    report = next(r for r in reports if not r.path.startswith("("))
     held = _findings_by_check(report)["held_source"]
     assert held.severity == "warn"
     assert held.items == [norm_path(source)]
@@ -1156,7 +1163,7 @@ async def test_virtual_policy_summary_is_not_a_stale_disk_source(doctor_env):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = next(r for r in reports if r.path != "(unowned)")
+    report = next(r for r in reports if not r.path.startswith("("))
     stale = _findings_by_check(report).get("stale_source")
     assert stale is None or str(virtual) not in stale.items
 
@@ -1191,7 +1198,7 @@ async def test_analysis_detects_all_drift_classes(doctor_env):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    dir_reports = [r for r in reports if r.path != "(unowned)"]
+    dir_reports = [r for r in reports if not r.path.startswith("(")]
     assert len(dir_reports) == 1
     report = dir_reports[0]
 
@@ -1277,7 +1284,7 @@ async def test_multi_entry_index_reports_accurately(tmp_path, monkeypatch):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    by = _findings_by_check([r for r in reports if r.path != "(unowned)"][0])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
 
     # Defect 1: every listed file is seen as listed — no false orphans. Before
     # the fix, second.md and nested.md (position ≥2) and prose.md (prose-prefixed
@@ -1330,7 +1337,7 @@ async def test_paren_filename_resolves_instead_of_being_flagged(tmp_path, monkey
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = [r for r in reports if r.path != "(unowned)"][0]
+    report = [r for r in reports if not r.path.startswith("(")][0]
 
     # Resolved, listed, indexed — a clean line in every respect.
     assert report.findings == []
@@ -1358,7 +1365,7 @@ async def test_dead_link_is_reported_beside_an_unreadable_one(tmp_path, monkeypa
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    by = _findings_by_check([r for r in reports if r.path != "(unowned)"][0])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
 
     assert by["broken_link"].severity == "error"
     assert by["broken_link"].items == ["L1 [missing_target] gone.md"]
@@ -1392,7 +1399,7 @@ async def test_contested_label_is_warn_not_broken_nor_dangling(tmp_path, monkeyp
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    by = _findings_by_check([r for r in reports if r.path != "(unowned)"][0])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
 
     assert by["broken_link"].items == ["L1 [missing_target] gone.md"]
     assert by["ambiguous_index_line"].severity == "warn"
@@ -1430,7 +1437,7 @@ def test_dangling_wikilink_is_info_never_error(tmp_path, monkeypatch):
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = [r for r in reports if r.path != "(unowned)"][0]
+    report = [r for r in reports if not r.path.startswith("(")][0]
     by = _findings_by_check(report)
 
     dangling = by["dangling_wikilink"]
@@ -1480,7 +1487,9 @@ def test_wikilink_resolution_edges(tmp_path, monkeypatch):
     config.indexing.memory_dirs = [mem_dir]
 
     report = [
-        r for r in _gather_reports(config=config, inspect_dirs=[mem_dir]) if r.path != "(unowned)"
+        r
+        for r in _gather_reports(config=config, inspect_dirs=[mem_dir])
+        if not r.path.startswith("(")
     ][0]
     by = _findings_by_check(report)
 
@@ -1517,7 +1526,7 @@ async def test_unread_pointer_is_reported_beside_a_good_link(tmp_path, monkeypat
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    by = _findings_by_check([r for r in reports if r.path != "(unowned)"][0])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
 
     assert by["ambiguous_index_line"].severity == "warn"
     assert "[B](b.md" in by["ambiguous_index_line"].items[0]
@@ -1547,7 +1556,7 @@ async def test_unresolvable_target_feeds_neither_conclusion(tmp_path, monkeypatc
     config.indexing.memory_dirs = [mem_dir]
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    report = [r for r in reports if r.path != "(unowned)"][0]
+    report = [r for r in reports if not r.path.startswith("(")][0]
     by = _findings_by_check(report)
 
     assert by["ambiguous_index_line"].severity == "warn"
@@ -1588,7 +1597,7 @@ async def test_clean_dir_has_no_findings(tmp_path, monkeypatch):
         await backend.close()
 
     reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
-    dir_reports = [r for r in reports if r.path != "(unowned)"]
+    dir_reports = [r for r in reports if not r.path.startswith("(")]
     assert len(dir_reports) == 1
     assert dir_reports[0].findings == []
 
@@ -5108,3 +5117,71 @@ class TestWikilinkMatcherIsLinear:
         parsed = parse_memory_index("- [[memo]](note) then [[a&#10;b|c&#10;d]]\n")
         assert parsed.entries == ()
         assert parsed.wikilinks == ((1, "memo"),)
+
+
+class TestReadIndexableContent:
+    """The doctor's reader has the indexer's file type check, read limit and decoding (#4382)."""
+
+    @needs_fifo
+    def test_a_pipe_with_no_writer_is_declined_without_waiting(self, tmp_path):
+        from memtomem.cli.memory_doctor_cmd import _read_indexable_content
+
+        pipe = tmp_path / "note.md"
+        os.mkfifo(pipe)
+        with _release_a_blocked_reader(pipe) as rescues:
+            content = _read_indexable_content(pipe)
+
+        assert rescues == []
+        assert content is None
+
+    def test_a_file_that_outgrew_its_stat_is_read_no_further_than_the_limit(
+        self, tmp_path, monkeypatch
+    ):
+        import memtomem.indexing.engine as engine_mod
+        from memtomem.cli.memory_doctor_cmd import _read_indexable_content
+
+        note = tmp_path / "note.md"
+        note.write_bytes(b"x" * 100)
+        taken: list[int] = []
+        real_stat, real_fstat, real_read = Path.stat, os.fstat, os.read
+
+        def emptied(info):
+            fields = list(info)
+            fields[6] = 0  # st_size
+            return os.stat_result(fields)
+
+        def counted_read(descriptor, size):
+            block = real_read(descriptor, size)
+            taken.append(len(block))
+            return block
+
+        with monkeypatch.context() as m:
+            m.setattr(engine_mod, "_MAX_INDEX_FILE_BYTES", 10)
+            m.setattr(Path, "stat", lambda self, **kw: emptied(real_stat(self, **kw)))
+            m.setattr(os, "fstat", lambda fd: emptied(real_fstat(fd)))
+            m.setattr(os, "read", counted_read)
+            content = _read_indexable_content(note)
+
+        assert content is None
+        assert sum(taken) == 11
+
+    @pytest.mark.parametrize(
+        ("data", "text"),
+        [
+            (b"a\r\nb\rc\n", "a\nb\nc\n"),
+            (b"\xef\xbb\xbfa\n", "\ufeffa\n"),
+            (b"a\xff\r\nb", "a\ufffd\nb"),
+            (b"", ""),
+        ],
+        ids=["newlines", "bom", "not-utf8", "empty"],
+    )
+    def test_the_text_is_decoded_as_the_indexer_decodes_it(self, tmp_path, caplog, data, text):
+        from memtomem.cli.memory_doctor_cmd import _read_indexable_content
+
+        note = tmp_path / "note.md"
+        note.write_bytes(data)
+        with caplog.at_level(logging.WARNING):
+            content = _read_indexable_content(note)
+
+        assert content == text
+        assert caplog.records == []  # the indexer warns about bytes that are not UTF-8

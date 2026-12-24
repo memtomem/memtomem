@@ -45,6 +45,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   [Check cited code](docs/guides/reference/organization-maintenance.md#check-cited-code--mm-memory-verify)
   and [ADR-0049](docs/adr/0049-code-citations-verified-at-read-time.md).
 
+- **`mm memory doctor` reports chunks that a directory also stores under another source (#4411).**
+  `copied_chunks` gives, for each configured directory, how many of its chunks of 200 or more
+  characters have the same content hash as a chunk under another source file, and how many of
+  them have a copy under each other directory. It makes a copied directory tree visible, such as
+  an older snapshot of host memory folders indexed beside the current ones. Informational: it
+  does not change the exit code, and search is unchanged.
+
+- **`mm memory doctor` reports what a rebuild from the files would not restore (#4343).**
+  `rebuild_namespace` lists the files stored in a namespace that `mm index` into an empty database
+  would not give them, with both names. `db_only_state` counts working state that is in no file:
+  access and use counts, importance scores, cross-reference edges, policy summaries, sessions,
+  schedules and memory policies. Both are informational and do not change the exit code.
+
 - **`embeddinggemma-2` can be selected as a local ONNX embedding model.** It is multilingual,
   Apache-2.0 licensed and a ~1.1 GB download, about half of `bge-m3`; it uses about 2 GB of
   memory while loaded. Choose it in `mm init` or set `embedding.model=embeddinggemma-2`
@@ -52,6 +65,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reset, which deletes its vectors, and then force re-indexed.
 
 ### Changed
+
+- **An English-only reranker skips queries it cannot read.** With reranking on and an English-only
+  model, including the default `Xenova/ms-marco-MiniLM-L-6-v2`, a query with letters from a
+  non-Latin script now keeps the fused order, as with `rerank=false`. Before, the model reordered
+  those results: on the repository's bilingual benchmark, Korean nDCG@10 was 0.52 without it and
+  0.35 with it. Queries in Latin letters, multilingual models and custom models are reranked as
+  before, and reranking stays off by default. When `rerank=true` has no effect, the search hint now
+  names both possible reasons. The `mm init` reranker step says which queries the English model
+  skips and shows the command for a larger candidate pool.
+
+- **Searches are faster on a store with no session summary (part of #3331).** A search that names no
+  namespace also looks for matching session summaries. That lookup matched the query against the
+  whole store even when there was no summary to find; it now checks for one first. The
+  results and their order stay the same. A query the keyword index cannot parse no longer counts as
+  a failed summary lookup on such a store.
 
 - **`mm memory doctor` no longer says a file changed on disk when its tags were changed in the
   index (#4343).** Renaming, merging, deleting or replacing tags and auto-tagging write the index and
@@ -72,8 +100,76 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm collection search slack "incident review" --json` and `mm collection disconnect slack`.
   The `search` summary named a `NAME` argument the usage line does not show; it now reads
   "Search one collection for QUERY and show links to the original results."
+- **`mem_do` help no longer redirects the `advanced` and `ingest` categories.** 0.7.16 split them
+  up and answered the old names with where each action had moved. Asking for either name now lists
+  the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
+
+- **The configuration guide says which paths an exclude pattern is matched against (#4411).** It
+  said only the path relative to the `memory_dirs` root. A pattern is also matched against the
+  file's resolved absolute path, which is what tells apart two roots that hold the same file
+  names; the guide now says so and gives a pattern that excludes some sibling directories and
+  keeps the others.
+
+- **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
+  (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
+  writer, and a file that grew after its size was checked was read whole. The report now reads
+  each memory file with the indexer's reader and skips one that is not a regular file or is over
+  the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
+  is read separately and is not covered.
+
+- **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
+  logging on, each answered request wrote the full configured URL to the log of `mm` and of the
+  servers, and a failed embedding put it into the output of `mm index` and the reply of
+  `mem_index`. A credential in that URL, such as `https://user:password@host`, `?api_key=...` or
+  the path of a webhook, was shown with it. They now show `https://host`, and the standard phrase
+  for the status code instead of the server's own. An API key copied with its line break was
+  quoted by the error it caused, which now says what is wrong with it instead; such a key, and a
+  `base_url` without `http://` or `https://` and a host, are refused before anything is sent.
+  Other requests are sent as before. If you use such a URL, treat the credential as
+  exposed to whoever can read those logs. Applications that use memtomem as a library keep their
+  own logging of requests.
+
+- **`mm init` ends with commands that work after an embedding switch (#3932).** Re-running
+  `mm init` over a database whose recorded embedding differs from the new configuration reported
+  the mismatch, but "Next steps" still began with a plain `mm index <memory dir>`. That command
+  exits 1 while the reset is pending, and after a reset accepted in the wizard it reports the
+  existing chunks as unchanged and writes no vectors. "Next steps" now names
+  `mm embedding-reset --mode apply-current` and then `mm index --force <memory dir>` while the
+  reset is pending, and `mm index --force <memory dir>` after an accepted reset that left chunks
+  to re-embed. A switch to the Minimal preset keeps the plain `mm index` after the reset. When
+  init has already printed the ordered keyword-index recovery (Minimal to Korean-optimized), step
+  1 points at that list. The `mm index --force` step says that it re-embeds what was indexed from
+  that directory and is to be repeated for any other indexed path. With several memory
+  directories it also says to repeat it for each and names `mm config show` as the place that
+  lists them. The wizard no longer offers to index existing files while the reset is pending,
+  where that run was refused, or after a reset that left chunks to re-embed, where it wrote no
+  vectors for them.
+
+- **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
+  whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
+  JSON: the file is backed up, the reason is shown, and the settings start from empty. A section
+  that init writes and that is not an object, such as `"embedding": 5`, was replaced without a
+  backup or ended in a traceback; it now gets one, as do `namespace.rules` that are not a list of
+  objects when provider rules are added to them. When the backup cannot be made, init stops and
+  leaves `config.json` as it is, for invalid JSON too, where it used to go on and replace the file.
+
+- **`mm reset` no longer deletes the default store when the config names another one it cannot
+  read (#4389).** With a `config.json` or `config.d` file that was not valid JSON, or whose `storage`
+  section was rejected, or that was a link to a missing file, the reset fell back to `~/.memtomem/memtomem.db`, deleted what it held and
+  reported success. It now refuses and names the file; `--yes` and `--force` do not override that.
+  A config file it may not read refuses the same way, where the reset ended in a traceback or, on
+  Python 3.14, went on to the default store. When `MEMTOMEM_STORAGE__SQLITE_PATH` sets the path the
+  files do not decide it, and one that cannot be used does not stop the reset, though a config
+  path it may not read still does. The reset also refuses if that variable is set but the path in
+  effect is not its value, as with `MEMTOMEM_STORAGE=null`. `mm uninstall` still works with a
+  broken config: it uses the path the usable part names, or else the default one, and now prints a
+  warning in these cases.
+
+- **`mem_dedup_remove` rechecks the kept member after removing the duplicate lines (#3425).**
+  A change to the kept file or its index rows between the two checks now triggers rollback,
+  even if an indexing pass already certified the new content.
 
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
@@ -83,6 +179,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   commands such as `mm status`, leaves such a file alone too and tries again at the next start. A
   server that started while the file was broken also refuses to save until it has loaded the
   repaired file, because it would write its fallback values over it.
+
+- **Saving a setting no longer removes a `config.json` section that failed validation (#4363).** Such
+  a section is ignored when the file is loaded. The next save of any setting then removed its values
+  from the file, and the `auto_discover` migration, which `mm status` can run too, replaced its
+  `memory_dirs`. Saves and the migration now leave the section as it is. `mm config set` can still
+  repair it, keeps the section's other values, and exits 1 when the section would stay invalid.
+  **Changed:** the Web UI (HTTP 409) and the MCP `mem_config` tool no longer save a change to such a
+  section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
+  no longer drops an `indexing` value that equals a default.
+
+- **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
+  `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
+  directories, so they were gone once the variable was unset. The migration now waits for a start
+  without the variable. Until then `memory_dirs` is the variable's value alone; the first start used
+  to add the provider directories, such as `~/.codex/memories`, to it. Loading the session-trace
+  settings, as `mm session start` does, no longer runs the migration.
 
 - **`mm init` no longer saves a configuration the server cannot use when the embedding model
   changes (#4328).** Settings that only fit the previous model, such as an int8 `onnx_variant` or
@@ -95,6 +207,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   still ends a `--non-interactive` run before the save. The check does not run when an
   environment variable sets the provider, model or dimension, and it does not open a relative
   tokenizer or artifact path, or any tokenizer file when `tokenizers` is not installed.
+
+- **`mm memory doctor` no longer writes text the redaction guard refuses to the debug log.** For a
+  file with a key spelled with escapes (`api\u005fkey`) in malformed YAML, the parser error in the
+  DEBUG log quoted the line. The doctor now silences that log with the same scan the guard uses.
+
+- **`mm memory doctor` no longer stops when a registered project directory is a symlink loop.** It
+  exited with an error as soon as an indexed file lay in a `.memtomem/memories` directory. It now
+  skips the staleness and namespace checks for that file and finishes the report. A file whose chunks are deleted
+  while the report runs is now counted under `db_coverage` and not also under `cold_candidate`.
 
 - **An embedding reset also refuses when a config file could not be used at all (#4336).** When the
   configuration was loaded with a `config.json` or `config.d` file that is unreadable, is not valid
@@ -192,6 +313,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   be the project root itself, compared as the same directory rather than by spelling, and
   otherwise refuses before registering. A linked worktree, whose `.git` is a file, still
   registers.
+
+- **Text from `config.json` is escaped in the loader warnings and in the `mm init` summary (#4357).**
+  A newline or control character in a value reached the terminal as it was, so it could forge an
+  output line or send a terminal control sequence. The warnings about a rejected or unknown
+  setting, and the removed-settings, preserved-settings, embedding-reset and remote-endpoint
+  notices of `mm init`, now show such characters as escapes, as `mm config show` does. The saved
+  values are not changed.
+- **`mm init` no longer prints API keys and other secrets from an existing `config.json` (#4368).**
+  The "Preserved from existing config" list showed values such as `llm.api_key` and
+  `webhook.secret` in plain text; it now shows them as `***`. `--fresh` removed the Langfuse keys
+  and host and printed the secret key; it now keeps them, as it keeps the other credentials and
+  endpoints. If the output of an earlier `mm init` run was saved or shared, for example in a CI
+  log, replace the keys it shows.
+- **The `mm init --fresh` summary says what it removed from `config.json` (#4372).**
+  It called the built-in default the new value of a removed setting, but `config.d`, an environment
+  variable or the embedding profile can supply another one. The summary also masks a value nested
+  under a secret key.
+
+- **The rest of `mm init` shows paths, rule globs, stored model names and errors with escapes
+  (#4390).** A line break or control character in one of them could still forge an output line or
+  send a terminal control sequence. The `mm index <path>` commands it suggests quote a path that
+  needs it. A configuration the loader refuses after the save ends `mm init` with a plain error
+  instead of a traceback. The blocked-file, exemption and error lists of `mm index` and the
+  warning about a different stored embedding model escape their text as well.
 
 ### Security
 
