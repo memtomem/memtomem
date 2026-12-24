@@ -26,7 +26,8 @@ from memtomem.server.helpers import _set_config_key
 MARK = "credentialmark"
 _RULE = {"path_glob": 5, "namespace": "x", "api_key": MARK}
 
-# Every setting whose value is a credential, or a URL that can hold one.
+# The settings that hold a credential, or a URL that can hold one, and that the section
+# validation refuses. The Langfuse ones are converted before it; see their own test.
 CREDENTIAL_SETTINGS = [
     ("embedding", "api_key"),
     ("embedding", "base_url"),
@@ -74,6 +75,16 @@ def test_a_credential_of_the_wrong_type(home, caplog, section, name, wrong, laye
     assert [(e.section, e.layer) for e in config.load_diagnostics] == [(section, layer)]
     # The serializer warning was the only text that named the field.
     assert f"{name}: Input should be a valid string" in config.load_diagnostics[0].error
+
+
+@pytest.mark.parametrize("layer", ["config.json", "config.d"])
+@pytest.mark.parametrize("wrong", [[MARK], {"k": MARK}], ids=["list", "object"])
+@pytest.mark.parametrize("name", ["langfuse_secret_key", "langfuse_host"])
+def test_a_langfuse_credential_of_the_wrong_type(home, caplog, name, wrong, layer) -> None:
+    _write(home, layer, {"session_trace": {name: wrong}})
+    config, reported = _load(caplog)
+    assert name in reported
+    assert MARK not in reported + str(getattr(config.session_trace, name))
 
 
 @pytest.mark.parametrize("layer", ["config.json", "config.d"])
@@ -128,12 +139,14 @@ def test_an_object_for_the_extensions_is_refused_in_a_fragment(
     home, caplog, value, problem
 ) -> None:
     """The field reads any iterable: an object turned on every extension it names."""
+    before = Mem2MemConfig().indexing
     _write(home, "config.d", {"indexing": {"supported_extensions": value, "max_chunk_tokens": 777}})
-    config, reported = _load(caplog)
-    assert f"indexing.supported_extensions from {home}" in reported
-    assert problem in reported
-    assert config.indexing.supported_extensions == config_module.DEFAULT_SUPPORTED_EXTENSIONS
-    assert config.indexing.max_chunk_tokens == 777  # the rest of the section applies
+    config, _reported = _load(caplog)
+    [entry] = config.load_diagnostics
+    assert (entry.section, entry.layer) == ("indexing", "config.d")
+    assert entry.error == f"supported_extensions: {problem}"
+    # The whole section is dropped: a part of it could index files nobody chose.
+    assert config.indexing == before
 
 
 def test_the_mcp_reply_does_not_repeat_a_rejected_list() -> None:
@@ -142,13 +155,16 @@ def test_the_mcp_reply_does_not_repeat_a_rejected_list() -> None:
     assert MARK not in reply
 
 
-def test_init_masks_a_credential_in_a_setting_it_refuses(home) -> None:
-    _write(home, "config.json", {"embedding": {"threads": {"api_key": MARK}}})
+@pytest.mark.parametrize("value", [{"token": MARK}, [MARK]], ids=["object", "list"])
+def test_init_names_the_type_of_a_structure_it_refuses(home, value) -> None:
+    _write(home, "config.json", {"embedding": {"threads": value}})
     result = CliRunner().invoke(
         cli, ["init", "--non-interactive", "--provider", "none", "--mcp", "skip"]
     )
     assert result.exit_code == 1, result.output
-    assert "embedding.threads = " in result.output
+    assert f"    - embedding.threads = {type(value).__name__}" in result.output.splitlines()
+    assert "threads: Input should be a valid integer" in result.output
+    assert "(threads)" not in result.output  # the field is named once
     assert MARK not in result.output
 
 

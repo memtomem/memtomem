@@ -14661,7 +14661,7 @@ class TestRetainedModelSettingsValidation:
 
         assert isinstance(result.exception, SystemExit)
         assert result.exit_code == 1
-        assert "Input should be a valid list (read_only_memory_dirs)" in result.output
+        assert "read_only_memory_dirs: Input should be a valid list" in result.output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
 
     def test_unknown_home_in_a_path_is_refused_without_a_traceback(
