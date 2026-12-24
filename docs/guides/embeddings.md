@@ -259,7 +259,9 @@ To change the embedding model of a store that already holds memories:
    settings work together; `mm config show` does not. A warning that the stored and configured
    embeddings differ is expected here. If it stops with an error instead, fix that first: with E5,
    for example, an `indexing.chunk_model_tokens` above 512 left from the old model lets the reset
-   delete the vectors, and then `mm index` cannot start.
+   delete the vectors, and then `mm index` cannot start. `mm status` does not load the model or
+   contact a provider. For an ONNX model, run `mm warmup`, which loads it; for Ollama or OpenAI,
+   make sure that the server, the model and the API key work.
 5. **Reset, then re-embed each path from step 2:**
 
    ```bash
@@ -272,10 +274,12 @@ To change the embedding model of a store that already holds memories:
    again is harmless until you re-embed.
 
    `mm index --force` refuses a file whose stored chunks span several namespaces, and names it in
-   an error. Its chunks stay, but without vectors. To give the whole file one namespace, run
-   `mm index --force --namespace <name> <file>`. To keep them apart, move each namespace's text to
-   its own file and index the new files with `--namespace <name>`; then run `mm index` on the
-   original file without `--force`, which drops the moved chunks, and once more with it.
+   an error. Its chunks stay, but without vectors. Choose one namespace for the whole file with
+   `mm index --force --namespace <name> <file>`. To keep the namespaces apart, first copy each part
+   that should move to its own file and index that file with the same command. Check that it does not
+   report `Indexed 0 file(s)`, which means the file was skipped, for example by an exclude pattern.
+   Only then remove the part from the original, and run the command on the original with the
+   namespace of what is left.
 6. **Check `mm status`**: it shows the new model and no mismatch warning. Unless the provider is
    `none`, the two `Dense vectors` counts should be equal. If they are not, look for a path you did
    not re-embed, a source file that is gone, or an error from `mm index`. The summaries that the
