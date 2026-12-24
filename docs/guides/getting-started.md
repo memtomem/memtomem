@@ -371,10 +371,12 @@ path. See [Embeddings](embeddings.md#ollama-local-server).
 
 ### "Embedding dimension mismatch"
 
-Stop other memtomem processes, run `mm embedding-reset`, choose the intended
-model, and re-index with `mm index --force <memory_dir>` — a plain `mm index`
-skips the surviving chunks as `unchanged` and writes no vectors. See
-[Switching models](embeddings.md#switching-models-on-an-existing-index).
+The configured embedding settings differ from the ones the store was built
+with. If you meant to change them, follow
+[Switching models](embeddings.md#switching-models-on-an-existing-index): the
+steps there reset the vector index and re-embed your files. If you did not,
+see [Reset Flow](configuration.md#reset-flow) for restoring the stored
+settings.
 
 ### "No such command" when running `mm`
 

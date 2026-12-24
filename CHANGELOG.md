@@ -86,6 +86,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
+  (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
+  writer, and a file that grew after its size was checked was read whole. The report now reads
+  each memory file with the indexer's reader and skips one that is not a regular file or is over
+  the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
+  is read separately and is not covered.
+
 - **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
   logging on, each answered request wrote the full configured URL to the log of `mm` and of the
   servers, and a failed embedding put it into the output of `mm index` and the reply of
