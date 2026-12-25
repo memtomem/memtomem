@@ -870,6 +870,15 @@ health watchdog keeps using the cwd, and so do the context gateway's
 `context_*` actions. They resolve their project separately, and moving them
 would change which project's artifact files they write.
 
+**Amended 2026-12-24 (#3948): a registered main checkout answers for its
+linked worktrees.** When no registered root contains the caller's directory,
+a directory that the repository of a registered main checkout lists as a
+linked git worktree resolves to that checkout's project. Containment is
+judged first, so no answer it gives changes. A worktree list that is there
+and cannot be read refuses a filter that reaches a project tier, for the
+reason an unresolvable directory does. Details and the trust boundary are in
+[ADR-0050](0050-linked-worktrees-share-the-main-checkouts-project.md).
+
 **Amended 2026-10-31 (#2923): re-indexing keeps a project row's scope.** A
 re-index classifies by path against the tiers registered at that moment, so
 the guard on `mem_edit` and `mem_delete` above was one surface of a rule that

@@ -4459,6 +4459,14 @@ def save_config_overrides(
     checked against the values being saved, and can conflict with them once
     the variable is unset.
 
+    An existing entry is also kept while a ``config.d`` file, or its section in
+    one, is rejected as a whole, because the comparand then lacks what the
+    fragment would set (#4386). A single skipped field does not count. The entry
+    is pruned as before when *changed* names the field, when *config* holds
+    another value than the file gives, and for ``memory_dirs``, which the
+    ``auto_discover`` migration writes too. The kept entry can conflict with the
+    fragment once that is fixed.
+
     This closes three silent-persistence patterns in one mechanism:
 
     - default-equal fields (PR #256 drop-default) — comparand contains
@@ -4544,6 +4552,11 @@ def save_config_overrides(
             embedding_context=identity,
             _fragment_snapshots=fragments,
         )
+        # Sections whose config.d content was ignored, so the comparand may lack
+        # it. ``None`` stands for a file that could not be used at all.
+        unapplied = {e.section for e in comparand.load_diagnostics}
+        if "embedding" in unapplied:
+            unapplied.add("indexing")  # its generated defaults follow the profile
         # Rebase a copy of the live config onto the same saved identity and
         # regenerate only unset profile values. Preserve the caller's object
         # and explicit-field tracking even when its runtime identity diverges.
@@ -4598,6 +4611,15 @@ def save_config_overrides(
                     # sets, so this match does not make that value redundant.
                     named = requested is not None and f"{section_name}.{key}" in requested
                     if not named and env_var_owning(section_name, key) is not None:
+                        continue
+                    # Nor does it while config.d content for the section is ignored.
+                    # A live value the file does not give is an edit, not a kept entry.
+                    if (
+                        not named
+                        and not unapplied.isdisjoint({None, section_name})
+                        and key not in _EXTRA_MUTATION_FIELDS.get(section_name, set())
+                        and live_val == getattr(getattr(saved, section_name), key, None)
+                    ):
                         continue
                     section_data.pop(key, None)
                 else:
