@@ -14688,8 +14688,18 @@ class TestRetainedModelSettingsValidation:
                     "project_memory_dirs": ["~no-such-user/notes"],
                 },
             ),
+            (
+                "embedding.onnx_artifact_path ~no-such-user/bge-int8",
+                {
+                    "provider": "onnx",
+                    "model": "bge-m3",
+                    "dimension": 1024,
+                    "onnx_variant": "int8-arm64",
+                    "onnx_artifact_path": "~no-such-user/bge-int8",
+                },
+            ),
         ],
-        ids=["tokenizer", "read-only", "project"],
+        ids=["tokenizer", "read-only", "project", "artifact"],
     )
     def test_unknown_home_in_a_path_is_refused_naming_the_setting(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, section: dict
@@ -14703,7 +14713,7 @@ class TestRetainedModelSettingsValidation:
 
         real = Path.expanduser
         monkeypatch.setattr(Path, "expanduser", no_home)
-        prior = {"indexing": section}
+        prior = {setting.partition(".")[0]: section}
         home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
 
         result = self._init(monkeypatch, home, "bge-m3")
