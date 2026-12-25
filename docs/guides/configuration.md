@@ -480,6 +480,11 @@ the local server itself forwards requests to a hosted model. The `openai` LLM pr
 default, `http://localhost:11434`. The `anthropic` provider replaces that exact
 value with `https://api.anthropic.com`, even when you set it explicitly.
 
+If a `base_url` contains a user name or password, percent-encode `@`, `/`, `?`, and `#`
+in it. An unencoded `/` ends the host part early, so the request would go to another host.
+A `base_url` with an unencoded `@` after the host part is therefore refused; write one that
+belongs to the path as `%40`.
+
 To see which endpoints your configuration sends text to, run `mm status` (or
 call `mem_status`): its "Remote inference endpoints" block lists each configured
 embedding, LLM, and reranker endpoint that is not on a loopback address. The

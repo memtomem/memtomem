@@ -30,6 +30,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+- **A provider `base_url` with an unencoded `@` after the host is refused (#4461).** This also
+  affects a URL that worked, such as `https://gateway.example/u/@me`: write the `@` as `%40`. It
+  applies to `embedding.base_url` and `llm.base_url`, in the path, the query and the fragment.
+
 ### Added
 
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
@@ -305,6 +309,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   script that reads one of these from `mm config show --json` or `mem_config` gets the masked form.
   The three `session_trace.langfuse_*` text settings refuse a new value that contains `***`, so a
   masked one cannot be saved over the real one.
+- **A miswritten provider `base_url` no longer shows part of a password as the host (#4461).** In
+  `https://alice:12/34@host`, the unencoded `/` ends the host part, so `alice:12` was listed as
+  the remote endpoint by `mm status`, `mm init`, `mm config set`, `mem_status` and the Web UI, and
+  the API key and note text would be sent there. Such an endpoint is now listed as "an unreadable
+  URL", still as remote, and the embedding and LLM clients refuse the URL before they connect. The
+  same goes for a host with a character that no host name has, as in `https://host\token`.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
