@@ -336,14 +336,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   value took over once the fragment was fixed. A save of another field now leaves such a value alone;
   the configuration guide lists the limits.
 
-- **Saving a setting no longer writes runtime values of other settings to `config.json` (#4431).** `mem_config` without
-  `persist` answers that a value is runtime only, but the next persisted edit of any other setting
-  wrote that value over the saved one. The Web UI's `PATCH /api/config` did the same. Two things
-  follow. An entry that equals the default is no longer removed by a save of another setting, and
-  hides a `config.d` fragment added later; remove it with `mm config unset`. A default
-  `indexing.memory_dirs` is still removed. And a persisted edit is refused when a restart would not
-  accept the file with it, for example because it is valid only beside a runtime value that is not
-  saved. `POST /api/config/save` still saves every running value.
+- **Saving a setting no longer writes runtime values of other settings to `config.json` (#4431).**
+  `mem_config` without `persist` answers that a value is runtime only, but the next persisted edit
+  of any other setting wrote that value over the saved one. The Web UI's `PATCH /api/config` did
+  the same. Two things follow. An entry that equals the default is no longer removed by a save of
+  another setting, and hides a `config.d` fragment added later; remove it with `mm config unset`.
+  A redundant `indexing.memory_dirs` is still removed, unless a variable sets it or `indexing` or
+  `embedding` is ignored. And a persisted edit is refused when a restart would not accept the
+  section, for example because it is valid only beside a runtime value that is not saved. `POST
+  /api/config/save` still saves every running value.
 
 - **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
   `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved

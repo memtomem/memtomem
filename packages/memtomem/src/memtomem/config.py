@@ -2673,7 +2673,7 @@ class UnusableConfigFileError(ValueError):
 
 
 class UnsavedDependencyError(UnusableConfigFileError):
-    """An edit is valid only with values that config.json does not supply (#4431)."""
+    """A load would not accept an edited section of the merged file (#4431)."""
 
 
 def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
@@ -4520,8 +4520,12 @@ def save_config_overrides(
     The edit was validated beside the values in *config*, which can differ from
     what the file, the fragments and the environment give. The merged file is
     therefore loaded once, and :class:`UnsavedDependencyError` is raised,
-    with nothing written, when an edited section would not be accepted. That
-    includes a file that was not accepted before the edit either.
+    with nothing written, when an edited section would not be accepted, also
+    if the file was not accepted before the edit. ``embedding`` and
+    ``indexing`` are checked together, because the profile sets the chunk
+    budget. A fault in a section that is not edited does not refuse the save
+    (#4363). The limits of a single value, such as a maximum, are not checked
+    here: the caller must have applied them.
 
     Without *changed* every field is compared, and one that differs is written.
     An existing entry that matches is still not pruned when the environment
@@ -4749,7 +4753,7 @@ def save_config_overrides(
                     )
                 raise UnsavedDependencyError(
                     f"The edit was not saved because a restart would not accept {path.name} "
-                    f"with it{reason}. `mm config show` lists the values a restart uses now"
+                    f"with it{reason}. `mm config show` lists the values that are set now"
                 )
 
         _atomic_write_json(path, existing)

@@ -228,11 +228,13 @@ save removes a list that equals the lower layers, unless an environment variable
 sets it or the `indexing` or `embedding` section of `config.json` is
 [ignored](#a-section-that-failed-validation).
 
-A save is refused when a restart would not accept the file with it. This
-happens when your change does not fit a value that a restart uses. For example,
-with `rerank.min_pool` 100 saved and 10 set at runtime, persisting
-`rerank.max_pool` 50 is refused. `mm config show` lists the values a restart
-uses now. What helps depends on where the other value comes from:
+A save is refused when a restart would not accept a section you changed. This
+happens when your change does not fit another value that a restart uses. For
+example, with `rerank.min_pool` 100 saved and 10 set at runtime, persisting
+`rerank.max_pool` 50 is refused. `embedding` and `indexing` are checked together.
+A fault in a section you did not change does not refuse the save, and stays in
+the file. `mm config show` lists the values that are set now, also when a restart
+would not accept them. What helps depends on where the other value comes from:
 
 - You changed it at runtime only: save both in one change, or the other one
   first.
@@ -244,11 +246,11 @@ uses now. What helps depends on where the other value comes from:
 It writes every value that differs from the lower layers, runtime changes
 included, and removes the entries that match them, with two exceptions. It does
 not remove an entry that an environment variable hides. It also does not remove
-an entry whose value is still the one the running process uses, in a section
-that a `config.d/` fragment sets, while that section, or the whole fragment, is
-ignored because it is not valid; `indexing` counts as such a section while a
-fragment's `embedding` is ignored. This does not cover `indexing.memory_dirs`, or a
-fragment of which only one field is skipped
+the entries of a section that a `config.d/` fragment sets while that section, or
+the whole fragment, is ignored because it is not valid; `indexing` counts as
+such a section while a fragment's `embedding` is ignored. The second exception
+does not cover an entry whose value you changed at runtime,
+`indexing.memory_dirs`, or a fragment of which only one field is skipped
 ([#4437](https://github.com/memtomem/memtomem/issues/4437)).
 
 An entry that stays can conflict with a fragment that you fix later, and the

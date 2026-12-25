@@ -206,8 +206,9 @@ def mcp_saved_fields() -> dict[str, set[str]]:
 
     ``save_config_overrides`` writes only the fields that a save names, and
     only if they are in this table. Leaving the refused sections out keeps an
-    MCP save from writing them even if it names one; a path under HOME is
-    still respelled ``~/...``, as on every save.
+    MCP save from writing them even if it names one. Two changes outside the
+    table remain, as on every save: a path under HOME is respelled ``~/...``,
+    and a redundant ``indexing.memory_dirs`` can be removed.
     """
     from memtomem.config import MUTABLE_FIELDS
 

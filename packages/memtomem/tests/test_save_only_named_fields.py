@@ -251,7 +251,7 @@ def test_a_file_that_did_not_load_before_refuses_the_edit(
     assert path.read_bytes() == before
 
 
-def test_a_refusal_names_only_the_section_at_fault(path: Path) -> None:
+def test_a_refusal_blames_no_section(path: Path) -> None:
     """``embedding`` is ignored, so the indexing edit is checked too, but it is valid."""
     _write(path, {**POOLS, "embedding": {**E5, "dimension": 999}})
     config = _load()
@@ -260,7 +260,7 @@ def test_a_refusal_names_only_the_section_at_fault(path: Path) -> None:
     with pytest.raises(UnsavedDependencyError) as refused:
         save_config_overrides(config, changed={"indexing.max_chunk_tokens", "rerank.max_pool"})
 
-    assert "[indexing]" not in str(refused.value)
+    assert "[" not in str(refused.value)
 
 
 def test_a_refusal_does_not_log_that_the_file_is_wrong(
@@ -274,6 +274,18 @@ def test_a_refusal_does_not_log_that_the_file_is_wrong(
         save_config_overrides(config, changed={"rerank.max_pool"})
 
     assert caplog.records == []
+
+
+def test_a_fault_that_stops_the_start_does_not_refuse_another_section(path: Path) -> None:
+    """The edit neither causes nor repairs it, and the other section stays as it is."""
+    _write(path, {"embedding": E5, "indexing": MIGRATED})
+    config = _load()
+    broken = {"embedding": E5, "indexing": {**MIGRATED, "target_chunk_tokens": 400}}
+    _write(path, broken)
+    config.search.default_top_k = 7
+    save_config_overrides(config, changed={TOP_K})
+
+    assert _disk(path) == {**broken, "search": {"default_top_k": 7}}
 
 
 def test_a_conflict_in_another_section_does_not_refuse_the_edit(path: Path) -> None:
