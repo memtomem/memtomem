@@ -651,10 +651,11 @@ async def test_an_unregistered_worktree_is_not_given_a_command_to_run_there(
     outside.config.indexing.project_memory_dirs = [tier]
     other = make_repo(base, "other")
     top = add_worktree(other, base / "trees" / "o", "o")
-    out = (await bind(outside, top))[0]
-    assert out.startswith("Error: no registered project tier covers")
-    assert "main checkout" in out and "cd " not in out
-    assert f"cd {other} && mm mem init" in (await bind(outside, other))[0]
+    (top / "src").mkdir()
+    for path in (top, top / "src", other):
+        out = (await bind(outside, path))[0]
+        assert out.startswith("Error: no registered project tier covers")
+        assert "run in the repository's main checkout" in out and "cd " not in out
 
 
 @pytest.mark.asyncio

@@ -1124,7 +1124,10 @@ def test_bound_render_is_the_project_render_plus_one_bind_step(workflow_id: str)
         # The one way the comparison can accept the wrong directory, named rather than hidden.
         "a folder with Windows per-directory case sensitivity is the one place where that can "
         "match a different directory; it is not supported",
-        "Any other difference is not a match, even for the same directory under another spelling",
+        "the server has checked that `<root>` is its main checkout, which can also be a parent "
+        "directory of it",
+        "Without that line, any other difference is not a match, even for the same directory "
+        "under another spelling",
         "neither is a parent directory of the repository, which the server returns when only a "
         "parent's tier is registered: stop and report both paths",
         "Any other result: stop and report it unchanged",
@@ -1716,6 +1719,8 @@ def test_project_workflows_take_the_project_from_the_server_in_every_delivery(
         flat = " ".join(text.split())
         ordered = (
             "once, with one argument: `project_dir` set to the live Git root",
+            "The result starts with `Error: project_dir`: stop and report it unchanged",
+            "No such section, or the tool does not know the argument",
             # Before the catch-all, or the command is never given.
             "`project_root` is `none`: this repository has no registered project",
             "to be run in the repository's main checkout, never in a linked worktree",

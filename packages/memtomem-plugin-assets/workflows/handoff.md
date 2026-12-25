@@ -32,10 +32,11 @@ stop and report `insufficient_input: runtime`.
    letter case is ignored (a folder with Windows per-directory case sensitivity is the one place
    where that can match a different directory; it is not supported). A different `<root>` is
    accepted only when the second line is `Linked worktree: <path>` and `<path>` is the live Git
-   root by the same comparison: the server has checked that `<root>` is its main checkout. Any
-   other difference is not a match, even for the same directory under
-   another spelling, and neither is a parent directory of the repository, which the server returns
-   when only a parent's tier is registered: stop and report both paths. Any other result: stop
+   root by the same comparison: the server has checked that `<root>` is its main checkout, which
+   can also be a parent directory of it. Without that line, any other difference is not a match,
+   even for the same directory under another spelling, and neither is a parent directory of the
+   repository, which the server returns when only a parent's tier is registered: stop and report
+   both paths. Any other result: stop
    and report it unchanged. That includes a missing tier (the message names the `mm mem init`
    command), a server already bound to another project (the binding lasts until the memtomem
    server process restarts; ask the user to restart it), or a server that is not stdio. Do not call
@@ -46,8 +47,9 @@ stop and report `insufficient_input: runtime`.
 2. Call `mem_status` once, with one argument: `project_dir` set to the live Git root. Verify that
    the report describes the intended database, then read its last section, `Project for
    directory`, and take the first case that applies:
-   - No such section, or the call refuses the argument: the memtomem server is older than this
-     workflow. Stop and say that it has to be updated and restarted.
+   - The result starts with `Error: project_dir`: stop and report it unchanged.
+   - No such section, or the tool does not know the argument: the memtomem server is older than
+     this workflow. Stop and say that it has to be updated and restarted.
    - `project_root` is `none`: this repository has no registered project. Stop and give the
      command `mm mem init --scope project_local`, to be run in the repository's main checkout,
      never in a linked worktree, where it would register a separate project.

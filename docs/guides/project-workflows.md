@@ -72,8 +72,9 @@ fall back to your user-scope memory for project records.
 
 In a linked git worktree the three workflows use the main checkout's project: its
 tier, its namespace, and its record of reviewed commits. `HEAD`, the status and the
-commits are the worktree's. Do not run `mm mem init` in the worktree: a tier
-registered there makes it a project of its own.
+commits are the worktree's. Do not run `mm mem init` in such a worktree: a tier
+registered there makes it a project of its own. A worktree that already has a tier is
+one, and the workflows name it in the command when its `project_local` tier is missing.
 
 ## handoff
 

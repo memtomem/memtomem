@@ -55,8 +55,9 @@ Infer the current runtime when possible; use `any` if unknown.
 3. Call `mem_status` once, with one argument: `project_dir` set to the live Git root. Verify that
    the report describes the intended database, then read its last section, `Project for
    directory`, and take the first case that applies:
-   - No such section, or the call refuses the argument: the memtomem server is older than this
-     workflow. Stop and say that it has to be updated and restarted.
+   - The result starts with `Error: project_dir`: stop and report it unchanged.
+   - No such section, or the tool does not know the argument: the memtomem server is older than
+     this workflow. Stop and say that it has to be updated and restarted.
    - `project_root` is `none`: this repository has no registered project. Stop and give the
      command `mm mem init --scope project_local`, to be run in the repository's main checkout,
      never in a linked worktree, where it would register a separate project.

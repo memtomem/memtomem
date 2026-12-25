@@ -101,8 +101,9 @@ report one), and, for a record over the 850-character size target, its weighted 
 with each Korean, Japanese, or Chinese character counted as two. A save that `mem_add` refuses, or that ends in an error, must
 report that result unchanged, with no file or chunk count added. Each
 resume must report whether the stored project root, Git commit, and worktree
-summary agree with the live repository; for a record saved in another worktree it names
-that checkout and asks before continuing. Resolve divergence from Git before
+summary agree with the live repository. For a record saved in another checkout it names
+that checkout instead, says that the commit and summary were not compared, and asks where
+to continue. Resolve divergence from Git before
 continuing.
 
 ## 4. Pilot acceptance checklist
