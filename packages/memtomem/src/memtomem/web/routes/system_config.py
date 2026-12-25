@@ -23,6 +23,7 @@ from memtomem.config import (
     build_comparand,
     coerce_and_validate,
     env_bindings_for,
+    environment_without_indexing_fields,
     memory_dir_kind,
     persistence_suffix,
     rejected_section_error,
@@ -31,6 +32,7 @@ from memtomem.config import (
     save_config_overrides,
     saved_embedding_identity,
 )
+from memtomem.config_signature import _build_config
 from memtomem.embedding.identity import (
     EmbeddingIdentity,
     bind_embedding_identity,
@@ -40,7 +42,7 @@ from memtomem.embedding.identity import (
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
-from memtomem.errors import RetryableError, TransactionOwnedError
+from memtomem.errors import ConfigError, RetryableError, TransactionOwnedError
 from memtomem.search.reranker.factory import create_reranker, load_reranker
 from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
@@ -1034,6 +1036,10 @@ def _refuse_if_env_sets_memory_dirs() -> None:
     )
 
 
+def _roots_overlap(one: Path, other: Path) -> bool:
+    return resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one])
+
+
 def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
     """Refuse a new writable root that overlaps a ``read_only_memory_dirs`` entry.
 
@@ -1043,7 +1049,7 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
     under another case, since the caller creates the directory next.
     """
     for entry in protected:
-        if resolves_under_any_root(resolved, [entry]) or resolves_under_any_root(entry, [resolved]):
+        if _roots_overlap(resolved, entry):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1051,6 +1057,46 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
                     "A directory cannot be both a memory directory and read-only."
                 ),
             )
+
+
+def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
+    """Refuse *writable* roots that overlap protection a variable currently replaces.
+
+    The saved ``read_only_memory_dirs`` apply again once the variable is unset,
+    and the configuration then does not load (#4479). Only that field is set
+    aside: a saved ``project_memory_dirs`` conflict that its own variable hides
+    has nothing to do with this edit. A ``MEMTOMEM_INDEXING`` value keeps its other
+    fields, so unsetting all of it can still load differently.
+    """
+    bare, variables = environment_without_indexing_fields(os.environ, {"read_only_memory_dirs"})
+    if not variables:
+        return
+    names = " and ".join(variables)
+    try:
+        hidden = _build_config(
+            quiet=True, strict_overrides=True, validate_profile=False, _environ=bare
+        ).indexing.read_only_memory_dirs
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        logger.warning("Cannot load the saved config without %s: %s", names, exc)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The environment sets read_only_memory_dirs through {names}, and the saved "
+                "configuration could not be loaded without it, so the directories it "
+                "protects are unknown. The mm web log has the reason. Nothing was changed."
+            ),
+        ) from exc
+    for root in writable:
+        for entry in hidden:
+            if _roots_overlap(root, entry):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"{root} overlaps {entry}, which the saved read_only_memory_dirs "
+                        f"protects once {names} no longer replaces that list. Saving both "
+                        "would keep the configuration from loading then."
+                    ),
+                )
 
 
 @router.post(
@@ -1085,7 +1131,9 @@ async def add_memory_dir(
     Answers 409 and changes nothing while an environment variable sets the
     list, also for a directory that is already listed. A directory that
     overlaps a ``read_only_memory_dirs`` entry is refused with 409 too: it is
-    not created, registered or indexed (#4451).
+    not created, registered or indexed (#4451). While a variable sets
+    ``read_only_memory_dirs``, the saved entries it replaces count too, and
+    they are compared with every directory the save would write (#4479).
     """
     sys_mod = _sys()
     hr = getattr(sys_mod, "_hot_reload", _hot_reload)
@@ -1114,17 +1162,21 @@ async def add_memory_dir(
                 # After the reload, so protection saved meanwhile counts, and
                 # before ``mkdir``, so nothing is created inside a protected root.
                 _refuse_protected_overlap(resolved, config.indexing.read_only_memory_dirs)
+                current = [Path(p).expanduser().resolve() for p in config.indexing.memory_dirs]
+                already_present = norm_path(resolved) in {norm_path(p) for p in current}
+                # An add saves the whole list in use, not only the new entry.
+                _refuse_overlap_hidden_by_env(
+                    [resolved] if already_present else [resolved, *current]
+                )
                 if not resolved.is_dir():
                     resolved.mkdir(parents=True, exist_ok=True)
 
-                current = [Path(p).expanduser().resolve() for p in config.indexing.memory_dirs]
                 # ``kind`` is preserved on the response for downstream
                 # consumers (CLI scripts, settings UI). The Web UI's
                 # historic "Switch view" toast was retired in PR #568 when
                 # the Memory/General sub-toggle disappeared, but the
                 # field stays for API stability.
                 kind = memory_dir_kind(resolved)
-                already_present = norm_path(resolved) in {norm_path(p) for p in current}
 
                 if not already_present:
                     snapshot = _ConfigSnapshot(config, {"indexing": {"memory_dirs"}})

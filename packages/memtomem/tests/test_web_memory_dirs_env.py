@@ -319,6 +319,171 @@ async def test_protection_saved_after_the_start_is_seen(site, client) -> None:
     site.app.state.index_engine.index_path.assert_not_called()
 
 
+# -- a variable hides the protected list (#4479) -------------------------------------
+
+PROTECTED_VAR = "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS"
+
+
+def _fragment(site: _Site, name: str, **indexing: list[str]) -> None:
+    folder = site.config_path.parent / "config.d"
+    folder.mkdir(exist_ok=True)
+    (folder / name).write_text(json.dumps({"indexing": indexing}), encoding="utf-8")
+
+
+def _load_without(monkeypatch: pytest.MonkeyPatch, *names: str):
+    for name in names:
+        monkeypatch.delenv(name)
+    return _hot_reload._build_fresh_config().indexing
+
+
+@pytest.mark.parametrize("candidate", ["area/vault", "area/vault/inner", "area"])
+@pytest.mark.parametrize("layer", ["config.json", "config.d"])
+@pytest.mark.parametrize(
+    "variables",
+    [
+        {PROTECTED_VAR: "[]"},
+        {SECTION_VAR: '{"Read_Only_Memory_Dirs": []}'},
+        {PROTECTED_VAR: "[]", SECTION_VAR: '{"read_only_memory_dirs": []}'},
+    ],
+    ids=["field", "section", "both"],
+)
+async def test_an_overlap_with_a_hidden_protected_directory_is_refused(
+    site, client, monkeypatch, variables, layer, candidate
+) -> None:
+    vault = site.dirs("area/vault")
+    if layer == "config.json":
+        site.save(read_only_memory_dirs=vault)
+    else:
+        site.save()
+        _fragment(site, "10.json", read_only_memory_dirs=vault)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    site.start()
+    assert site.app.state.config.indexing.read_only_memory_dirs == []
+    before = site.config_path.read_bytes()
+
+    response = await _request(client, "add", site.home / candidate)
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "read_only_memory_dirs" in detail
+    for name in variables:
+        assert name in detail
+    assert site.config_path.read_bytes() == before
+    assert not (site.home / "area").exists()
+    site.assert_untouched()
+    assert len(_load_without(monkeypatch, *variables).read_only_memory_dirs) == 1
+
+
+async def test_a_disjoint_add_loads_again_once_the_variable_is_gone(
+    site, client, monkeypatch
+) -> None:
+    site.save(read_only_memory_dirs=site.dirs("vault"))
+    monkeypatch.setenv(PROTECTED_VAR, "[]")
+    site.start()
+
+    response = await _request(client, "add", site.home / "more")
+
+    assert response.status_code == 200, response.text
+    indexing = _load_without(monkeypatch, PROTECTED_VAR)
+    assert [p.name for p in indexing.memory_dirs] == ["mine", "more"]
+    assert [p.name for p in indexing.read_only_memory_dirs] == ["vault"]
+
+
+async def test_the_list_in_use_still_protects_beside_a_different_saved_one(
+    site, client, monkeypatch
+) -> None:
+    site.save(read_only_memory_dirs=site.dirs("saved-vault"))
+    monkeypatch.setenv(PROTECTED_VAR, json.dumps(site.dirs("env-vault")))
+    site.start()
+
+    for name in ("env-vault", "saved-vault"):
+        response = await _request(client, "add", site.home / name)
+        assert response.status_code == 409, response.text
+        assert name in response.json()["detail"]
+        assert not (site.home / name).exists()
+    site.assert_untouched()
+
+
+def _hide_a_conflict_in_the_list_in_use(site: _Site, monkeypatch: pytest.MonkeyPatch) -> bytes:
+    """``vault`` is in use as a memory directory only while the variable is set.
+
+    Without it the loader ignores the fragment that adds ``vault``.
+    """
+    vault = site.dirs("vault")
+    _fragment(site, "10.json", read_only_memory_dirs=vault)
+    _fragment(site, "20.json", memory_dirs=vault)
+    data = {"indexing": {"auto_discover": False, "read_only_memory_dirs": vault}}
+    write_new_revision(site.config_path, json.dumps(data))
+    _hot_reload._build_fresh_config()  # loads as it is
+    monkeypatch.setenv(PROTECTED_VAR, "[]")
+    site.start()
+    assert "vault" in [Path(p).name for p in site.in_use()]
+    return site.config_path.read_bytes()
+
+
+async def test_an_add_does_not_save_another_directory_that_is_protected(
+    site, client, monkeypatch
+) -> None:
+    """The save writes the whole list in use, so ``vault`` would go with ``new``."""
+    before = _hide_a_conflict_in_the_list_in_use(site, monkeypatch)
+
+    response = await _request(client, "add", site.home / "new")
+
+    assert response.status_code == 409, response.text
+    assert "vault" in response.json()["detail"]
+    assert site.config_path.read_bytes() == before
+    assert not (site.home / "new").exists()
+    site.assert_untouched()
+    _load_without(monkeypatch, PROTECTED_VAR)
+
+
+async def test_a_listed_directory_is_accepted_when_nothing_is_saved(
+    site, client, monkeypatch
+) -> None:
+    before = _hide_a_conflict_in_the_list_in_use(site, monkeypatch)
+    listed = next(p for p in site.in_use() if Path(p).name != "vault")
+
+    response = await _request(client, "add", listed)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["message"] == "Already in memory_dirs"
+    assert site.config_path.read_bytes() == before
+
+
+async def test_a_project_conflict_under_its_own_variable_does_not_refuse(
+    site, client, monkeypatch
+) -> None:
+    vault = site.dirs("vault")
+    site.save(read_only_memory_dirs=vault, project_memory_dirs=vault)
+    monkeypatch.setenv(PROTECTED_VAR, "[]")
+    monkeypatch.setenv("MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS", "[]")
+    site.start()
+
+    response = await _request(client, "add", site.home / "more")
+
+    assert response.status_code == 200, response.text
+
+
+async def test_an_add_is_refused_when_the_saved_protection_cannot_be_loaded(
+    site, client, monkeypatch
+) -> None:
+    vault = site.dirs("vault")
+    before = site.save(memory_dirs=vault, read_only_memory_dirs=vault)
+    monkeypatch.setenv(PROTECTED_VAR, "[]")
+    site.start()
+
+    response = await _request(client, "add", site.home / "new")
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "could not be loaded" in detail and PROTECTED_VAR in detail
+    assert str(site.home) not in detail
+    assert site.config_path.read_bytes() == before
+    assert not (site.home / "new").exists()
+    site.assert_untouched()
+
+
 # -- when the directory is created -------------------------------------------------
 
 

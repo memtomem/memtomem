@@ -170,6 +170,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
   entry is refused too, because a configuration with both can keep memtomem from starting.
 
+- **The Web UI sees a protected directory that an environment variable hides (#4479).** While
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaced the saved
+  `read_only_memory_dirs`, adding a memory directory could save an overlap with a saved entry, and
+  the configuration no longer loaded once the variable was unset. The add now answers HTTP 409 and
+  names the variable. It is also refused when the saved configuration cannot be loaded without the
+  variable.
+
 - **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
   #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
   say so, and when the change turns off reranking with Cohere, they add that those servers may still
