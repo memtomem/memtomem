@@ -171,6 +171,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
+  JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
+  `Infinity` when a save of any setting kept it. Such a save now leaves the file as it is and names the
+  setting, or the section of an unknown key, also when the file already holds `Infinity` or `NaN`; the
+  file still loads. Correct the setting with `mm config set`, or remove it with `mm config unset` or in
+  the file. A new edit of `decay.half_life_days` to `inf` or `nan` is refused; a saved one still loads.
+
 - **`mm memory doctor` goes on when it is refused a look at a path, and no longer calls such a
   file deleted (#4438).** A path whose `stat` the operating system refuses, usually for lack of
   search permission on a directory above it, ended the whole report with a traceback on Python

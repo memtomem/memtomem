@@ -4346,9 +4346,11 @@ def _write_config_and_summary(
     # What cannot be merged into (the file, or a section init writes) starts
     # over from empty, once a timestamped backup of the file has been made.
     from memtomem.config import (
+        UnusableConfigFileError,
         _atomic_write_json,
         _config_write_lock,
         _relativize_config_paths_in_place,
+        refuse_nonfinite_numbers,
     )
     from memtomem.errors import ConfigError
 
@@ -4446,6 +4448,11 @@ def _write_config_and_summary(
                 _validate_init_candidate(config_path, retained, init_data)
             except (ConfigError, OSError, RuntimeError, ValueError) as exc:
                 _refuse_init_candidate(config_path, retained, exc)
+            merged = {
+                section: {**retained.get(section, {}), **fields}
+                for section, fields in init_data.items()
+            }
+            refuse_nonfinite_numbers({**retained, **merged}, config_path)
             # One backup covers every reason to have one. It must be complete
             # before anything is created or replaced: it is the only way back.
             if unusable or malformed or fresh_drops:
@@ -4555,6 +4562,9 @@ def _write_config_and_summary(
 
             _relativize_config_paths_in_place(existing)
             _atomic_write_json(config_path, existing)
+    except UnusableConfigFileError as exc:
+        click.secho(f"  Error: {exc}.", fg="red")
+        raise SystemExit(1) from None
     except TimeoutError:
         click.secho(
             f"  Error: could not lock {config_path.name} (another process is "

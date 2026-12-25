@@ -334,6 +334,16 @@ save until it has loaded it again. The Web UI does that by itself after an edit,
 change of permissions alone; restart `mm web` then. A missing file and an unknown top-level key do
 not refuse.
 
+A save also refuses, and leaves the file as it is, when the result would hold infinity or NaN, which
+JSON cannot represent. A number too large for a float, such as `1e400`, counts: it is infinity once
+it is read. This includes a file that already holds `Infinity` or `NaN`; it still loads. The message
+names up to three settings. If there is one, give it a valid value with `mm config set <key> <value>`.
+If there are several, remove them in one `mm config unset <key> <key>`, because a save that leaves one
+behind is refused as well. Edit the file for a key that these commands do not accept. A key that is not
+a memtomem setting is not named, only the section it is in; look in the file for `Infinity`, `NaN` or a
+very large number. A `NaN` that comes from `config.d` is not in `config.json` to remove: set a finite
+number or fix the fragment.
+
 #### A section that failed validation
 
 A section can be an object and still be ignored, because its values do not fit together, such as
