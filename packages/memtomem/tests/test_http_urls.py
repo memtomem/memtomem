@@ -210,8 +210,30 @@ async def test_a_password_that_breaks_the_url_is_not_quoted(name: str, caplog) -
         "https:///pathmark/v1",
         "https:////pathmark.example/v1",
         "https:////pathmark.example?key=querymark",
+        "https://usermark:1234/pathmark@host.example/v1",
+        "https://usermark:1234?querymark@host.example/v1",
+        "https://usermark:1234#pathmark@host.example/v1",
+        "https://usermark:1234/pathmark@host.example/../v1",
+        "https://host.example\\pathmark/v1",
+        "https://host.example pathmark/v1",
+        "https://host.example,pathmark/v1",
+        "https://[fe80::1%25eth0,pathmark]/v1",
     ],
-    ids=["no-scheme", "another-scheme", "no-host", "path-read-as-host", "path-before-query"],
+    ids=[
+        "no-scheme",
+        "another-scheme",
+        "no-host",
+        "path-read-as-host",
+        "path-before-query",
+        "slash-in-password",
+        "question-mark-in-password",
+        "hash-in-password",
+        "dot-segments",
+        "backslash",
+        "space",
+        "comma",
+        "ipv6-zone",
+    ],
 )
 @pytest.mark.parametrize("name", list(PROVIDERS))
 async def test_a_url_that_is_no_http_origin_is_refused_unquoted(
@@ -227,7 +249,54 @@ async def test_a_url_that_is_no_http_origin_is_refused_unquoted(
     formatted = "".join(traceback.format_exception(failed.value))
     assert "not a valid URL" in formatted
     assert not shown(formatted + caplog.text)
+    assert "Remote inference:" not in caplog.text
     assert built == []
+
+
+@pytest.mark.parametrize(
+    ("url", "start"),
+    [
+        # The way out for an endpoint whose path has ``@``, which is refused as it stands.
+        ("https://gw.example/u/%40me", "https://gw.example/u/%40me/"),
+        ("https://gw.example/u/%40me/v1", "https://gw.example/u/%40me/"),
+        ("https://a@corp.example:pw@gw.example", "https://a%40corp.example:pw@gw.example/"),
+        ("https://DOMAIN\\user:pw@gw.example", "https://DOMAIN%5Cuser:pw@gw.example/"),
+        ("https://[fe80::1%25eth0]:8080", "https://[fe80::1%25eth0]:8080/"),
+    ],
+    ids=["encoded-at", "encoded-at-v1", "at-in-user", "backslash-in-user", "ipv6-zone"],
+)
+@pytest.mark.parametrize("name", list(PROVIDERS))
+async def test_an_unusual_url_that_is_written_plainly_is_requested(
+    monkeypatch: pytest.MonkeyPatch, name: str, url: str, start: str
+) -> None:
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(400)
+
+    _answer_with(monkeypatch, answer)
+    provider = PROVIDERS[name]()
+    provider._config.base_url = url
+    with pytest.raises((EmbeddingError, LLMError), match="HTTP 400"):
+        await _ask(provider)
+    await provider.close()
+    assert len(asked) == 1 and asked[0].startswith(start), asked
+
+
+def test_mm_status_does_not_show_a_password_that_ends_the_host_early(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    _write_config(tmp_path, monkeypatch)
+    path = tmp_path / ".memtomem" / "config.json"
+    written = path.read_text(encoding="utf-8")
+    miswritten = written.replace(URL, "https://usermark:1234/passmark@host.example/v1")
+    assert miswritten != written
+    path.write_text(miswritten, encoding="utf-8")
+    result = CliRunner().invoke(cli, ["status"])
+    assert result.exit_code == 0, result.output
+    assert "  - embedding (ollama) -> an unreadable URL: sends note text" in result.output
+    assert not shown(result.output + caplog.text)
 
 
 def test_other_httpx_records_are_left_as_they_are(request_log) -> None:
@@ -467,6 +536,9 @@ async def test_mem_index_replies_with_the_origin(tmp_path, monkeypatch: pytest.M
         ("not a url passmark", "an unreadable URL"),
         ("http://user:passmark/more@host.example", "an unreadable URL"),
         ("", "an unreadable URL"),
+        ("https://usermark:1234/ss@host.example/v1", "an unreadable URL"),
+        ("https://host.example\\passmark", "an unreadable URL"),
+        ("//usermark:1234/ss@host.example", "an unreadable URL"),
     ],
 )
 def test_origin_of(url: str, origin: str) -> None:
