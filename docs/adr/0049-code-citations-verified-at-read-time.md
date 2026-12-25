@@ -50,6 +50,10 @@ repository, a proposed file and "removed `src/old.py`" are all absent paths, and
 none of them is stale. A question Git failed to answer is `unverifiable` too, never
 a definite verdict.
 
+A cited path is relative to the registered project's root, in a linked worktree to
+the same place below its own top, and to the worktree's top outside every project.
+The directory the check runs in does not matter.
+
 ### D3 — Renames are followed commit by commit
 
 Comparing the two ends misses a file that was renamed and then rewritten. The
@@ -58,6 +62,12 @@ and repeats for the new name. If a name on the way was deleted more than once or
 used again after the baseline, by a revert, on a side branch or for another file,
 the answer is `unverifiable`. Telling those cases apart is not attempted. The same
 holds for a cited path that is still there but may be another file now.
+
+One commit can also rename a file and give its name to another. Git then reports an
+edit and a copy, so a commit that changes a file and copies it to a new one makes the
+answer `unverifiable` as well. That includes a file which was only split in two. Git
+is not asked about copies in merge commits, so a name reused while resolving a merge
+can still get a definite verdict.
 
 ### D4 — The server runs Git, read-only
 
@@ -103,7 +113,9 @@ when Git could not list the branch's history, and when a limit stopped the run:
 citations. What was not reached is `unverifiable`. A run in which nothing is
 cited does not read the index or the history. Cited lines that the file did not
 have at the baseline, and lines inside an uncommitted edit too large to match up,
-are `unverifiable`.
+are `unverifiable`. So is a name that the file mentions neither now nor at the
+baseline. A missing file is judged by what it held at the baseline. In a file Git does not track, a cited line or name
+is looked up in the file as it is, and is `unverifiable` when it is not there.
 
 These are reported as `unverifiable` rather than handled: a file a sparse
 checkout leaves out, a path inside a submodule, a path that reaches outside the
