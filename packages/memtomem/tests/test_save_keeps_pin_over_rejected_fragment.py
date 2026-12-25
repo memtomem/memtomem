@@ -173,6 +173,32 @@ def test_the_first_save_after_the_fix_removes_a_redundant_entry(path: Path) -> N
     assert "rerank" not in _disk(path)
 
 
+@CHANGED
+@pytest.mark.parametrize(
+    ("at_load", "at_save", "kept"),
+    [
+        pytest.param({}, REJECTED, True, id="breaks-after-the-load"),
+        pytest.param(REJECTED, {}, False, id="fixed-after-the-load"),
+    ],
+)
+def test_the_fragment_as_the_save_reads_it_decides(
+    path: Path,
+    at_load: dict[str, Any],
+    at_save: dict[str, Any],
+    kept: bool,
+    changed: set[str] | None,
+) -> None:
+    """Not the one the running config was loaded with."""
+    _write(path, PIN)
+    _fragment(path, at_load)
+    config = _load()
+    config.search.default_top_k = 7
+    _fragment(path, at_save)
+    save_config_overrides(config, changed=changed)
+
+    assert ("rerank" in _disk(path)) is kept
+
+
 def test_a_runtime_edit_is_not_combined_with_the_value_it_replaced(path: Path) -> None:
     """400 with the target of 500 would be a section the next load rejects."""
     _write(path, {"indexing": {"max_chunk_tokens": 400, **MIGRATED}})

@@ -209,15 +209,16 @@ only the delta. Three kinds of silent leftovers this prevents:
 
 While a fragment's section, or the whole fragment, is ignored because it is not
 valid, a save cannot tell whether an entry in the same section of `config.json`
-is redundant. It keeps the entry, unless you save that field. The first save
-after you fix the fragment removes it if it is redundant then. While a
-fragment's `embedding` section is ignored, `indexing` entries are kept too.
+is redundant. It keeps the entry, unless you save that field or changed it at
+runtime before the save. The first save after you fix the fragment removes it
+if it is redundant then. While a fragment's `embedding` section is ignored,
+`indexing` entries are kept too.
 Three limits apply:
 
-- `indexing.memory_dirs` is not covered: an entry that equals the default is
-  still removed.
+- `indexing.memory_dirs` is not covered: an entry that matches the lower layers
+  still in use is removed.
 - When only one field of a fragment is skipped, the entry for that field is
-  still removed if it equals the default
+  also removed if it matches them
   ([#4437](https://github.com/memtomem/memtomem/issues/4437)).
 - A kept entry can conflict with the fixed fragment, and the section of
   `config.json` then [fails validation](#a-section-that-failed-validation).
