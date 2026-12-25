@@ -1302,7 +1302,11 @@ Limits to know:
 - **A worktree that two registered projects both list belongs to neither.**
   That takes two registered directories that reach one git directory, as a
   repository bind-mounted at a second path and registered under both does.
-  From such a worktree a read with a project-tier `scope` and
+  It applies where the second row of the table would: a worktree inside a
+  registered project directory still belongs to that directory, and a
+  worktree nested in the contested one, listed by one project only, belongs
+  to that project. From the contested worktree a read with a project-tier
+  `scope` and
   `mem_project_bind` are refused with a message saying so, and other calls
   behave as they do outside any project. Keep one of the two in
   `indexing.project_memory_dirs`.

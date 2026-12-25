@@ -91,6 +91,7 @@ async def _verify(
 ) -> int:
     from memtomem.cli import _bootstrap
     from memtomem.cli.memory_doctor_cmd import _load_config_read_only
+    from memtomem.errors import ProjectWorktreesUnreadable
     from memtomem.models import InvalidScopeFilterError, NamespaceFilter, ScopeFilter
     from memtomem.runtime.project_context import (
         _reaches_project_tier,
@@ -99,7 +100,7 @@ async def _verify(
     from memtomem.services.code_verification import format_report, report_payload, verify_code
     from memtomem.services.search_service import validate_scope_vocabulary
     from memtomem.storage.read_only import open_store_read_only
-    from memtomem.tools.code_refs import GitCheckError
+    from memtomem.tools.code_refs import CodeVerifier, GitCheckError
 
     if not _bootstrap._CONFIG_PATH.exists():
         raise click.ClickException("memtomem is not configured. Run 'mm init' to set up.")
@@ -113,9 +114,30 @@ async def _verify(
     config = _load_config_read_only()
     cwd = Path.cwd()
     project_dirs = config.indexing.project_memory_dirs
-    # A linked worktree gets its project here too, and none when its owner is in
-    # doubt (ADR-0050). Asking git for the main worktree would answer past that.
-    context = _resolve_project_context_from_dirs(project_dirs, anchor=cwd, scope=effective_scope)
+    try:
+        try:
+            context = _resolve_project_context_from_dirs(
+                project_dirs, anchor=cwd, scope=effective_scope, strict_worktrees=True
+            )
+        except ProjectWorktreesUnreadable:
+            # Whose worktree this is cannot be told (ADR-0050 D3, D5), and git's
+            # answer below would pick one anyway. A project scope is refused as
+            # it is everywhere; without one the run has no project.
+            if _reaches_project_tier(effective_scope):
+                raise
+            context = None
+        else:
+            if context is None:
+                # A project in a subdirectory of its repository is out of the
+                # lookup's reach from a linked worktree (ADR-0050 D4). Git names
+                # the main worktree, and containment is judged there.
+                main = CodeVerifier(cwd).main_worktree_dir()
+                if main is not None:
+                    context = _resolve_project_context_from_dirs(
+                        project_dirs, anchor=main, scope=effective_scope, link_worktrees=False
+                    )
+    except GitCheckError as e:
+        raise click.ClickException(f"nothing was checked: {e}") from None
     if context is None and _reaches_project_tier(effective_scope):
         # Without a context the filter would admit every project's memories.
         raise click.ClickException(

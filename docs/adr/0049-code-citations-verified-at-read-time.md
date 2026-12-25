@@ -101,9 +101,13 @@ Memories are read through `recall_chunks`, so held sources and other projects'
 notes stay out. Unknown and out-of-boundary chunk ids are reported alike, as a
 count. `mm memory verify` in a linked worktree uses the project that ADR-0050
 gives the worktree, which for one beside its repository is the main
-checkout's; it does not ask git for the main worktree. Outside every
-registered project, and where ADR-0050 gives a worktree none, it reads user
-memories only and refuses a project `--scope`.
+checkout's. Where that lookup finds no project, as for a project registered
+in a subdirectory of its repository, the command asks git for the main
+worktree and uses the registered project that contains the same place there.
+Where the lookup cannot tell whose worktree it is, because a worktree list
+cannot be read or two registered projects list the worktree, git is not
+asked. There, and outside every registered project, it reads user memories
+only and refuses a project `--scope`.
 
 ### D6 — Limits are reported
 

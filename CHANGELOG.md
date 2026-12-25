@@ -83,9 +83,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     used to read every project, and so is `mem_project_bind` on a server running there. Other
     calls there behave as they do outside any project.
   - If two registered project directories reach the same git directory, as a repository
-    bind-mounted at a second path and registered under both does, a worktree both list resolves
-    to neither. A read with a project-tier `scope` and `mem_project_bind` are refused there
-    with a message saying so, and other calls behave as they do outside any project.
+    bind-mounted at a second path and registered under both does, a worktree both list, which
+    no registered project directory contains, resolves to neither. A read with a project-tier
+    `scope` and `mem_project_bind` are refused there with a message saying so, and other calls
+    behave as they do outside any project.
   - `mem_project_bind` still names its target by path containment, so the Antigravity and
     Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
     still take the project's name from the worktree's directory.
