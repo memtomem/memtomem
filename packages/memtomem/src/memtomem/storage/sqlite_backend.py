@@ -132,6 +132,7 @@ from memtomem.storage.mixins import (
 from memtomem.storage.schema_peers import refuse_migration_under_live_peers
 from memtomem.storage.sqlite_schema import (
     CREATE_CHUNKS_FTS_SQL,
+    LEGACY_CHUNKS_FTS_STORED_SQL,
     check_schema_downgrade,
     create_tables,
 )
@@ -3638,6 +3639,25 @@ class SqliteBackend(
         async with self._lease_read_db() as db:
             total, sources = await self._run_read_in_thread(db, _query)
         return {"total_chunks": total, "total_sources": sources}
+
+    async def keyword_index_is_legacy(self) -> bool:
+        """Whether ``chunks_fts`` is the table stores had before the prefix index (#4428).
+
+        True only when the statement SQLite stored for the table is that
+        earlier one. A table with the prefix index, one with any other
+        definition and a missing one are all ``False``: the caller reports
+        a state it can name, and ``rebuild_fts`` is what changes it.
+        """
+
+        def _stored_statement(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'"
+            ).fetchone()
+            return row[0] if row is not None else None
+
+        async with self._lease_read_db() as db:
+            stored = await self._run_read_in_thread(db, _stored_statement)
+        return stored is not None and " ".join(stored.split()) == LEGACY_CHUNKS_FTS_STORED_SQL
 
     async def get_dense_coverage(self, project_context_root: Path | None = None) -> dict[str, int]:
         """Return dense-vector coverage: ``{"total": N, "with_dense": M}``.

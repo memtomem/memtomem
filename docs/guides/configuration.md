@@ -725,7 +725,14 @@ keyword index was about 2.8 times larger with it on a 72,000-chunk store.
 
 A store created earlier keeps the table it has, and searches exactly as before, until its keyword
 index is rebuilt. SQLite cannot add the option to an existing table, so a rebuild creates the
-table again and fills it from the stored chunks. To rebuild:
+table again and fills it from the stored chunks.
+
+Status (`mem_status` or `mm status`) reports `keyword_index_no_prefix_index` for such a store
+once it holds 10,000 chunks or more, counting every chunk in the store. A smaller store gains
+less from the rebuild and is not told. The notice is not shown while the same report has a
+`tokenizer_fallback` or `tokenizer_switch_pending` warning.
+
+To rebuild:
 
 1. Use a memtomem release that creates the prefix index, and that opens this store: the same
    config, environment and working directory as the server you normally use, and the `korean`
