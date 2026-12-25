@@ -341,8 +341,7 @@ names up to three settings. If there is one, give it a valid value with `mm conf
 If there are several, remove them in one `mm config unset <key> <key>`, because a save that leaves one
 behind is refused as well. Edit the file for a key that these commands do not accept. A key that is not
 a memtomem setting is not named, only the section it is in; look in the file for `Infinity`, `NaN` or a
-very large number. A `NaN` that comes from `config.d` is not in `config.json` to remove: set a finite
-number or fix the fragment.
+very large number.
 
 #### A section that failed validation
 

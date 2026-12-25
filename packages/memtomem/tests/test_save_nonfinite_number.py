@@ -13,7 +13,11 @@ from click.testing import CliRunner, Result
 
 from memtomem import config as cfg_mod
 from memtomem.cli import cli
-from memtomem.config import UnusableConfigFileError, _atomic_write_json
+from memtomem.config import (
+    UnusableConfigFileError,
+    _atomic_write_json,
+    save_config_overrides,
+)
 from memtomem.config_signature import build_fresh_config
 from memtomem.server.tools import status_config
 
@@ -195,7 +199,7 @@ def test_config_unset(path: Path) -> None:
 
 
 def test_nan_from_a_fragment_is_not_copied(path: Path) -> None:
-    """NaN is unequal to itself, so a save takes it for an edit."""
+    """NaN is unequal to itself, so a save of every setting takes it for an edit."""
     content = f"{{{_MIGRATED}}}".encode()
     path.write_bytes(content)
     (path.parent / "config.d").mkdir()
@@ -203,12 +207,12 @@ def test_nan_from_a_fragment_is_not_copied(path: Path) -> None:
         '{"decay": {"half_life_days": NaN}}', encoding="utf-8"
     )
 
-    _assert_refused(_mm(*_SET_OTHER), "decay.half_life_days")
+    with pytest.raises(UnusableConfigFileError, match="decay.half_life_days"):
+        save_config_overrides(build_fresh_config(migrate=False))
     assert path.read_bytes() == content
 
-    assert _mm("config", "set", "decay.half_life_days", "12").exit_code == 0
     assert _mm(*_SET_OTHER).exit_code == 0
-    assert _strict(path)["decay"] == {"half_life_days": 12.0}
+    assert "decay" not in _strict(path)
 
 
 # ── The one setting that took such a number ─────────────────────────────────
