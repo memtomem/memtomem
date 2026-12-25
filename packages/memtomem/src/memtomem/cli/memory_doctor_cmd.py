@@ -2239,10 +2239,10 @@ def _analyze_dir(
     for k, row in db_norm.items():
         if k in disk_norm and k not in held:
             continue
-        state, error = _probe(Path(row[0]))
-        if state == "unchecked":
-            unchecked[str(row[0])] = error or "OSError"
-        elif state == "absent":
+        probe_state, probe_error = _probe(Path(row[0]))
+        if probe_state == "unchecked":
+            unchecked[str(row[0])] = probe_error or "OSError"
+        elif probe_state == "absent":
             absent_sources.add(k)
     unchecked_sources = {k for k, row in db_norm.items() if str(row[0]) in unchecked}
     held_present = [
