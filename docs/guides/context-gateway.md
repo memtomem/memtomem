@@ -96,8 +96,8 @@ Success means the final `diff` no longer reports missing or out-of-sync
 skill copies. `sync --include=skills` pushes skills only, so `diff` can still
 list `CLAUDE.md` or another instruction file as out of sync with `context.md`.
 A `mm context sync` without `--include` regenerates those files from
-`context.md` and replaces what they hold, so first copy into `context.md`
-anything you edited in them directly. The Wiki is not a Store tier and never pushes directly to
+`context.md` and replaces what they hold, so first copy into `context.md`,
+under one of its `##` headings, anything you edited in them directly. The Wiki is not a Store tier and never pushes directly to
 runtimes; `context install` is the explicit Wiki → project Store step.
 
 ## The model — Store, Runtimes, Push, Pull
@@ -305,7 +305,8 @@ instruction files as they are, while `diff` goes on comparing them with
 `context.md`. Run `mm context sync` without `--include` to regenerate the
 instruction files from `context.md`. That run replaces their content: text
 that is in an instruction file but not in `context.md` is lost, so copy it into
-`context.md` first. Pushing skills, agents, or commands writes directly —
+`context.md` first, under one of its `##` headings (text above the first
+heading is not pushed). Pushing skills, agents, or commands writes directly —
 unlike the Web UI, which shows a confirmation for every Push, the CLI does not
 prompt. (The one exception is a `settings` push that writes files outside the
 project, which prompts unless you pass `--yes`.)

@@ -30,6 +30,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+- **`mm context sync --include <kinds>` pushes only the kinds it names (#4489).** It no longer
+  regenerates `CLAUDE.md`, `AGENTS.md` and the other instruction files from
+  `.memtomem/context.md`, which replaced whatever those files held, including lines that were in
+  only one of them. When a `context.md` exists the command prints that project memory was not
+  pushed. If you relied on `sync --include=…` to refresh the instruction files too, also run
+  `mm context sync` without `--include`; that run is unchanged. `--all-projects` follows the
+  same rule. An `--include` that names no kind, such as `--include=""`, is now a usage error
+  instead of a run without `--include`. `mm context generate` and `mm context diff` are
+  unchanged.
+
 ### Added
 
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
@@ -99,16 +109,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     still take the project's name from the worktree's directory.
   See [Project memory from a git worktree](docs/guides/configuration.md#project-memory-from-a-git-worktree)
   and ADR-0050.
-
-- **`mm context sync --include <kinds>` pushes only the kinds it names (#4489).** It no longer
-  regenerates `CLAUDE.md`, `AGENTS.md` and the other instruction files from
-  `.memtomem/context.md`, which replaced whatever those files held, including lines that were in
-  only one of them. When a `context.md` exists the command prints that project memory was not
-  pushed. If you relied on `sync --include=…` to refresh the instruction files too, also run
-  `mm context sync` without `--include`; that run is unchanged. `--all-projects` follows the
-  same rule. An `--include` that names no kind, such as `--include=""`, is now a usage error
-  instead of a run without `--include`. `mm context generate` and `mm context diff` are
-  unchanged.
 
 - **Keyword search on a large store is faster for long queries (#3331).** The keyword index of a
   new store now has a prefix index for prefixes of one to three characters. Every plain query

@@ -208,13 +208,15 @@ def _run_sync_legs(
 
     The body of ``mm context sync`` — the single-project path calls it once
     with ``batch=False``. ``--all-projects`` (ADR-0025) calls it per project
-    with ``batch=True``, which changes exactly two things:
+    with ``batch=True``, which changes three things:
 
     - on a run without kinds, a missing ``context.md`` is a yellow note (a registered project
       without project memory is not a batch failure; the single-project
       red "run init first" guidance stays single-only), and
     - ``_warn_label_ineligible_kinds`` is suppressed — the batch
-      orchestrator prints it once, not once per project.
+      orchestrator prints it once, not once per project, and
+    - the mcp-servers leg asks for confirmation per project (``--yes``
+      skips it); a single-project run takes ``--include`` as consent.
 
     The batch caller passes ``scope_flag="project_shared"`` explicitly:
     the settings leg resolves its scope via ``_resolve_cli_scope``, which

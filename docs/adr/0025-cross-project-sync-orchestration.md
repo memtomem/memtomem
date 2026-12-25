@@ -165,8 +165,8 @@ one project fails that row only.
 > --include <kinds>` pushes only the kinds named and skips the project-memory
 > leg, per project and in a batch alike; a run without `--include` is still
 > the project-memory leg only. The missing-`context.md` note is printed only
-> on a run without `--include`. The flag still does not change what one
-> project's sync means.
+> on a run without `--include`. `--all-projects` still does not change what
+> one project's sync means.
 
 ## Consequences
 
