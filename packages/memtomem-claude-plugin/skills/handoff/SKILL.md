@@ -73,6 +73,8 @@ they cannot, do not save: a fabricated checkpoint is worse than none — stop an
 
 1. Save from the checkout that holds the work: `project_root`, `git_head` and `worktree_state`
    describe the checkout this runs in, and worktrees that share a project share its handoffs.
+   So the record's `project_root` is the live Git root, not the one `mem_status` printed, which
+   in a linked worktree is the main checkout.
    When the work is in another worktree and this session cannot run there, name that
    worktree's path in `completed`, because those fields do not describe it.
    Read `git rev-parse HEAD` and `git status --porcelain=v1 --branch`. Summarize the work from
