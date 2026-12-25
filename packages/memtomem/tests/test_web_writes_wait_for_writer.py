@@ -403,12 +403,14 @@ async def _source_rows(storage, going: Path) -> int:
 
 
 @pytest.fixture
-def _no_save():
+def _no_save(components, monkeypatch):
     """Keep the route's config save and disk reload away from the isolated home.
 
     The reload would rebuild the config from disk and drop the second root this
-    test registered in memory.
+    test registered in memory. ``components`` sets the list by variable, which
+    the route refuses to edit (#4451).
     """
+    monkeypatch.delenv("MEMTOMEM_INDEXING__MEMORY_DIRS")
     with (
         patch("memtomem.web.routes.system.save_config_overrides"),
         patch("memtomem.web.hot_reload.reload_if_stale", AsyncMock(return_value=None)),
