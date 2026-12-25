@@ -263,8 +263,11 @@ body { background: var(--bg); color: var(--text); font-family: var(--font); line
 /* Visible across tabs while any indexing run is active so the user
    knows a long-running operation is still in flight after navigating
    away from the Index tab. Triggered from STATE.indexing in app.js. */
-.indexing-pill {
-  color: var(--accent-text, var(--accent));
+.indexing-pill { color: var(--accent-text, var(--accent)); }
+/* Only the dot pulses. Fading the 11px label took it below 4.5:1. */
+.indexing-pill::before {
+  content: ''; display: inline-block; width: 6px; height: 6px; margin-inline-end: 6px;
+  border-radius: 50%; background: currentColor; vertical-align: 1px;
   animation: indexing-pulse 1.6s ease-in-out infinite;
 }
 @keyframes indexing-pulse {
@@ -279,7 +282,7 @@ body { background: var(--bg); color: var(--text); font-family: var(--font); line
     transition-delay: 0ms !important;
     scroll-behavior: auto !important;
   }
-  .indexing-pill { animation: none; }
+  .indexing-pill::before { animation: none; }
 }
 .header-actions .btn-icon {
   display: inline-grid; place-items: center;
@@ -294,7 +297,14 @@ body { background: var(--bg); color: var(--text); font-family: var(--font); line
 :root[data-theme="light"] .theme-icon-moon { display: none; }
 :root[data-theme="light"] .theme-icon-sun { display: block; }
 #lang-toggle { font-size: var(--text-xs); font-weight: 600; letter-spacing: .02em; }
-body.help-hidden #help-toggle { opacity: 0.5; }
+/* Off is a stroke through the icon. Fading the button instead took the icon
+   below 3:1 while the button still worked. */
+#help-toggle { position: relative; }
+#help-toggle[aria-pressed="false"]::after {
+  content: ''; position: absolute; left: 50%; top: 50%; width: 22px;
+  border-top: 2px solid currentColor; transform: translate(-50%, -50%) rotate(-45deg);
+  pointer-events: none;
+}
 .app-mode-toggle { flex: 1 0 100%; min-height: 32px; padding: 4px 10px; font-size: var(--text-sm); white-space: nowrap; }
 .app-sidebar .app-mode-toggle { background: none; border-color: var(--border); color: var(--muted); }
 .app-sidebar .app-mode-toggle:hover,
