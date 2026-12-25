@@ -4760,11 +4760,16 @@ def _registration_list(existing: dict[str, Any], path: Path) -> list[object]:
     """The list registration appends to.
 
     Mirrors load semantics: config.json REPLACES the fragment-appended value
-    when it holds a list.
+    when it holds a list. A non-null, non-list value is rejected rather than
+    treated as absent so registration never overwrites a user's mistake.
     """
     raw = existing["indexing"].get("project_memory_dirs")
     if isinstance(raw, list):
         return list(raw)
+    if raw is not None:
+        raise ValueError(
+            f"indexing.project_memory_dirs in {path} must be a list, got {type(raw).__name__}"
+        )
     # A fragment may be valid only under the target file's profile. A
     # context-free comparand would discard its entire indexing section and
     # let the registrar's REPLACE-on-load write hide existing roots. Replay
