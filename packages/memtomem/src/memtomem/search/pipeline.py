@@ -89,11 +89,13 @@ from memtomem.config import (
     SessionSummaryConfig,
 )
 from memtomem.constants import SearchOrigin, normalize_search_origin
+from memtomem.embedding.identity import embedder_identity
 from memtomem.errors import (
     ExhaustiveDenseSearchLimitError,
     Mem2MemError,
     RetryableError,
     SearchDeadlineExceeded,
+    StaleQueryEmbeddingError,
     TransactionOwnedError,
 )
 from memtomem.generation import ComponentGeneration
@@ -1400,6 +1402,7 @@ class SearchPipeline:
                     project_context_root=project_context_root,
                     source_filter=source_filter,
                     exhaustive=exhaustive,
+                    probe_identity=embedder_identity(self._embedder),
                     **dense_metadata_kwargs,
                     **rescue_deadline,
                 )
@@ -1909,16 +1912,27 @@ class SearchPipeline:
                 # runtime, when a vector write finds the stored policy moved
                 # (#2620), and nothing invalidates this cache then. An entry
                 # is served only while dense suppression is what it was when
-                # the entry was stored (same expression as Stage 1).
+                # the entry was stored (same expression as Stage 1), and while
+                # the mismatch is still of the kind its notice was written for:
+                # one that appeared under this process gets a restart notice,
+                # and an entry from before that carries the reset one (#4444).
+                mismatch_now = getattr(self._storage, "embedding_mismatch", None)
                 suppressed_now = (
                     self._config.enable_dense
                     and dense_weight > 0
-                    and isinstance(getattr(self._storage, "embedding_mismatch", None), dict)
+                    and isinstance(mismatch_now, dict)
                 )
+                changed_now = (
+                    suppressed_now
+                    and isinstance(mismatch_now, dict)
+                    and bool(mismatch_now.get("changed_while_open"))
+                )
+                changed_then = bool((cached_stats.mismatch_detail or {}).get("changed_while_open"))
                 if (
                     ver == self._cache_version
                     and time.time() - ts < ttl_snapshot
                     and cached_stats.dense_suppressed_mismatch == suppressed_now
+                    and changed_then == changed_now
                 ):
                     # Cache entries are internal snapshots. SearchResult embeds
                     # mutable Chunk/metadata objects, so handing the stored list
@@ -2161,11 +2175,21 @@ class SearchPipeline:
                             project_context_root=project_context_root,
                             source_filter=source_filter,
                             exhaustive=exhaustive,
+                            probe_identity=embedder_identity(self._embedder),
                             **metadata_kwargs,
                             **deadline_kwargs,
                         )
                     except SearchDeadlineExceeded:
                         raise
+                    except StaleQueryEmbeddingError as exc:
+                        # The mismatch above is the one this backend recorded;
+                        # this one was found by the search itself (#4439). From
+                        # here on the query is in the same suppressed state.
+                        logger.warning("Dense search suppressed: %s", exc)
+                        dense_suppressed_mismatch = True
+                        mismatch_detail = exc.mismatch
+                        use_dense = False
+                        any_leg_active = use_bm25
                     except Exception as exc:
                         logger.warning("Dense search unavailable: %s", exc)
                         dense_results = []

@@ -18,7 +18,7 @@ from memtomem.config import (
     coerce_and_validate,
 )
 from memtomem.inference_endpoints import InferenceEndpoint, remote_endpoints
-from memtomem.secret_masking import is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +212,7 @@ def config_set(key: str, value: str) -> None:
     fresh = _fresh_effective_config()
     effective = getattr(getattr(fresh, section_name), field_name)
 
-    click.echo(f"{key}: {_masked(field_name, old_val)} -> {_masked(field_name, coerced)}")
+    click.echo(f"{key}: {_masked(key, old_val)} -> {_masked(key, coerced)}")
     for line in _effect_lines(key, section_name, field_name, coerced, receipt, effective):
         click.echo(line)
     for line in egress_before.new_egress_lines(_EgressSnapshot.of(fresh)):
@@ -220,9 +220,8 @@ def config_set(key: str, value: str) -> None:
 
     # Even a repeated set can differ from what a running server loaded (#3103).
     if section_name == "rerank":
-        note = "Running MCP servers keep their current rerank settings until you restart them."
-        if field_name == "enabled" and coerced is False and cfg.rerank.provider == "cohere":
-            note += " They may still send search queries and candidate text to Cohere."
+        turned_off = field_name == "enabled" and coerced is False
+        note = _rerank_restart_note(cfg.rerank.provider if turned_off else None)
         click.echo(click.style(note, fg="yellow"))
 
     # Rebuild the FTS index on every ``search.tokenizer`` set — including one
@@ -335,6 +334,18 @@ def _rebuild_fts(
         )
     else:
         click.echo(f"FTS index rebuilt with {effective} ({count} chunks).")
+
+
+def _rerank_restart_note(turned_off_provider: str | None) -> str:
+    """What a ``rerank.*`` edit does not change: servers that are already running.
+
+    *turned_off_provider* is the effective provider when the edit turned
+    reranking off, else ``None``. The reranker factory ignores its case.
+    """
+    note = "Running MCP servers keep their current rerank settings until you restart them."
+    if turned_off_provider is not None and turned_off_provider.lower() == "cohere":
+        note += " They may still send search queries and candidate text to Cohere."
+    return note
 
 
 def _fresh_effective_config() -> Mem2MemConfig:
@@ -461,7 +472,7 @@ def _effect_lines(
         lines.append(
             click.style(
                 f"warning: {binding.name} {supplies} — the effective value is "
-                f"still {_masked(field_name, effective)}. config.json holds your value and "
+                f"still {_masked(key, effective)}. config.json holds your value and "
                 f"{remedy}",
                 fg="yellow",
             )
@@ -472,8 +483,8 @@ def _effect_lines(
         lines.append(
             click.style(
                 f"warning: a fresh load does not put {key} at "
-                f"{_masked(field_name, coerced)} — the effective value is "
-                f"{_masked(field_name, effective)}. Run 'mm config show' and check the "
+                f"{_masked(key, coerced)} — the effective value is "
+                f"{_masked(key, effective)}. Run 'mm config show' and check the "
                 f"log for the reason.",
                 fg="yellow",
             )
@@ -486,14 +497,12 @@ def _effect_lines(
         lower = "a lower layer (default, embedding profile, or config.d)"
         where = f"{env_var} or {lower}" if env_var else lower
         displaced = (
-            f" (it held {_masked(field_name, pinned_before)})"
-            if pruned
-            else " (it had no entry for it)"
+            f" (it held {_masked(key, pinned_before)})" if pruned else " (it had no entry for it)"
         )
         lines.append(
             click.style(
                 f"note: config.json does not pin {key}{displaced} — "
-                f"{_masked(field_name, coerced)} already comes from {where}, so the "
+                f"{_masked(key, coerced)} already comes from {where}, so the "
                 f"delta-only write had nothing to store. Use 'mm config unset {key}' "
                 f"when removal is the goal.",
                 fg="yellow",
@@ -502,10 +511,9 @@ def _effect_lines(
     return lines
 
 
-def _masked(field_name: str, value: object) -> str:
+def _masked(key: str, value: object) -> str:
     """Mask secrets before escaping a value for the CLI's text-only reports."""
-    masked = ("***" if value else "") if is_secret_key(field_name) else value
-    return _one_line(masked)
+    return _one_line(mask_secrets(value, key))
 
 
 def _unpinned_sources(keys: list[str]) -> dict[str, str]:
@@ -575,16 +583,14 @@ def _unpinned_sources(keys: list[str]) -> dict[str, str]:
             carries = "carries it in its JSON payload" if bindings[0].whole_section else "is set"
             out[key] = (
                 f"nothing to remove — {bindings[0].name} {carries} and supplies "
-                f"{_masked(field_name, effective)}"
+                f"{_masked(key, effective)}"
             )
         elif effective == default:
             out[key] = "already at default"
         else:
             # The value, not a layer: that it differs from the default does not
             # establish where it came from. See the docstring.
-            out[key] = (
-                f"nothing to remove — a fresh load puts it at {_masked(field_name, effective)}"
-            )
+            out[key] = f"nothing to remove — a fresh load puts it at {_masked(key, effective)}"
     return out
 
 
@@ -795,6 +801,7 @@ def config_unset(keys: tuple[str, ...]) -> None:
     lines: list[str] = []
     unpinned: list[tuple[int, str]] = []
     removed_extra_mutation = False
+    removed_rerank: set[str] = set()
     any_skip = False
 
     # Hold the sidecar lock across read→merge→write (incl. the empty-file
@@ -849,6 +856,8 @@ def config_unset(keys: tuple[str, ...]) -> None:
                     lines.append(f"Removed: {key}")
                     if field in _EXTRA_MUTATION_FIELDS.get(section, set()):
                         removed_extra_mutation = True
+                    if section == "rerank":
+                        removed_rerank.add(field)
                 else:
                     # Diagnosed after the lock: saying which layer supplies the
                     # value needs a config load, and that must not happen while
@@ -888,6 +897,18 @@ def config_unset(keys: tuple[str, ...]) -> None:
                 fg="yellow",
             )
         )
+
+    if removed_rerank:
+        turned_off_provider = None
+        if "enabled" in removed_rerank:
+            # The key is already removed, so a config that does not load must
+            # not turn the command into a failure.
+            try:
+                rerank = _fresh_effective_config().rerank
+                turned_off_provider = None if rerank.enabled else rerank.provider
+            except Exception:  # noqa: BLE001 - reporting only
+                turned_off_provider = None
+        click.echo(click.style(_rerank_restart_note(turned_off_provider), fg="yellow"))
 
     if any_skip:
         raise SystemExit(1)

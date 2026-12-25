@@ -1408,7 +1408,7 @@ class TestPublicReadmeAndExamples:
         bash = self._bash_lines(section, r".")
         assert bash.count("mm mem init --scope project_local") == 1, bash
         tier = section.index("```bash\nmm mem init --scope project_local\n```")
-        for brief in ("`/memtomem:brief`", "`$memtomem-brief`"):
+        for brief in ("`/memtomem:brief`", "`$memtomem:memtomem-brief`"):
             assert brief in section, brief
             assert tier < section.index(brief), brief
 
@@ -1491,10 +1491,10 @@ _QUICKSTARTS = (
             "In every project, keep explanations short and quote code identifiers "
             "exactly as written."
         ),
-        codex_remember="Use the $memtomem-remember skill to save this personal preference: ",
+        codex_remember="Use the $memtomem:memtomem-remember skill to save this personal preference: ",
         claude_search="/memtomem:search code identifiers exactly",
         codex_search=(
-            'Use the $memtomem-search skill to find "code identifiers exactly" and show the source.'
+            'Use the $memtomem:memtomem-search skill to find "code identifiers exactly" and show the source.'
         ),
         skill_count="show {} skills, including `status`",
         required=("BM25-only", "cloud sync", "API key", "explicitly"),
@@ -1505,9 +1505,9 @@ _QUICKSTARTS = (
         round_trip="첫 기억을 저장",
         new_session="새 세션에서 다시 찾기",
         memory="모든 프로젝트에서 설명은 한국어로 받고, 코드 식별자는 원문 표기를 유지한다.",
-        codex_remember="$memtomem-remember 스킬로 다음 개인 선호를 저장해줘: ",
+        codex_remember="$memtomem:memtomem-remember 스킬로 다음 개인 선호를 저장해줘: ",
         claude_search="/memtomem:search 코드 식별자는 원문",
-        codex_search='$memtomem-search 스킬로 "코드 식별자는 원문"을 찾고 출처도 보여줘.',
+        codex_search='$memtomem:memtomem-search 스킬로 "코드 식별자는 원문"을 찾고 출처도 보여줘.',
         skill_count="`status`를 포함한 스킬 {}개",
         required=("BM25-only", "클라우드 동기화", "API key", "명시적"),
     ),
@@ -1573,7 +1573,7 @@ class TestPluginQuickstarts:
         Those are localized around the workflow name, so the bash parity above
         does not see them; the sequence of workflow names is what both share.
         """
-        workflow = re.compile(r"/memtomem:[a-z-]+|\$memtomem-[a-z-]+")
+        workflow = re.compile(r"/memtomem:[a-z-]+|\$memtomem:memtomem-[a-z-]+")
         english, korean = (workflow.findall(_read(locale.path)) for locale in _QUICKSTARTS)
         assert english, "the English quickstart names no workflow"
         assert english == korean
@@ -1646,9 +1646,9 @@ class TestPluginQuickstarts:
             status,
             "codex plugin marketplace add memtomem/memtomem",
             "codex plugin add memtomem@memtomem",
-            "$memtomem-status",
-            "$memtomem-remember",
-            "$memtomem-search",
+            "$memtomem:memtomem-status",
+            "$memtomem:memtomem-remember",
+            "$memtomem:memtomem-search",
         )
         for path in guides:
             guide = _read(path)
@@ -1684,7 +1684,9 @@ class TestPluginQuickstarts:
         assert f"/memtomem:remember {locale.memory}" in round_trip
         assert f"{locale.codex_remember}{locale.memory}" in round_trip
         assert round_trip.index("/memtomem:remember") < round_trip.index(locale.claude_search)
-        assert round_trip.index("$memtomem-remember") < round_trip.index(locale.codex_search)
+        assert round_trip.index("$memtomem:memtomem-remember") < round_trip.index(
+            locale.codex_search
+        )
 
         # The search keywords are a verbatim run of the stored sentence: BM25
         # matches words, so a paraphrase would make the first check fail.
@@ -1706,7 +1708,7 @@ class TestPluginQuickstarts:
         for workflow_id in ("status", "remember", "search"):
             row = workflows[workflow_id]
             assert f"/memtomem:{workflow_id}" in guide
-            assert f"${row['codex_name']}" in guide
+            assert f"$memtomem:{row['codex_name']}" in guide
         assert workflows["remember"]["effect"] == "write"
         assert workflows["remember"]["implicit"] is False
         assert workflows["status"]["effect"] == "read"
@@ -1969,7 +1971,7 @@ class TestRegistryAndInstallDocs:
             f"MCP table drifted; missing={sorted(current - documented)}, "
             f"extra={sorted(documented - current)}"
         )
-        assert len(current) == 96
+        assert len(current) == 97
         assert len(_CORE_TOOLS) == 9
         standard = set(_CORE_TOOLS) | {
             f"mem_{name}" for name, info in ACTIONS.items() if info.category in _STANDARD_PACKS
@@ -4673,7 +4675,9 @@ class TestCodexQuickstartCoexistenceAndServerIdentity:
         assert commands.index(pinned_doctor) < commands.index("codex")
         assert "`mm doctor --mcp-client codex`" in section
         assert "mcp-clients.md#keep-manual-mcp-and-plugin-skills" in section
-        assert section.index("mm doctor --mcp-client codex") < section.index("$memtomem-status")
+        assert section.index("mm doctor --mcp-client codex") < section.index(
+            "$memtomem:memtomem-status"
+        )
 
         flat = " ".join(section.split())
         for marker in (
@@ -4684,3 +4688,45 @@ class TestCodexQuickstartCoexistenceAndServerIdentity:
             f"`{expected_launch}`",
         ):
             assert marker in flat, f"{path.name} step 4 lost {marker!r}"
+
+
+class TestPrefixIndexNoticeDocs:
+    """What the guides say about ``keyword_index_no_prefix_index`` (#4428)."""
+
+    def test_the_notice_points_at_a_heading_that_exists(self) -> None:
+        import asyncio
+
+        from memtomem.server.tools import status_config
+
+        storage = types.SimpleNamespace(keyword_index_is_legacy=lambda: _async_true())
+        warning = asyncio.run(
+            status_config._prefix_index_warning(
+                storage, status_config._PREFIX_INDEX_NOTICE_MIN_CHUNKS
+            )
+        )
+        assert warning is not None
+        path, anchor = warning["doc"].split("#")
+        assert path == "docs/guides/configuration.md"
+        heading = "### Prefix index of the keyword table"
+        assert anchor == heading.removeprefix("### ").lower().replace(" ", "-")
+        assert f"\n{heading}\n" in _read(_CONFIGURATION_GUIDE)
+
+    def test_the_guides_give_the_threshold_the_code_uses(self) -> None:
+        from memtomem.server.tools.status_config import _PREFIX_INDEX_NOTICE_MIN_CHUNKS
+
+        written = f"{_PREFIX_INDEX_NOTICE_MIN_CHUNKS:,} chunks or more"
+        section = _read(_CONFIGURATION_GUIDE).split("### Prefix index of the keyword table\n", 1)[1]
+        section = " ".join(section.split("\n## ", 1)[0].split())
+        assert (
+            f"reports `keyword_index_no_prefix_index` for such a store once it holds {written}"
+            in section
+        )
+        reference = _read(_GUIDES / "reference" / "data-config-cli.md")
+        assert f"`keyword_index_no_prefix_index` (a store of {written}" in reference
+        assert f"`keyword_index_no_prefix_index` for a store of {written}" in " ".join(
+            _read(_REPO_ROOT / "CHANGELOG.md").split()
+        )
+
+
+async def _async_true() -> bool:
+    return True

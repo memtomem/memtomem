@@ -2641,6 +2641,28 @@ function _syncTabOrientation() {
 _syncTabOrientation();
 _topBarQuery?.addEventListener?.('change', _syncTabOrientation);
 
+// A resize that stays inside one layout fires no change event above, yet it
+// can still push the selected tab out of the box that scrolls.
+function _keepActiveMainTabInView() {
+  const btn = document.querySelector('.tab-btn.active');
+  const port = document.querySelector(_topBarQuery?.matches ? '.tab-nav' : '.tab-nav-landmark');
+  if (!btn || !port) return;
+  const b = btn.getBoundingClientRect();
+  const p = port.getBoundingClientRect();
+  if (!b.width) return;
+  const outside = b.left < p.left - 1 || b.right > p.right + 1
+    || b.top < p.top - 1 || b.bottom > p.bottom + 1;
+  if (outside) _centerActiveMainTab(btn, true);
+}
+let _tabViewFrame = 0;
+window.addEventListener('resize', () => {
+  if (_tabViewFrame) return;
+  _tabViewFrame = requestAnimationFrame(() => {
+    _tabViewFrame = 0;
+    _keepActiveMainTabInView();
+  });
+});
+
 document.querySelector('.tab-nav')?.addEventListener('keydown', (e) => {
   // Up/Down belong to the tablist only while it is vertical; in the top bar
   // they keep scrolling the page.
@@ -2840,7 +2862,18 @@ function renderEmbMismatchBanner() {
       config: data.configured.max_sequence_tokens ?? t('common.model_limit'),
     }));
   }
-  msgEl.textContent = t('banner.emb_mismatch', { details: parts.join(' / ') });
+  let text = t('banner.emb_mismatch', { details: parts.join(' / ') });
+  if (data.changed_while_open) {
+    text += ` ${t('banner.emb_changed_while_open')}`;
+  } else if (data.missing_setting) {
+    text += ` ${t('banner.emb_missing_setting', { setting: data.missing_setting })}`;
+  }
+  msgEl.textContent = text;
+  // The server refuses a reset while the configured identity is incomplete. A
+  // server older than the store's stamp would apply the settings it started
+  // with and delete the vectors built since.
+  const resetBtn = qs('emb-reset-btn');
+  if (resetBtn) resetBtn.hidden = Boolean(data.missing_setting || data.changed_while_open);
 }
 
 async function checkEmbeddingMismatch() {
@@ -2875,6 +2908,13 @@ async function checkEmbeddingMismatch() {
         const current = await api('GET', '/api/embedding-status');
         if (!current.has_mismatch) {
           hide(banner);
+          return;
+        }
+        if (current.changed_while_open) {
+          // The stamp moved after the banner was drawn: show the restart
+          // advice, which also hides this button, and ask nothing.
+          _embMismatchData = current;
+          renderEmbMismatchBanner();
           return;
         }
         const empty = current.coverage?.total === 0 && current.vector_count === 0;

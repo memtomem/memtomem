@@ -9,7 +9,7 @@ import importlib.util
 from importlib.metadata import PackageNotFoundError, version as distribution_version
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,6 +23,10 @@ from memtomem._instance_registry import (
     store_digest_for as _store_digest_for,
 )
 from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
+    bind_embedding_identity,
+    embedder_identity,
+    embedding_mismatch_config_fix,
     embedding_reset_cost,
     embedding_reset_counts,
     store_has_nothing_to_reset,
@@ -38,11 +42,10 @@ from memtomem.server.background import track_task
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.server.helpers import (
-    _embedding_mismatch_config_fix,
     _set_config_key,
     mcp_saved_fields,
 )
-from memtomem.secret_masking import is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
 if TYPE_CHECKING:
@@ -182,7 +185,7 @@ async def mem_stats(
     if mismatch is not None:
         stored = mismatch["stored"]
         cfg = mismatch["configured"]
-        config_fix = _embedding_mismatch_config_fix(mismatch)
+        config_fix = embedding_mismatch_config_fix(mismatch)
         fix = (
             f"To repair, {config_fix}."
             if config_fix
@@ -432,17 +435,53 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
     }
 
 
-def _shared_daemon_runtime() -> dict[str, object]:
+# A store this large or larger is told when its keyword index has no prefix
+# index. The saving grew with the store and showed no crossover in six
+# sub-samples of one 48,519-chunk store: with 100 questions (median 14 words)
+# the keyword statements of 10,000 chunks went from 119 to 51 ms at the median,
+# and those of 1,000 chunks from 15 to 7 ms (#4428).
+_PREFIX_INDEX_NOTICE_MIN_CHUNKS = 10_000
+
+
+async def _prefix_index_warning(storage: object, total_chunks: int) -> dict | None:
+    """The notice for a large store whose keyword index has no prefix index (#4428).
+
+    *total_chunks* is every chunk row of the store. The ``fix`` names the
+    guide and no command: its steps check the store and the tokenizer before
+    the rebuild, which this report cannot do for another process.
+    """
+    if total_chunks < _PREFIX_INDEX_NOTICE_MIN_CHUNKS:
+        return None
+    probe = getattr(storage, "keyword_index_is_legacy", None)
+    if probe is None or not await probe():
+        return None
+    return {
+        "kind": "keyword_index_no_prefix_index",
+        "chunks": total_chunks,
+        "detail": "This store's keyword index has no prefix index. Search still works, "
+        "but keyword matching can be slower, especially for long queries.",
+        "fix": "rebuild the keyword index once, following the steps in the guide: "
+        "before rebuilding, check the store and the intended tokenizer, and afterwards "
+        "the tokenizer the rebuild reports. The rebuild holds the store's write lock "
+        "while it runs",
+        "doc": "docs/guides/configuration.md#prefix-index-of-the-keyword-table",
+    }
+
+
+def _shared_daemon_runtime(app: AppContext) -> dict[str, object]:
     """``{"shared_daemon": {...}}`` inside a shared daemon (#3381), else ``{}``.
 
     A standalone server has no daemon, and the key is then absent, not null.
     A standalone server that a ``--shared NAME`` session fell back to carries
-    ``{"shared_fallback": {"name", "reason"}}`` instead.
+    ``{"shared_fallback": {"name", "reason"}}`` instead. ``dependencies_differ``
+    is about the session of *app*, and present only when true.
     """
     from memtomem.server.context import shared_daemon_summary, shared_fallback
 
     summary = shared_daemon_summary()
     if summary is not None:
+        if app.dependencies_differ:
+            summary = {**summary, "dependencies_differ": True}
         return {"shared_daemon": summary}
     fallback = shared_fallback()
     return {"shared_fallback": fallback} if fallback is not None else {}
@@ -484,6 +523,14 @@ async def collect_status_report(app: AppContext) -> dict:
         project_root = None
         project_context_unavailable = True
     bound_root = getattr(app, "bound_project_root", None)
+    # Containment gives a root the cwd is in. One it is not in was reached
+    # through a linked git worktree of that project's main checkout (#3948).
+    through_worktree = (
+        project_root is not None
+        and bound_root is None
+        and cwd is not None
+        and not cwd.is_relative_to(project_root)
+    )
 
     stored = getattr(app.storage, "stored_embedding_info", None)
     if stored:
@@ -675,7 +722,7 @@ async def collect_status_report(app: AppContext) -> dict:
                 "chunks": chunks,
                 "vectors": vectors,
                 "detail": detail,
-                "fix": _embedding_mismatch_config_fix(mismatch)
+                "fix": embedding_mismatch_config_fix(mismatch)
                 or "uv run mm embedding-reset --mode apply-current",
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
@@ -686,6 +733,17 @@ async def collect_status_report(app: AppContext) -> dict:
     tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
+    else:
+        # Not beside a tokenizer warning: both of those remedies end in a
+        # rebuild of the keyword index, and every rebuild creates the table
+        # with the prefix index. A store still without it shows this in the
+        # next report. An advisory, so a failed read reports nothing.
+        try:
+            prefix_warning = await _prefix_index_warning(app.storage, stats["total_chunks"])
+            if prefix_warning is not None:
+                warnings.append(prefix_warning)
+        except Exception:
+            logger.debug("keyword index probe failed", exc_info=True)
     # #1619: an explicitly enabled MMR silently does nothing without dense
     # retrieval (no vectors to diversify over) — surface the mismatch where
     # BM25-only operators will see it. MMR defaults to disabled, so this
@@ -785,9 +843,11 @@ async def collect_status_report(app: AppContext) -> dict:
                 if bound_root is not None
                 else "unavailable"
                 if project_context_unavailable
+                else "linked_worktree"
+                if through_worktree
                 else "cwd"
             ),
-            **_shared_daemon_runtime(),
+            **_shared_daemon_runtime(app),
         },
         "index": {
             "total_chunks": stats["total_chunks"],
@@ -1187,6 +1247,16 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
             ),
         ),
     ]
+    # Its own line: workflows read ``Project root:`` as a path with at most a
+    # trailing `` (bound)``.
+    if runtime.get("project_context_source") == "linked_worktree":
+        lines.append(
+            StatusLine(
+                "kv",
+                key="Linked worktree:".ljust(17),
+                value="CWD is a git worktree of this project's main checkout",
+            )
+        )
     if shared := runtime.get("shared_daemon"):
         lines.append(
             StatusLine(
@@ -1197,6 +1267,19 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
                 ),
             )
         )
+        if shared.get("dependencies_differ"):
+            lines.append(
+                StatusLine(
+                    "kv",
+                    key="".ljust(17),
+                    value=(
+                        "this session's installed packages differ; the daemon's are in use. "
+                        f"`mm daemon stop {shared['name']}` (without mm: `uvx --from memtomem "
+                        f"mm daemon stop {shared['name']}`) ends every session sharing it, "
+                        "and the next session to start brings up a daemon with its own"
+                    ),
+                )
+            )
     elif fallback := runtime.get("shared_fallback"):
         lines.append(
             StatusLine(
@@ -1579,8 +1662,6 @@ async def mem_config(
 
             suffix = _persistence_suffix(key, receipt)
             result += suffix
-            if is_secret_key(key.rsplit(".", 1)[-1]):
-                return f"Set {key} = '***'{suffix}"
         return result
 
     config_dict = mask_secrets(app.config.model_dump())
@@ -1949,6 +2030,15 @@ async def _revert_to_stored_locked(
     storage._chunk_budget_config = indexing.model_copy(deep=True)
     try:
         new_embedder = create_embedder(embedding)
+        # The storage above adopts the stored policy as recorded, which can be
+        # spelled differently from the one the config yields (a backfilled
+        # row). The embedder must carry the adopted one, or its own searches
+        # would be refused (#4439).
+        new_identity = embedder_identity(new_embedder)
+        if new_identity is not None:
+            bind_embedding_identity(
+                new_embedder, replace(new_identity, policy_fingerprint=stored_policy or "")
+            )
         if config.rerank.enabled:
             new_reranker = create_reranker(config.rerank)
         new_pipeline = create_search_pipeline(
@@ -2179,6 +2269,11 @@ async def mem_embedding_reset(
                 lines.append("\nNo mismatch — DB and config are in sync.")
         else:
             lines.append("\nWarning: Mismatch detected!")
+            if mismatch.get("changed_while_open"):
+                # Neither option below: both act from the settings this server
+                # started with, which the store has moved away from (#4444).
+                lines.append(f"  To fix it, {STALE_PROCESS_FIX}.")
+                return "\n".join(lines)
             if not blocked:
                 chunks, vectors = await embedding_reset_counts(app.storage)
                 if store_has_nothing_to_reset(chunks, vectors):
@@ -2205,7 +2300,8 @@ async def mem_embedding_reset(
         return "\n".join(lines)
 
     if mode == "apply_current":
-        from memtomem.config import embedding_policy_fingerprint, embedding_reset_refusal
+        from memtomem.config import embedding_reset_refusal
+        from memtomem.embedding.identity import EmbeddingIdentity
         from memtomem.errors import ConfigError
 
         # This server keeps the config it loaded at startup, so a fixed file
@@ -2217,13 +2313,16 @@ async def mem_embedding_reset(
             raise ConfigError(refusal)
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
+        applied = EmbeddingIdentity.from_config(config.embedding)
         await app.storage.reset_embedding_meta(
-            dimension=config.embedding.dimension,
-            provider=config.embedding.provider,
-            model=config.embedding.model,
-            policy_fingerprint=embedding_policy_fingerprint(config.embedding),
+            dimension=applied.dimension,
+            provider=applied.provider,
+            model=applied.model,
+            policy_fingerprint=applied.policy_fingerprint,
             max_sequence_tokens=config.embedding.max_sequence_tokens,
         )
+        # The live embedder may carry a policy an earlier revert adopted.
+        bind_embedding_identity(app.embedder, applied)
         # The mismatch is cleared, so the background loops a degraded startup
         # skipped can run again (#2181). Called unconditionally: on a context
         # that already recovered this no-ops, and it is also the retry path

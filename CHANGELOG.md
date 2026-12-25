@@ -32,6 +32,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
+  and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more
+  that still has the keyword table from before the prefix index, and point to the rebuild steps
+  in [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
+  It is not shown beside a `tokenizer_fallback` or `tokenizer_switch_pending` warning, whose
+  remedies rebuild the index anyway.
+
+- **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
+  there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
+  of your newest memories and compare each with the commit the memory was written against. A
+  renamed file is reported with its current path and a deleted one with the commit that deleted
+  it. An edit elsewhere in a file does not flag a memory that cites specific lines. A path that was
+  never in the branch, or was already gone when the memory was written, is reported as not
+  checkable, not as stale. No model is called, no memory, configuration or repository file is
+  changed, and no Git filter or other command configured in the repository is run. The command
+  also never creates or upgrades the store. `--exit-code` exits 1 when a memory is stale. In
+  `core` mode agents reach it as `mem_do(action="verify_code")`; `full` mode now has 97 tools. See
+  [Check cited code](docs/guides/reference/organization-maintenance.md#check-cited-code--mm-memory-verify)
+  and [ADR-0049](docs/adr/0049-code-citations-verified-at-read-time.md).
+
 - **`mm memory doctor` reports chunks that a directory also stores under another source (#4411).**
   `copied_chunks` gives, for each configured directory, how many of its chunks of 200 or more
   characters have the same content hash as a chunk under another source file, and how many of
@@ -52,6 +72,50 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reset, which deletes its vectors, and then force re-indexed.
 
 ### Changed
+
+- **A git worktree outside its main checkout shares the main checkout's project memory
+  (#3948).** A linked worktree placed beside a repository, as tools that run one agent per
+  worktree place them, had no project: `mem_add(scope="project_local")` was refused there and a
+  read with a project-tier `scope` covered every project. When no registered project directory
+  contains the working directory, memtomem now reads the worktree records in the `.git` of each
+  registered main checkout, and a directory that repository lists, whose own `.git` file points
+  back, resolves to that checkout's project. `mem_status` prints a `Linked worktree:` line there
+  and `mm status --json` reports `"project_context_source": "linked_worktree"`. What resolved
+  before resolves the same way, including a worktree with a tier of its own. Four things to
+  know:
+  - A confirmed `project_shared` write from such a worktree is written to the main checkout's
+    working tree, as it already was from a worktree inside the main checkout.
+  - If a registered repository's `.git/worktrees` exists and cannot be read, a read with a
+    project-tier `scope` from outside every registered project directory is refused, where it
+    used to read every project, and so is `mem_project_bind` on a server running there. Other
+    calls there behave as they do outside any project.
+  - If two registered project directories reach the same git directory, as a repository
+    bind-mounted at a second path and registered under both does, a worktree both list, which
+    no registered project directory contains, resolves to neither. A read with a project-tier
+    `scope` and `mem_project_bind` are refused there with a message saying so, and other calls
+    behave as they do outside any project.
+  - `mem_project_bind` still names its target by path containment, so the Antigravity and
+    Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
+    still take the project's name from the worktree's directory.
+  See [Project memory from a git worktree](docs/guides/configuration.md#project-memory-from-a-git-worktree)
+  and ADR-0050.
+
+- **Keyword search on a large store is faster for long queries (#3331).** The keyword index of a
+  new store now has a prefix index for prefixes of one to three characters. Every plain query
+  word is matched as a prefix, and without that index SQLite merged the entries of all words
+  under each prefix on every statement. On a 48,519-chunk store with 14-word queries, the median
+  search went from 604 to 307 ms; on a copy of a 72,493-chunk store with its recorded queries,
+  keyword matching went from 94 to 84 ms at the median and from 424 to 282 ms at the 90th
+  percentile. Rows and scores were identical in every comparison. The keyword index grows about
+  2.8 times (27 to 76 MB on the second store).
+
+  An existing store keeps its index as it is until the index is rebuilt, and searches as before
+  until then. A rebuild now creates the table again instead of emptying it, in the same time as
+  before (9 s for the 72,493 chunks with `unicode61`, 54 s with `kiwipiepy`), and it resets FTS5
+  settings stored in the table by hand. Before rebuilding, check that the process doing it opens
+  this store and shows neither `tokenizer_fallback` nor `tokenizer_switch_pending`. The ways to
+  rebuild, `POST /api/fts-rebuild` on `mm web` included, are in
+  [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
 
 - **An English-only reranker skips queries it cannot read.** With reranking on and an English-only
   model, including the default `Xenova/ms-marco-MiniLM-L-6-v2`, a query with letters from a
@@ -93,11 +157,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The refusal of a forced re-index on a file in several namespaces no longer advises a run
+  without `--force` (#4442).** After `mm embedding-reset --mode apply-current` that run restored no
+  vectors and pointed back to `mm index --force`, which was refused again. The error now names
+  `mm index --force --namespace <name> <file>` and `mm index --reassign-namespaces <file>`, and says
+  that a plain `mm index` does not restore missing vectors for chunks it reports as unchanged.
+
+- **The Web UI no longer replaces the saved memory directories while an environment variable sets
+  them (#4451).** Adding or removing a directory saved the variable's list over the one in
+  `config.json`, and the edit was gone after a restart. Both now answer HTTP 409 and name the
+  variable, also for a directory that is already listed; index such a directory with its Index or
+  Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
+  entry is refused too, because a configuration with both can keep memtomem from starting.
+
+- **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
+  #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
+  say so, and when the change turns off reranking with Cohere, they add that those servers may still
+  send search queries and candidate text to Cohere.
+
 - **The configuration guide says which paths an exclude pattern is matched against (#4411).** It
   said only the path relative to the `memory_dirs` root. A pattern is also matched against the
   file's resolved absolute path, which is what tells apart two roots that hold the same file
   names; the guide now says so and gives a pattern that excludes some sibling directories and
   keeps the others.
+
+- **`mm memory doctor` no longer waits on a named pipe at `MEMORY.md` (#4434).** The report waited
+  until something wrote to the pipe. It now says the index file is not a regular file and goes on.
+  An index file over 256 KiB is reported as too large to check instead of being read whole.
+  `mm memory doctor --fix` reports either one, or a directory at that path, as an error with exit
+  code 1; it used to leave a pipe or a directory out and could print
+  `No missing_target links to remove.`
+
+- **`mm memory doctor --fix` no longer edits another directory's `MEMORY.md` through a looping link
+  (#4434).** A configured memory directory such as `memory -> memory/../other` cannot be opened, but
+  its path resolves to `other`, and `--fix --apply` removed lines from the index there. It now skips
+  a configured directory that is a symlink loop.
 
 - **`mm memory doctor` no longer waits on a named pipe or reads past the index size limit
   (#4382).** A memory file replaced by a pipe while the report ran made the report wait for a
@@ -105,6 +199,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   each memory file with the indexer's reader and skips one that is not a regular file or is over
   the limit, as it already did for a file it could not read. The index file (`MEMORY.md`)
   is read separately and is not covered.
+
+- **New versions of dependencies no longer keep new uvx sessions out of a running shared daemon
+  (#4393).**
+  uvx builds an environment at a new path when any dependency resolves to another version, and
+  `--shared` compared that path, so new sessions ran standalone until the daemon was restarted. Two
+  installs from a package index now match when the memtomem version and files, the Python
+  installation and version, the CPU architecture and the names of the installed packages are
+  equal; a release that adds or drops a package still separates them. Editable and local
+  installs, and any with `PYTHONPATH` set, are still compared by path. A joined session uses the
+  daemon's packages, and `mem_status` says so when its own are known to differ. To take a
+  dependency fix, run `mm daemon stop NAME`, which ends the sessions sharing it, and start them
+  again. A daemon from an earlier release is not
+  joined, as with every upgrade.
 
 - **Logs and errors name a provider or webhook by its host, not by its whole URL.** With INFO
   logging on, each answered request wrote the full configured URL to the log of `mm` and of the
@@ -144,6 +251,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   from a variable or `config.d`. The embedding settings are still not checked when a variable
   chooses the model.
 
+- **`mm init` sees an overlap that a variable hides behind a `config.d` directory (#4430).** With
+  a read-only root or a project root set in `config.d`, and a variable such as
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS=[]` replacing that list, init saved a memory directory
+  or a read-only root that overlapped it. Once the variable was unset, the server ignored the saved
+  `indexing` section or refused to start. Init now also checks the configuration as it would load
+  without `indexing.memory_dirs`, `indexing.project_memory_dirs` and
+  `indexing.read_only_memory_dirs` in the environment, and its refusal names the variables it set
+  aside. An overlap that appears only after some of several such variables are unset can still be
+  missed, and a `MEMTOMEM_INDEXING` value is checked with only those three lists removed.
+
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
   JSON: the file is backed up, the reason is shown, and the settings start from empty. A section
@@ -168,6 +285,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   A change to the kept file or its index rows between the two checks now triggers rollback,
   even if an indexing pass already certified the new content.
 
+- **A warning about a rejected setting no longer shows a credential (#4379).** When a key or URL in
+  `config.json`, `config.d` or a `MEMTOMEM_*` variable had the wrong type, or sat inside a rejected
+  list entry, almost every `mm` command printed it, and the server logs held it; the MCP `mem_config`
+  reply repeated a rejected list. The message now names the field and the problem. A rejected number
+  or word in `config.json` is still quoted, and so is a pattern or prefix that its own check refuses.
+- **An object given for `indexing.supported_extensions` in `config.d` is refused (#4379).** With
+  `{"md": false, "py": true}` both extensions were turned on. As with any other wrong value, that
+  file's `[indexing]` section is now ignored with a warning, or, when it also sets
+  `read_only_memory_dirs`, the config does not load, so that the protection is not lost unnoticed.
+- **Settings that hold a URL are shown without the credentials in it (#4378).** A user name,
+  password, query or secret path in `embedding.base_url`, `llm.base_url`, `webhook.url`,
+  `webhook.proxy` or `session_trace.langfuse_host` was printed wherever the setting was: by
+  `mm config`, the `mm init` summary, `mem_config` or the Web API. Such a URL is now shown as
+  `https://***@host/v1?***`. A path other than a usual API path such as `/v1` is shown as `/***`,
+  and so is the path of a webhook, unless it is only `/`. A value that is not a plain URL is shown
+  as `***`, except that an API endpoint written as `localhost:11434` or `127.0.0.1:11434` stays
+  readable. `session_trace.langfuse_public_key` is masked too. `config.json` is unchanged, but a
+  script that reads one of these from `mm config show --json` or `mem_config` gets the masked form.
+  The three `session_trace.langfuse_*` text settings refuse a new value that contains `***`, so a
+  masked one cannot be saved over the real one.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
@@ -185,6 +322,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   **Changed:** the Web UI (HTTP 409) and the MCP `mem_config` tool no longer save a change to such a
   section; repair it with `mm config set` or in an editor. While `embedding` is ignored, a save also
   no longer drops an `indexing` value that equals a default.
+
+- **Saving a setting no longer removes `config.json` values that an environment variable hides
+  (#4415).** With `MEMTOMEM_INDEXING__MEMORY_DIRS` set, for example, `mm config set` of any other key
+  deleted the saved `memory_dirs`, so the list was gone once the variable was unset. The MCP
+  `mem_config` tool and the Web UI did the same. The saved value now stays unless the save is of
+  that field. A value that an older version copied from a variable also stays while the variable is
+  set; remove it with `mm config unset`.
+
+- **Saving a setting no longer removes a `config.json` value while a `config.d` fragment for the same
+  section is ignored (#4386).** A value that equals the default looks redundant while the fragment
+  that sets another one is not valid. The next save of any setting removed it, and the fragment's
+  value took over once the fragment was fixed. A save of another field now leaves such a value alone;
+  the configuration guide lists the limits.
 
 - **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
   `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
@@ -334,6 +484,52 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   needs it. A configuration the loader refuses after the save ends `mm init` with a plain error
   instead of a traceback. The blocked-file, exemption and error lists of `mm index` and the
   warning about a different stored embedding model escape their text as well.
+- **The Web UI no longer shows the full path of a config file it cannot reload (#4365).**
+  `config_reload_error` in `GET /api/config` and the refusal of a save contained the directory of
+  `config.json`, and so the account name. They now name the file and the reason. For a file that
+  may not be read, the refusal says to restore access instead of suggesting `mm init --fresh`,
+  which cannot back such a file up. Restoring the permissions also takes effect without another
+  edit; before, saves stayed refused because the file's modification time had not changed.
+
+- **More embedding-mismatch messages name a missing model setting instead of a reset (#4354).** With
+  a real provider and no model name, the reset is refused, but `mm index`, `mem_watchdog`, the
+  similar-chunks error of the Web UI and the storage recovery message still recommended it. They now
+  say which setting to add. The Web UI banner says so too, and hides its reset button in that case.
+
+- **A search no longer compares a query with another model's vectors (#4439).** When another
+  process reset the store to a new embedding model of the same dimension, a server, `mm web` or
+  other process still running on the old model kept ranking the new vectors against its old
+  queries, without a warning. Search now checks the store's recorded model after each such lookup.
+  On a difference it leaves those vectors out, so only keyword results remain if keyword search is
+  on. The search notice of the CLI and MCP says to restart the process. It does not point at
+  `mm embedding-reset`, which would delete the new vectors. The web page shows no notice yet:
+  `GET /api/search` reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
+  `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
+
+- **The Web UI shows that indexing is running on phones too (#4459).** At 520px and narrower the
+  label was hidden, so a run could not be seen after leaving the Index tab. It now has a row of its
+  own under the logo while indexing runs. The help button also shows the right state when the
+  browser cannot save the choice.
+
+- **After a refused vector write, a process that predates the store's embedding model no longer
+  advises a reset (#4444).** When another process resets the store to a new model, a process that
+  was already running has its next vector write refused. After that refusal its messages
+  recommended a reset, which deletes the new model's vectors;
+  `mem_embedding_reset(mode="apply_current")`, run in that process, also stamps the store back to
+  the old model. They now say to
+  check its configuration against the stored settings and restart it: the "indexing blocked"
+  refusal of the MCP tools, the note under `mem_add` and `mem_search`, the `mem_stats` line, the `mem_status` warning's `fix`,
+  `mem_embedding_reset(mode="status")`, `mem_watchdog`, the search notice, the similar-chunks
+  error and the write refusal itself. The Web UI banner says the same and hides its Reset button,
+  and `GET /api/embedding-status` reports `changed_while_open`. The same holds when a mismatch that
+  was there at startup is followed by another change. A mismatch that is still the one found at
+  startup keeps its advice. The reset itself is not refused from such a process (#4465).
+
+- **A configured path with an unknown `~user` is reported with its setting (#4421).** `mm init` and the
+  config loader said only "Could not determine home directory." when they checked such a path. For
+  the memory directories, checked when `indexing.read_only_memory_dirs` is set, and for
+  `indexing.chunk_tokenizer_path` and `embedding.onnx_artifact_path`, the message now names the
+  setting and the path.
 
 ### Security
 
@@ -358,6 +554,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   run with two real Claude Code sessions: 1.34 GiB shared against 2.50 GiB standalone, a
   median search of 0.42 s across a whole re-index against 18 ms, and a manual `/mcp`
   reconnect in each interactive session after the daemon is stopped. `--shared` stays opt-in.
+
+- **The docs and the Codex plugin's suggested prompts call skills by the name Codex loads.**
+  Codex CLI puts the plugin's name in front of the skills it ships, so the handoff skill is
+  `$memtomem:memtomem-handoff`. The documented `$memtomem-handoff` matched nothing, and Codex went
+  on without the skill's instructions. A skill copied to `~/.agents/skills` keeps the short name.
 
 ## [0.8.0] — 2026-12-19
 

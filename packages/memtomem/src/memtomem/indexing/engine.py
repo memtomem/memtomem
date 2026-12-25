@@ -38,6 +38,7 @@ from memtomem.config import (
 )
 from memtomem import privacy
 from memtomem import __version__ as _memtomem_version
+from memtomem.embedding.identity import embedder_identity, embedding_mismatch_config_fix
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import (
     EmbeddingError,
@@ -330,7 +331,7 @@ class _SourceNotRegular(Exception):
 
 
 class _SourceTooLarge(Exception):
-    """A source holds more than ``_MAX_INDEX_FILE_BYTES``; ``size`` is the bytes seen."""
+    """A source holds more than the read's limit; ``size`` is the bytes seen."""
 
     def __init__(self, size: int) -> None:
         super().__init__(size)
@@ -338,13 +339,16 @@ class _SourceTooLarge(Exception):
 
 
 def _read_regular_descriptor(
-    descriptor: int, *, expected: os.stat_result | None = None
+    descriptor: int, *, expected: os.stat_result | None = None, limit: int | None = None
 ) -> tuple[bytes, os.stat_result]:
     """The content of the regular file behind ``descriptor``, and its ``fstat``.
 
     The size is checked on the descriptor and again on what was read, since the
-    file can grow in between; at most one byte past the limit is read.
+    file can grow in between; at most one byte past the limit is read. ``limit``
+    is in bytes, ``_MAX_INDEX_FILE_BYTES`` when not given.
     """
+    if limit is None:
+        limit = _MAX_INDEX_FILE_BYTES
     info = os.fstat(descriptor)
     if not stat_module.S_ISREG(info.st_mode):
         raise _SourceNotRegular
@@ -352,10 +356,10 @@ def _read_regular_descriptor(
     # pre-exclusion stat before consuming any bytes from this descriptor.
     if expected is not None and not os.path.samestat(expected, info):
         raise SourceRelinkedError("Source changed between stat and open; retry")
-    if info.st_size > _MAX_INDEX_FILE_BYTES:
+    if info.st_size > limit:
         raise _SourceTooLarge(info.st_size)
     chunks: list[bytes] = []
-    remaining = _MAX_INDEX_FILE_BYTES + 1
+    remaining = limit + 1
     while remaining > 0:
         block = os.read(descriptor, min(remaining, 1 << 20))
         if not block:
@@ -363,7 +367,7 @@ def _read_regular_descriptor(
         chunks.append(block)
         remaining -= len(block)
     data = b"".join(chunks)
-    if len(data) > _MAX_INDEX_FILE_BYTES:
+    if len(data) > limit:
         raise _SourceTooLarge(len(data))
     return data, info
 
@@ -373,8 +377,12 @@ def _read_source_bytes(
     *,
     expected: os.stat_result | None = None,
     bound_to: Path | None = None,
+    limit: int | None = None,
 ) -> bytes:
-    """Read the source at ``path`` without waiting on a pipe, no further than the limit.
+    """Read the source at ``path`` without waiting on a pipe, if it holds at most ``limit``.
+
+    ``limit`` is in bytes, ``_MAX_INDEX_FILE_BYTES`` when not given; at most one
+    byte past it is read.
 
     A symlink is followed. With ``expected``, a different file raises
     :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or
@@ -392,13 +400,15 @@ def _read_source_bytes(
     if expected is None or expected.st_ino != 0 or bound_to is None:
         descriptor = os.open(path, _SOURCE_READ_FLAGS)
         try:
-            return _read_regular_descriptor(descriptor, expected=expected)[0]
+            return _read_regular_descriptor(descriptor, expected=expected, limit=limit)[0]
         finally:
             os.close(descriptor)
-    return _read_bound_source_bytes(path, expected, bound_to)
+    return _read_bound_source_bytes(path, expected, bound_to, limit=limit)
 
 
-def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_to: Path) -> bytes:
+def _read_bound_source_bytes(
+    path: str | Path, expected: os.stat_result, bound_to: Path, *, limit: int | None = None
+) -> bytes:
     """:func:`_read_source_bytes` for a source with no inode: the open is bound to ``bound_to``.
 
     Whatever else goes wrong with the open or the read is read in the light of
@@ -414,7 +424,7 @@ def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_t
         except SourcePathChangedError as exc:
             raise SourceRelinkedError("Source path changed while it was opened; retry") from exc
         try:
-            return _read_regular_descriptor(descriptor, expected=expected)[0]
+            return _read_regular_descriptor(descriptor, expected=expected, limit=limit)[0]
         finally:
             os.close(descriptor)
     except SourceRelinkedError:
@@ -2339,6 +2349,7 @@ class IndexEngine:
                 top_k=1,
                 namespace_filter=ns_filter,
                 project_context_root=project_context_root,
+                probe_identity=embedder_identity(self._embedder),
             )
             return bool(results and results[0].score >= threshold)
         except Exception:
@@ -3088,6 +3099,13 @@ class IndexEngine:
 
         mismatch = getattr(self._storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):
+            config_fix = embedding_mismatch_config_fix(mismatch)
+            fix = (
+                f"To fix it, {config_fix}."
+                if config_fix
+                else "Run 'mm embedding-reset --mode apply-current', then "
+                "'mm index --force <path>' (or mem_index(force=true))."
+            )
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3095,8 +3113,7 @@ class IndexEngine:
                 "deleted": 0,
                 "errors": [
                     "Embedding configuration differs from stored vectors; indexing is "
-                    "disabled. Run 'mm embedding-reset --mode apply-current', then "
-                    "'mm index --force <path>' (or mem_index(force=true))."
+                    f"disabled. {fix}"
                 ],
             }
 
@@ -3592,9 +3609,8 @@ class IndexEngine:
 
         if ns_decision.reason == "mixed_force_refused":
             # Reached only when a namespace-bearing upsert would follow. The
-            # absolute path goes to the log; the raised message carries the
-            # bare name because bulk error strings are echoed verbatim through
-            # the web complete event, which redacts host paths.
+            # absolute path goes to the log and stays out of the raised message:
+            # the web complete event forwards bulk error strings verbatim.
             logger.error(
                 "Refusing forced re-index of %s: chunks span namespaces %s",
                 file_path,
@@ -3604,13 +3620,20 @@ class IndexEngine:
             # flatten a per-file exception, and prefixing in two layers renders
             # ``mixed.md: mixed.md: …``. The single-file callers surface the
             # exception type itself, which names the file in the log above.
+            # Each sentence is pinned by a test. The last one is worded after
+            # ``print_missing_vector_advisory``, whose remedy leads back here.
             raise NamespaceMixedUnderForceError(
                 f"chunks span several namespaces "
                 f"({', '.join(sorted(ns_decision.stored))}) and a forced re-index "
-                "rewrites every one of them, so all rows would collapse into one "
-                "namespace. Re-run without --force, pass an explicit namespace to "
-                "choose the target, use --reassign-namespaces to apply the current "
-                "rules on purpose, or split the file per namespace."
+                "would put every current chunk in one namespace, so this file was "
+                "skipped. To do that on purpose, run "
+                "`mm index --force --namespace <name> <file>`, or "
+                "`mm index --reassign-namespaces <file>` to use the namespace the "
+                "current rules give. With embeddings enabled, a successful run of "
+                "either command also re-embeds the file. A forced re-index that "
+                "keeps the namespaces apart needs a separate file for each. A plain "
+                "`mm index <file>` does not restore missing vectors for chunks it "
+                "reports as unchanged."
             )
 
         # Always run hash-aware diff: ``compute_diff`` reuses existing chunk

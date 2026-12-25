@@ -24,6 +24,38 @@ pytestmark = pytest.mark.browser
 
 _ACTIVE = "document.querySelector('.tab-btn.active').dataset.tab"
 _FOCUSED = "document.activeElement.dataset.tab"
+# True once the Settings tab lies inside the box named by ``port``.
+_SETTINGS_TAB_IN_VIEW = """port => {
+    const r = document.getElementById('tabbtn-settings').getBoundingClientRect();
+    const p = document.querySelector(port).getBoundingClientRect();
+    return r.width > 0 && r.left >= p.left - 1 && r.right <= p.right + 1
+      && r.top >= p.top - 1 && r.bottom <= p.bottom + 1;
+}"""
+# Contrast of an element's text colour against everything painted behind it,
+# with the opacity of the element and its ancestors applied.
+_TEXT_CONTRAST = """el => {
+    const ctx = Object.assign(document.createElement('canvas'), {width: 1, height: 1})
+      .getContext('2d', {willReadFrequently: true});
+    const lum = layers => {
+      ctx.globalAlpha = 1; ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 1, 1);
+      for (const [colour, alpha] of layers) {
+        ctx.globalAlpha = alpha; ctx.fillStyle = colour; ctx.fillRect(0, 0, 1, 1);
+      }
+      const [r, g, b] = [...ctx.getImageData(0, 0, 1, 1).data].map(v => {
+        v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+    const chain = [];
+    for (let node = el; node; node = node.parentElement) chain.unshift(node);
+    let fade = 1;
+    const back = chain.map(node => {
+      const s = getComputedStyle(node);
+      fade *= Number(s.opacity);
+      return [s.backgroundColor, fade];
+    });
+    const [a, b] = [lum(back), lum([...back, [getComputedStyle(el).color, fade]])]
+      .sort((x, y) => y - x);
+    return (a + 0.05) / (b + 0.05);
+}"""
 
 
 def _boot(page, url: str, width: int = 1280, height: int = 800, lang: str = "en") -> None:
@@ -294,18 +326,29 @@ def test_folding_the_shell_keeps_the_current_tab_in_view(
         page.focus('.tab-btn[data-tab="settings"]')
     for width, height, port in ((390, 800, ".tab-nav"), (1280, 420, ".tab-nav-landmark")):
         page.set_viewport_size({"width": width, "height": height})
-        page.wait_for_function(
-            """port => {
-                const r = document.getElementById('tabbtn-settings').getBoundingClientRect();
-                const p = document.querySelector(port).getBoundingClientRect();
-                return r.width > 0 && r.left >= p.left - 1 && r.right <= p.right + 1
-                  && r.top >= p.top - 1 && r.bottom <= p.bottom + 1;
-            }""",
-            arg=port,
-            timeout=3_000,
-        )
+        page.wait_for_function(_SETTINGS_TAB_IN_VIEW, arg=port, timeout=3_000)
         if focus:
             assert page.evaluate(_FOCUSED) == "settings"
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "port"),
+    [
+        ((900, 800), (390, 800), ".tab-nav"),
+        ((1280, 800), (1280, 420), ".tab-nav-landmark"),
+    ],
+)
+def test_resizing_inside_one_layout_keeps_the_current_tab_in_view(
+    page, mm_web_url: str, start: tuple[int, int], end: tuple[int, int], port: str
+) -> None:
+    """Neither resize crosses 900px, so the layout does not announce a change."""
+    _boot(page, mm_web_url, width=start[0], height=start[1])
+    page.click('.tab-btn[data-tab="settings"]')
+    # Activation scrolls to the tab a frame later. Let that finish at the old
+    # size, or it would run after the resize and hide the missing handler.
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    page.set_viewport_size({"width": end[0], "height": end[1]})
+    page.wait_for_function(_SETTINGS_TAB_IN_VIEW, arg=port, timeout=3_000)
 
 
 def test_moving_the_tabs_keeps_keyboard_focus(page, mm_web_url: str) -> None:
@@ -340,6 +383,41 @@ def test_top_bar_keeps_its_logo_while_indexing_a_large_store(
     assert page.evaluate(state, False) == [True, False, counts, counts]
     assert page.evaluate(state, True) == [True, True, False, False]
     assert page.evaluate(state, False) == [True, False, counts, counts]
+
+
+@pytest.mark.parametrize("lang", ["en", "ko"])
+@pytest.mark.parametrize("width", [520, 390, 320])
+def test_phones_show_the_indexing_label_on_its_own_row(
+    page, mm_web_url: str, width: int, lang: str
+) -> None:
+    _boot(page, mm_web_url, width=width, lang=lang)
+    state = """indexing => {
+        const pill = document.getElementById('indexing-indicator');
+        pill.hidden = !indexing;
+        document.getElementById('stat-chunks').textContent = '128,456 chunks';
+        const box = s => document.querySelector(s).getBoundingClientRect();
+        const p = pill.getBoundingClientRect();
+        return {shown: pill.checkVisibility(),
+                counts: document.getElementById('stat-chunks').checkVisibility(),
+                logo: box('header h1').width,
+                nav: box('.tab-nav').top,
+                inside: p.left >= 0 && p.right <= innerWidth
+                  && p.top >= box('.header-actions').bottom && p.bottom <= box('.tab-nav').top,
+                sideways: document.documentElement.scrollWidth > innerWidth};
+    }"""
+    idle = page.evaluate(state, False)
+    busy = page.evaluate(state, True)
+    assert (idle["shown"], idle["counts"], idle["sideways"]) == (False, False, False)
+    assert (busy["shown"], busy["counts"], busy["sideways"]) == (True, False, False)
+    assert busy["inside"], "between the controls and the tabs"
+    assert busy["logo"] == idle["logo"]
+    assert (
+        page.locator("header").evaluate(
+            "h => h.querySelector('.header-actions').getBoundingClientRect().bottom"
+        )
+        == idle["nav"]
+    ), "no empty row while idle"
+    assert page.evaluate(state, False) == idle
 
 
 def test_source_vendor_tabs_fit_a_narrow_pane(page, mm_web_url: str) -> None:
@@ -599,3 +677,91 @@ def test_primary_button_renders_with_readable_contrast(page, mm_web_url: str, th
         }"""
     )
     assert ratio >= 4.5
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_indexing_indicator_pulses_without_fading_its_label(
+    page, mm_web_url: str, theme: str
+) -> None:
+    _boot(page, mm_web_url)
+    page.evaluate("t => document.documentElement.setAttribute('data-theme', t)", theme)
+    label = page.locator("#indexing-indicator")
+    label.evaluate("el => { el.hidden = false; }")
+    seen = label.evaluate(
+        """el => ({
+            label: getComputedStyle(el).animationName,
+            dot: getComputedStyle(el, '::before').animationName,
+            running: el.getAnimations().length,
+        })"""
+    )
+    assert seen == {"label": "none", "dot": "indexing-pulse", "running": 0}
+    assert label.evaluate(_TEXT_CONTRAST) >= 4.5
+    page.emulate_media(reduced_motion="reduce")
+    assert label.evaluate("el => getComputedStyle(el, '::before').animationName") == "none"
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_help_button_keeps_its_contrast_with_hints_off(page, mm_web_url: str, theme: str) -> None:
+    """The icon is drawn in the text colour, and the button still works when off."""
+    _boot(page, mm_web_url)
+    _disable_transitions(page)
+    page.evaluate("t => document.documentElement.setAttribute('data-theme', t)", theme)
+    button = page.locator("#help-toggle")
+    struck = """el => {
+        const s = getComputedStyle(el, '::after');
+        return s.content !== 'none' && parseFloat(s.borderTopWidth) === 2 && parseFloat(s.width) > 16;
+    }"""
+    assert button.get_attribute("aria-pressed") == "true"
+    assert not button.evaluate(struck)
+    button.click()
+    page.mouse.move(640, 400)  # hover has its own colour
+    assert button.get_attribute("aria-pressed") == "false"
+    assert button.evaluate("el => getComputedStyle(el).opacity") == "1"
+    assert button.evaluate(_TEXT_CONTRAST) >= 3
+    assert button.evaluate(struck), "off must not look the same as on"
+
+
+def test_help_button_follows_the_hints_when_the_choice_cannot_be_saved(
+    page, mm_web_url: str
+) -> None:
+    _boot(page, mm_web_url)
+    page.evaluate(
+        """() => { Storage.prototype.setItem = () => {
+            throw new DOMException('full', 'QuotaExceededError'); }; }"""
+    )
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    state = """() => [document.body.classList.contains('help-hidden'),
+                      document.getElementById('help-toggle').getAttribute('aria-pressed')]"""
+    page.click("#help-toggle")
+    assert page.evaluate(state) == [True, "false"]
+    page.keyboard.press("h")
+    assert page.evaluate(state) == [False, "true"]
+    assert errors == []
+
+
+def test_a_dismissed_hint_stays_away_when_that_cannot_be_saved(page, mm_web_url: str) -> None:
+    _boot(page, mm_web_url)
+    page.click('.tab-btn[data-tab="search"]')
+    page.evaluate(
+        """() => { Storage.prototype.setItem = () => {
+            throw new DOMException('full', 'QuotaExceededError'); }; }"""
+    )
+    hint = page.locator("#help-search")
+    assert hint.is_visible()
+    hint.locator("button").click()
+    assert not hint.is_visible()
+    page.click("#help-toggle")
+    page.click("#help-toggle")
+    assert not hint.is_visible()
+
+
+def test_the_page_starts_when_storage_cannot_be_read(page, mm_web_url: str) -> None:
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script(
+        "Storage.prototype.getItem = () => { throw new DOMException('no', 'SecurityError'); };"
+    )
+    _boot(page, mm_web_url)
+    page.wait_for_selector("html[data-booted='true']", state="attached", timeout=5000)
+    assert errors == []

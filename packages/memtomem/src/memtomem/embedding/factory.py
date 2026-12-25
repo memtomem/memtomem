@@ -12,7 +12,18 @@ if TYPE_CHECKING:
 
 
 def create_embedder(config: EmbeddingConfig) -> EmbeddingProvider:
-    """Return the embedding provider for the configured provider name."""
+    """Return the configured provider, carrying the identity it embeds under."""
+    from memtomem.embedding.identity import EmbeddingIdentity, bind_embedding_identity
+
+    # Raises for an unreadable quantized artifact, as building the storage does:
+    # an embedder without an identity would have its queries go unchecked.
+    identity = EmbeddingIdentity.from_config(config)
+    embedder = _build_embedder(config)
+    bind_embedding_identity(embedder, identity)
+    return embedder
+
+
+def _build_embedder(config: EmbeddingConfig) -> EmbeddingProvider:
     provider = config.provider.lower()
 
     if provider == "none":
