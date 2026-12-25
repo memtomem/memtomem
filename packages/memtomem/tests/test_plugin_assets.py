@@ -1719,7 +1719,8 @@ def test_project_workflows_take_the_project_from_the_server_in_every_delivery(
         flat = " ".join(text.split())
         ordered = (
             "once, with one argument: `project_dir` set to the live Git root",
-            "The result starts with `Error: project_dir`: stop and report it unchanged",
+            "The result starts with `Error: project_dir`, or with another `Error` that does not say "
+            "the argument is unknown: stop and report it unchanged",
             "No such section, or the tool does not know the argument",
             # Before the catch-all, or the command is never given.
             "`project_root` is `none`: this repository has no registered project",

@@ -42,7 +42,7 @@ from memtomem.errors import (
 from memtomem.generation import ComponentGeneration
 from memtomem.runtime.components import prune_settled_generations
 from memtomem.runtime.project_context import (
-    has_control_character,
+    one_line_path,
     project_of_directory,
     resolve_directory_argument,
 )
@@ -1480,14 +1480,9 @@ def _directory_project_block(app: AppContext, directory: Path) -> str:
 
     Every value stays on its line. ``directory`` has no line break
     (:func:`resolve_directory_argument`); a registered root that has one is
-    printed escaped, which matches no path.
+    printed escaped (:func:`one_line_path`).
     """
-    from memtomem._runtime_paths import scrub_text
     from memtomem.runtime.project_context import _resolve_project_context_root
-
-    def one_line(root: Path) -> str:
-        text = str(root)
-        return scrub_text(text) if has_control_character(text) else text
 
     lines = ["Project for directory", "---------------------", f"project_dir: {directory}"]
     try:
@@ -1496,7 +1491,7 @@ def _directory_project_block(app: AppContext, directory: Path) -> str:
         return "\n".join([*lines, "project_root: unknown", f"reason: {unknown}"])
     if found.root is None:
         return "\n".join([*lines, "project_root: none", "relation: none"])
-    lines += [f"project_root: {one_line(found.root)}", f"relation: {found.relation}"]
+    lines += [f"project_root: {one_line_path(found.root)}", f"relation: {found.relation}"]
     slug = project_slug(found.root.name)
     if slug is not None:
         lines.append(f"project_slug: {slug}")
@@ -1509,7 +1504,7 @@ def _directory_project_block(app: AppContext, directory: Path) -> str:
     elif server_root == found.root:
         lines.append("server_project: same")
     else:
-        lines.append(f"server_project: different ({one_line(server_root)})")
+        lines.append(f"server_project: different ({one_line_path(server_root)})")
     return "\n".join(lines)
 
 

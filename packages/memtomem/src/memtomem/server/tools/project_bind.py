@@ -49,6 +49,7 @@ from memtomem.errors import (
 from memtomem.runtime.project_context import (
     _resolve_project_context_from_dirs,
     is_linked_worktree_top,
+    one_line_path,
     resolve_directory_argument,
 )
 from memtomem.server import mcp
@@ -128,10 +129,10 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
         if root == bound or (
             resolved.is_relative_to(bound) and (root is None or bound.is_relative_to(root))
         ):
-            return f"Project root already bound: {bound}{_worktree_line(resolved, bound)}"
+            return f"Project root already bound: {one_line_path(bound)}{_worktree_line(resolved, bound)}"
         return (
-            f"Error: this server is already bound to {bound}; restart the server to bind "
-            f"{root or resolved} instead."
+            f"Error: this server is already bound to {one_line_path(bound)}; restart the server to bind "
+            f"{one_line_path(root or resolved)} instead."
         )
     if root is None:
         # No command with a directory: the path can be in a linked worktree, where the
@@ -155,21 +156,21 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
         if unknown.ambiguous:
             return (
                 "Error: two registered projects list the same git worktree, so which of them "
-                f"this server's working directory belongs to is unknown, and {root} was not "
+                f"this server's working directory belongs to is unknown, and {one_line_path(root)} was not "
                 "bound. " + PROJECT_WORKTREE_OWNER_AMBIGUOUS_REMEDY
             )
         return (
             "Error: a registered project's list of git worktrees could not be read, so this "
             "server's working directory may be one of that project's worktrees, and "
-            f"{root} was not bound. Make " + PROJECT_WORKTREES_UNREADABLE_REMEDY
+            f"{one_line_path(root)} was not bound. Make " + PROJECT_WORKTREES_UNREADABLE_REMEDY
         )
     if cwd_root is not None and cwd_root != root:
         return (
-            f"Error: this server's working directory is already in project {cwd_root}; "
-            f"start the server outside it to bind {root}."
+            f"Error: this server's working directory is already in project {one_line_path(cwd_root)}; "
+            f"start the server outside it to bind {one_line_path(root)}."
         )
     app.bound_project_root = root
     return (
-        f"Bound project root: {root}{_worktree_line(resolved, root)}\n"
+        f"Bound project root: {one_line_path(root)}{_worktree_line(resolved, root)}\n"
         "Project-scoped memory now resolves against it for the rest of this server process."
     )

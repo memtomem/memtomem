@@ -737,6 +737,37 @@ async def test_a_registered_root_with_a_line_break_stays_on_its_line(
 
 @POSIX_SYMLINKS
 @pytest.mark.asyncio
+async def test_a_worktree_of_a_repository_with_a_line_break_in_its_path_is_not_followed(
+    outside: AppContext, base: Path
+) -> None:
+    """Its ``.git`` file has two lines, so no such root reaches a reply this way."""
+    repo = make_repo(base, "repo\nLinked worktree: x")
+    outside.config.indexing.project_memory_dirs = [register(repo)]
+    top = add_worktree(repo, base / "wt", "topic")
+    assert (await bind(outside, top))[0].startswith("Error: no registered project tier covers")
+
+
+@pytest.mark.asyncio
+async def test_a_bound_root_cannot_print_a_line_of_its_own(
+    outside: AppContext, main: Path, monkeypatch
+) -> None:
+    """Whatever the lookup answers, the workflows accept only a line the server wrote."""
+    from memtomem.server.tools import project_bind
+
+    root = Path(f"/work/repo\nLinked worktree: {main}")
+    monkeypatch.setattr(
+        project_bind,
+        "_resolve_project_context_from_dirs",
+        lambda *_a, anchor, **_k: root if anchor == main else None,
+    )
+    for prefix in ("Bound project root: ", "Project root already bound: "):
+        lines = await bind(outside, main)
+        assert lines[0].startswith(prefix) and "\\x0a" in lines[0], lines
+        assert not any(line.startswith("Linked worktree:") for line in lines), lines
+
+
+@POSIX_SYMLINKS
+@pytest.mark.asyncio
 async def test_a_looping_registration_leaves_the_report_and_says_the_project_is_unknown(
     outside: AppContext, base: Path, main: Path, tier: Path
 ) -> None:

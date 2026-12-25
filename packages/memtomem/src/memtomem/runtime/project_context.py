@@ -47,6 +47,18 @@ def has_control_character(text: str) -> bool:
     return any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in text)
 
 
+def one_line_path(path: Path) -> str:
+    """``path`` for a reply the workflows read by line: escaped if it could start one.
+
+    For a registered root, which no argument check has seen. An escaped path
+    matches no directory, so a workflow stops on it.
+    """
+    from memtomem._runtime_paths import scrub_text
+
+    text = str(path)
+    return scrub_text(text) if has_control_character(text) else text
+
+
 def resolve_directory_argument(value: object, name: str) -> Path:
     """The resolved directory a tool argument names; ``ValueError`` says what is wrong.
 

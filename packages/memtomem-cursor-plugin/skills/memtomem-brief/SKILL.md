@@ -46,7 +46,8 @@ task-relevant searches and reports only recent updates, active handoff IDs, and 
 2. Call `mem_status` once, with one argument: `project_dir` set to the live Git root. Verify that
    the report describes the intended database, then read its last section, `Project for
    directory`, and take the first case that applies:
-   - The result starts with `Error: project_dir`: stop and report it unchanged.
+   - The result starts with `Error: project_dir`, or with another `Error` that does not say the
+     argument is unknown: stop and report it unchanged.
    - No such section, or the tool does not know the argument: the memtomem server is older than
      this workflow. Stop and say that it has to be updated and restarted.
    - `project_root` is `none`: this repository has no registered project. Stop and give the
