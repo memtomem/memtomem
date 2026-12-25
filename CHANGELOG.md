@@ -123,6 +123,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The refusal of a forced re-index on a file in several namespaces no longer advises a run
+  without `--force` (#4442).** After `mm embedding-reset --mode apply-current` that run restored no
+  vectors and pointed back to `mm index --force`, which was refused again. The error now names
+  `mm index --force --namespace <name> <file>` and `mm index --reassign-namespaces <file>`, and says
+  that a plain `mm index` does not restore missing vectors for chunks it reports as unchanged.
+
 - **The Web UI no longer replaces the saved memory directories while an environment variable sets
   them (#4451).** Adding or removing a directory saved the variable's list over the one in
   `config.json`, and the edit was gone after a restart. Both now answer HTTP 409 and name the
