@@ -209,11 +209,10 @@ only the delta. Three kinds of silent leftovers this prevents:
 
 While a fragment's section, or the whole fragment, is ignored because it is not
 valid, a save cannot tell whether an entry in the same section of `config.json`
-is redundant. It keeps the entry, unless you save that field or changed it at
-runtime before the save. The first save after you fix the fragment removes it
-if it is redundant then. While a fragment's `embedding` section is ignored,
-`indexing` entries are kept too.
-Three limits apply:
+is redundant. A save of another field then does not remove the entry if its
+value is still the one the running process uses. While a fragment's `embedding`
+section is ignored, this covers `indexing` entries too. Once the fragment is
+fixed, the usual comparison applies again. Three limits apply:
 
 - `indexing.memory_dirs` is not covered: an entry that matches the lower layers
   still in use is removed.

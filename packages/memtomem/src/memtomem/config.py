@@ -4452,12 +4452,13 @@ def save_config_overrides(
     checked against the values being saved, and can conflict with them once
     the variable is unset.
 
-    An existing entry is also kept while ``config.d`` content for its section
-    is ignored, because the comparand then lacks what the fragment would set
-    (#4386). It is pruned as before when *changed* names the field, when
-    *config* holds another value than the file gives, and for ``memory_dirs``,
-    which the ``auto_discover`` migration writes too. The kept entry can
-    conflict with the fragment once that is fixed.
+    An existing entry is also kept while a ``config.d`` file, or its section in
+    one, is rejected as a whole, because the comparand then lacks what the
+    fragment would set (#4386). A single skipped field does not count. The entry
+    is pruned as before when *changed* names the field, when *config* holds
+    another value than the file gives, and for ``memory_dirs``, which the
+    ``auto_discover`` migration writes too. The kept entry can conflict with the
+    fragment once that is fixed.
 
     This closes three silent-persistence patterns in one mechanism:
 

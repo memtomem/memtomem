@@ -252,8 +252,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Saving a setting no longer removes a `config.json` value while a `config.d` fragment for the same
   section is ignored (#4386).** A value that equals the default looks redundant while the fragment
   that sets another one is not valid. The next save of any setting removed it, and the fragment's
-  value took over once the fragment was fixed. The value now stays, unless the save is of that field
-  or the field was changed at runtime before it. `indexing.memory_dirs` is not covered.
+  value took over once the fragment was fixed. A save of another field now leaves such a value alone;
+  the configuration guide lists the limits.
 
 - **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
   `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
