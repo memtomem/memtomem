@@ -30,6 +30,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+- **`mm context sync --include <kinds>` pushes only the kinds it names (#4489).** It no longer
+  regenerates `CLAUDE.md`, `AGENTS.md` and the other instruction files from
+  `.memtomem/context.md`, which replaced whatever those files held, including lines that were in
+  only one of them. When a `context.md` exists the command prints that project memory was not
+  pushed. If you relied on `sync --include=…` to refresh the instruction files too, also run
+  `mm context sync` without `--include`; that run is unchanged. `--all-projects` follows the
+  same rule. An `--include` that names no kind, such as `--include=""`, is now a usage error
+  instead of a run without `--include`. `mm context generate` and `mm context diff` are
+  unchanged.
+
 - **A provider `base_url` with an unencoded `@` after the host is refused (#4461).** This also
   affects a URL that worked, such as `https://gateway.example/u/@me`: write the `@` as `%40`. It
   applies to `embedding.base_url` and `llm.base_url`, in the path, the query and the fragment.
