@@ -294,8 +294,35 @@ def test_project_root_below_the_worktree_top_wins(tmp_path):
     r.write("a/src/x.py", body("a"))
     r.write("b/src/x.py", body("b"))
     r.commit(day(0))
-    (result,) = CodeVerifier(r.root / "b").check([MemoryText("src/x.py", day(1))])
+    verifier = CodeVerifier(r.root / "a", project_root=r.root / "b")
+    (result,) = verifier.check([MemoryText("src/x.py", day(1))])
     assert result.citations[0].current_path == "b/src/x.py"
+
+
+@pytest.mark.parametrize("place", ["../linked", ".worktrees/linked"])
+@pytest.mark.parametrize("project", [".", "b", ".."])
+def test_paths_are_relative_to_the_project_from_every_directory(tmp_path, place, project):
+    """The top and ``b`` both have ``src/x.py``; only the project decides which is meant."""
+    r = Repo(tmp_path / "mono")
+    r.write("src/x.py", body("top"))
+    r.write("b/src/x.py", body("b"))
+    r.commit(day(0))
+    r.git("worktree", "add", "-q", "--detach", place)
+    expected = "b/src/x.py" if project == "b" else "src/x.py"
+    for top in (r.root, r.root / place):
+        for cwd in (top, top / "b", top / "b" / "src"):
+            verifier = CodeVerifier(cwd, project_root=r.root / project)
+            (result,) = verifier.check([MemoryText("src/x.py", day(1))])
+            assert (cwd, result.citations[0].current_path) == (cwd, expected)
+
+
+def test_paths_are_relative_to_the_top_without_a_project(tmp_path):
+    r = Repo(tmp_path / "mono")
+    r.write("src/x.py", body("top"))
+    r.write("b/src/x.py", body("b"))
+    r.commit(day(0))
+    (result,) = CodeVerifier(r.root / "b").check([MemoryText("src/x.py", day(1))])
+    assert result.citations[0].current_path == "src/x.py"
 
 
 def test_names_git_would_read_as_patterns(tmp_path):
@@ -358,10 +385,11 @@ class TestReadsOnlyWhatGitHolds:
     @pytest.fixture
     def filtered(self, repo, tmp_path):
         ran = tmp_path / "ran"
-        repo.write(".gitattributes", "*.py filter=x\n")
+        repo.write(".gitattributes", "*.py filter=x diff=d\n")
         repo.commit(day(0.5))
         for kind in ("clean", "smudge", "process"):
             repo.git("config", f"filter.x.{kind}", f"echo {kind} >> '{ran.as_posix()}'; cat")
+        repo.git("config", "diff.d.textconv", f"echo textconv >> '{ran.as_posix()}'; cat")
         repo.git("config", "diff.external", f"echo diff >> '{ran.as_posix()}'")
         repo.git("config", "core.fsmonitor", f"echo monitor >> '{ran.as_posix()}'; false")
         repo.write("src/client.py", body("edited"))
@@ -570,6 +598,126 @@ class TestReusedNames:
             assert check(repo, "src/client.py", tags=tags).status == "unverifiable"
 
 
+def reuse_name(repo: Repo, how: str) -> None:
+    """Rename ``src/client.py`` and give its name to another file, all in one commit."""
+    if how == "merge":
+        repo.git("checkout", "-q", "-b", "side")
+        repo.write("side.txt", "side\n")
+        repo.commit(day(2))
+        repo.git("checkout", "-q", "main")
+        repo.write("main.txt", "main\n")
+        repo.commit(day(2))
+        repo.git("merge", "-q", "--no-commit", "--no-ff", "side")
+    repo.git("mv", "src/client.py", "src/new.py")
+    repo.write("src/client.py", body("unrelated", 30))
+    repo.commit(day(3))
+
+
+class TestNameReusedInOneCommit:
+    @pytest.mark.parametrize("how", ["commit", "merge"])
+    @pytest.mark.parametrize("rewritten", [True, False])
+    @pytest.mark.parametrize("then", ["kept", "deleted", "renamed"])
+    def test_nothing_definite_is_said(self, repo, how, rewritten, then):
+        reuse_name(repo, how)
+        if rewritten:
+            # The two ends no longer show where the contents went.
+            repo.write("src/new.py", body("rewritten", 40))
+            repo.commit(day(4))
+        if then == "deleted":
+            repo.git("rm", "-q", "src/client.py")
+        elif then == "renamed":
+            repo.git("mv", "src/client.py", "src/third.py")
+        if then != "kept":
+            repo.commit(day(5))
+        for cited in ("src/client.py", "src/client.py:3", "src/client.py::retry"):
+            assert (cited, check(repo, cited).status) == (cited, "unverifiable")
+
+    def test_a_name_from_the_chain(self, repo):
+        repo.git("mv", "src/old.py", "src/client2.py")
+        repo.commit(day(2))
+        repo.git("mv", "src/client2.py", "src/new.py")
+        repo.write("src/client2.py", "unrelated\n")
+        repo.commit(day(3))
+        repo.git("rm", "-q", "src/client2.py")
+        repo.commit(day(4))
+        assert check(repo, "src/old.py").status == "unverifiable"
+
+    def test_a_reuse_before_the_memory_does_not_count(self, repo):
+        reuse_name(repo, "commit")
+        repo.git("rm", "-q", "src/client.py")
+        repo.commit(day(6))
+        assert check(repo, "src/client.py", day(4)).status == "gone"
+
+    def test_an_unread_walk_claims_nothing(self, repo, monkeypatch):
+        repo.git("rm", "-q", "src/old.py")
+        repo.commit(day(2))
+        assert check(repo, "src/old.py").status == "gone"
+        real = CodeVerifier._git
+        for failure in (None, code_refs._LimitReached("limit")):
+
+            def fail(self, *args, failure=failure):
+                if "-C" not in args or args[0] != "log":
+                    return real(self, *args)
+                if failure is not None:
+                    raise failure
+                return None
+
+            monkeypatch.setattr(CodeVerifier, "_git", fail)
+            verifier = CodeVerifier(repo.root)
+            (result,) = verifier.check([MemoryText("src/old.py", day(1))])
+            assert (result.status, verifier.history_read) == ("unverifiable", False)
+
+
+class TestNeverThere:
+    """What a file did not hold at the baseline is not stale once the file is missing."""
+
+    @pytest.mark.parametrize("renamed", [True, False])
+    @pytest.mark.parametrize("committed", [True, False])
+    def test_missing_file(self, repo, renamed, committed):
+        if renamed:
+            repo.git("mv", "src/client.py", "src/new.py")
+        else:
+            repo.git("rm", "-q", "src/client.py")
+        if committed:
+            repo.commit(day(2))
+        stale = "moved" if renamed else "gone"
+        for cited in ("src/client.py", "src/client.py:22", "src/client.py::retry"):
+            assert (cited, check(repo, cited).status) == (cited, stale)
+        for cited, why in (
+            ("src/client.py:23", "had 22 lines"),
+            ("src/client.py:20-400", "had 22 lines"),
+            ("src/client.py::never", "never mentioned never"),
+        ):
+            one = check(repo, cited)
+            assert (cited, one.status, why in one.detail) == (cited, "unverifiable", True)
+
+    def test_baseline_that_cannot_be_read(self, repo, monkeypatch):
+        repo.git("rm", "-q", "src/client.py")
+        repo.commit(day(2))
+        real = CodeVerifier._git
+        monkeypatch.setattr(
+            CodeVerifier,
+            "_git",
+            lambda self, *args: None if args[0] == "cat-file" else real(self, *args),
+        )
+        for cited in ("src/client.py:3", "src/client.py::retry"):
+            assert (cited, check(repo, cited).status) == (cited, "unverifiable")
+
+    def test_untracked_file(self, repo):
+        repo.write("src/fresh.py", "def here():\n    pass\n")
+        repo.write("src/blob.py", "here\0")
+        for cited, status in (
+            ("src/fresh.py", "ok"),
+            ("src/fresh.py:2", "ok"),
+            ("src/fresh.py::here", "ok"),
+            ("src/fresh.py:3", "unverifiable"),
+            ("src/fresh.py::missing", "unverifiable"),
+            ("src/blob.py", "ok"),
+            ("src/blob.py::here", "unverifiable"),
+        ):
+            assert (cited, check(repo, cited).status) == (cited, status)
+
+
 class TestCitedLines:
     @pytest.mark.parametrize("lines", ["23", "400", "20-23"])
     def test_lines_the_file_never_had(self, repo, lines):
@@ -581,6 +729,9 @@ class TestCitedLines:
         repo.write("src/fresh.py", body("fresh", 5))
         repo.commit(day(2))
         assert check(repo, "src/fresh.py:5").status == "ok"
+        assert check(repo, "src/fresh.py:6").status == "unverifiable"
+        repo.write("src/fresh.py", body("edited", 5))
+        assert check(repo, "src/fresh.py:5").status == "changed"
         assert check(repo, "src/fresh.py:6").status == "unverifiable"
 
     def test_edits_at_both_ends_of_a_large_file(self, repo):
@@ -798,6 +949,27 @@ def test_command_in_a_linked_worktree_reads_its_project(configured, repo, tmp_pa
         assert result.exit_code == 0, result.output
         assert "now src/parser.py" in result.output
         assert linked.name in result.output
+
+
+def test_command_gives_one_answer_in_every_directory(configured, repo, tmp_path, monkeypatch):
+    from memtomem.cli import cli
+
+    # ``other/src/client.py`` came and went after the notes were written.
+    repo.write("other/src/client.py", body("other"))
+    repo.commit(day(0.5))
+    repo.git("rm", "-q", "other/src/client.py")
+    repo.write("other/keep.txt", "x\n")
+    repo.commit(day(3))
+    linked = tmp_path / "linked"
+    repo.git("worktree", "add", "-q", "--detach", str(linked))
+    counts = []
+    for cwd in (repo.root, repo.root / "other", linked, linked / "other"):
+        monkeypatch.chdir(cwd)
+        result = CliRunner().invoke(cli, ["memory", "verify", "--json"])
+        assert result.exit_code == 0, result.output
+        counts.append(json.loads(result.output)["counts"])
+    assert counts[0]["gone"] == 0
+    assert counts == [counts[0]] * 4
 
 
 def test_command_outside_every_project(configured, tmp_path, monkeypatch):
