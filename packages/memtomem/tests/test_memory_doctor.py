@@ -27,6 +27,7 @@ Layers:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 from collections import Counter
@@ -1846,7 +1847,6 @@ async def test_db_coverage_separates_files_refused_by_indexer(tmp_path, monkeypa
 @pytest.mark.asyncio
 async def test_db_coverage_skipped_formats_sub_megabyte_limit_and_unchecked(tmp_path, monkeypatch):
     """Monkeypatched small byte limit renders in bytes; unreadable uncovered files go to unchecked."""
-    import errno
     from helpers import isolate_memtomem_env
 
     import memtomem.cli.memory_doctor_cmd as mod
@@ -1883,6 +1883,38 @@ async def test_db_coverage_skipped_formats_sub_megabyte_limit_and_unchecked(tmp_
     assert by["unchecked_path"].items == [f"{denied.resolve()} [PermissionError]"]
     assert "mem_search" not in by["unchecked_path"].summary
     assert mod._read_indexable_content(mem_dir / "ok.md") == "short"
+
+
+@pytest.mark.parametrize("gone", [errno.ENOENT, errno.ENOTDIR, errno.ELOOP])
+def test_db_coverage_leaves_out_a_file_that_is_gone_since_the_walk(tmp_path, monkeypatch, gone):
+    """There is nothing to index, and nothing that could not be checked."""
+    from helpers import isolate_memtomem_env
+
+    from memtomem.indexing import engine as engine_mod
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / "notes"
+    mem_dir.mkdir()
+    for name in ("ok.md", "gone.md"):
+        (mem_dir / name).write_text("short", encoding="utf-8")
+    real_read_source = engine_mod._read_source_bytes
+
+    def read(path, **kwargs):
+        if Path(path).name == "gone.md":
+            raise OSError(gone, os.strerror(gone), str(path))
+        return real_read_source(path, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "missing.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    report = next(r for r in reports if not r.path.startswith("("))
+    by = _findings_by_check(report)
+    assert (report.db_covered, report.disk_indexable) == (0, 1)
+    assert by["db_coverage"].items == ["ok.md"]
+    assert "unchecked_path" not in by and "db_coverage_skipped" not in by
 
 
 # ── CLI ─────────────────────────────────────────────────────────────

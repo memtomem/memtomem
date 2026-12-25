@@ -1327,6 +1327,7 @@ def _read_source_or_refusal(path: Path) -> tuple[str | None, str | None, str | N
     - Missing file: ``(None, None, None)``
     """
     from memtomem.indexing import engine as engine_mod
+    from memtomem.indexing.dir_stats import stat_error_means_absent
     from memtomem.indexing.engine import (
         _read_source_bytes,
         _SourceNotRegular,
@@ -1342,9 +1343,9 @@ def _read_source_or_refusal(path: Path) -> tuple[str | None, str | None, str | N
         return None, f"over the {limit_label} size limit", None
     except _SourceNotRegular:
         return None, "not a regular file", None
-    except FileNotFoundError:
-        return None, None, None
     except OSError as exc:
+        if stat_error_means_absent(exc):
+            return None, None, None
         return None, None, type(exc).__name__
     content = indexer_text(data, errors="replace")
     if "\x00" in content[:8192]:
@@ -2241,17 +2242,19 @@ def _analyze_dir(
     uncovered_all = sorted(p for k, p in disk_norm.items() if k not in db_norm or k in emptied)
     uncovered: list[Path] = []
     skipped_uncovered: list[tuple[Path, str]] = []
-    unreadable_uncovered = 0
+    not_counted = 0  # could not be read, or gone since the walk listed it
     for p in uncovered_all:
-        _content, reason, err = _read_source_or_refusal(p)
+        content, reason, err = _read_source_or_refusal(p)
         if err is not None:
             unchecked[str(p)] = err
-            unreadable_uncovered += 1
+            not_counted += 1
         elif reason is not None:
             skipped_uncovered.append((p, reason))
+        elif content is None:
+            not_counted += 1
         else:
             uncovered.append(p)
-    report.disk_indexable = len(disk_norm) - len(skipped_uncovered) - unreadable_uncovered
+    report.disk_indexable = len(disk_norm) - len(skipped_uncovered) - not_counted
     report.db_covered = len(disk_norm) - len(uncovered_all)
     if uncovered:
         report.findings.append(
