@@ -7,6 +7,7 @@ note recording a deletion, an edit elsewhere in the cited file.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -386,6 +387,8 @@ class TestReadsOnlyWhatGitHolds:
     def filtered(self, repo, tmp_path):
         ran = tmp_path / "ran"
         repo.write(".gitattributes", "*.py filter=x diff=d\n")
+        repo.git("rm", "-q", "src/old.py")
+        repo.write("lib/util.py", body("rewritten"))
         repo.commit(day(0.5))
         for kind in ("clean", "smudge", "process"):
             repo.git("config", f"filter.x.{kind}", f"echo {kind} >> '{ran.as_posix()}'; cat")
@@ -402,7 +405,9 @@ class TestReadsOnlyWhatGitHolds:
         assert ran.exists()
         ran.unlink()
         cited = "src/client.py:3 src/client.py::retry src/old.py lib/util.py:2 nowhere/x.py"
-        CodeVerifier(repo.root).check([MemoryText(cited, day(1)), MemoryText("none", day(1))])
+        verifier = CodeVerifier(repo.root)
+        verifier.check([MemoryText(cited, day(0.1)), MemoryText("none", day(1))])
+        assert "_copied" in vars(verifier), "the copy walk must have run"
         assert not ran.exists()
 
     def test_a_file_git_converts_is_not_compared(self, filtered):
@@ -598,27 +603,18 @@ class TestReusedNames:
             assert check(repo, "src/client.py", tags=tags).status == "unverifiable"
 
 
-def reuse_name(repo: Repo, how: str) -> None:
+def reuse_name(repo: Repo) -> None:
     """Rename ``src/client.py`` and give its name to another file, all in one commit."""
-    if how == "merge":
-        repo.git("checkout", "-q", "-b", "side")
-        repo.write("side.txt", "side\n")
-        repo.commit(day(2))
-        repo.git("checkout", "-q", "main")
-        repo.write("main.txt", "main\n")
-        repo.commit(day(2))
-        repo.git("merge", "-q", "--no-commit", "--no-ff", "side")
     repo.git("mv", "src/client.py", "src/new.py")
     repo.write("src/client.py", body("unrelated", 30))
     repo.commit(day(3))
 
 
 class TestNameReusedInOneCommit:
-    @pytest.mark.parametrize("how", ["commit", "merge"])
     @pytest.mark.parametrize("rewritten", [True, False])
     @pytest.mark.parametrize("then", ["kept", "deleted", "renamed"])
-    def test_nothing_definite_is_said(self, repo, how, rewritten, then):
-        reuse_name(repo, how)
+    def test_nothing_definite_is_said(self, repo, rewritten, then):
+        reuse_name(repo)
         if rewritten:
             # The two ends no longer show where the contents went.
             repo.write("src/new.py", body("rewritten", 40))
@@ -643,10 +639,51 @@ class TestNameReusedInOneCommit:
         assert check(repo, "src/old.py").status == "unverifiable"
 
     def test_a_reuse_before_the_memory_does_not_count(self, repo):
-        reuse_name(repo, "commit")
+        reuse_name(repo)
         repo.git("rm", "-q", "src/client.py")
         repo.commit(day(6))
         assert check(repo, "src/client.py", day(4)).status == "gone"
+
+    @pytest.mark.parametrize("merges", ["separate", "combined"])
+    def test_a_merge_does_not_repeat_an_older_reuse(self, repo, merges):
+        repo.git("config", "log.diffMerges", merges)
+        repo.git("checkout", "-q", "-b", "side")
+        repo.write("side.txt", "side\n")
+        repo.commit(day(1))
+        repo.git("checkout", "-q", "main")
+        reuse_name(repo)
+        repo.git("merge", "-q", "--no-ff", "-m", "merge", "side", when=day(5))
+        repo.git("rm", "-q", "src/client.py")
+        repo.commit(day(6))
+        assert check(repo, "src/client.py", day(4)).status == "gone"
+
+    def test_a_rename_next_to_a_similar_new_file(self, repo):
+        repo.git("mv", "src/client.py", "src/new.py")
+        repo.write("src/also.py", body("client", 16))
+        repo.commit(day(2))
+        one = check(repo, "src/client.py")
+        assert (one.status, one.current_path) == ("moved", "src/new.py")
+
+    def test_the_walk_reads_only_copies_and_renames(self, repo, monkeypatch):
+        for i in range(40):
+            repo.write(f"many/file-{i}.txt", f"{i}\n")
+        repo.commit(day(2))
+        reuse_name(repo)
+        read = []
+        real = CodeVerifier._git
+
+        def record(self, *args):
+            out = real(self, *args)
+            if args[0] == "log" and "-C" in args:
+                read.append(out)
+            return out
+
+        monkeypatch.setattr(CodeVerifier, "_git", record)
+        verifier = CodeVerifier(repo.root)
+        note = MemoryText("src/client.py", day(1))
+        assert [r.status for r in verifier.check([note, note])] == ["unverifiable"] * 2
+        (out,) = read  # once per run
+        assert "src/new.py" in out and "many/" not in out
 
     def test_an_unread_walk_claims_nothing(self, repo, monkeypatch):
         repo.git("rm", "-q", "src/old.py")
@@ -970,6 +1007,43 @@ def test_command_gives_one_answer_in_every_directory(configured, repo, tmp_path,
         counts.append(json.loads(result.output)["counts"])
     assert counts[0]["gone"] == 0
     assert counts == [counts[0]] * 4
+
+
+@pytest.mark.parametrize("place", ["../linked", ".worktrees/linked"])
+def test_command_reads_paths_below_a_project_in_a_subdirectory(
+    bm25_only_components, repo, monkeypatch, tmp_path, place
+):
+    """Another ``src/client.py`` at the top must not answer for the project's own."""
+    from memtomem.cli import cli
+
+    repo.write("app/src/client.py", body("app"))
+    repo.commit(day(0.5))
+    comp, _ = bm25_only_components
+    tier = repo.root / "app" / ".memtomem" / "memories"
+    tier.mkdir(parents=True)
+    comp.config.indexing.project_memory_dirs = [tier]
+    (tier / "n.md").write_text(
+        "## Note\n\n> created: 2026-01-02T00:00:00+00:00\n\nSee src/client.py.\n",
+        encoding="utf-8",
+    )
+    repo.git("mv", "app/src/client.py", "app/src/moved.py")
+    repo.commit(day(2))
+    asyncio.run(comp.index_engine.index_path(tier))
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}")
+    monkeypatch.setattr("memtomem.cli._bootstrap._CONFIG_PATH", config_path)
+    monkeypatch.setattr(
+        "memtomem.cli.memory_doctor_cmd._load_config_read_only", lambda: comp.config
+    )
+    repo.git("worktree", "add", "-q", "--detach", place)
+    for top in (repo.root, repo.root / place):
+        for cwd in (top / "app", top / "app" / "src"):
+            monkeypatch.chdir(cwd)
+            result = CliRunner().invoke(cli, ["memory", "verify", "--json"])
+            assert result.exit_code == 0, result.output
+            (memory,) = json.loads(result.output)["memories"]
+            (one,) = memory["citations"]
+            assert (cwd, one["status"], one["current_path"]) == (cwd, "moved", "app/src/moved.py")
 
 
 def test_command_outside_every_project(configured, tmp_path, monkeypatch):

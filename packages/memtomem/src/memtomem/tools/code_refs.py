@@ -713,15 +713,17 @@ class CodeVerifier:
     def _copied(self) -> dict[str, frozenset[str]] | None:
         """The commits in which each path was changed and also copied to a new one.
 
-        A second walk, because ``_history`` needs renames as deletions. Merges
-        are compared with each parent: a name can be reused while resolving one.
+        A second walk, because ``_history`` needs renames as deletions. A path
+        that the same commit also renamed is gone from there, not used again.
+        Merges are left out: next to its other parent, a merge repeats copies
+        made long before it.
         """
         try:
             out = self._git(
                 "log",
                 *_DIFF_FLAGS,
-                "-m",
                 "-C",
+                "--diff-filter=CR",
                 "--name-status",
                 "-z",
                 "--format=%x01%H",
@@ -734,6 +736,7 @@ class CodeVerifier:
             self.history_read = False
             return None
         copied: dict[str, set[str]] = {}
+        renamed: set[tuple[str, str]] = set()
         sha = ""
         parts = iter(_fields(out))
         for part in parts:
@@ -746,7 +749,12 @@ class CodeVerifier:
                     next(parts, "")
                 if part[0] == "C":
                     copied.setdefault(old, set()).add(sha)
-        return {path: frozenset(commits) for path, commits in copied.items()}
+                elif part[0] == "R":
+                    renamed.add((old, sha))
+        return {
+            path: frozenset(sha for sha in commits if (path, sha) not in renamed)
+            for path, commits in copied.items()
+        }
 
     def _renames_in(self, commit: str) -> dict[str, str] | None:
         if commit not in self._renames:

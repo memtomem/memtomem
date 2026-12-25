@@ -65,7 +65,9 @@ holds for a cited path that is still there but may be another file now.
 
 One commit can also rename a file and give its name to another. Git then reports an
 edit and a copy, so a commit that changes a file and copies it to a new one makes the
-answer `unverifiable` as well. That includes a file which was only split in two.
+answer `unverifiable` as well. That includes a file which was only split in two. Git
+is not asked about copies in merge commits, so a name reused while resolving a merge
+can still get a definite verdict.
 
 ### D4 — The server runs Git, read-only
 
@@ -109,8 +111,8 @@ when Git could not list the branch's history, and when a limit stopped the run:
 citations. What was not reached is `unverifiable`. A run in which nothing is
 cited does not read the index or the history. Cited lines that the file did not
 have at the baseline, and lines inside an uncommitted edit too large to match up,
-are `unverifiable`. So is a name the file did not mention at the baseline. Both hold
-when the file is missing now, too. In a file Git does not track, a cited line or name
+are `unverifiable`. So is a name that the file mentions neither now nor at the
+baseline. A missing file is judged by what it held at the baseline. In a file Git does not track, a cited line or name
 is looked up in the file as it is, and is `unverifiable` when it is not there.
 
 These are reported as `unverifiable` rather than handled: a file a sparse
