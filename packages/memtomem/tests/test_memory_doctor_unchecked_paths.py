@@ -407,8 +407,9 @@ def test_a_denial_that_only_the_resolved_path_meets_is_still_a_denial(env, deny,
     """The OS stops at the missing ``gone``; ``resolve()`` folds it away and reaches ``sub``."""
     _config, mem_dir, _other = env
     deny(mem_dir / "sub", how)
-    with pytest.raises(FileNotFoundError):  # the path as written meets no refusal
-        os.stat(mem_dir / "gone" / ".." / "sub" / "in.md")
+    if sys.platform != "win32":  # Windows folds the ``..`` before it looks, too
+        with pytest.raises(FileNotFoundError):  # the path as written meets no refusal
+            os.stat(mem_dir / "gone" / ".." / "sub" / "in.md")
 
     cls = mod.classify_link("gone/../sub/in.md", root=mem_dir, source_dir=mem_dir)
 
@@ -489,6 +490,36 @@ async def test_a_root_whose_own_stat_is_refused_is_reported_and_not_analysed(
     assert [f.check for f in report.findings] == ["unchecked_path"]
     assert _unchecked(report) == [f"{mem_dir} (the directory itself) [PermissionError]"]
     assert reports[str(other_dir.resolve())].disk_indexable == 1
+
+
+async def test_a_dir_spelled_through_a_missing_component_is_the_one_the_walk_reads(env):
+    """``resolve()`` folds ``gone/..`` away and the walk follows it, so the dir is there."""
+    config, mem_dir, other_dir = env
+    spelled = other_dir.parent / "gone" / ".." / other_dir.name
+    config.indexing.memory_dirs = [mem_dir, spelled]
+
+    report = _reports(config, mem_dir, spelled)[str(other_dir.resolve())]
+
+    assert (report.exists, report.unreadable, report.disk_indexable) == (True, False, 1)
+    assert "unchecked_path" not in _findings_by_check(report)
+
+
+@pytest.mark.parametrize("how", [pytest.param("chmod", marks=_real_denial), "literal"])
+def test_a_dir_only_the_resolved_path_of_which_is_refused_is_not_analysed(env, deny, tmp_path, how):
+    """The OS stops at the missing ``gone``; the walk would go on to the refused dir."""
+    config, mem_dir, _other = env
+    spelled = tmp_path / "gone" / ".." / mem_dir.relative_to(tmp_path)
+    config.indexing.memory_dirs = [spelled]
+    # Refuse the dir itself: its parent, for a real denial.
+    deny(mem_dir.parent, how)
+
+    report = _reports(config, spelled)[str(spelled)]
+    result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--json"])
+
+    assert (report.unreadable, report.exists, report.disk_indexable) == (True, False, 0)
+    assert _unchecked(report) == [f"{spelled} (the directory itself) [PermissionError]"]
+    assert result.exit_code == 1
+    assert "the directory could not be checked (PermissionError)" in result.output
 
 
 @_real_denial

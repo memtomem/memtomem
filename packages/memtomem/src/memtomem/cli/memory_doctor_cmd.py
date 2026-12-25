@@ -860,6 +860,24 @@ def _probe(path: Path) -> tuple[_PathState, str | None]:
     return stat_kind(path)
 
 
+def _probe_memory_dir(configured: Path) -> tuple[_PathState, str | None]:
+    """What a memory dir is: a refusal of either spelling, else the resolved one's answer.
+
+    A refusal of the dir as configured comes first, because a non-strict
+    resolution drops a component it cannot read, and what is left can be
+    another directory. Everything else is asked of the resolved path, which is
+    the one the walk reads: ``gone/../notes`` is ``notes`` to it, and nothing
+    at all to the OS.
+    """
+    from memtomem.storage.sqlite_helpers import resolve_path
+
+    state, error = _probe(configured)
+    resolved = resolve_path(configured)
+    if state == "unchecked" or resolved == configured:
+        return state, error
+    return _probe(resolved)
+
+
 # A URL needs an explicit ``scheme://`` (so a Windows drive ``C:\…`` isn't
 # misread as a scheme) plus the ``mailto:`` special case.
 _URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://")
@@ -1962,10 +1980,9 @@ def _analyze_dir(
     # What could not be checked, by path, with the error class. Every entry is
     # named in ``unchecked_path`` at the end.
     unchecked: dict[str, str] = {}
-    # Asked of the dir as configured, before the resolved path is used for
-    # anything: a non-strict resolution drops a component it cannot read, and
-    # what is left can be another directory, which is not ours to report on.
-    dir_state, dir_error = _probe(configured)
+    # Asked before the resolved path is used for anything: behind a refused look
+    # it can be another directory, which is not ours to report on.
+    dir_state, dir_error = _probe_memory_dir(configured)
     if dir_state == "unchecked":
         category = categorize_memory_dir(dir_path)
         return DirReport(
@@ -3233,7 +3250,7 @@ def _run_fix(
         # Asked before the dir is resolved, as the report does: behind a refused
         # look the resolved path can be another directory, and its index is not
         # ours to edit (#4438). An error, not a skip: the repair was asked for.
-        state, error = _probe(d.expanduser())
+        state, error = _probe_memory_dir(d.expanduser())
         toc = provider_index_file(categorize_memory_dir(d))
         if state == "unchecked" and toc:
             results.append(
