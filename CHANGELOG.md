@@ -174,7 +174,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaced the saved
   `read_only_memory_dirs`, adding a memory directory could save an overlap with a saved entry, and
   the configuration no longer loaded once the variable was unset. The add now answers HTTP 409 and
-  names the variable. It is also refused when the saved configuration cannot be loaded without the
+  names the variable. It is also refused when the saved protected list cannot be read without the
   variable.
 
 - **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,

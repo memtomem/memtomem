@@ -15,6 +15,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from memtomem._runtime_paths import scrub_text
 from memtomem.config import (
     FIELD_CONSTRAINTS,
     MUTABLE_FIELDS,
@@ -1066,7 +1067,12 @@ def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
     and the configuration then does not load (#4479). Only that field is set
     aside: a saved ``project_memory_dirs`` conflict that its own variable hides
     has nothing to do with this edit. A ``MEMTOMEM_INDEXING`` value keeps its other
-    fields, so unsetting all of it can still load differently.
+    fields, so unsetting all of it can still load differently. When both
+    variables carry the list, both are set aside: what applies with only one of
+    them unset is not checked.
+
+    The load is as tolerant as a start: another section that is rejected says
+    nothing about protection, and one that loses a request for it still raises.
     """
     bare, variables = environment_without_indexing_fields(os.environ, {"read_only_memory_dirs"})
     if not variables:
@@ -1074,16 +1080,17 @@ def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
     names = " and ".join(variables)
     try:
         hidden = _build_config(
-            quiet=True, strict_overrides=True, validate_profile=False, _environ=bare
+            quiet=True, strict_overrides=False, validate_profile=False, _environ=bare
         ).indexing.read_only_memory_dirs
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
-        logger.warning("Cannot load the saved config without %s: %s", names, exc)
+        # Paths and validator messages come from the files.
+        logger.warning("%s", scrub_text(f"Cannot read the saved protection without {names}: {exc}"))
         raise HTTPException(
             status_code=409,
             detail=(
-                f"The environment sets read_only_memory_dirs through {names}, and the saved "
-                "configuration could not be loaded without it, so the directories it "
-                "protects are unknown. The mm web log has the reason. Nothing was changed."
+                f"The environment sets read_only_memory_dirs through {names}, and the "
+                "protected directories in the saved configuration could not be read "
+                "without it. The mm web log has the reason. Nothing was changed."
             ),
         ) from exc
     for root in writable:

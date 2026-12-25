@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from memtomem.config import rejected_sections
+from memtomem.config_signature import _build_config
 from memtomem.models import IndexingStats
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.app import create_app
@@ -366,9 +368,8 @@ async def test_an_overlap_with_a_hidden_protected_directory_is_refused(
 
     assert response.status_code == 409, response.text
     detail = response.json()["detail"]
-    assert "read_only_memory_dirs" in detail
-    for name in variables:
-        assert name in detail
+    # Whole names: one variable's name starts with the other's.
+    assert f"once {' and '.join(variables)} no longer replaces" in detail
     assert site.config_path.read_bytes() == before
     assert not (site.home / "area").exists()
     site.assert_untouched()
@@ -465,10 +466,37 @@ async def test_a_project_conflict_under_its_own_variable_does_not_refuse(
     assert response.status_code == 200, response.text
 
 
-async def test_an_add_is_refused_when_the_saved_protection_cannot_be_loaded(
+async def test_a_rejected_section_elsewhere_does_not_refuse_a_disjoint_add(
     site, client, monkeypatch
 ) -> None:
-    vault = site.dirs("vault")
+    """A start ignores such a section, and so does an add when no variable is set."""
+    site.save(read_only_memory_dirs=site.dirs("vault"))
+    monkeypatch.setenv(PROTECTED_VAR, "[]")
+    site.start()
+    data = json.loads(site.config_path.read_text(encoding="utf-8"))
+    data["embedding"] = {
+        "provider": "onnx",
+        "model": "intfloat/multilingual-e5-small",
+        "dimension": 1024,
+    }
+    write_new_revision(site.config_path, json.dumps(data))
+    site.app.state.config = _build_config(quiet=True, validate_profile=False)
+    assert "embedding" in rejected_sections(site.app.state.config)
+    site.app.state.config_signature = _hot_reload.current_signature()
+
+    refused = await _request(client, "add", site.home / "vault")
+    accepted = await _request(client, "add", site.home / "more")
+
+    assert refused.status_code == 409, refused.text
+    assert "vault, which the saved read_only_memory_dirs" in refused.json()["detail"]
+    assert accepted.status_code == 200, accepted.text
+    assert len(site.saved()["memory_dirs"]) == 2
+
+
+async def test_an_add_is_refused_when_the_saved_protection_cannot_be_read(
+    site, client, monkeypatch, caplog
+) -> None:
+    vault = site.dirs("vault\x1b[2J")
     before = site.save(memory_dirs=vault, read_only_memory_dirs=vault)
     monkeypatch.setenv(PROTECTED_VAR, "[]")
     site.start()
@@ -477,8 +505,11 @@ async def test_an_add_is_refused_when_the_saved_protection_cannot_be_loaded(
 
     assert response.status_code == 409, response.text
     detail = response.json()["detail"]
-    assert "could not be loaded" in detail and PROTECTED_VAR in detail
+    assert "could not be read" in detail and PROTECTED_VAR in detail
     assert str(site.home) not in detail
+    logged = [r.getMessage() for r in caplog.records if "saved protection" in r.getMessage()]
+    assert len(logged) == 1
+    assert "\\x1b[2J" in logged[0] and "\x1b" not in logged[0]
     assert site.config_path.read_bytes() == before
     assert not (site.home / "new").exists()
     site.assert_untouched()
