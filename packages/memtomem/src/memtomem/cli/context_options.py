@@ -22,8 +22,8 @@ _SYNC_INCLUDE_OPTION = click.option(
     multiple=True,
     metavar="KIND",
     help=(
-        "Additional artifact kinds to fan out (repeatable or comma-separated). "
-        "Supported: skills, agents, commands, settings, mcp-servers. "
+        "Artifact kinds to fan out instead of project memory (repeatable or "
+        "comma-separated). Supported: skills, agents, commands, settings, mcp-servers. "
         "mcp-servers (opt-in) fans canonical MCP server definitions into the "
         "project .mcp.json; it is a push-only kind."
     ),

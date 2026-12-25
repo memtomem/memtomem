@@ -1879,6 +1879,23 @@ class TestStatusRemoteInference:
         start = lines.index("Remote inference endpoints")
         assert lines[start + 2] == "  none configured"
 
+    def test_a_password_that_ends_the_host_early_is_not_shown(self) -> None:
+        data, text = self._report(
+            Mem2MemConfig(
+                embedding={
+                    "provider": "openai",
+                    "model": "text-embedding-3-small",
+                    "base_url": "https://usermark:1234/ss@host.example/v1",
+                }
+            )
+        )
+        assert [e["host"] for e in data["inference"]["remote_endpoints"]] == ["an unreadable URL"]
+        assert (
+            "  - embedding (openai) -> an unreadable URL: sends note text and search queries"
+            in text.splitlines()
+        )
+        assert "usermark" not in text
+
     def test_malformed_punycode_base_url_does_not_break_the_report(self) -> None:
         data, text = self._report(
             Mem2MemConfig(
