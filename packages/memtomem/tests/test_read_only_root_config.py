@@ -116,6 +116,25 @@ def test_a_user_path_is_expanded_before_comparison(tmp_path, monkeypatch):
         _cfg([tmp_path / "vault"], [Path("~/vault")])
 
 
+def test_a_path_with_an_unknown_user_names_its_setting(tmp_path, monkeypatch):
+    """#4421. Still a ``RuntimeError``: the loaders must not start to skip the
+    section, which would drop the protection it asks for."""
+
+    def no_home(self: Path) -> Path:
+        if str(self).startswith("~no-such-user"):
+            raise RuntimeError("Could not determine home directory.")
+        return real(self)
+
+    real = Path.expanduser
+    monkeypatch.setattr(Path, "expanduser", no_home)
+    bad = Path("~no-such-user/vault")
+    with pytest.raises(RuntimeError) as excinfo:
+        _cfg([tmp_path], [bad])
+    assert str(excinfo.value) == (
+        f"indexing.read_only_memory_dirs entry {bad}: Could not determine home directory."
+    )
+
+
 def test_read_only_roots_are_index_roots(roots):
     cfg = _cfg([roots["writable"]], [roots["vault"]])
     assert cfg.all_index_roots() == [roots["writable"], roots["vault"]]
