@@ -514,6 +514,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   and `GET /api/embedding-status` reports `changed_while_open`. The same holds when a mismatch that
   was there at startup is followed by another change. A mismatch that is still the one found at
   startup keeps its advice. The reset itself is not refused from such a process (#4465).
+
 - **A configured path with an unknown `~user` is reported with its setting (#4421).** `mm init` and the
   config loader said only "Could not determine home directory." when they checked such a path. For
   the memory directories, checked when `indexing.read_only_memory_dirs` is set, and for
