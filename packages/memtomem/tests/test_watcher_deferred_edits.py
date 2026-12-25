@@ -28,7 +28,7 @@ from watchdog.events import FileModifiedEvent
 from memtomem.errors import NamespaceResolutionError, ProjectDirUnavailable
 from memtomem.indexing import engine as engine_module
 from memtomem.indexing import watcher as watcher_module
-from memtomem.indexing.engine import SourceRelinkedError
+from memtomem.indexing.engine import IndexingStats, SourceRelinkedError
 from memtomem.indexing.watcher import FileWatcher
 from memtomem.storage import sqlite_helpers
 

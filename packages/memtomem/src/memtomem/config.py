@@ -24,9 +24,13 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
-from memtomem._file_access import inaccessible_path_message, stat_if_present
+from memtomem._file_access import (
+    expand_setting_path,
+    inaccessible_path_message,
+    stat_if_present,
+)
 from memtomem.chunking.code_languages import (
     DEFAULT_SUPPORTED_EXTENSIONS,
     NEVER_INDEX_EXTENSIONS,
@@ -39,6 +43,7 @@ from memtomem.constants import (
     validate_writable_namespace,
 )
 from memtomem._runtime_paths import scrub_text
+from memtomem.secret_masking import refuse_masked
 
 # Process-wide dedupe set for drop+warn messages on reserved internal extensions.
 _WARNED_DROPPED_EXTENSIONS: set[frozenset[str]] = set()
@@ -80,7 +85,9 @@ class ConfigModel(BaseModel):
     silently dropped) and defaults run through field validators.
     """
 
-    model_config = ConfigDict(extra="forbid", validate_default=True)
+    # hide_input_in_errors: an error's text goes to logs, tracebacks and replies,
+    # and a rejected value can be a credential or hold one (#4379).
+    model_config = ConfigDict(extra="forbid", validate_default=True, hide_input_in_errors=True)
 
 
 class EmbeddingConfig(ConfigModel):
@@ -568,9 +575,14 @@ class IndexingConfig(ConfigModel):
         ``FIELD_CONSTRAINTS["indexing.supported_extensions"]["write_validator"]``.
         A list left empty only by that drop falls back to the defaults; a list that
         was empty in the file stays empty.
+
+        An object is refused: read as its keys, ``{"md": false}`` would turn
+        ``.md`` on.
         """
         if v is None or isinstance(v, (str, bytes)):
             return v
+        if isinstance(v, dict):
+            raise ValueError("expected a list of extensions, got dict")
         try:
             items = list(v)
         except TypeError:
@@ -579,8 +591,7 @@ class IndexingConfig(ConfigModel):
         dropped: list[str] = []
         for item in items:
             if not isinstance(item, str):
-                kept.append(item)
-                continue
+                raise ValueError(f"extension must be a string, got {type(item).__name__}")
             norm = normalize_extension(item)
             if norm is None:
                 continue
@@ -691,6 +702,9 @@ class IndexingConfig(ConfigModel):
 
         if not self.read_only_memory_dirs:
             return self
+        for field in ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs"):
+            for d in getattr(self, field):
+                expand_setting_path(f"indexing.{field} entry", d)
         writable = [(d, norm_dir_prefix(d)) for d in (*self.memory_dirs, *self.project_memory_dirs)]
         for ro in self.read_only_memory_dirs:
             ro_prefix = norm_dir_prefix(ro)
@@ -897,8 +911,9 @@ class RerankConfig(ConfigModel):
     Default is a lightweight English fastembed cross-encoder (~80 MB ONNX,
     local, no external service). For Korean/Chinese/Japanese/other
     non-English content set
-    ``model="onnx-community/gte-multilingual-reranker-base"`` (341 MB) — the
-    English default noticeably degrades non-English reranking quality.
+    ``model="onnx-community/gte-multilingual-reranker-base"`` (341 MB). The
+    English default is skipped for a query with letters from a non-Latin
+    script, which keeps its fused order (``search/reranker/language.py``).
 
     Provider-specific model IDs:
 
@@ -1397,6 +1412,7 @@ class SessionTraceConfig(ConfigModel):
 
 class Mem2MemConfig(BaseSettings):
     model_config = SettingsConfigDict(
+        hide_input_in_errors=True,
         env_prefix="MEMTOMEM_",
         env_nested_delimiter="__",
         extra="ignore",
@@ -1480,6 +1496,30 @@ class Mem2MemConfig(BaseSettings):
         ``ExplicitMem2MemConfig``.
         """
         return ExplicitMem2MemConfig(**data)
+
+    @classmethod
+    def from_environment(cls, environ: Mapping[str, str]) -> "Mem2MemConfig":
+        """``Mem2MemConfig()`` as it would be built with *environ* as the environment.
+
+        For a caller that asks how a config would load under other variables
+        than the process has. ``os.environ`` is not changed. As with
+        :meth:`without_environment`, this covers the ``MEMTOMEM_*`` settings
+        only, and the instance is an ``ExplicitMem2MemConfig``.
+        """
+        return ExplicitMem2MemConfig(**_MappingEnvSource(cls, environ)())
+
+
+class _MappingEnvSource(EnvSettingsSource):
+    """The environment settings source, reading a given mapping."""
+
+    def __init__(self, settings_cls: type[BaseSettings], environ: Mapping[str, str]) -> None:
+        self._environ = environ
+        super().__init__(settings_cls)
+
+    def _load_env_vars(self) -> Mapping[str, str | None]:
+        # Names are matched in lower case, and a later spelling replaces an
+        # earlier one, as for the process environment.
+        return {name.lower(): value for name, value in self._environ.items()}
 
 
 class ExplicitMem2MemConfig(Mem2MemConfig):
@@ -1767,9 +1807,9 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "session_trace.jsonl_enabled": {"type": bool},
     "session_trace.jsonl_path": {"type": str},
     "session_trace.langfuse_enabled": {"type": bool},
-    "session_trace.langfuse_public_key": {"type": str},
-    "session_trace.langfuse_secret_key": {"type": str},
-    "session_trace.langfuse_host": {"type": str},
+    "session_trace.langfuse_public_key": {"type": str, "write_validator": refuse_masked},
+    "session_trace.langfuse_secret_key": {"type": str, "write_validator": refuse_masked},
+    "session_trace.langfuse_host": {"type": str, "write_validator": refuse_masked},
     "session_trace.sampling_rate": {"type": float, "min": 0.0, "max": 1.0},
     "session_trace.payload_mode": {"type": str, "allowed": {"metadata", "redacted", "full"}},
     "session_trace.max_payload_chars": {"type": int, "min": 1},
@@ -1882,22 +1922,24 @@ def coerce_and_validate(
         elif isinstance(value, (int, float)):
             coerced = bool(value)
         else:
-            raise ValueError(f"cannot convert to bool: {value}")
+            raise ValueError(f"cannot convert {type(value).__name__} to bool")
     elif expected_type is int:
         if not isinstance(value, (str, int, float)):
-            raise ValueError(f"cannot convert '{value}' to int")
+            raise ValueError(f"cannot convert {type(value).__name__} to int")
         try:
             coerced = int(value)
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"cannot convert '{value}' to int")
     elif expected_type is float:
         if not isinstance(value, (str, int, float)):
-            raise ValueError(f"cannot convert '{value}' to float")
+            raise ValueError(f"cannot convert {type(value).__name__} to float")
         try:
             coerced = float(value)
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"cannot convert '{value}' to float")
     elif expected_type is str:
+        if isinstance(value, (dict, list)):
+            raise ValueError(f"cannot convert {type(value).__name__} to str")
         coerced = str(value)
     elif expected_type is list:
         item_type = constraint.get("item_type", float)
@@ -1928,8 +1970,10 @@ def coerce_and_validate(
                 elif isinstance(item, dict):
                     try:
                         coerced_items.append(item_type.model_validate(item))
-                    except Exception as exc:
-                        raise ValueError(f"item[{idx}]: {exc}") from exc
+                    except ValidationError as exc:
+                        raise ValueError(
+                            f"item[{idx}]: {validation_error_message(exc, fields=True)}"
+                        ) from exc
                 else:
                     raise ValueError(
                         f"item[{idx}]: expected dict or {item_type.__name__}, "
@@ -1960,6 +2004,8 @@ def coerce_and_validate(
                 # boolean ride into numeric list fields ahead of any
                 # validator (#2094 review) — reject it as a type error.
                 raise ValueError(f"cannot convert list items to {item_type.__name__}")
+            if any(isinstance(p, (dict, list)) for p in parts):
+                raise ValueError(f"cannot convert list items to {item_type.__name__}")
             try:
                 coerced = [item_type(p) for p in parts]
             except (TypeError, ValueError, OverflowError):
@@ -1975,16 +2021,16 @@ def coerce_and_validate(
         and isinstance(coerced, (int, float))
         and coerced < min_val
     ):
-        raise ValueError(f"must be >= {min_val}")
+        raise ValueError(f"must be >= {min_val}, got {coerced}")
     max_val = constraint.get("max")
     if (
         isinstance(max_val, (int, float))
         and isinstance(coerced, (int, float))
         and coerced > max_val
     ):
-        raise ValueError(f"must be <= {max_val}")
+        raise ValueError(f"must be <= {max_val}, got {coerced}")
     if "allowed" in constraint and coerced not in constraint["allowed"]:
-        raise ValueError(f"must be one of {constraint['allowed']}")
+        raise ValueError(f"must be one of {constraint['allowed']}, got {coerced!r}")
 
     validator = constraint.get("validator")
     if callable(validator):
@@ -2061,7 +2107,7 @@ class EnvBinding:
     whole_section: bool
 
 
-def _decode_section_payload(name: str) -> dict | None:
+def _decode_section_payload(name: str, environ: Mapping[str, str] | None = None) -> dict | None:
     """The JSON object a whole-section env var carries, or ``None``.
 
     ``None`` covers every reading under which the variable supplies no field:
@@ -2076,7 +2122,7 @@ def _decode_section_payload(name: str) -> dict | None:
     """
     import json as _json
 
-    raw = os.environ.get(name)
+    raw = (os.environ if environ is None else environ).get(name)
     if raw is None:
         return None
     try:
@@ -2111,7 +2157,9 @@ def _payload_outranks_delimiter(payload: dict, field_name: str) -> bool:
     return spellings[-1] != field_name
 
 
-def env_binding_owning(section_name: str, field_name: str) -> EnvBinding | None:
+def env_binding_owning(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> EnvBinding | None:
     """The env binding that actually *wins* this key, or ``None``.
 
     This is the single source of truth for "does the environment own this
@@ -2165,12 +2213,17 @@ def env_binding_owning(section_name: str, field_name: str) -> EnvBinding | None:
     entirely, so picking the last name that happens to carry the field would
     name a variable pydantic never read and hold ``config.json`` back for
     nothing.
+
+    *environ* stands in for ``os.environ``, for a load that is given its
+    environment (:meth:`Mem2MemConfig.from_environment`).
     """
-    bindings = env_bindings_for(section_name, field_name)
+    bindings = env_bindings_for(section_name, field_name, environ=environ)
     return bindings[0] if bindings else None
 
 
-def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ...]:
+def env_bindings_for(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> tuple[EnvBinding, ...]:
     """Every *shape* the environment binds this field through, the winner first.
 
     At most two entries, one per shape. A second entry means removing the
@@ -2189,14 +2242,14 @@ def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ..
     section_wanted = f"memtomem_{section_name}".lower()
     field_var: str | None = None
     section_var: str | None = None
-    for name in os.environ:
+    for name in os.environ if environ is None else environ:
         lowered = name.lower()
         if lowered == field_wanted:
             field_var = name
         elif lowered == section_wanted:
             section_var = name
 
-    payload = _decode_section_payload(section_var) if section_var is not None else None
+    payload = _decode_section_payload(section_var, environ) if section_var is not None else None
     section_carries = payload is not None and any(
         isinstance(key, str) and key.lower() == field_name.lower() for key in payload
     )
@@ -2215,7 +2268,9 @@ def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ..
     return (delimiter, section)
 
 
-def env_var_owning(section_name: str, field_name: str) -> str | None:
+def env_var_owning(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> str | None:
     """The name of the env var that wins this key, or ``None``.
 
     Thin reading of :func:`env_binding_owning` for the callers that only need
@@ -2223,7 +2278,7 @@ def env_var_owning(section_name: str, field_name: str) -> str | None:
     all". Surfaces that *advise* the user go through ``env_binding_owning``
     instead, because the advice depends on which shape supplies the value.
     """
-    binding = env_binding_owning(section_name, field_name)
+    binding = env_binding_owning(section_name, field_name, environ=environ)
     return binding.name if binding is not None else None
 
 
@@ -2271,19 +2326,23 @@ def persistence_suffix(key: str, receipt: SaveReceipt | None) -> str:
     return f" (runtime only — not written to config.json: {reason})"
 
 
-def validation_error_message(exc: ValidationError) -> str:
+def validation_error_message(exc: ValidationError, *, fields: bool = False) -> str:
     """Flatten a ``ValidationError`` into one human-readable line.
 
     Pydantic prefixes messages raised from a validator with ``"Value error, "``;
     that prefix is noise in a CLI line, an MCP tool reply, or a ``rejected``
     entry, so it is stripped. Several errors are joined with ``"; "``.
+
+    ``fields`` puts the field's name before each message, for a caller whose own
+    text names only the section or the list entry.
     """
     msgs = []
     for error in exc.errors():
         msg = error.get("msg", "")
         if msg.startswith("Value error, "):
             msg = msg[len("Value error, ") :]
-        msgs.append(msg)
+        where = ".".join(str(part) for part in error.get("loc", ()))
+        msgs.append(f"{where}: {msg}" if fields and where else msg)
     return "; ".join(msgs) if msgs else str(exc)
 
 
@@ -2339,24 +2398,29 @@ class ConfigLoadDiagnostic:
         }
 
 
-def rejected_embedding_sections(config: object) -> list[str]:
-    """One line per file whose embedding settings could not be used.
+def _rejected_sections(config: object, section: str) -> list[str]:
+    """One line per file whose *section* settings could not be used.
 
-    ``[embedding] in <file>: <reason>`` for a rejected section, and
+    ``[section] in <file>: <reason>`` for a rejected section, and
     ``<file>: <reason>`` for a file that was unusable as a whole: it may have
-    held embedding settings, and nothing here can tell (#4336).
+    held settings for *section*, and nothing here can tell (#4336).
 
     The file is named without its directory, because the Web UI must not
     show one; the loader's own warning and ``mm config show`` print the full path.
     """
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
-        if entry.section in (None, "embedding"):
+        if entry.section in (None, section):
             name = Path(entry.path).name
             label = f"config.d/{name}" if entry.layer == "config.d" else name
-            prefix = "" if entry.section is None else "[embedding] in "
+            prefix = "" if entry.section is None else f"[{section}] in "
             lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
     return lines
+
+
+def rejected_embedding_sections(config: object) -> list[str]:
+    """One line per file whose embedding settings could not be used."""
+    return _rejected_sections(config, "embedding")
 
 
 def incomplete_embedding_identity_reason(config: object) -> str | None:
@@ -2373,6 +2437,66 @@ def incomplete_embedding_identity_reason(config: object) -> str | None:
     if not (provider or "").strip():
         return "Missing embedding.provider."
     return scrub_text(f"Missing embedding.model for provider {provider!r}.")
+
+
+def _unseen_entry_reason(entry: Path) -> str | None:
+    """Why the loaders saw no file at *entry* although something is there.
+
+    They take a link whose target is missing for a missing file, and on Python
+    3.14 a file they may not reach, or that an I/O error hides, as well.
+    ``lstat`` answers the same on every version. Only real absence gives no
+    reason.
+    """
+    try:
+        # A Windows junction is a directory to ``lstat``, and redirects like a link.
+        if not (stat.S_ISLNK(os.lstat(entry).st_mode) or entry.is_junction()):
+            return None
+        return None if stat_if_present(entry) is not None else "a link to a file that is missing"
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except PermissionError:
+        return "may not be read"
+    except OSError as exc:
+        return f"could not be checked: {exc.strerror or type(exc).__name__}"
+
+
+def dropped_store_variable(config: object) -> str | None:
+    """The variable said to own ``storage.sqlite_path`` that did not set it, or ``None``.
+
+    ``MEMTOMEM_STORAGE=null`` makes the settings drop
+    ``MEMTOMEM_STORAGE__SQLITE_PATH``: the default path is in effect, and the
+    loaders still leave the path to the variable. Ask before a file layer is
+    applied: a section the loaders rebuild no longer shows which of its values
+    the environment set.
+    """
+    owner = env_var_owning("storage", "sqlite_path")
+    storage = getattr(config, "storage", None)
+    if owner and storage is not None and "sqlite_path" not in storage.model_fields_set:
+        return owner
+    return None
+
+
+def unknown_store_reasons(config: object) -> list[str]:
+    """Why ``storage.sqlite_path`` may not be the path the user configured.
+
+    One entry for each config file, or ``storage`` section in one, that could not
+    be used. The value in effect then comes from what was left, often the default
+    path, so a command that deletes a store must not take it for the user's. Empty
+    when an environment variable sets the path, since that one wins over the files.
+    """
+    if env_var_owning("storage", "sqlite_path"):
+        return []
+    fragments = _config_d_path()
+    entries = [("", _override_path()), ("", fragments)]
+    if fragments.is_dir():
+        # The names the fragment loader would read, labelled as its diagnostics are.
+        entries += [("config.d/", p) for p in sorted(fragments.iterdir()) if p.suffix == ".json"]
+    unseen = [
+        scrub_text(f"{layer}{entry.name}: {reason}")
+        for layer, entry in entries
+        if (reason := _unseen_entry_reason(entry)) is not None
+    ]
+    return [*_rejected_sections(config, "storage"), *unseen]
 
 
 def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
@@ -2463,8 +2587,9 @@ def section_invariant_error(section_obj: object, touched: Iterable[str]) -> str 
     """
     import warnings
 
-    dumped = section_obj.model_dump()  # type: ignore[attr-defined]
-    payload = section_obj.model_dump(exclude_defaults=True)  # type: ignore[attr-defined]
+    # warnings=False: see the loaders below.
+    dumped = section_obj.model_dump(warnings=False)  # type: ignore[attr-defined]
+    payload = section_obj.model_dump(exclude_defaults=True, warnings=False)  # type: ignore[attr-defined]
     payload.update({key: dumped[key] for key in touched if key in dumped})
     try:
         with warnings.catch_warnings(record=True):
@@ -2490,6 +2615,8 @@ class _ConfigFileSnapshot:
     data: Any = None
     error: OSError | ValueError | None = None
     exists: bool = True
+    # Content a save is about to write. A warning would say that the file holds it.
+    proposed: bool = False
 
     def unusable_reason(self) -> str | None:
         """Why no section can be read from this file, or ``None`` when one can.
@@ -2544,6 +2671,10 @@ class UnusableConfigFileError(ValueError):
     """config.json exists but a save cannot keep what it holds (#4339)."""
 
 
+class UnsavedDependencyError(UnusableConfigFileError):
+    """A load would not accept an edited section of the merged file (#4431)."""
+
+
 def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
     """config.json as the base for saving *config*; ``{}`` when it is missing.
 
@@ -2554,7 +2685,7 @@ def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
     Also refuses when *config* was loaded while the file was in that state.
     The file can be usable by now, and saving would replace its values with
     the ones *config* fell back to. A section that failed validation is not
-    that state: a save may repair it (#2385).
+    that state: the save keeps it as it is (#4363).
 
     The message names no directory, because the Web UI shows it.
     """
@@ -2875,6 +3006,7 @@ def load_config_overrides(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     _snapshot: _ConfigFileSnapshot | None = None,
+    _environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply persisted overrides from ~/.memtomem/config.json (if exists).
 
@@ -2909,7 +3041,13 @@ def load_config_overrides(
     ``indexing_profile_context`` optionally supplies a later selected profile
     as an additional indexing-validation fallback. ``_snapshot`` is the
     canonical builder's captured input; omitted, this loader reads its file.
+    ``_environ`` is the environment *config* was built from when that is not
+    the process's. It cannot be combined with ``migrate``: the migration
+    writes ``config.json``, and a list that only a stand-in environment leaves
+    to the file is not one to save.
     """
+    if _environ is not None and migrate:
+        raise ValueError("a load with a given environment cannot migrate config.json")
     _reset_load_diagnostics(config, "config.json")
     snapshot = (
         _snapshot
@@ -2919,7 +3057,11 @@ def load_config_overrides(
     if require_access:
         snapshot.require_access()
     applied = _apply_override_snapshot(
-        config, snapshot, strict=strict, indexing_profile_context=indexing_profile_context
+        config,
+        snapshot,
+        strict=strict,
+        indexing_profile_context=indexing_profile_context,
+        environ=_environ,
     )
     if applied and migrate:
         _migrate_auto_discover_once(config)
@@ -2932,6 +3074,7 @@ def _apply_override_snapshot(
     strict: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     report: bool = True,
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Apply captured sections; projection uses the same rules without reporting."""
     import logging
@@ -2940,8 +3083,15 @@ def _apply_override_snapshot(
     from memtomem.errors import ConfigError
 
     _log = logging.getLogger(__name__)
-    _warn = _log.warning if report else _ignore_config_message
     _debug = _log.debug if report else _ignore_config_message
+
+    def _warn(msg: str, *args: object) -> None:
+        if report and not snapshot.proposed:
+            # Keys, values and validator messages come from the file, so the
+            # record is display text. Format first so %r keeps its existing
+            # representation semantics, as the config.d loader does.
+            _log.warning("%s", scrub_text(msg % args))
+
     path = snapshot.path
     if not snapshot.exists:
         return False
@@ -2992,7 +3142,7 @@ def _apply_override_snapshot(
             # such as ``model_fields_set``, and assigning one can raise or
             # break the section's field tracking (#3842).
             if key in type(section_obj).model_fields:
-                env_var = env_var_owning(section_name, key)
+                env_var = env_var_owning(section_name, key, environ=environ)
                 if env_var is not None:
                     _debug(
                         "Skipping %s.%s from %s: %s is set in environment (env wins)",
@@ -3009,9 +3159,8 @@ def _apply_override_snapshot(
                         value = coerce_and_validate(value, constraint, for_write=False)
                     except ValueError as exc:
                         _warn(
-                            "Invalid config value %s=%r in %s: %s (using default)",
+                            "Invalid config value for %s in %s: %s (using default)",
                             full_key,
-                            value,
                             path,
                             exc,
                         )
@@ -3021,10 +3170,9 @@ def _apply_override_snapshot(
                     applied_keys.add(key)
                 except (TypeError, ValueError) as exc:
                     _warn(
-                        "Skipping invalid config override %s.%s=%r: %s",
+                        "Skipping invalid config override %s.%s: %s",
                         section_name,
                         key,
-                        value,
                         exc,
                     )
         # ``ConfigModel`` sub-configs don't set ``validate_assignment=True``, so
@@ -3054,11 +3202,13 @@ def _apply_override_snapshot(
             # forces ``simplefilter("always")`` so an ambient ``-W error`` can't
             # turn this internal pass into a crash; captured deprecations are
             # re-emitted via the logger rather than swallowed.
-            dumped = section_obj.model_dump()
+            # warnings=False: a field of the wrong type is reported by the validation
+            # below. Pydantic's own warning about it here shows the value (#4379).
+            dumped = section_obj.model_dump(warnings=False)
             payload = (
-                section_obj.model_dump(exclude_unset=True)
+                section_obj.model_dump(exclude_unset=True, warnings=False)
                 if section_name in {"embedding", "indexing"}
-                else section_obj.model_dump(exclude_defaults=True)
+                else section_obj.model_dump(exclude_defaults=True, warnings=False)
             )
             payload.update({k: dumped[k] for k in applied_keys if k in dumped})
             try:
@@ -3077,7 +3227,7 @@ def _apply_override_snapshot(
                 # strict error is never left holding the half-mutated
                 # section the ``setattr`` loop above built.
                 setattr(config, section_name, section_before)
-                message = validation_error_message(exc)
+                message = validation_error_message(exc, fields=True)
                 if report:
                     _record_load_diagnostic(
                         config,
@@ -3185,6 +3335,7 @@ def load_config_d(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     _snapshots: Iterable[_ConfigFileSnapshot] | None = None,
+    _environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply fragments from ``~/.memtomem/config.d/*.json`` (if dir exists).
 
@@ -3224,7 +3375,8 @@ def load_config_d(
     ``indexing_profile_context`` supplies the canonical builder's final
     profile as an additional indexing-validation fallback. ``_snapshots``
     shares that build's reads. Without either, direct callers retain their
-    current-profile validation and read only config.d.
+    current-profile validation and read only config.d. ``_environ`` is the
+    environment *config* was built from when that is not the process's.
     """
     _reset_load_diagnostics(config, "config.d")
     snapshots = (
@@ -3239,6 +3391,7 @@ def load_config_d(
         strict=strict,
         require_access=require_access,
         indexing_profile_context=indexing_profile_context,
+        environ=_environ,
     )
 
 
@@ -3251,6 +3404,7 @@ def _apply_config_fragments(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     report: bool = True,
+    environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply captured fragments, preserving section transactions and diagnostics."""
     import logging
@@ -3334,7 +3488,7 @@ def _apply_config_fragments(
                         fragment_path=path,
                     )
                     continue
-                env_var = env_var_owning(section_name, key)
+                env_var = env_var_owning(section_name, key, environ=environ)
                 if env_var is not None:
                     _debug(
                         "Skipping %s.%s from %s: %s is set (env wins)",
@@ -3427,10 +3581,9 @@ def _apply_config_fragments(
                         touched.add(key)
                     except (TypeError, ValueError) as exc:
                         _warn(
-                            "Skipping invalid fragment value %s.%s=%r from %s: %s",
+                            "Skipping invalid fragment value %s.%s from %s: %s",
                             section_name,
                             key,
-                            value,
                             path,
                             exc,
                             fragment_path=path,
@@ -3442,11 +3595,13 @@ def _apply_config_fragments(
             # validators see the assembled result, and only the typed model is
             # committed.  A malformed section therefore cannot partially
             # mutate live startup configuration.
-            dumped = section_obj.model_dump()
+            # warnings=False: a field of the wrong type is reported by the validation
+            # below. Pydantic's own warning about it here shows the value (#4379).
+            dumped = section_obj.model_dump(warnings=False)
             payload = (
-                section_obj.model_dump(exclude_unset=True)
+                section_obj.model_dump(exclude_unset=True, warnings=False)
                 if section_name in {"embedding", "indexing"}
-                else section_obj.model_dump(exclude_defaults=True)
+                else section_obj.model_dump(exclude_defaults=True, warnings=False)
             )
             payload.update({key: dumped[key] for key in touched if key in dumped})
             try:
@@ -3464,7 +3619,9 @@ def _apply_config_fragments(
                 # a pydantic ``ValidationError`` has; the bare TypeError /
                 # ValueError arms reach here too.
                 message = (
-                    validation_error_message(exc) if isinstance(exc, ValidationError) else str(exc)
+                    validation_error_message(exc, fields=True)
+                    if isinstance(exc, ValidationError)
+                    else str(exc)
                 )
                 if report:
                     _record_load_diagnostic(
@@ -3969,6 +4126,14 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     """
     if not config.indexing.auto_discover:
         return  # already migrated, or explicitly opted out
+    if "indexing" in rejected_sections(config):
+        # The flag and the list are what was left without the rejected section,
+        # so migrating would write them over the user's own (#4363).
+        return
+    if env_var_owning("indexing", "memory_dirs") is not None:
+        # The list is the variable's, not the file's. Leave the flag set, so a
+        # load without the variable migrates the saved list (#4388).
+        return
 
     config_path = _override_path()
     if not config_path.exists():
@@ -4263,7 +4428,9 @@ def build_comparand(
     - ``GET /api/config/defaults`` (Web UI reset-to-default button) returns
       these values so the UI can pre-fill a field with "what applies if this
       override didn't exist." After Save, ``save_config_overrides`` drops
-      the matching entry so env/fragment values continue to flow through.
+      the matching entry so env/fragment values continue to flow through. It
+      keeps the entry of a field the environment sets unless the save names
+      that field.
 
     ``Mem2MemConfig()`` construction reads env automatically via pydantic-
     settings and runs field ``default_factory`` callables, so env + factory
@@ -4297,9 +4464,42 @@ def saved_embedding_identity(*, quiet: bool = True) -> EmbeddingConfig:
     ).embedding
 
 
+def rejected_sections(*configs: object) -> dict[str, str]:
+    """``{section: reason}`` for config.json sections that failed validation.
+
+    A section that is not an object is not listed: a save refuses the whole
+    file for it.
+    """
+    return {
+        entry.section: entry.error
+        for config in configs
+        for entry in getattr(config, "load_diagnostics", ())
+        if entry.layer == "config.json"
+        and entry.section is not None
+        and entry.error != _NOT_AN_OBJECT
+    }
+
+
+def rejected_section_error(
+    section_name: str, problem: str = "failed validation"
+) -> UnusableConfigFileError:
+    """The refusal to save an edit of a section whose file values are not in use.
+
+    The default gives no validation reason: a reason can hold a path, and the
+    Web UI shows this text.
+    """
+    return UnusableConfigFileError(
+        f"{_override_path().name} was left unchanged because its [{section_name}] section "
+        f"{problem}. Fix that section in the file or with `mm config set`"
+    )
+
+
 def save_config_overrides(
     config: Mem2MemConfig,
     mutable_fields: dict[str, set[str]] | None = None,
+    *,
+    changed: Iterable[str] | None = None,
+    repair: bool = False,
 ) -> "SaveReceipt":
     """Persist user-set overrides to ~/.memtomem/config.json.
 
@@ -4307,6 +4507,36 @@ def save_config_overrides(
     (defaults + env + fragments + env-dependent factories). Only fields
     that differ are written; fields that match the comparand are dropped
     from the output (and any matching existing entry is pruned).
+
+    *changed* names the ``section.field`` values the caller edited, and only
+    those are written or pruned (#4431). *config* can hold runtime values of
+    other fields that nobody asked to save. The exception is ``memory_dirs``:
+    an entry equal to the comparand is pruned by any save, because the
+    ``auto_discover`` migration writes the default there. It stays while the
+    environment sets the field, or while ``indexing`` or ``embedding`` is
+    rejected.
+
+    The edit was validated beside the values in *config*, which can differ from
+    what the file, the fragments and the environment give. The merged file is
+    therefore loaded once, and :class:`UnsavedDependencyError` is raised,
+    with nothing written, when an edited section would not be accepted, also
+    if the file was not accepted before the edit. ``embedding`` and
+    ``indexing`` are checked together, because the profile sets the chunk
+    budget. A fault in a section that is not edited does not refuse the save
+    (#4363). The limits of a single value, such as a maximum, are not checked
+    here: the caller must have applied them.
+
+    Without *changed* every field is compared, and one that differs is written.
+    An existing entry that matches is still not pruned when the environment
+    sets its field (#4415), because a load skips it and *config* matches the
+    comparand whatever the file holds. Nor is it pruned while a ``config.d``
+    file, or its section in one, is rejected as a whole and *config* holds the
+    value the file gives (#4386), because the comparand lacks what the fragment
+    would set. A single skipped field does not count, and ``memory_dirs`` is
+    not covered.
+
+    A kept entry is not checked against a value the environment hides or a
+    fragment that is ignored, and can conflict with it later.
 
     This closes three silent-persistence patterns in one mechanism:
 
@@ -4322,6 +4552,16 @@ def save_config_overrides(
     ``embedding.provider``, ``storage.sqlite_path``) carry across saves. Raises
     :class:`UnusableConfigFileError` and writes nothing when the existing file
     cannot be merged into (#4339).
+
+    A section that failed validation is kept as the file has it, because
+    *config* holds fallback values for it (#4363). An edit in such a section
+    raises, unless *repair* is true and the file's section is valid with the
+    edit applied. Only a caller that exits after the save may pass *repair*: the
+    section's other values are not in *config*, so a later save from the same
+    process could write the fallback values over them.
+
+    While ``embedding`` is rejected, ``indexing`` is treated alike, except that
+    an edit of it needs no *repair*.
 
     The saved identity and comparison baseline share file snapshots captured
     under the write lock. This serializes them with cooperating config.json
@@ -4340,8 +4580,11 @@ def save_config_overrides(
         raise ValueError(validation_error_message(e))
 
     base_fields: dict[str, set[str]] = mutable_fields or MUTABLE_FIELDS
+    import json
+
     from memtomem.config_signature import _build_config, rebase_embedding
     from memtomem.embedding.profiles import fill_e5_defaults
+    from memtomem.errors import ConfigError
 
     path = _override_path()
 
@@ -4359,19 +4602,31 @@ def save_config_overrides(
         # against a model the file no longer selects (#2437). Reuse fragments
         # as well so the two builds cannot observe different lower layers.
         fragments = tuple(_read_config_fragments(_config_d_path()))
-        identity = _build_config(
+        saved = _build_config(
             migrate=False,
             quiet=True,
             validate_profile=False,
             _override_snapshot=_ConfigFileSnapshot(path, data=existing),
             _fragment_snapshots=fragments,
-        ).embedding
+        )
+        identity = saved.embedding
+        # The file can have changed since *config* was loaded, in either
+        # direction. Both ways *config* lacks the section's values.
+        rejected = rejected_sections(config, saved)
+        requested = None if changed is None else set(changed)
+        merged_sections: set[str] = set()
+        edited_sections: set[str] = set()
         comparand = _build_config(
             include_overrides=False,
             quiet=True,
             embedding_context=identity,
             _fragment_snapshots=fragments,
         )
+        # Sections whose config.d content was ignored, so the comparand may lack
+        # it. ``None`` stands for a file that could not be used at all.
+        unapplied = {e.section for e in comparand.load_diagnostics}
+        if "embedding" in unapplied:
+            unapplied.add("indexing")  # its generated defaults follow the profile
         # Rebase a copy of the live config onto the same saved identity and
         # regenerate only unset profile values. Preserve the caller's object
         # and explicit-field tracking even when its runtime identity diverges.
@@ -4393,11 +4648,65 @@ def save_config_overrides(
             )
 
             section_data: dict[str, object] = existing.get(section_name, {})
+            if requested is not None:
+                extra = _EXTRA_MUTATION_FIELDS.get(section_name, set())
+                named = {key for key in keys if f"{section_name}.{key}" in requested}
+                # The auto_discover migration writes the default directories. Remove
+                # them when that is what the file holds now.
+                leftover = {
+                    key
+                    for key in (keys & extra & section_data.keys()) - named
+                    if section_name not in rejected
+                    and not (section_name == "indexing" and "embedding" in rejected)
+                    and env_var_owning(section_name, key) is None
+                    and getattr(getattr(saved, section_name), key) == getattr(comp_section, key)
+                }
+                for key in leftover:
+                    del section_data[key]
+                if not named:
+                    if leftover and not section_data:
+                        del existing[section_name]
+                    continue
+                keys = named
+                edited_sections.add(section_name)
+
+            # Generated indexing defaults follow the embedding profile. While
+            # that is not in use they cannot show that a value is redundant.
+            if section_name in rejected or (section_name == "indexing" and "embedding" in rejected):
+                # Without *changed*, an edit shows only as a difference: from the
+                # fallback, or for a valid section from what the file gives.
+                unedited = (
+                    comp_section if section_name in rejected else getattr(saved, section_name)
+                )
+                if requested is None:
+                    keys = {
+                        key
+                        for key in keys
+                        if getattr(live_section, key, None) != getattr(unedited, key, None)
+                    }
+                if not keys:
+                    continue
+                if section_name in rejected and (not repair or requested is None):
+                    raise rejected_section_error(section_name)
+                merged_sections.add(section_name)
 
             for key in keys:
                 live_val = getattr(live_section, key, None)
                 comp_val = getattr(comp_section, key, None)
                 if live_val is None or live_val == comp_val:
+                    # A load skips the file's value for a field the environment
+                    # sets, so this match does not make that value redundant.
+                    if requested is None and env_var_owning(section_name, key) is not None:
+                        continue
+                    # Nor does it while config.d content for the section is ignored.
+                    # A live value the file does not give is an edit, not a kept entry.
+                    if (
+                        requested is None
+                        and not unapplied.isdisjoint({None, section_name})
+                        and key not in _EXTRA_MUTATION_FIELDS.get(section_name, set())
+                        and live_val == getattr(getattr(saved, section_name), key, None)
+                    ):
+                        continue
                     section_data.pop(key, None)
                 else:
                     section_data[key] = live_val
@@ -4407,7 +4716,45 @@ def save_config_overrides(
             else:
                 existing.pop(section_name, None)
 
-        _relativize_config_paths_in_place(existing)
+        # A kept section stays as the user wrote it, path spelling included.
+        _relativize_config_paths_in_place(
+            {name: value for name, value in existing.items() if name not in rejected}
+        )
+
+        # The edit was valid beside the live values; the file's can conflict with it.
+        # Checked as the JSON a load will read.
+        checked = merged_sections | edited_sections
+        if checked:
+            found: dict[str | None, str]
+            try:
+                merged = _build_config(
+                    migrate=False,
+                    quiet=True,
+                    validate_profile=not checked.isdisjoint({"embedding", "indexing"}),
+                    _override_snapshot=_ConfigFileSnapshot(
+                        path,
+                        data=json.loads(json.dumps(existing, default=_json_default)),
+                        proposed=True,
+                    ),
+                    _fragment_snapshots=fragments,
+                )
+            except ValidationError as exc:
+                found = {None: validation_error_message(exc)}
+            except (ConfigError, ValueError) as exc:
+                found = {None: str(exc)}
+            else:
+                found = {k: v for k, v in rejected_sections(merged).items() if k in checked}
+            for section, invalid in found.items():
+                reason = f": {invalid}" if repair else ""
+                if merged_sections and (section is None or section in merged_sections):
+                    raise rejected_section_error(
+                        section or max(merged_sections), f"is not valid with this change{reason}"
+                    )
+                raise UnsavedDependencyError(
+                    f"The edit was not saved because a restart would not accept {path.name} "
+                    f"with it{reason}. `mm config show` lists the values that are set now"
+                )
+
         _atomic_write_json(path, existing)
         return SaveReceipt(before=before, after=copy.deepcopy(existing))
 

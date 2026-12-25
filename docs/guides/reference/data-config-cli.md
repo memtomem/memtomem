@@ -401,9 +401,9 @@ uptime probes and dashboards can pattern-match on the keys:
 
 | Key | Description |
 |-----|-------------|
-| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`) and `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to). Consumers must tolerate unknown kinds. |
+| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`), `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to) and `keyword_index_no_prefix_index` (a store of 10,000 chunks or more whose keyword index has no [prefix index](../configuration.md#prefix-index-of-the-keyword-table)). Consumers must tolerate unknown kinds. |
 | `stored` / `configured` | Present for embedding-mismatch entries; echoes the DB vs runtime provider/model/dimension. |
-| `chunks` | Present for embedding-mismatch entries; chunk rows in the store. |
+| `chunks` | Present for embedding-mismatch and `keyword_index_no_prefix_index` entries; chunk rows in the store. |
 | `configured` / `active` | On tokenizer entries: `search.tokenizer`, and the backend's effective tokenizer when the report was collected — the tokenizer it is set to, except `unicode61` once a `kiwipiepy` backend has fallen back in that process. |
 | `live` | On `tokenizer_switch_pending` only: the tokenizer the backend is set to; the warning is emitted when it differs from `configured`. |
 | `vectors` | Present for embedding-mismatch entries; raw `chunks_vec` rows the reset drops, orphans included (`0` when the table is absent, `null` when the count is unavailable). |
@@ -680,7 +680,8 @@ mm context diff                        # check sync status
 mm context rescan --scope project_shared  # read-only privacy scan of canonical artifacts in one explicit tier
 mm context status                      # installed wiki assets + their drift state (read-only)
 mm context status --all-projects       # aggregated drift across enrolled on-disk projects (read-only; same data as GET /api/context/status-all)
-mm context sync                        # push context.md → agent files (project_shared default)
+mm context sync                        # push context.md → agent files (project_shared default); no artifact kind
+mm context sync --include=skills       # push skills only; CLAUDE.md / AGENTS.md etc. are left as they are
 mm context sync --scope user           # fan out from ~/.memtomem/... → ~/.{claude,gemini,codex,kimi}/... (Codex: skills → ~/.agents/skills, commands → ~/.codex/prompts)
 mm context sync --include=skills --scope user --force-unsafe   # bypass Gate A on a reviewed false positive (user/project_local only; project_shared hard-refuses)
 mm context sync --include=skills --scope project_local   # NO_FANOUT skip (no runtime per ADR §3)

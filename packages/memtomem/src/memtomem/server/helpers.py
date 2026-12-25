@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from typing import Any
 
 from memtomem.config import Mem2MemConfig
+from memtomem.embedding.identity import embedding_mismatch_config_fix
+from memtomem.secret_masking import mask_secrets
 
 #: The two partial-period spellings ``_parse_recall_date`` accepts. Matched
 #: against the whole value so a suffix cannot ride along unread.
@@ -116,21 +116,6 @@ def _parse_recall_date(s: str, *, end_of_period: bool = False):
         ) from exc
 
 
-def _embedding_mismatch_config_fix(mismatch: Mapping[str, Any]) -> str | None:
-    """What to fix first when the reset would be refused, else ``None``.
-
-    ``apply_current`` rejects a real provider with no model (#4335), so the
-    degraded-mode hints must not recommend it there.
-    """
-    from memtomem.embedding.identity import missing_identity_setting
-
-    configured = mismatch["configured"]
-    key = missing_identity_setting(configured.get("provider"), configured.get("model"))
-    if key is None:
-        return None
-    return f"set {key} in your configuration, then restart any running MCP server"
-
-
 def _check_embedding_mismatch(app: object) -> str | None:
     """Return an error message if embedding config mismatches DB, else None.
 
@@ -141,7 +126,7 @@ def _check_embedding_mismatch(app: object) -> str | None:
         return None
     stored = mismatch["stored"]
     configured = mismatch["configured"]
-    config_fix = _embedding_mismatch_config_fix(mismatch)
+    config_fix = embedding_mismatch_config_fix(mismatch)
     fix = (
         f"To fix it, {config_fix}.\n"
         if config_fix
@@ -170,11 +155,14 @@ def _dim_mismatch_hint(app: object) -> str | None:
     stored = mismatch["stored"]
     configured = mismatch["configured"]
     fix = (
-        _embedding_mismatch_config_fix(mismatch)
+        embedding_mismatch_config_fix(mismatch)
         or "`uv run mm embedding-reset --mode apply-current`"
     )
+    # A stamp that changed under this process need not differ in width, and
+    # the fix that follows asks the reader to compare every setting.
+    kind = "settings" if mismatch.get("changed_while_open") else "dimension"
     return (
-        f"Note: embedding dimension mismatch — DB stored "
+        f"Note: embedding {kind} mismatch — DB stored "
         f"{stored['provider']}/{stored['model']} ({stored['dimension']}d), "
         f"config uses {configured['provider']}/{configured['model']} "
         f"({configured['dimension']}d). Semantic search falls back to BM25 "
@@ -216,12 +204,11 @@ _MCP_REFUSED_SECTIONS: frozenset[str] = frozenset({"session_trace"})
 def mcp_saved_fields() -> dict[str, set[str]]:
     """The ``MUTABLE_FIELDS`` table an MCP ``persist=True`` save writes.
 
-    ``save_config_overrides`` writes every field it is given from the live
-    config, and the server's copy can be older than the file: a section the
-    user changed with ``mm config set`` after the server started would be
-    written back to its startup value by the next unrelated MCP save. Leaving
-    the refused sections out of the table leaves their settings as the file
-    has them; a path under HOME is still respelled ``~/...``, as on every save.
+    ``save_config_overrides`` writes only the fields that a save names, and
+    only if they are in this table. Leaving the refused sections out keeps an
+    MCP save from writing them even if it names one. Two changes outside the
+    table remain, as on every save: a path under HOME is respelled ``~/...``,
+    and a redundant ``indexing.memory_dirs`` can be removed.
     """
     from memtomem.config import MUTABLE_FIELDS
 
@@ -279,7 +266,9 @@ def _set_config_key(config: Mem2MemConfig, key: str, value: str) -> str:
         try:
             coerced = coerce_and_validate(value, constraint)
         except ValueError as exc:
-            return f"Invalid value '{value}' for '{key}': {exc}"
+            # A list arrives as text and can hold a credential; the message names the item.
+            shown = "" if constraint["type"] is list else f" '{value}'"
+            return f"Invalid value{shown} for '{key}': {exc}"
     else:
         # Fallback for fields without explicit constraints — coerce by current type
         current = getattr(section, field_name)
@@ -312,7 +301,4 @@ def _set_config_key(config: Mem2MemConfig, key: str, value: str) -> str:
     except ValueError as exc:
         return f"Cannot set '{key}': {exc}"
 
-    show_val = coerced
-    if field_name == "langfuse_secret_key" or field_name == "api_key":
-        show_val = "***" if coerced else ""
-    return f"Set {key} = {show_val!r}"
+    return f"Set {key} = {mask_secrets(coerced, key)!r}"

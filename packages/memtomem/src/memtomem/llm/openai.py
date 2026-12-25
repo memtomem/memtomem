@@ -6,10 +6,11 @@ import logging
 
 import httpx
 
+from memtomem._http_urls import open_client, raise_for_status
 from memtomem.config import LLMConfig
 from memtomem.embedding.retry import RateLimitError, parse_retry_after, with_retry
 from memtomem.errors import LLMError
-from memtomem.inference_endpoints import announce_url, llm_base_url, split_query
+from memtomem.inference_endpoints import announce_url, llm_base_url, origin_of, split_query
 
 logger = logging.getLogger(__name__)
 
@@ -25,14 +26,16 @@ class OpenAILLM:
             if self._config.api_key:
                 headers["Authorization"] = f"Bearer {self._config.api_key}"
             resolved = llm_base_url("openai", self._config.base_url)
-            announce_url("llm", "openai", resolved)
             base, params = split_query(resolved)
-            self._client = httpx.AsyncClient(
+            self._client = open_client(
+                configured=self._config.base_url,
                 base_url=base,
                 params=params,
                 headers=headers,
                 timeout=self._config.timeout,
             )
+            # After the client: it refuses a URL that is no http(s) origin, and this names the host.
+            announce_url("llm", "openai", resolved)
         return self._client
 
     @with_retry(
@@ -59,7 +62,7 @@ class OpenAILLM:
             raise RateLimitError(retry_after=ra_val)
         if resp.status_code == 401:
             raise LLMError("OpenAI authentication failed. Check your API key.")
-        resp.raise_for_status()
+        raise_for_status(resp)
         data = resp.json()
         choices = data.get("choices")
         if not choices:
@@ -72,9 +75,8 @@ class OpenAILLM:
         try:
             return await self._generate_with_retry(prompt, system=system, max_tokens=max_tokens)
         except httpx.ConnectError as e:
-            raise LLMError(
-                f"Cannot connect to OpenAI at {self._config.base_url}. Error: {e}"
-            ) from e
+            dialled = origin_of(llm_base_url("openai", self._config.base_url))
+            raise LLMError(f"Cannot connect to OpenAI at {dialled}. Error: {e}") from e
         except httpx.TimeoutException as e:
             raise LLMError(f"OpenAI request timed out. Error: {e}") from e
         except RateLimitError as e:

@@ -2711,19 +2711,42 @@ class TestSimilarChunks:
         app.state.embedder.embed_query.assert_not_awaited()
         assert app.state.storage.dense_search.await_args.args[0] == self.PROBED
 
-    async def test_unvectorised_chunk_under_a_model_mismatch_is_a_conflict(self, app, client):
+    @pytest.mark.parametrize("model", ["bge-m3", ""])
+    async def test_unvectorised_chunk_under_a_model_mismatch_is_a_conflict(
+        self, app, client, model
+    ):
         # Width is not part of the decision: ``dense_search`` would reject a
         # different width on its own but accept a same-width model swap.
-        self._wire(app, stored={}, mismatch={"stored": {}, "configured": {}})
+        configured = {"provider": "onnx", "model": model}
+        self._wire(app, stored={}, mismatch={"stored": {}, "configured": configured})
 
         resp = await client.get(f"/api/chunks/{CHUNK_ID}/similar")
 
         assert resp.status_code == 409
         detail = resp.json()["detail"]
-        assert "mm embedding-reset --mode apply-current" in detail
-        assert "mm index --force <path>" in detail
+        # A reset is refused while the model is missing (#4354).
+        assert ("mm embedding-reset --mode apply-current" in detail) is bool(model)
+        assert ("mm index --force <path>" in detail) is bool(model)
+        assert ("set embedding.model in your configuration" in detail) is not bool(model)
         self._assert_no_embedding(app)
         app.state.storage.dense_search.assert_not_awaited()
+
+    async def test_a_model_changed_by_another_process_is_a_conflict(self, app, client):
+        """The remedy is a restart: a reset from here would delete the new vectors (#4439)."""
+        from memtomem.embedding.identity import EmbeddingIdentity, bind_embedding_identity
+        from memtomem.errors import StaleQueryEmbeddingError
+
+        self._wire(app, stored={})
+        identity = EmbeddingIdentity("ollama", "model-old", 4, "ollama:v1")
+        bind_embedding_identity(app.state.embedder, identity)
+        app.state.storage.dense_search.side_effect = StaleQueryEmbeddingError("stale")
+
+        resp = await client.get(f"/api/chunks/{CHUNK_ID}/similar")
+
+        assert resp.status_code == 409
+        assert "restart this server" in resp.json()["detail"]
+        assert "reset" not in resp.json()["detail"]
+        assert app.state.storage.dense_search.await_args.kwargs["probe_identity"] == identity
 
     async def test_stored_vector_still_answers_under_a_model_mismatch(self, app, client):
         self._wire(app, stored={str(CHUNK_ID): self.STORED}, mismatch={"stored": {}})
@@ -2732,6 +2755,7 @@ class TestSimilarChunks:
 
         assert resp.status_code == 200
         assert app.state.storage.dense_search.await_args.args[0] == self.STORED
+        assert app.state.storage.dense_search.await_args.kwargs["probe_identity"] is None
         self._assert_no_embedding(app)
 
     async def test_unknown_chunk_is_404_before_any_vector_lookup(self, app, client):
@@ -8985,3 +9009,18 @@ class TestInferenceEndpointsRoute:
             ("llm", "ollama", "localhost:11434", False),
             ("rerank", "cohere", "api.cohere.ai", True),
         ]
+
+    async def test_a_password_that_ends_the_host_early_is_not_shown(self, app, client: AsyncClient):
+        from memtomem.config import Mem2MemConfig
+
+        app.state.config = Mem2MemConfig(
+            embedding={
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "base_url": "https://usermark:1234/ss@host.example/v1",
+            }
+        )
+        resp = await client.get("/api/inference-endpoints")
+        [endpoint] = resp.json()["endpoints"]
+        assert (endpoint["host"], endpoint["remote"]) == ("an unreadable URL", True)
+        assert "usermark" not in resp.text

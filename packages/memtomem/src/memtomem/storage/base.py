@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import AsyncIterator, Iterable, Protocol, Sequence
 from uuid import UUID
 
+from memtomem.embedding.identity import EmbeddingIdentity
 from memtomem.models import (
     Chunk,
     ChunkLink,
@@ -330,6 +331,7 @@ class StorageBackend(Protocol):
         metadata_filter: SearchMetadataFilter | None = None,
         source_filter: str | None = None,
         *,
+        probe_namespace: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]: ...
     async def dense_search(
@@ -346,6 +348,7 @@ class StorageBackend(Protocol):
         escalate: bool = True,
         path_visibility: bool = False,
         deadline: float | None = None,
+        probe_identity: EmbeddingIdentity | None = None,
     ) -> list[SearchResult]: ...
 
     # Metadata

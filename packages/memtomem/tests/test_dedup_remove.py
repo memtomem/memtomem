@@ -8,6 +8,7 @@ every fixture indexes with a plain ``index_file`` call.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -100,16 +101,148 @@ async def test_the_removed_file_edited_outside_the_span_is_refused(pair):
     assert _snapshot(comp, removed_file, kept_file) == before
 
 
-async def test_after_a_plain_reindex_a_different_heading_passes(pair):
-    """The stated limit: equivalence is the reviewer's judgment, not this check's."""
-    comp, removed_file, kept_file, removed, kept = pair
+async def _assert_refused(comp, removed, kept, reason):
+    files = removed.metadata.source_file, kept.metadata.source_file
+    before = _snapshot(comp, *files)
+    result = await _remove(comp, removed.id, kept.id)
+    assert result.startswith("Error:") and "no lines were removed" in result, result
+    assert reason in result, result
+    assert _snapshot(comp, *files) == before
+
+
+async def test_after_a_plain_reindex_a_different_heading_is_refused(pair):
+    comp, _, kept_file, removed, kept = pair
     kept_file.write_text(_note("Router-Y"), encoding="utf-8")
     await _index(comp, kept_file)
     assert (await comp.storage.get_chunk(kept.id)) is not None
+    await _assert_refused(comp, removed, kept, "heading")
 
+
+@pytest.mark.parametrize(
+    ("left", "right", "reason"),
+    [
+        ("See [[Router-X|router]].", "See [[Router-Y|router]].", "source lines"),
+        ("Alarm enabled.", "Alarm disabled.", "content"),
+        (
+            "---\ndevice: '[[X|router]]'\n---\n## Alarm\n" + BODY,
+            "---\ndevice: '[[Y|router]]'\n---\n## Alarm\n" + BODY,
+            "frontmatter",
+        ),
+        (
+            "---\ntags: [edge]\n---\n## Alarm\n" + BODY,
+            "---\ntags: [core]\n---\n## Alarm\n" + BODY,
+            "tags",
+        ),
+        (
+            "---\nvalid_from: 2024-01-01\n---\n## Alarm\n" + BODY,
+            "---\nvalid_from: 2025-01-01\n---\n## Alarm\n" + BODY,
+            "validity",
+        ),
+        (
+            "---\ndevice: X\n---\n## Alarm\n" + BODY,
+            "---\ndevice: Y\n---\n## Alarm\n" + BODY,
+            "frontmatter",
+        ),
+    ],
+)
+async def test_fresh_but_different_notes_are_refused(bm25_only_components, left, right, reason):
+    comp, mem_dir = bm25_only_components
+    comp.config.indexing.min_chunk_tokens = 0
+    pair = []
+    for name, text in [("a.md", left), ("b.md", right)]:
+        source = mem_dir / name
+        source.write_text(text, encoding="utf-8")
+        await _index(comp, source)
+        pair.append((await comp.storage.list_chunks_by_source(source))[-1])
+    if reason != "content":
+        assert pair[0].content_hash == pair[1].content_hash
+    await _assert_refused(comp, *pair, reason)
+
+
+async def test_different_namespaces_are_refused(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    pair = []
+    for name in ("work", "home"):
+        source = mem_dir / f"{name}.md"
+        source.write_text(_note("Router-X"), encoding="utf-8")
+        await _index(comp, source, namespace=name)
+        pair.append(await _alarm_chunk(comp, source))
+    await _assert_refused(comp, *pair, "namespace")
+
+
+async def test_different_retrieval_context_is_refused(pair, monkeypatch):
+    from dataclasses import replace
+
+    comp, _, kept_file, removed, kept = pair
+    chunk_content = comp.index_engine.chunk_content
+
+    def described(*args, **kwargs):
+        chunks = chunk_content(*args, **kwargs)
+        for chunk in chunks:
+            chunk.metadata = replace(chunk.metadata, retrieval_context="Another device")
+        return chunks
+
+    monkeypatch.setattr(comp.index_engine, "chunk_content", described)
+    kept_file.write_text("\n" + _note("Router-X"), encoding="utf-8")
+    await _index(comp, kept_file)
+    kept = await _alarm_chunk(comp, kept_file)
+    assert kept.metadata.retrieval_context != removed.metadata.retrieval_context
+    await _assert_refused(comp, removed, kept, "retrieval context")
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (f"# Router-X\n\n{BODY}\n## Next\n\nSee the alarm.", "another chunk"),
+        (
+            "Intro uses [route].\n\n[route]: https://example.com/a\n\n## Next\n\nSee [route].",
+            "reference",
+        ),
+    ],
+)
+async def test_a_duplicate_that_other_sections_depend_on_is_refused(
+    bm25_only_components, text, reason
+):
+    comp, mem_dir = bm25_only_components
+    comp.config.indexing.min_chunk_tokens = 0
+    pair = []
+    for name in ("a.md", "b.md"):
+        source = mem_dir / name
+        source.write_text(text, encoding="utf-8")
+        await _index(comp, source)
+        first, second = await comp.storage.list_chunks_by_source(source)
+        assert second.metadata.heading_hierarchy[-1] == "## Next"
+        pair.append(first)
+    await _assert_refused(comp, *pair, reason)
+
+
+async def test_code_is_not_a_removable_duplicate(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    pair = []
+    for name in ("a.py", "b.py"):
+        source = mem_dir / name
+        source.write_text("def runner(path):\n    return path.read_text()\n", encoding="utf-8")
+        await _index(comp, source)
+        (chunk,) = await comp.storage.list_chunks_by_source(source)
+        pair.append(chunk)
+    await _assert_refused(comp, *pair, "Markdown")
+
+
+async def test_independent_section_can_be_removed_before_a_sibling(bm25_only_components):
+    comp, mem_dir = bm25_only_components
+    comp.config.indexing.min_chunk_tokens = 0
+    removed_file, kept_file = mem_dir / "a.md", mem_dir / "b.md"
+    for source in (removed_file, kept_file):
+        source.write_text(_note("Router-X") + "\n## Next\n\nUnrelated.\n", encoding="utf-8")
+        await _index(comp, source)
+    removed, sibling = await comp.storage.list_chunks_by_source(removed_file)
+    kept = await _alarm_chunk(comp, kept_file)
     result = await _remove(comp, removed.id, kept.id)
-
     assert result.startswith("Memory deleted from"), result
+    (remaining,) = await comp.storage.list_chunks_by_source(removed_file)
+    assert remaining.id == sibling.id
+    assert remaining.metadata.heading_hierarchy == sibling.metadata.heading_hierarchy
+    assert remaining.metadata.start_line < sibling.metadata.start_line
 
 
 async def test_a_keeper_without_a_receipt_is_refused_until_a_plain_reindex(
@@ -251,20 +384,101 @@ async def test_ids(pair):
     assert await _remove(comp, removed.id, missing) == f"Error: chunk {missing} not found."
 
 
-async def test_a_keeper_changed_after_the_check_is_not_seen(pair, monkeypatch):
-    """The stated limit: the kept file is not locked, so a change after the check lands."""
+@pytest.mark.parametrize(
+    "change", ["file", "reindexed", "rows", "held", "missing", "replaced", "hardlink", "receipt"]
+)
+async def test_a_keeper_changed_after_the_check_rolls_back_the_removal(pair, monkeypatch, change):
+    """Even a new, valid receipt must not approve a different keeper (#3425)."""
+    from memtomem.indexing.source_receipt import receipt_as_stored
+
     comp, removed_file, kept_file, removed, kept = pair
+    db = comp.storage._get_db()
+    original = removed_file.read_bytes()
+    receipt = receipt_as_stored(db, str(removed.metadata.source_file))
     check = dedup_decay._check_pair
 
-    async def check_then_edit(*args):
-        refusal = await check(*args)
-        kept_file.write_text(_note("Router-Y"), encoding="utf-8")
-        return refusal
+    async def check_then_change(*args):
+        checked = await check(*args)
+        if change == "rows":
+            db.execute("UPDATE chunks SET tags=? WHERE id=?", ('["changed"]', str(kept.id)))
+            db.commit()
+        elif change == "hardlink":
+            try:
+                os.link(kept_file, kept_file.with_suffix(".link"))
+            except OSError as exc:
+                pytest.skip(f"no hard links here: {exc}")
+        elif change == "receipt":
+            db.execute(
+                "DELETE FROM source_index_receipts WHERE source_file=?",
+                (str(kept.metadata.source_file),),
+            )
+            db.commit()
+        elif change == "held":
+            assert await comp.storage.hold_source(kept_file, "test")
+        elif change == "missing":
+            kept_file.unlink()
+        elif change == "replaced":
+            kept_file.rename(kept_file.with_suffix(".old"))
+            kept_file.write_bytes(original)
+        else:
+            kept_file.write_text(_note("Router-Y"), encoding="utf-8")
+            if change == "reindexed":
+                await _index(comp, kept_file)
+                assert await comp.storage.get_chunk(kept.id) is not None
+        return checked
 
-    monkeypatch.setattr(dedup_decay, "_check_pair", check_then_edit)
+    monkeypatch.setattr(dedup_decay, "_check_pair", check_then_change)
 
-    assert (await _remove(comp, removed.id, kept.id)).startswith("Memory deleted from")
-    assert "Router-Y" in kept_file.read_text(encoding="utf-8")
+    result = await _remove(comp, removed.id, kept.id)
+
+    assert "rolled back" in result and "kept member" in result, result
+    assert removed_file.read_bytes() == original
+    assert receipt is not None
+    assert await comp.storage.get_chunk(removed.id) is not None
+    assert receipt_as_stored(db, str(removed.metadata.source_file)) == receipt
+    if change in ("file", "reindexed"):
+        assert "Router-Y" in kept_file.read_text(encoding="utf-8")
+    elif change == "rows":
+        assert (await comp.storage.get_chunk(kept.id)).metadata.tags == ("changed",)
+    elif change == "missing":
+        assert not kept_file.exists()
+
+
+@pytest.mark.parametrize("failure", ["busy", "cancelled", "replacement"])
+async def test_recheck_failure_after_the_write(pair, monkeypatch, failure):
+    """A retry is safe only if the restore found the file it rewrote."""
+    from memtomem.errors import TransactionOwnedError
+
+    comp, removed_file, kept_file, removed, kept = pair
+    before = _snapshot(comp, removed_file, kept_file)
+    transaction = comp.storage.transaction
+    interrupted = False
+
+    def interrupt_recheck(*args, **kwargs):
+        nonlocal interrupted
+        if not interrupted and BODY not in removed_file.read_text(encoding="utf-8"):
+            interrupted = True
+            if failure == "cancelled":
+                raise asyncio.CancelledError("during recheck")
+            if failure == "replacement":
+                removed_file.rename(removed_file.with_suffix(".old"))
+                removed_file.write_text("Replacement", encoding="utf-8")
+            raise TransactionOwnedError("busy")
+        return transaction(*args, **kwargs)
+
+    monkeypatch.setattr(comp.storage, "transaction", interrupt_recheck)
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError, match="during recheck"):
+            await _remove(comp, removed.id, kept.id)
+    else:
+        result = await _remove(comp, removed.id, kept.id)
+        if failure == "replacement":
+            assert result.startswith("Error: delete failed") and "was replaced" in result
+            assert removed_file.read_text(encoding="utf-8") == "Replacement"
+            return
+        assert result.startswith("Error (retryable): ") and "kept member" in result, result
+    assert interrupted
+    assert _snapshot(comp, removed_file, kept_file) == before
 
 
 async def test_a_kept_key_that_became_a_symlink_is_refused(pair, tmp_path):
@@ -544,7 +758,7 @@ async def test_the_files_are_read_inside_the_writer_transaction(pair, monkeypatc
     monkeypatch.setattr(dedup_decay, "_read_members", recording)
 
     assert (await _remove(comp, removed.id, kept.id)).startswith("Memory deleted from")
-    assert owners and owners[0] is not None
+    assert len(owners) == 2 and all(owner is not None for owner in owners)
 
 
 def test_case_variants_are_one_file_only_when_the_filesystem_says_so(tmp_path):

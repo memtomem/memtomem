@@ -3480,7 +3480,7 @@ _HOST_SURFACES: dict[str, tuple[str, str, str]] = {
     "plugins/memtomem/skills/{codex_name}/SKILL.md": (
         "Codex CLI plugin",
         "Codex plugin",
-        "${codex_name}",
+        "$memtomem:{codex_name}",
     ),
     "packages/opencode-memtomem/src/generated.ts": (
         "OpenCode plugin",
@@ -3753,12 +3753,14 @@ def _fences(section: str, lang: str) -> list[str]:
 def _invocations(text: str) -> set[str]:
     """The workflow invocations a passage names, as host prefix + id + optional operation.
 
-    `/memtomem:handoff save codex-cli` and `$memtomem-handoff resume <id>` become
-    `/memtomem:handoff save` and `$memtomem-handoff resume`: the host lives in the prefix,
+    `/memtomem:handoff save codex-cli` and `$memtomem:memtomem-handoff resume <id>` become
+    `/memtomem:handoff save` and `$memtomem:memtomem-handoff resume`: the host lives in the prefix,
     the workflow in the id, the operation in the suffix, and arguments are dropped.
     """
     found: set[str] = set()
-    for match in re.finditer(r"(/memtomem:|\$memtomem-)([a-z]+)(?:\s+(save|resume)\b)?", text):
+    for match in re.finditer(
+        r"(/memtomem:|\$memtomem:memtomem-)([a-z]+)(?:\s+(save|resume)\b)?", text
+    ):
         prefix, workflow, operation = match.groups()
         found.add(f"{prefix}{workflow}" + (f" {operation}" if operation else ""))
     return found
@@ -3820,6 +3822,23 @@ def test_session_loop_diagram_and_transcript_name_the_same_invocations() -> None
         assert told, f"{readme.name}: the transcript names no invocation"
         assert drawn == told, (readme.name, drawn, told)
         assert _invocations(images[0][1]) == told, f"{readme.name}: alt text tells another story"
+
+
+def test_codex_default_prompts_call_the_plugin_namespaced_skill() -> None:
+    """Codex names a plugin's skill `<plugin>:<skill>`, and only that name loads it.
+
+    `$memtomem-handoff` matches nothing when the skill comes from the plugin, and the
+    skill is explicit-only, so Codex does not list it to the model either.
+    """
+    codex_root = _ROOT / "plugins/memtomem"
+    plugin = json.loads((codex_root / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    manifests = sorted(codex_root.glob("skills/*/agents/openai.yaml"))
+    assert manifests
+    for manifest in manifests:
+        skill = manifest.parent.parent.name
+        text = manifest.read_text(encoding="utf-8")
+        assert f"${plugin['name']}:{skill} " in text, manifest
+        assert f"${skill}" not in text, manifest
 
 
 def test_status_skills_report_user_tier_write_destination() -> None:

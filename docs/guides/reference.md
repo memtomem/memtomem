@@ -104,8 +104,14 @@ The rest of what the database recorded is in no file, and a rebuild starts it ov
   when the redaction guard refuses the file.
 - **Creation time, for text without a `> created:` line of its own.** A hand-written section
   and an entry whose header a full-replacement edit removed are dated by the re-index.
-- **Working state:** access and usage counts, importance scores, links made with `mem_link`,
-  summaries made by consolidation policies, sessions, schedules, and memory policies.
+- **Working state.** `mm memory doctor` reports it as `db_only_state`. It counts chunks with
+  access counts, chunks with use counts, chunks with importance scores, cross-reference edges
+  (links made with `mem_link` and the ones consolidation writes), policy summaries (written by
+  consolidation policies), sessions, schedules, and memory policies. Other tables that exist only
+  in the database, such as the share links between copies, are not counted.
+
+`mm memory doctor` also lists the files whose stored namespace a rebuild would not give them, with
+both names, under `rebuild_namespace`. Run it before you delete a database.
 
 [Pinned Context](pinned-context.md) blocks are read from their own files, not from the index, so a
 rebuild does not touch them.
@@ -149,8 +155,8 @@ sequenceDiagram
 
 ## MCP Tools at a Glance
 
-memtomem provides **96 MCP tools**. The table below is a curated selection
-grouped by task; all 96 are listed in
+memtomem provides **97 MCP tools**. The table below is a curated selection
+grouped by task; all 97 are listed in
 [Available MCP Tools](mcp-clients.md#available-mcp-tools).
 
 | Category | Tools | What they do |
@@ -162,7 +168,7 @@ grouped by task; all 96 are listed in
 | **Maintenance** | `mem_dedup_scan/merge`, `mem_decay_scan/expire`, `mem_auto_tag` | Keep the index clean |
 | **Data** | `mem_export`, `mem_import` | Backup and restore |
 | **Ask** | `mem_ask` | Natural-language Q&A over indexed memories: builds a cited prompt for the calling agent to answer, so no answer-generating LLM is required |
-| **Health** | `mem_watchdog`, `mem_cleanup_orphans` | System health checks and orphan cleanup |
+| **Health** | `mem_watchdog`, `mem_cleanup_orphans`, `mem_verify_code` | System health checks, orphan cleanup, and whether the code that memories cite is still there |
 | **Relations** | `mem_link`, `mem_unlink`, `mem_related` | Cross-reference links between chunks |
 | **Working Memory** | `mem_scratch_set/get/promote` | Ephemeral key-value scratch space |
 | **Config** | `mem_stats`, `mem_status`, `mem_config`\*, `mem_embedding_reset`\*, `mem_reset`\* | Monitor and configure |
@@ -241,6 +247,7 @@ Actions marked † have no individual tool at all and are reachable only through
 | `search` | no | `ask`, `expand`, `increment_access`† |
 | `sessions` | yes | `project_bind`, `session_end`, `session_list`, `session_start` |
 | `tags` | yes | `auto_tag`, `tag_delete`, `tag_list`, `tag_merge`, `tag_rename` |
+| `verification` | no | `verify_code` |
 
 ### Context tool parameters
 

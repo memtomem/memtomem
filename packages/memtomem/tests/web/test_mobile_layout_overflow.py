@@ -61,7 +61,7 @@ def test_no_horizontal_overflow_on_any_tab(page, mm_web_url: str, width: int) ->
 def test_header_controls_meet_target_size(page, mm_web_url: str, width: int) -> None:
     _boot(page, mm_web_url, width)
     sizes = page.evaluate(
-        """() => [...document.querySelectorAll('header button')]
+        """() => [...document.querySelectorAll('header button:not(.tab-btn)')]
             .filter(b => b.offsetParent)
             .map(b => { const r = b.getBoundingClientRect();
                         return [b.id, r.width, r.height, r.right]; })"""
@@ -71,6 +71,25 @@ def test_header_controls_meet_target_size(page, mm_web_url: str, width: int) -> 
         # WCAG 2.2 SC 2.5.8 (AA) minimum target size is 24x24 CSS px.
         assert w >= 24 and h >= 24, (btn_id, w, h)
         assert right <= width, (btn_id, right)
+
+
+@pytest.mark.parametrize("width", [320, 390])
+def test_every_tab_scrolls_into_view_when_activated(page, mm_web_url: str, width: int) -> None:
+    """The tab row is wider than a phone, so activation has to bring a tab in."""
+    page.emulate_media(reduced_motion="reduce")
+    _boot(page, mm_web_url, width)
+    for tab in _PROD_TABS:
+        page.evaluate("t => activateTab(t)", tab)
+        page.wait_for_function(
+            """t => {
+                const b = document.querySelector(`.tab-btn[data-tab="${t}"]`);
+                const r = b.getBoundingClientRect();
+                const row = document.querySelector('.tab-nav').getBoundingClientRect();
+                return b.getAttribute('aria-selected') === 'true' && r.width > 0
+                  && r.left >= row.left - 1 && r.right <= row.right + 1;
+            }""",
+            arg=tab,
+        )
 
 
 @pytest.mark.parametrize("width", [320, 360])
@@ -86,7 +105,8 @@ def test_header_absorbs_wider_text_by_shrinking_the_logo(page, mm_web_url: str, 
     out = page.evaluate(
         """() => {
             const h = document.querySelector('header');
-            const btns = [...h.querySelectorAll('button')].filter(b => b.offsetParent);
+            const btns = [...h.querySelectorAll('button:not(.tab-btn)')]
+                .filter(b => b.offsetParent);
             return {header: h.scrollWidth,
                     right: Math.max(...btns.map(b => b.getBoundingClientRect().right))};
         }"""

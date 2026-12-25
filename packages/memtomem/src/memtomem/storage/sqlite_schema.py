@@ -8,8 +8,10 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 
+from memtomem._runtime_paths import scrub_text
 from memtomem.embedding.identity import (
     embedding_identity_complete,
+    identity_config_fix,
     model_mismatch_for_stamp,
 )
 from memtomem.errors import EmbeddingDimensionMismatchError, SchemaDowngradeError
@@ -51,6 +53,32 @@ _TS_REPAIR_BATCH = 1000
 # full path before #3208 and holds ``fts_source_text`` of it since. Bump
 # (``..._v2``) to force a re-run if that function's output changes.
 _FTS_SOURCE_TEXT_KEY = "fts_source_text_v1"
+
+# The keyword index. Every plain query word is a prefix term (``w*``, see
+# ``fts_tokenizer._format_query_token``), and without a prefix index FTS5
+# answers one by merging the doclist of every vocabulary term under it, once
+# per statement. ``prefix='1 2 3'`` stores that merge for prefixes of one to
+# three characters. On a 48,519-chunk store and 14-word queries the empty AND
+# statement went from 113 to 4 ms and the OR statement from 388 to 194 ms, with
+# the same rows and scores; the index grew from 23 to 65 MB. ``'1 2'`` saved
+# less and ``'1 2 3 4'`` cost more space for no further gain (#3331).
+#
+# ``IF NOT EXISTS`` leaves a table created without the option as it is: FTS5
+# options cannot be altered in place, so such a store gets them when
+# ``SqliteBackend.rebuild_fts`` recreates the table with this statement.
+CREATE_CHUNKS_FTS_SQL = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts "
+    "USING fts5(content, source_file, tokenize='unicode61', prefix='1 2 3')"
+)
+
+# What ``sqlite_master`` holds for the table of a store created before the
+# prefix index, with each run of whitespace as one space: SQLite keeps the
+# statement's text from the table name on, and that statement was written over
+# two indented lines. ``SqliteBackend.keyword_index_is_legacy`` compares with
+# this and nothing else: only a table with that definition matches (#4428).
+LEGACY_CHUNKS_FTS_STORED_SQL = (
+    "CREATE VIRTUAL TABLE chunks_fts USING fts5(content, source_file, tokenize='unicode61')"
+)
 
 # One-shot adoption key for consolidation summaries written before
 # ``chunks.origin`` existed (#2161). Bump (``..._v2``) to re-run.
@@ -393,10 +421,7 @@ def create_tables(
         if "duplicate column" not in str(e).lower():
             raise
 
-    db.execute("""
-        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
-        USING fts5(content, source_file, tokenize='unicode61')
-    """)
+    db.execute(CREATE_CHUNKS_FTS_SQL)
 
     # Determine effective dimension: stored meta > config
     stored_dim = meta.get_stored_dimension()
@@ -452,10 +477,12 @@ def create_tables(
             "Stored embedding model %s/%s is incomplete or differs from configured %s/%s. "
             "Search quality may be degraded. "
             "Run 'mm embedding-reset' (CLI) or mem_embedding_reset (MCP) to resolve.",
-            model_mismatch[0] or "unknown",
-            model_mismatch[1] or ("" if model_mismatch[0].lower() == "none" else "unknown"),
-            embedding_provider,
-            embedding_model,
+            scrub_text(model_mismatch[0] or "unknown"),
+            scrub_text(
+                model_mismatch[1] or ("" if model_mismatch[0].lower() == "none" else "unknown")
+            ),
+            scrub_text(embedding_provider),
+            scrub_text(embedding_model),
         )
     elif stored_provider is None and stored_model is None:
         # Neither row exists: retain new/legacy DB initialization.
@@ -505,21 +532,29 @@ def create_tables(
     # startup succeeds and every subsequent ``upsert_chunks`` crashes with
     # ``no such table: chunks_vec``. See issue #298.
     if dimension == 0 and (embedding_provider or "").lower() not in ("", "none"):
+        config_fix = identity_config_fix(embedding_provider, embedding_model)
         if strict_dim_check:
+            fix = (
+                f"To fix it, {config_fix}."
+                if config_fix
+                else "Run 'mm embedding-reset --mode apply-current' "
+                "(CLI) or mem_embedding_reset (MCP) to recreate chunks_vec "
+                "with the configured dimension."
+            )
             raise EmbeddingDimensionMismatchError(
                 f"DB embedding_dimension=0 but configured provider is "
                 f"'{embedding_provider}'. This usually means the DB was "
                 f"initialized with provider=none (NoopEmbedder) and the "
                 f"config was later switched to a real provider without "
-                f"resetting. Run 'mm embedding-reset --mode apply-current' "
-                f"(CLI) or mem_embedding_reset (MCP) to recreate chunks_vec "
-                f"with the configured dimension."
+                f"resetting. {fix}"
             )
         logger.warning(
             "DB embedding_dimension=0 but configured provider is '%s' — "
-            "continuing in recovery mode (strict_dim_check=False). "
-            "Run 'mm embedding-reset --mode apply-current' to fix.",
+            "continuing in recovery mode (strict_dim_check=False). %s",
             embedding_provider,
+            f"To fix it, {config_fix}."
+            if config_fix
+            else "Run 'mm embedding-reset --mode apply-current' to fix.",
         )
 
     if dimension > 0:

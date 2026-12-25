@@ -89,11 +89,13 @@ from memtomem.config import (
     SessionSummaryConfig,
 )
 from memtomem.constants import SearchOrigin, normalize_search_origin
+from memtomem.embedding.identity import embedder_identity
 from memtomem.errors import (
     ExhaustiveDenseSearchLimitError,
     Mem2MemError,
     RetryableError,
     SearchDeadlineExceeded,
+    StaleQueryEmbeddingError,
     TransactionOwnedError,
 )
 from memtomem.generation import ComponentGeneration
@@ -110,6 +112,7 @@ from memtomem.search.deadline import check as check_deadline
 from memtomem.search.fusion import reciprocal_rank_fusion
 from memtomem.search.visibility import chunk_valid_at, neighbor_visible
 from memtomem.search.reranker.base import close_reranker_safely
+from memtomem.search.reranker.language import reranker_reads_query
 from memtomem.storage.base import ContextWindowRows, SearchMetadataFilter, parse_tag_filter
 from memtomem.storage.sqlite_helpers import (
     WINERROR_CANT_RESOLVE_FILENAME,
@@ -1218,6 +1221,9 @@ class SearchPipeline:
                 query,
                 top_k=cfg.expansion_lookup_top_k,
                 namespace_filter=archive_filter,
+                # A store may hold no summary at all, and the caller did not
+                # ask for this lookup.
+                probe_namespace=True,
                 scope_filter=scope_filter,
                 project_context_root=project_context_root,
             )
@@ -1396,6 +1402,7 @@ class SearchPipeline:
                     project_context_root=project_context_root,
                     source_filter=source_filter,
                     exhaustive=exhaustive,
+                    probe_identity=embedder_identity(self._embedder),
                     **dense_metadata_kwargs,
                     **rescue_deadline,
                 )
@@ -1748,7 +1755,8 @@ class SearchPipeline:
         # ``rerank`` (#1766): None = follow server config; False = skip the
         # Stage 3b cross-encoder and collapse the candidate pool to top_k
         # (per-call fast path for latency-bounded callers); True = follow
-        # config — it cannot force-enable when no reranker is wired.
+        # config — it cannot force-enable when no reranker is wired, nor for
+        # a query the configured model cannot read (``reranker/language.py``).
         # #750: tag/source-only branch — no keyword to rank by, so the
         # filter takes over as the primary selector. We enumerate via
         # ``recall_chunks`` and skip BM25/dense/expansion/rescue/rerank
@@ -1841,7 +1849,15 @@ class SearchPipeline:
             self._lease_reranker() as (reranker, rerank_cfg),
             bound_to_current_task(deadline),
         ):
-            apply_rerank = reranker is not None and rerank_cfg is not None and rerank is not False
+            # An English-only model is not given a query in another script: the
+            # call then runs exactly as with ``rerank=False``. Decided on the
+            # caller's text, before query expansion adds stored tags to it.
+            apply_rerank = (
+                reranker is not None
+                and rerank_cfg is not None
+                and rerank is not False
+                and reranker_reads_query(rerank_cfg, query)
+            )
             check_deadline(deadline, "start")
 
             # Check TTL cache for identical queries
@@ -1896,16 +1912,27 @@ class SearchPipeline:
                 # runtime, when a vector write finds the stored policy moved
                 # (#2620), and nothing invalidates this cache then. An entry
                 # is served only while dense suppression is what it was when
-                # the entry was stored (same expression as Stage 1).
+                # the entry was stored (same expression as Stage 1), and while
+                # the mismatch is still of the kind its notice was written for:
+                # one that appeared under this process gets a restart notice,
+                # and an entry from before that carries the reset one (#4444).
+                mismatch_now = getattr(self._storage, "embedding_mismatch", None)
                 suppressed_now = (
                     self._config.enable_dense
                     and dense_weight > 0
-                    and isinstance(getattr(self._storage, "embedding_mismatch", None), dict)
+                    and isinstance(mismatch_now, dict)
                 )
+                changed_now = (
+                    suppressed_now
+                    and isinstance(mismatch_now, dict)
+                    and bool(mismatch_now.get("changed_while_open"))
+                )
+                changed_then = bool((cached_stats.mismatch_detail or {}).get("changed_while_open"))
                 if (
                     ver == self._cache_version
                     and time.time() - ts < ttl_snapshot
                     and cached_stats.dense_suppressed_mismatch == suppressed_now
+                    and changed_then == changed_now
                 ):
                     # Cache entries are internal snapshots. SearchResult embeds
                     # mutable Chunk/metadata objects, so handing the stored list
@@ -2148,11 +2175,21 @@ class SearchPipeline:
                             project_context_root=project_context_root,
                             source_filter=source_filter,
                             exhaustive=exhaustive,
+                            probe_identity=embedder_identity(self._embedder),
                             **metadata_kwargs,
                             **deadline_kwargs,
                         )
                     except SearchDeadlineExceeded:
                         raise
+                    except StaleQueryEmbeddingError as exc:
+                        # The mismatch above is the one this backend recorded;
+                        # this one was found by the search itself (#4439). From
+                        # here on the query is in the same suppressed state.
+                        logger.warning("Dense search suppressed: %s", exc)
+                        dense_suppressed_mismatch = True
+                        mismatch_detail = exc.mismatch
+                        use_dense = False
+                        any_leg_active = use_bm25
                     except Exception as exc:
                         logger.warning("Dense search unavailable: %s", exc)
                         dense_results = []

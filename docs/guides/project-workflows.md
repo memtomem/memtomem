@@ -15,6 +15,9 @@ background, and each stops and tells you why when it cannot do its job.
 tells you to run `handoff resume <id>`. That split keeps the briefing read-only
 and keeps the verification that `resume` does in one place.
 
+To check cited paths without a model, or across more memories than one briefing
+reads, run [`mm memory verify`](reference/organization-maintenance.md#check-cited-code--mm-memory-verify).
+
 ## Where they run
 
 The three workflows are rendered from one source
@@ -24,7 +27,7 @@ behaviour is the same everywhere and only the invocation differs.
 | Host | handoff | brief | harvest | Shipped |
 |------|---------|-------|---------|---------|
 | Claude Code plugin | `/memtomem:handoff` | `/memtomem:brief` | `/memtomem:harvest` | yes |
-| Codex CLI plugin | `$memtomem-handoff` | `$memtomem-brief` | `$memtomem-harvest` | yes |
+| Codex CLI plugin | `$memtomem:memtomem-handoff` | `$memtomem:memtomem-brief` | `$memtomem:memtomem-harvest` | yes |
 | OpenCode plugin | `/memtomem-handoff` | `/memtomem-brief` | `/memtomem-harvest` | yes (commands, not skills) |
 | Kimi Code skills | `memtomem-handoff` | `memtomem-brief` | `memtomem-harvest` | yes |
 | Antigravity CLI plugin | `memtomem-handoff` | `memtomem-brief` | `memtomem-harvest` | yes (binds the server to the repository first) |

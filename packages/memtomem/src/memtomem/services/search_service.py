@@ -282,10 +282,14 @@ def dense_degraded_hint(mismatch: dict[str, Any] | None) -> str:
 
     The wording deliberately avoids claiming the results are keyword-only —
     BM25 can be disabled or zero-weighted independently, in which case the
-    query had no retrieval leg at all. It points at bare ``mm embedding-reset``
+    query had no retrieval leg at all.
+
+    When this process opened the store under a mismatch, it points at bare ``mm embedding-reset``
     (status mode, non-destructive), which prints both the destructive
     ``apply-current`` path and the ``revert-to-stored`` guidance, rather
-    than naming the vector-deleting command directly.
+    than naming the vector-deleting command directly. When another process
+    changed the store after this one opened it (``changed_while_open``), it says
+    to restart instead.
     """
     detail = ""
     if mismatch is not None:
@@ -293,6 +297,15 @@ def dense_degraded_hint(mismatch: dict[str, Any] | None) -> str:
             f": DB stored {_embedding_side(mismatch.get('stored'))}, "
             f"config uses {_embedding_side(mismatch.get('configured'))}"
         )
+        if mismatch.get("changed_while_open"):
+            # Not the reset options: this process still holds the old model, so
+            # applying it from here would delete the new model's vectors (#4439).
+            return (
+                f"dense retrieval did not contribute to this query — another process "
+                f"changed the store's embedding settings while this one was running"
+                f"{detail}. Fix: check that the configuration names the stored model, "
+                f"then restart this process."
+            )
     return (
         f"dense retrieval did not contribute to this query — the stored embeddings "
         f"do not match the configured embedding policy{detail}. Fix: run "
@@ -407,8 +420,9 @@ async def run_search(
     # this call is in flight.
     if rerank is True and not stats.rerank_applied:
         hints.append(
-            "rerank=true requested but server reranking is disabled "
-            "(rerank.enabled=false); results are un-reranked."
+            "rerank=true requested but these results are un-reranked: server "
+            "reranking is disabled (rerank.enabled=false), or its model reads "
+            "English only and the query is in another script."
         )
     # Degradation before discovery: a caller whose semantic leg silently
     # dropped out needs that before a note about rows they could reach.

@@ -37,6 +37,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import socket
 import struct
 import sys
@@ -144,6 +145,8 @@ class PreambleError(ValueError):
 class Preamble:
     cwd: Path
     fields: dict[str, Any]
+    # The client's :func:`memtomem._admission.dependency_digest`, if it sent one.
+    dependencies: str | None = None
 
 
 def parse_preamble(line: bytes) -> Preamble:
@@ -175,8 +178,12 @@ def parse_preamble(line: bytes) -> Preamble:
     fields = payload.get("admission")
     if (reason := malformed(fields)) is not None:
         raise PreambleError(reason)
+    # Advisory, so anything but a digest counts as not sent.
+    digest = payload.get("dependencies")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        digest = None
     # ``malformed`` answers ``None`` for a dict only.
-    return Preamble(resolved, cast("dict[str, Any]", fields))
+    return Preamble(resolved, cast("dict[str, Any]", fields), digest)
 
 
 def _request_id(message: Any) -> object | None:
@@ -209,6 +216,15 @@ class _Connection:
     # error of the call that ended the daemon included, still reaches its client.
     pending: dict[object, int] = field(default_factory=dict)
     quiet: Any = None  # anyio.Event, set while ``pending`` is empty
+    # Whether the client's installed packages are known to differ from this
+    # process's.
+    dependencies_differ: bool = False
+
+
+def _package_at_start() -> tuple[int, ...] | None:
+    from memtomem._admission import package_on_disk
+
+    return package_on_disk()
 
 
 @dataclass(eq=False)
@@ -237,6 +253,10 @@ class Daemon:
     # This process's admission fields (:func:`memtomem._admission.local_fields`),
     # computed once at start; a joining bridge's must equal them.
     admission: dict[str, Any] = field(default_factory=dict)
+    # This process's :func:`memtomem._admission.dependency_digest`.
+    dependencies: str | None = None
+    # The package file this process was started from (:func:`package_on_disk`).
+    package: tuple[int, ...] | None = field(default_factory=_package_at_start)
     barrier: Any = None
     state: State = "starting"
     terminal_reason: str | None = None
@@ -363,9 +383,17 @@ class Daemon:
         return json.dumps(payload).encode("utf-8") + b"\n"
 
     def _differences(self, theirs: dict[str, Any]) -> list[str]:
-        from memtomem._admission import differences
+        from memtomem._admission import differences, package_on_disk
 
+        # Asked at every connection: the fields were computed at start, and an
+        # index install elsewhere can equal one that is no longer here.
+        if self.package is None or package_on_disk() != self.package:
+            return ["install (the daemon's was removed or replaced)"]
         return differences(self.admission, theirs)
+
+    def _dependencies_differ(self, theirs: str | None) -> bool:
+        """Known to differ: a side that could not tell is not a difference."""
+        return None not in (self.dependencies, theirs) and self.dependencies != theirs
 
     # ── connections ──
 
@@ -415,7 +443,12 @@ class Daemon:
             if verdict != "accepted":
                 await stream.send(self._reply(verdict))
                 return
-            conn = _Connection(next(self._ids), stream, quiet=anyio.Event())
+            conn = _Connection(
+                next(self._ids),
+                stream,
+                quiet=anyio.Event(),
+                dependencies_differ=self._dependencies_differ(preamble.dependencies),
+            )
             conn.quiet.set()
             self._connections[conn.id] = conn
             # Admitted only while ``accepting``, which holds only while the
@@ -464,7 +497,10 @@ class Daemon:
         from mcp.shared.message import SessionMessage
 
         from memtomem.server import mcp as server
-        from memtomem.server.lifespan import connection_client_cwd
+        from memtomem.server.lifespan import (
+            connection_client_cwd,
+            connection_dependencies_differ,
+        )
 
         read_w, read_s = create_context_streams[SessionMessage | Exception](0)
         write_s, write_r = create_context_streams[SessionMessage](0)
@@ -521,6 +557,7 @@ class Daemon:
         # ``Server.run`` enters the lifespan in this task, which is how the
         # connection's working directory reaches its context.
         token = connection_client_cwd.set(cwd)
+        differ_token = connection_dependencies_differ.set(conn.dependencies_differ)
         try:
             async with anyio.create_task_group() as tg:
                 tg.start_soon(reader)
@@ -528,6 +565,7 @@ class Daemon:
                 await low.run(read_s, write_s, low.create_initialization_options())
                 tg.cancel_scope.cancel()
         finally:
+            connection_dependencies_differ.reset(differ_token)
             connection_client_cwd.reset(token)
 
     async def _accept_loop(self, listener: Any, answering: Any) -> None:
@@ -824,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     from memtomem._instance_registry import acquire_server_lifecycle_barrier
     from memtomem._runtime_paths import ensure_runtime_dir, server_pid_path
     import memtomem.server as server_package
-    from memtomem._admission import local_fields
+    from memtomem._admission import dependency_digest, local_fields, package_on_disk
     from memtomem.config import refuse_relative_config_paths
     from memtomem.server import (
         _claim_store_pid_file,
@@ -843,6 +881,9 @@ def main(argv: list[str] | None = None) -> int:
         with _sigterm_deferred():
             _install_sigterm_handler(targets)
             db_path, frozen = _resolve_frozen_store()
+            # Before the fields: the locks and the barrier below can wait, and an
+            # install replaced meanwhile must not pass for the one they describe.
+            package = package_on_disk()
             admission = local_fields(tools=list(server_package._TOOL_SURFACE_REQUEST), store=frozen)
             runtime = ensure_runtime_dir()
             check_socket_path(socket_path(runtime, name))
@@ -865,6 +906,8 @@ def main(argv: list[str] | None = None) -> int:
         runtime_dir=runtime,
         sigterm_targets=targets,
         admission=admission,
+        dependencies=dependency_digest(),
+        package=package,
         barrier=barrier,
     )
     if args.log_to_runtime:

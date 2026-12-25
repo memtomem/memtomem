@@ -133,7 +133,10 @@ APPEND semantics.
 The Web UI server re-reads `config.json` and `config.d/*.json` on every
 `GET /api/config` and at the top of every config-writing endpoint
 (`PATCH /api/config`, `POST /api/config/save`, `POST /api/memory-dirs/add`,
-`POST /api/memory-dirs/remove`). This means:
+`POST /api/memory-dirs/remove`). The two `memory-dirs` endpoints refuse
+before that while an
+[environment variable sets the list](#memory-directories-set-by-an-environment-variable).
+This means:
 
 - `mm config set ...` or a manual editor save while the server is running
   becomes visible on the next UI interaction (or when the tab regains
@@ -144,7 +147,9 @@ The Web UI server re-reads `config.json` and `config.d/*.json` on every
   tries to reload it, the Web UI keeps the last-known-good in-memory
   config, surfaces a red banner on the Config tab, and refuses to save
   (HTTP 409) until the file is fixed. Run `mm init --fresh` or edit
-  the file by hand to recover.
+  the file by hand to recover. If the file could not be read, restore its
+  permissions; the next config read or save loads it. The banner names the
+  file without its directory, and the server log has the full path.
 - A section that parses but fails its cross-field validation, such as a
   stale `"dimension": 1024` left under an E5 model, is handled per layer when
   the Web UI re-reads:
@@ -179,12 +184,27 @@ Change detection is a cheap `os.stat` on `config.json` plus every
 fragment in `config.d/`, so GET latency is effectively unchanged. No
 filesystem watchdog is involved.
 
+### Memory directories set by an environment variable
+
+While `MEMTOMEM_INDEXING__MEMORY_DIRS`, or a `MEMTOMEM_INDEXING` JSON value with a
+`memory_dirs` key, sets the memory directories, the Web UI does not add or remove one.
+`POST /api/memory-dirs/add` and `POST /api/memory-dirs/remove` answer HTTP 409 and name the
+variable, also when the directory to add is already in the list. The list saved in
+`config.json` stays as it is, no directory is created and no chunks are deleted. Change the
+list in the variable, or unset the variable to use the saved list again, and restart `mm web`.
+In a `MEMTOMEM_INDEXING` value, remove only the `memory_dirs` key to keep its other settings.
+When both variables carry the list, clear both, and clear every upper- or lower-case spelling
+of a name. To index a directory the variable lists, use
+its **Index** or **Reindex** button, or `mm index <dir>`.
+
 ### Delta-only save semantics
 
-`config.json` stores only values that differ from the merged lower
-layers (defaults + env vars + `config.d/` fragments). When you save
-through any path — `mm config set`, `PATCH /api/config`, the Web UI's
-section "Save" buttons, or `memory-dirs/add|remove` — memtomem
+A save handles the fields you changed. It adds to `config.json` only values
+that differ from the merged lower layers (defaults + env vars + `config.d/`
+fragments), and removes an entry whose new value matches them. Entries of
+other fields keep their value, also when you changed one at runtime without
+persisting it; only a path under `$HOME` is rewritten as `~/...`. When you save through any path — `mm config set`,
+`PATCH /api/config`, the Web UI's section "Save" buttons, or `memory-dirs/add|remove` — memtomem
 computes the difference against a freshly built comparand and writes
 only the delta. Three kinds of silent leftovers this prevents:
 
@@ -193,13 +213,55 @@ only the delta. Three kinds of silent leftovers this prevents:
   (where it would shadow a `config.d/` fragment that set it True).
 - **Environment leftovers.** Running once with `MEMTOMEM_MMR__ENABLED=true`
   and saving does not bake the env value into `config.json`; the
-  moment the env var is unset, the field reverts correctly.
+  moment the env var is unset, the field reverts correctly. A value that
+  `config.json` already holds for that field stays there when you save
+  another field. Once the variable is unset it applies again, if it is valid
+  with the rest of its section.
 - **Fragment leftovers.** Saving an unrelated field does not copy
   `config.d/` fragment values into `config.json`. Fragment edits stay
   the source of truth and take effect on the next load.
 
-On-disk leftovers from older versions are cleaned up automatically on
-the next save, provided the stale value now matches the comparand.
+An entry that no longer changes anything therefore stays until you save that
+field or run `mm config unset`. Until then it hides a `config.d/` fragment that
+you add for the same field later. `indexing.memory_dirs` is an exception: any
+save removes a list that equals the lower layers, unless an environment variable
+sets it or the `indexing` or `embedding` section of `config.json` is
+[ignored](#a-section-that-failed-validation).
+
+A save is refused when a restart would not accept a section you changed. This
+happens when your change does not fit another value that a restart uses. For
+example, with `rerank.min_pool` 100 saved and 10 set at runtime, persisting
+`rerank.max_pool` 50 is refused. `embedding` and `indexing` are checked together.
+This check does not refuse the save for a fault in a section you did not change,
+and the fault stays in the file. The checks that ran before it still apply: `mm
+config set` refuses an edit of another setting while the chunk sizes do not fit
+the embedding profile. `mm config show` lists the values that are set now, also when a restart
+would not accept them. What helps depends on where the other value comes from:
+
+- You changed it at runtime only: save both in one change, or the other one
+  first.
+- An environment variable sets it: change or unset the variable.
+- It is wrong in the file, also when another process wrote it there: correct it
+  in the file.
+
+`POST /api/config/save` saves the running configuration without naming fields.
+It writes every value that differs from the lower layers, runtime changes
+included, and removes the entries that match them, with three exceptions. It
+leaves a section of `config.json` that
+[failed validation](#a-section-that-failed-validation) as it is. It does
+not remove an entry that an environment variable hides. It also does not remove
+the entries of a section that a `config.d/` fragment sets while that section, or
+the whole fragment, is ignored because it is not valid; `indexing` counts as
+such a section while a fragment's `embedding` is ignored. This last exception
+covers an entry only while the running value equals the one the file gives when
+the save reads it: not after you changed the value at runtime, and not after
+another process changed the entry. It does not cover `indexing.memory_dirs`, or
+a fragment of which only one field is skipped
+([#4437](https://github.com/memtomem/memtomem/issues/4437)).
+
+An entry that stays can conflict with a fragment that you fix later, and the
+section of `config.json` then [fails validation](#a-section-that-failed-validation).
+Remove the entry with `mm config unset`.
 
 Two consequences are visible from `mm config set`, which reports them
 rather than leaving you to discover the divergence later (issue #2108):
@@ -229,10 +291,10 @@ the write while holding the lock. This keeps concurrent writes out of the
 comparison. The *effective* value that `mm config set` reports comes from
 a separate read after the lock is released, so it can reflect a later change.
 
-Relatedly, every mutation surface now re-checks the whole section's
-cross-field invariants before writing. A combination the section
-validator rejects (say `indexing.max_chunk_tokens` below
-`min_chunk_tokens`) is refused rather than persisted and then silently
+Relatedly, `mm config set`, `mem_config` and `PATCH /api/config` re-check the
+whole section's cross-field invariants, on the values in effect, before
+writing. A combination the section validator rejects (say
+`indexing.max_chunk_tokens` below `min_chunk_tokens`) is refused rather than persisted and then silently
 dropped by every subsequent load. Each surface reports it in its own
 idiom: `mm config set` exits 1 with `<key> was not saved.`, the MCP
 `mem_config` tool returns `Cannot set '<key>': ...` and neither persists
@@ -240,6 +302,15 @@ nor applies the change, and `PATCH /api/config` lists the section in
 `rejected` with the live config left untouched. The CLI message speaks
 only for the requested value: reading a legacy config on the way in can
 still run the `auto_discover` migration, which writes.
+
+The check does not cover a value in `config.json` that an environment variable
+hides. With `MEMTOMEM_RERANK__MIN_POOL=20` set and `rerank.min_pool` saved as
+`100`, `mm config set rerank.max_pool 50` is accepted. Once the variable is
+unset the two saved values conflict and the section
+[fails validation](#a-section-that-failed-validation). `mm config unset`
+removes a saved value, also when the conflict stops memtomem from loading its
+configuration. If the value that then applies conflicts with the other key too,
+unset both.
 
 A web PATCH is validated as a whole rather than key by key, because the
 Settings card sends every field you edited in one request: lowering
@@ -262,6 +333,29 @@ configuration it loaded. A server that loaded its configuration while the file w
 save until it has loaded it again. The Web UI does that by itself after an edit, but not after a
 change of permissions alone; restart `mm web` then. A missing file and an unknown top-level key do
 not refuse.
+
+#### A section that failed validation
+
+A section can be an object and still be ignored, because its values do not fit together, such as
+`indexing.min_chunk_tokens` above `max_chunk_tokens`. Saving a setting in another section works, and
+leaves the ignored section exactly as it is in the file. The same goes for the `auto_discover`
+migration when the section is `indexing`.
+
+Repair the section in an editor or with `mm config set`, which changes only the field you name and
+keeps the rest. It exits 1 and leaves the file as it is when the section would still be invalid. If
+two fields are wrong, correct them in an editor, or remove one first with `mm config unset`.
+
+The Web UI and the MCP `mem_config` tool do not save a change to an ignored section: they run on
+other values for it. The Web UI answers HTTP 409, also when you remove a memory directory or add a
+new one while `indexing` is ignored; `mem_config` rolls the runtime value back. After the repair, the Web UI
+loads the file by itself, but only when no section of `config.json` fails validation any more. Until
+then it answers every save with 409, as after
+[any other edit](#external-edits-while-the-web-ui-is-running). Restart `mm web` when it reports that
+the new settings need a restart, such as another chunk budget, or when it still shows the section as
+ignored: an edit made during a save is not noticed. Restart a running MCP server in any case.
+
+While `embedding` is ignored, a save writes only the `indexing` fields you change, because the
+`indexing` defaults depend on the embedding model.
 
 ### Moving `config.json` between machines
 
@@ -296,7 +390,9 @@ mm init --fresh
 > serialization landed (≤ 0.1.36) carry absolute paths. Loading them
 > on the same machine still works. The next save through any writer
 > (`mm config set`, the Web UI, `mm init`) rewrites home-rooted paths
-> into `~/...` form automatically.
+> into `~/...` form automatically. A setting saved with `mm config set`, the
+> Web UI or `mem_config` leaves the paths in a section that
+> [failed validation](#a-section-that-failed-validation) as they are.
 
 > **Syncing memories across personal devices?** See
 > [Multi-device sync](multi-device-sync.md) for the recommended
@@ -337,16 +433,15 @@ the next load. For a wholesale reset of wizard-untouched keys, prefer
 
 ### Resetting wizard-untouched leftovers (`--fresh`)
 
-`mm init --fresh` resets every wizard-untouched canonical key whose
-value differs from the built-in default, then proceeds with the
-normal wizard. Credentials (`api_key`, `secret`), endpoints
-(`base_url`, `webhook.url`), protection settings
+`mm init --fresh` removes from `config.json` every wizard-untouched
+canonical key whose value differs from the built-in default, before
+it saves the wizard's choices. It does not remove credentials
+(`api_key`, `secret`, the Langfuse keys), endpoints (`base_url`,
+`webhook.url`, `session_trace.langfuse_host`), protection settings
 (`indexing.read_only_memory_dirs`, `indexing.index_masking_manifest_path`),
-and user-curated lists
-(`indexing.exclude_patterns`, `indexing.project_memory_dirs`,
-`indexing.retain_missing_dirs`, `namespace.rules`, etc.) are preserved
-unconditionally; user-added keys outside the canonical
-`Mem2MemConfig` shape are also preserved. A timestamped backup
+several user-curated lists (`indexing.exclude_patterns`, `indexing.project_memory_dirs`,
+`indexing.retain_missing_dirs`, `namespace.rules`, etc.), or user-added
+keys outside the canonical `Mem2MemConfig` shape. A timestamped backup
 (`config.json.bak-<unix-ts>`) is written before any drop so the
 previous state is recoverable.
 
@@ -354,8 +449,21 @@ Changing the embedding model can leave settings that only fit the previous
 one, such as `embedding.onnx_variant` or `indexing.hard_max_chunk_tokens`.
 If the server could not use the result, `mm init` lists the settings that
 depend on the model and exits 1 with `config.json` unchanged. Correct or
-remove the ones that do not fit, where they are set. This check does not run
-when an environment variable sets the embedding provider, model or dimension.
+remove the ones that do not fit, where they are set. When an environment
+variable sets the embedding provider, model or dimension, the embedding settings
+are not checked, but an `indexing` section that the server would ignore is still
+refused.
+
+A memory directory that overlaps an `indexing.read_only_memory_dirs` entry is
+refused in the same way, also when an environment variable currently replaces
+one of the lists: `mm init` checks the configuration a second time as it would
+load without `indexing.memory_dirs`, `indexing.project_memory_dirs` and
+`indexing.read_only_memory_dirs` in the environment, and names the variables it
+set aside when that check is the one that fails. It can miss an overlap that
+appears only after some of several such variables are unset. A `MEMTOMEM_INDEXING`
+value is checked with those three lists removed and its other fields kept, so
+when one of the other fields decides whether a `config.d` file is used, the
+result can differ from unsetting the whole variable, in either direction.
 
 If the web UI is running, restart it after `--fresh` so its
 in-memory cache doesn't re-pin the dropped values on the next save.
@@ -388,6 +496,11 @@ on your machine, unless your environment routes HTTP through a proxy
 the local server itself forwards requests to a hosted model. The `openai` LLM provider with no `base_url` set uses the LLM
 default, `http://localhost:11434`. The `anthropic` provider replaces that exact
 value with `https://api.anthropic.com`, even when you set it explicitly.
+
+If a `base_url` contains a user name or password, percent-encode `@`, `/`, `?`, and `#`
+in it. An unencoded `/` ends the host part early, so the request would go to another host.
+A `base_url` with an unencoded `@` after the host part is therefore refused; write one that
+belongs to the path as `%40`.
 
 To see which endpoints your configuration sends text to, run `mm status` (or
 call `mem_status`): its "Remote inference endpoints" block lists each configured
@@ -465,6 +578,14 @@ because its content is unknown; fix or remove it. A missing `config.json` does n
 
 Saving a setting refuses too while `config.json` cannot be used, or while one of its sections is not
 an object, and leaves the file as it is. See [Saving over a broken file](#saving-over-a-broken-file).
+
+A process that was already running when another process changed the store's embedding settings
+finds out in one of two ways. A search that is checked against the store says so in its own
+notice. A refused vector write is recorded: from then on the process's status, indexing and
+banner messages say the stored settings changed while it was running. Do not reset from that
+process: a reset applies the settings it is running with and deletes the vectors built since. Run
+`uv run mm embedding-reset` in a shell to see the stored settings next to the configuration, make
+them agree, and restart that process.
 
 To resolve it, pick **one** of:
 
@@ -558,14 +679,17 @@ To resolve it, pick **one** of:
 > **Stop other `mm` processes first.** Run `embedding-reset` against an
 > idle DB — shut down `mm web`, the MCP server, and any background `mm
 > index` runs before invoking the CLI. The MCP runtime correction above is
-> called on the server that remains running. If two processes briefly co-exist with
-> different embedding models pointing at the same SQLite file, race-loser
-> chunk inserts are silently dropped at the storage layer (the unique key
-> is content-only, so different-model embeddings for the same content are
-> indistinguishable). The startup dimension gate (issue #298) catches
-> the common case where the new model has a different dimension, but
-> **same-dimension** model swaps slip past it. See issue #707 for the
-> full failure mode.
+> called on the server that remains running. A process left running keeps the
+> old model until you restart it. It cannot write old-model vectors into the
+> reset store, because those writes are refused, but it still gets in the way:
+>
+> - It cannot index new content, and its searches use keywords only, with a
+>   notice. A query it answered shortly before can still come from its cache.
+> - If it is embedding a file, it holds that file's lock. `mm index --force`
+>   gives up on the file after 10 seconds, indexes the others and exits with
+>   status 1. Run it again once the process has stopped.
+> - A reset started from it switches the store back to the old model and
+>   deletes the new vectors.
 
 `mem_status` emits a `warnings[]` array entry with this schema when a
 mismatch is detected:
@@ -629,6 +753,72 @@ Chunks in system namespaces (e.g. `archive:*` and the per-agent `agent-runtime:*
 SQLite stops reading a `LIKE` pattern at the first NUL character, so memtomem rejects prefixes that contain one. If `config.json` or a `config.d` fragment supplies such a prefix, a tolerant load ignores that file’s entire `[search]` section and uses the values from lower layers. A strict load fails.
 
 If you set `MEMTOMEM_SEARCH__SYSTEM_NAMESPACE_PREFIXES`, memtomem skips the prefix lists in the files. A NUL in the variable makes the load fail. See [External edits while the Web UI is running](#external-edits-while-the-web-ui-is-running) for how each interface reports the rejected section.
+
+### Prefix index of the keyword table
+
+Each plain word of a query is matched as a prefix, so `deploy` also finds `deployment`. A newly
+created store keeps a prefix index for prefixes of one to three characters in its keyword table,
+which makes long queries on a large store faster and returns the same rows and scores. The
+keyword index was about 2.8 times larger with it on a 72,000-chunk store.
+
+A store created earlier keeps the table it has, and searches exactly as before, until its keyword
+index is rebuilt. SQLite cannot add the option to an existing table, so a rebuild creates the
+table again and fills it from the stored chunks.
+
+Status (`mem_status` or `mm status`) reports `keyword_index_no_prefix_index` for such a store
+once it holds 10,000 chunks or more, counting every chunk in the store. A smaller store gains
+less from the rebuild and is not told. The notice is not shown while the same report has a
+`tokenizer_fallback` or `tokenizer_switch_pending` warning.
+
+A rebuild must run on a memtomem release later than 0.8.0: 0.8.0 gives the same reply but does
+not add the prefix index.
+
+To rebuild:
+
+1. Decide which tokenizer the store should use, `unicode61` or `kiwipiepy`. The store does not
+   record which one built its index, and status shows only what the reporting process uses, which
+   may have been set at runtime and never saved.
+2. Let running indexing commands finish, then stop every process that opens the store: the MCP
+   servers of all your agents, `mm web`, `mm shell`, and applications embedding memtomem. One left
+   on another tokenizer keeps writing its own kind of rows, after the rebuild too. Before you start
+   them again, make each one start with the tokenizer from step 1:
+   - Set `search.tokenizer` by hand in the config file it reads. `mm config set` would already
+     rebuild.
+   - Correct or remove a `MEMTOMEM_SEARCH__TOKENIZER` variable, or a `tokenizer` in a
+     `MEMTOMEM_SEARCH` JSON object, in its environment. Either overrides the file. An MCP server
+     can also get them from a `.env` file, as described at the top of this page.
+   - For `kiwipiepy`, give it the `korean` extra
+     ([how to do that for each agent](korean-keyword-search.md#one-server-per-host)).
+3. Start those processes again and check `mem_status` on each MCP server. Each must show the same
+   store, the tokenizer from step 1 as `search.tokenizer`, and neither `tokenizer_fallback` nor
+   `tokenizer_switch_pending`. A clean `mm status` in a shell says nothing about the servers.
+4. Skip this step if a tokenizer repair already rebuilt the index on a release later than 0.8.0,
+   its reply passes step 5, and no process has written to the store with another tokenizer since.
+   Rely on that reply: `keyword_index_no_prefix_index` can be absent for other reasons.
+
+   Otherwise rebuild once, from one of those servers through an MCP client that permits `mem_do`
+   (the OpenCode plugin denies it by default). Use a shell instead only if `mm status` there
+   passes the same check and no environment variable sets the tokenizer there: with one,
+   `mm config set` can remove the value you saved in step 2. Both commands request a rebuild even
+   when the value is unchanged.
+
+   | From | `unicode61` | `kiwipiepy` |
+   |------|-------------|-------------|
+   | MCP client | `mem_do(action="config", params={"key": "search.tokenizer", "value": "unicode61"})` | `mem_do(action="config", params={"key": "search.tokenizer", "value": "kiwipiepy"})` |
+   | Shell | `mm config set search.tokenizer unicode61` | `mm config set search.tokenizer kiwipiepy` |
+
+5. Read the reply. It must say `FTS index rebuilt with` the tokenizer from step 1, with no
+   fallback warning.
+
+A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured there,
+and returns the outcome in `tokenizer` and `warning`. It accepts requests from this machine only,
+and by default they need the Web UI's CSRF token. No status report covers that process, so prefer
+step 4.
+
+The rebuild holds the store's write lock while it runs (about 9 seconds for 72,000 chunks with
+`unicode61` and 54 seconds with `kiwipiepy` on one machine); other processes' writes wait for it
+and can fail if it takes longer than their timeout. It also discards FTS5 settings stored in the
+table by hand, such as a custom `rank`.
 
 ## Query Expansion
 
@@ -793,6 +983,9 @@ Two rules are worth knowing before you set it:
   directory pointing into a protected one, or a path derived without
   being registered at all). Sibling directories that merely share a
   prefix (`~/vault` and `~/vault2`) are disjoint and both allowed.
+  Adding an overlapping directory in the Web UI is refused with HTTP 409.
+  That check uses the protected list in effect, so it misses an entry
+  that an environment variable currently hides.
 - **A configuration that asks for protection and fails to load is
   fatal.** An invalid `[indexing]` section is normally warned about and
   ignored, but ignoring one that set `read_only_memory_dirs` would leave
@@ -1008,8 +1201,10 @@ explains why memtomem has no cleanup command and when it uses a detached lock.
 ### Exclude patterns
 
 `indexing.exclude_patterns` is a `list[str]` of pathspec/gitignore-style
-globs evaluated against each file's path **relative to its `memory_dirs`
-root**. Built-in denylists for credentials and noise (`oauth_creds.json`,
+globs evaluated against each file's **resolved absolute path** and against its
+path **relative to each configured index root** that contains it (`memory_dirs`,
+`project_memory_dirs` and `read_only_memory_dirs` entries); a match on
+either excludes the file, and matching ignores case. Built-in denylists for credentials and noise (`oauth_creds.json`,
 `*.pem`, `**/.ssh/**`, etc.) are always applied on top — user patterns can
 extend them but cannot override them.
 
@@ -1058,12 +1253,13 @@ such a pattern verbatim, wrap it in a JSON array of its own:
 >   already in the index stay until you remove them with
 >   `mem_do(action="delete", params={"source_file": "<path>"})`. Force re-index
 >   alone (`mem_index force=true`) does not prune.
-> - **Match against root-relative paths.** Patterns are evaluated against
->   `path.relative_to(memory_dir)`, so `**/*.json` works, but a pattern that
->   assumes a specific parent (e.g. `**/.claude/**/*.json`) may miss matches
->   when a Claude Code per-project memory dir is itself the `memory_dir`
->   root. When in doubt, add both root-relative (`oauth_creds.json`) and
->   `**/X` (`**/oauth_creds.json`) forms.
+> - **Several paths are tried.** A pattern is matched against the file's
+>   resolved absolute path and against its path relative to each configured
+>   index root that contains the file, so `**/*.json` matches through any of them.
+>   To exclude some directories and keep siblings that hold the same file
+>   names, name the part of the absolute path that differs:
+>   `**/.claude/projects/-Users-olduser-*/**` excludes every project folder
+>   whose name starts with `-Users-olduser-` and none of the others.
 
 ### Nested git worktrees
 
@@ -1147,6 +1343,75 @@ would be skipped, so new content would never become searchable and old text woul
 stay searchable. Remove the matching pattern, or register a nested worktree as
 its own memory dir, to write there.
 
+### Project memory from a git worktree
+
+The section above is about what gets indexed. Which project a memory call
+belongs to is a separate question. For a linked worktree the answer is:
+
+| Where the worktree is | Its project |
+|---|---|
+| inside a registered project directory, such as its own main checkout (`<repo>/.claude/worktrees/x`) | that directory's, because it contains the worktree; the deepest one when several do |
+| inside no registered project directory (`~/trees/x`), main checkout registered with `mm mem init` | the main checkout's |
+| anywhere, with a tier registered in the worktree itself | its own |
+
+Containment is judged first: the main checkout answers only for a worktree
+that no registered project directory contains.
+
+So run `mm mem init` once, in the main checkout. An agent working in a
+worktree of that repository then reads and writes the same `project_local`
+memory, unless the worktree has a tier of its own or sits inside another
+registered project directory, as the table says. Running `mm mem init` inside
+a worktree gives that worktree a project of its own.
+
+`mem_status` shows which case applies. `Project root:` names the project. When
+it was reached through the second row of the table, the report also has a
+`Linked worktree:` line under it and `mm status --json` gives
+`"project_context_source": "linked_worktree"`.
+
+What it rests on: git records each linked worktree in the main checkout's
+`.git/worktrees/`, and memtomem reads that record. A directory counts when the
+registered repository lists it and its own `.git` file points back, which is
+what makes it a worktree for git too. Not covered: a project registered above
+its repository or in a subdirectory of it, a bare repository, a main checkout
+whose `.git` is a symlink, and a worktree that was moved without
+`git worktree repair`.
+
+Limits to know:
+
+- **From a worktree that resolves to the main checkout, `project_shared`
+  writes land in the main checkout.** They are still refused without
+  `confirm_project_shared`, and a confirmed one is written to the main
+  checkout's working tree, on the branch checked out there, not to the
+  worktree's branch. A worktree in the first or third row of the table writes
+  to the project named there.
+- **An unreadable `.git/worktrees` refuses project-tier reads and binds.** If a
+  registered repository's worktree list exists and memtomem cannot read it, a
+  read with a project-tier `scope` from outside every registered project
+  directory is refused with a message saying so, because the
+  directory may be one of that repository's worktrees. `mem_project_bind` on a
+  server running in such a directory is refused for the same reason, since a
+  binding lasts until the server restarts. Other calls there
+  behave as they do outside any project: a default read covers the user tier,
+  and a `project_local` write is refused for want of a project.
+- **A worktree that two registered projects both list belongs to neither.**
+  That takes two registered directories that reach one git directory, as a
+  repository bind-mounted at a second path and registered under both does.
+  It applies where the second row of the table would: a worktree inside a
+  registered project directory still belongs to that directory, and a
+  worktree nested in the contested one, listed by one project only, belongs
+  to that project. From the contested worktree a read with a project-tier
+  `scope` and
+  `mem_project_bind` are refused with a message saying so, and other calls
+  behave as they do outside any project. Keep one of the two in
+  `indexing.project_memory_dirs`.
+- **`mem_project_bind` does not follow worktrees.** On a host that starts the
+  server outside the project (the Antigravity and Cursor plugins), a worktree
+  in the second row of the table, which no registered project directory
+  contains and which has no tier of its own, still has no project tier.
+- **The project workflows do not use this yet.** `brief`, `harvest` and
+  `handoff` still take the project's name from the worktree's directory
+  (#3948).
+
 ### Provider memory folders (opt-in via `mm init`)
 
 memtomem can index AI tool memory folders alongside `~/.memtomem/memories`,
@@ -1221,6 +1486,9 @@ The corresponding compatibility environment variable is
   `auto_discover: false` and do nothing.
 - If `config.json` cannot be used (see [Saving over a broken file](#saving-over-a-broken-file)), the
   file is left as it is, a warning is logged, and the next startup tries again.
+- While an environment variable sets `memory_dirs` (`MEMTOMEM_INDEXING__MEMORY_DIRS`, or
+  `MEMTOMEM_INDEXING` with that key), the migration waits: it adds no provider directories to
+  `memory_dirs` and leaves `config.json` as it is. The next startup without the variable runs it.
 - Brand-new installs (no `config.json` yet) skip migration entirely —
   the wizard is the only path that adds provider dirs.
 
@@ -1274,15 +1542,25 @@ If retrieval finds enough matches, the reranker has at least `top_k` candidates 
 
 If reranking fails at runtime, the pipeline logs a warning and returns up to `top_k` results in the original fused order. Configuration errors, such as an unsupported model or missing fastembed installation, are reported directly.
 
+Some rerankers read English only. A query with letters from a non-Latin script, such as Korean, Japanese or Cyrillic, skips them and keeps the fused order, because the model would rank text it cannot read. A single Greek letter in an English query, as in `50 µs`, does not count, but two in a row, as in `ΔΣ modulator`, do. The rule looks at the query, not at the notes, and it cannot tell English from another language written in Latin letters. It covers these models:
+
+- `fastembed`: `Xenova/ms-marco-MiniLM-L-6-v2` (the default), `Xenova/ms-marco-MiniLM-L-12-v2`, `jinaai/jina-reranker-v1-tiny-en`, `jinaai/jina-reranker-v1-turbo-en`
+- `local`: `cross-encoder/ms-marco-MiniLM-L-6-v2`, `cross-encoder/ms-marco-MiniLM-L-12-v2`
+- `cohere`: `rerank-english-v3.0`
+
+Every other model reranks all queries. To rerank Korean queries, use a multilingual model.
+
+For English notes, a larger pool can be worth its cost. On 470 LongMemEval_S questions with hybrid search and `top_k=10`, the default model with `min_pool=50` returned all of the evidence for 77% of the questions, against 72% without a reranker. On the machine measured, a pool of 20 added about 0.2 s to a search and a pool of 50 about 0.5 s. Set it with `mm config set rerank.min_pool 50`; `rerank.max_pool` must be at least as large.
+
 Changes to `rerank.enabled`, `rerank.oversample`, `rerank.min_pool`, and `rerank.max_pool` take effect immediately when you use the MCP `mem_config` tool or the Web UI Settings panel in the running process. Turning off `rerank.enabled` affects new searches. Searches already in progress finish with the original reranker.
 
 The `mm config set` command writes only to `config.json`. To change `rerank.provider`, `rerank.model`, or `rerank.api_key`, edit the file directly. Neither `mem_config` nor the Settings panel can change these three fields.
 
-For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart a running MCP server to apply the changes there.
+For either kind of file change, `mm web` reads the new settings the next time the Settings panel loads or saves the configuration. Restart each running MCP server to apply the changes there. For example, after `mm config set rerank.enabled false` or `mm config unset rerank.enabled`, a server using Cohere can still send search queries and candidate text to Cohere until you restart it. After the restart, check that `mem_status` on that server shows `Reranker:` as `off`: a `config.d` fragment or a variable in the server's own environment can still turn it on.
 
 To reduce latency, skip reranking **for a single call**. In MCP, pass `rerank=false` to `mem_search` or `mem_context_compose`. In the CLI, pass `--no-rerank` to `mm search` or `mm pinned compose`.
 
-This limits the candidate pool to `top_k` and skips the cross-encoder. The search typically finishes in well under a second, though results may be less precise. Omitting the parameter or passing `true` uses the server setting. Passing `true` has no effect if the server has disabled reranking.
+This limits the candidate pool to `top_k` and skips the cross-encoder. The search typically finishes in well under a second, though results may be less precise. Omitting the parameter or passing `true` uses the server setting. Passing `true` has no effect if the server has disabled reranking, or if its model reads English only and the query is in another script.
 
 > **Deprecated:** earlier releases exposed `MEMTOMEM_RERANK__TOP_K` / `rerank.top_k` as an absolute candidate-pool size. The field still loads (legacy configs are migrated to `rerank.min_pool` with a `DeprecationWarning`) but is slated for removal in a future release. Use `rerank.oversample` + `rerank.min_pool` + `rerank.max_pool` instead.
 
@@ -1292,7 +1570,7 @@ This limits the candidate pool to `top_k` and skips the cross-encoder. The searc
 - **`cohere`**: Cohere Rerank API (`rerank-english-v3.0`, `rerank-multilingual-v3.0`). Requires `MEMTOMEM_RERANK__API_KEY`.
 - **`local`**: sentence-transformers `CrossEncoder` (e.g. `cross-encoder/ms-marco-MiniLM-L-6-v2`). Requires `sentence-transformers` to be installed separately — the `fastembed` provider is usually preferable.
 
-> **Multilingual content:** the default `Xenova/ms-marco-MiniLM-L-6-v2` is English-only. For Korean, Chinese, Japanese, or other non-English content set `MEMTOMEM_RERANK__MODEL=onnx-community/gte-multilingual-reranker-base` — the English default noticeably degrades non-English reranking quality. This is the model the `mm init` wizard's multilingual option writes.
+> **Multilingual content:** the default `Xenova/ms-marco-MiniLM-L-6-v2` is English-only, so queries in a non-Latin script are not reranked with it. To rerank Korean, Chinese, Japanese, or other non-English queries, set `MEMTOMEM_RERANK__MODEL=onnx-community/gte-multilingual-reranker-base`. This is the model the `mm init` wizard's multilingual option writes.
 
 The GTE reranker loads `onnx/model_int8.onnx` from revision `ee64367e35a2db0da46bb6497e13a18f8bd585cb`. It first checks the FastEmbed cache and verifies the graph, tokenizer and configuration files against their SHA-256 digests. A complete copy works without a Hub connection, even if it was copied without the Hub's file listing. If runtime files are missing, the loader downloads the pinned revision unless `HF_HUB_OFFLINE=1` is set. If the snapshot cannot be loaded or a checksum fails, search logs the failure and returns the original fused ranking.
 
@@ -1780,7 +2058,7 @@ To enable tracing, set `MEMTOMEM_SESSION_TRACE__LANGFUSE_ENABLED=true` or enable
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_TOOL_MODE` | `core` | Which MCP names are exposed: `core` (9), `standard` (39 incl. `mem_do`), `full` (96 tools) |
+| `MEMTOMEM_TOOL_MODE` | `core` | Which MCP names are exposed: `core` (9), `standard` (39 incl. `mem_do`), `full` (97 tools) |
 | `MEMTOMEM_EXTRA_TOOLS` | *(unset)* | Comma-separated registered tool names exposed individually on top of the mode (no effect in `full`). List the tools a skill needs so its allowlist can name them individually without granting `mem_do`. Bundled plugins and registrations created by `mm init --mcp` include `mem_update_coverage` for `harvest` outside `topic` mode. Add it to manual registrations and to entries created by `mm init` in memtomem 0.7.2 or earlier. If you also set it in the environment your MCP client inherits, use the same combined list (your names plus `mem_update_coverage`) in both places, or unset the inherited one and keep the combined list in the entry. This setting controls which registered tools appear. It does not grant access. The server logs and ignores unknown names. |
 
 In `core` mode, use `mem_do(action="...", params={...})` to access any non-core action; `mem_do(action="help")` lists them. Fewer tools means less context usage for AI agents.
