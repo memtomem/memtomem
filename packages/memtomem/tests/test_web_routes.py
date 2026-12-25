@@ -8975,3 +8975,18 @@ class TestInferenceEndpointsRoute:
             ("llm", "ollama", "localhost:11434", False),
             ("rerank", "cohere", "api.cohere.ai", True),
         ]
+
+    async def test_a_password_that_ends_the_host_early_is_not_shown(self, app, client: AsyncClient):
+        from memtomem.config import Mem2MemConfig
+
+        app.state.config = Mem2MemConfig(
+            embedding={
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "base_url": "https://usermark:1234/ss@host.example/v1",
+            }
+        )
+        resp = await client.get("/api/inference-endpoints")
+        [endpoint] = resp.json()["endpoints"]
+        assert (endpoint["host"], endpoint["remote"]) == ("an unreadable URL", True)
+        assert "usermark" not in resp.text

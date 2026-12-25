@@ -160,6 +160,9 @@ overwrite an existing `vN.md`).
   as today**, with a one-line warning that `--label` does not apply to them. A
   label with **no** eligible kind in `--include` warns and is otherwise a no-op
   (does not error). (See invariant 10.)
+  *Superseded in part (2026-12-25, #4489):* a run with `--include` no longer
+  pushes project-memory, so project-memory is not among the kinds of a mixed
+  run.
 - Resolution failures (unknown label, dangling tag, or a non-`latest` label on
   a flat-layout artifact with no version store) are **isolated per-artifact**
   into the engine's `skipped` list — consistent with how Phase 1 already

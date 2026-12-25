@@ -15,7 +15,12 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem.cli import cli
-from memtomem.config import Mem2MemConfig, assign_section_fields, save_config_overrides
+from memtomem.config import (
+    Mem2MemConfig,
+    UnsavedDependencyError,
+    assign_section_fields,
+    save_config_overrides,
+)
 from memtomem.config_signature import _build_config
 from memtomem.web import hot_reload
 
@@ -106,7 +111,8 @@ def test_a_section_with_no_ignored_content_is_compared_as_before(
     _fragment(path, fragment)
     _save_top_k(changed)
 
-    assert ("rerank" in _disk(path)) is kept
+    # A save that names its field leaves the others alone (#4431).
+    assert ("rerank" in _disk(path)) is (kept or changed is not None)
 
 
 def test_an_edit_of_another_key_in_the_section_keeps_the_entry(path: Path) -> None:
@@ -162,18 +168,17 @@ def test_an_absent_entry_is_not_added(path: Path, changed: set[str] | None) -> N
     assert _disk(path) == {"indexing": MIGRATED, "search": {"default_top_k": 7}}
 
 
-def test_the_first_save_after_the_fix_removes_a_redundant_entry(path: Path) -> None:
+def test_the_first_unnamed_save_after_the_fix_removes_a_redundant_entry(path: Path) -> None:
     _write(path, PIN)
     _fragment(path, REJECTED)
-    _save_top_k({TOP_K})
+    _save_top_k()
     assert "rerank" in _disk(path)
 
     _fragment(path, {"rerank": {"max_pool": 250}})
-    _save_top_k({TOP_K})
+    _save_top_k()
     assert "rerank" not in _disk(path)
 
 
-@CHANGED
 @pytest.mark.parametrize(
     ("at_load", "at_save", "kept"),
     [
@@ -181,12 +186,8 @@ def test_the_first_save_after_the_fix_removes_a_redundant_entry(path: Path) -> N
         pytest.param(REJECTED, {}, False, id="fixed-after-the-load"),
     ],
 )
-def test_the_fragment_as_the_save_reads_it_decides(
-    path: Path,
-    at_load: dict[str, Any],
-    at_save: dict[str, Any],
-    kept: bool,
-    changed: set[str] | None,
+def test_the_fragment_as_an_unnamed_save_reads_it_decides(
+    path: Path, at_load: dict[str, Any], at_save: dict[str, Any], kept: bool
 ) -> None:
     """Not the one the running config was loaded with."""
     _write(path, PIN)
@@ -194,9 +195,31 @@ def test_the_fragment_as_the_save_reads_it_decides(
     config = _load()
     config.search.default_top_k = 7
     _fragment(path, at_save)
-    save_config_overrides(config, changed=changed)
+    save_config_overrides(config)
 
     assert ("rerank" in _disk(path)) is kept
+
+
+@pytest.mark.parametrize(
+    ("at_load", "at_save", "written"),
+    [
+        pytest.param({}, {"search": {"default_top_k": 7}}, False, id="set-after-the-load"),
+        pytest.param({"search": {"default_top_k": 7}}, {}, True, id="removed-after-the-load"),
+    ],
+)
+def test_the_fragment_as_a_named_save_reads_it_decides(
+    path: Path, at_load: dict[str, Any], at_save: dict[str, Any], written: bool
+) -> None:
+    """A named save leaves ``rerank`` alone (#4431), so its own field shows it."""
+    _write(path, PIN)
+    _fragment(path, at_load)
+    config = _load()
+    config.search.default_top_k = 7
+    _fragment(path, at_save)
+    save_config_overrides(config, changed={TOP_K})
+
+    assert ("search" in _disk(path)) is written
+    assert "rerank" in _disk(path)
 
 
 def test_a_runtime_edit_is_not_combined_with_the_value_it_replaced(path: Path) -> None:
@@ -206,9 +229,14 @@ def test_a_runtime_edit_is_not_combined_with_the_value_it_replaced(path: Path) -
     config = _load()
     assign_section_fields(config.indexing, {"max_chunk_tokens": 512})
     assign_section_fields(config.indexing, {"target_chunk_tokens": 500})
-    save_config_overrides(config, changed={"indexing.target_chunk_tokens"})
+    before = path.read_bytes()
+    with pytest.raises(UnsavedDependencyError):
+        save_config_overrides(config, changed={"indexing.target_chunk_tokens"})
+    assert path.read_bytes() == before
 
-    assert _disk(path)["indexing"] == {"target_chunk_tokens": 500, **MIGRATED}
+    save_config_overrides(
+        config, changed={"indexing.max_chunk_tokens", "indexing.target_chunk_tokens"}
+    )
     loaded = _load()
     assert [d for d in loaded.load_diagnostics if d.layer != "config.d"] == []
     assert loaded.indexing.target_chunk_tokens == 500

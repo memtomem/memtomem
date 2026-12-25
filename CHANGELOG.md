@@ -30,6 +30,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   first release that honours `HF_HUB_DISABLE_IMPLICIT_TOKEN` before it opens a saved Hugging
   Face login.
 
+- **`mm context sync --include <kinds>` pushes only the kinds it names (#4489).** It no longer
+  regenerates `CLAUDE.md`, `AGENTS.md` and the other instruction files from
+  `.memtomem/context.md`, which replaced whatever those files held, including lines that were in
+  only one of them. When a `context.md` exists the command prints that project memory was not
+  pushed. If you relied on `sync --include=…` to refresh the instruction files too, also run
+  `mm context sync` without `--include`; that run is unchanged. `--all-projects` follows the
+  same rule. An `--include` that names no kind, such as `--include=""`, is now a usage error
+  instead of a run without `--include`. `mm context generate` and `mm context diff` are
+  unchanged.
+
+- **A provider `base_url` with an unencoded `@` after the host is refused (#4461).** This also
+  affects a URL that worked, such as `https://gateway.example/u/@me`: write the `@` as `%40`. It
+  applies to `embedding.base_url` and `llm.base_url`, in the path, the query and the fragment.
+
 ### Added
 
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
@@ -156,6 +170,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
+
+- **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
+  (#4445).** The model loads on first use, so files replaced after the start could be loaded under
+  the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
+  model had loaded, `mem_embedding_reset(mode="apply_current")` recorded the new files while the
+  server kept embedding with the old ones. It now refuses, deletes nothing and says to restart.
+
+- **`mm memory doctor` goes on when it is refused a look at a path, and no longer calls such a
+  file deleted (#4438).** A path whose `stat` the operating system refuses, usually for lack of
+  search permission on a directory above it, ended the whole report with a traceback on Python
+  3.12 and 3.13. On Python 3.14 the report was printed and a live file in such a directory was
+  reported as `stale_source` and as a `missing_target` link, and `--fix` offered to remove its
+  pointer line. Such paths are now listed under a new `unchecked_path` warning with the error's
+  class, are not reported as missing, stale or broken, and keep their pointer lines. The rest of the
+  directory and the other directories are reported as before. A missing file, a dangling link and
+  a symlink loop are reported as they were. A memory directory whose own path is refused is shown
+  as `unreadable` and is not analysed. `--fix` reports an error for one that has an index file such
+  as `MEMORY.md`: a path that could not be read can resolve to another directory, and that
+  directory's index file was being edited.
 
 - **The refusal of a forced re-index on a file in several namespaces no longer advises a run
   without `--force` (#4442).** After `mm embedding-reset --mode apply-current` that run restored no
@@ -305,6 +338,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   script that reads one of these from `mm config show --json` or `mem_config` gets the masked form.
   The three `session_trace.langfuse_*` text settings refuse a new value that contains `***`, so a
   masked one cannot be saved over the real one.
+- **A miswritten provider `base_url` no longer shows part of a password as the host (#4461).** In
+  `https://alice:12/34@host`, the unencoded `/` ends the host part, so `alice:12` was listed as
+  the remote endpoint by `mm status`, `mm init`, `mm config set`, `mem_status` and the Web UI, and
+  the API key and note text would be sent there. Such an endpoint is now listed as "an unreadable
+  URL", still as remote, and the embedding and LLM clients refuse the URL before they connect. The
+  same goes for a host with a character that no host name has, as in `https://host\token`.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
@@ -335,6 +374,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   that sets another one is not valid. The next save of any setting removed it, and the fragment's
   value took over once the fragment was fixed. A save of another field now leaves such a value alone;
   the configuration guide lists the limits.
+
+- **Saving a setting no longer writes runtime values of other settings to `config.json` (#4431).**
+  `mem_config` without `persist` answers that a value is runtime only, but the next persisted edit
+  of any other setting wrote that value over the saved one. The Web UI's `PATCH /api/config` did
+  the same. Two things follow. An entry that equals the default is no longer removed by a save of
+  another setting, and hides a `config.d` fragment added later; remove it with `mm config unset`.
+  A redundant `indexing.memory_dirs` is still removed, unless a variable sets it or `indexing` or
+  `embedding` is ignored. And a persisted edit is refused when a restart would not accept the
+  section, for example because it is valid only beside a runtime value that is not saved. `POST
+  /api/config/save` still saves running values without naming fields; the configuration guide
+  lists what it leaves alone.
 
 - **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
   `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
