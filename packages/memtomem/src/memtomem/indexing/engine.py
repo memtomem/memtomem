@@ -97,7 +97,7 @@ from memtomem.indexing.dir_stats import (  # noqa: F401
     norm_dir_prefix,
     remove_sweeps_nothing,
     resolve_owning_memory_dir,
-    stat_error_means_absent,
+    stat_kind,
     swept_on_remove,
 )
 from memtomem.indexing.namespace_resolver import (  # noqa: F401
@@ -4992,8 +4992,10 @@ class IndexEngine:
 
         files: list[Path] = []
         if recursive and unchecked is not None:
-            # Only an entry the walk would otherwise take is worth naming, so
-            # the filters run first and the ``stat`` last.
+            # The ``stat`` comes first, as ``is_file()`` does below: the filters
+            # resolve the entry, and only a file has been resolved here before.
+            # An entry that could not be checked is named only if the walk
+            # would otherwise take it.
             walk = directory.rglob("*")
             while True:
                 try:
@@ -5006,7 +5008,12 @@ class IndexEngine:
                     # is unknown, and the caller is told so.
                     unchecked.append((directory, type(exc).__name__))
                     break
-                if wanted(fp) and _stat_kind(fp, unchecked) == "file":
+                refused: list[tuple[Path, str]] = []
+                kind = _stat_kind(fp, refused)
+                if refused:
+                    if wanted(fp):
+                        unchecked.extend(refused)
+                elif kind == "file" and wanted(fp):
                     files.append(fp)
         elif recursive:
             for fp in directory.rglob("*"):
@@ -5029,23 +5036,11 @@ class IndexEngine:
 
 
 def _stat_kind(path: Path, unchecked: list[tuple[Path, str]]) -> Literal["file", "dir", "other"]:
-    """What ``path`` is, following links; an entry that cannot be checked goes to *unchecked*.
-
-    ``other`` covers what ``Path.is_file()`` and ``Path.is_dir()`` both answer
-    ``False`` for on Python 3.12 and 3.13: an absent entry, a dangling link, a
-    loop, a path the OS cannot encode.
-    """
-    try:
-        mode = os.stat(path).st_mode
-    except ValueError:
-        return "other"
-    except OSError as exc:
-        if not stat_error_means_absent(exc):
-            unchecked.append((path, type(exc).__name__))
-        return "other"
-    if stat_module.S_ISREG(mode):
-        return "file"
-    return "dir" if stat_module.S_ISDIR(mode) else "other"
+    """``file``, ``dir`` or neither; an entry that cannot be checked goes to *unchecked*."""
+    kind, error = stat_kind(path)
+    if error is not None:
+        unchecked.append((path, error))
+    return kind if kind in ("file", "dir") else "other"  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------

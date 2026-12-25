@@ -415,7 +415,6 @@ def test_a_denial_that_only_the_resolved_path_meets_is_still_a_denial(env, deny,
     assert cls == "unchecked_target"
 
 
-@pytest.mark.requires_symlinks
 def test_a_single_path_is_asked_as_the_caller_spelled_it(env, deny, monkeypatch):
     """Resolving first would ask about whatever the denied part resolved to."""
     config, mem_dir, _other = env
@@ -426,16 +425,21 @@ def test_a_single_path_is_asked_as_the_caller_spelled_it(env, deny, monkeypatch)
     unchecked: list[tuple[Path, str]] = []
     from memtomem.indexing import engine as engine_module
 
-    monkeypatch.setattr(engine_module, "resolve_path", lambda _p: mem_dir.resolve() / "ok.md")
+    real_resolve = engine_module.resolve_path
+    monkeypatch.setattr(
+        engine_module,
+        "resolve_path",
+        lambda p: mem_dir.resolve() / "ok.md" if p == supplied else real_resolve(p),
+    )
     assert engine.discover_indexable_files(supplied, unchecked=unchecked) == []
     assert unchecked == [(supplied, "PermissionError")]
 
 
-async def test_a_denied_root_is_not_said_to_hold_files_outside_the_indexable_set(env, monkeypatch):
+async def test_a_dir_that_could_not_be_listed_is_not_said_to_hold_extra_files(env, monkeypatch):
     """The dir was never walked, so "outside the set" cannot be said of a stored source.
 
     ``data.unindexed`` is there and answers by name, and no walk would take it:
-    with the root readable that is ``db_extra``.
+    with the root listable that is ``db_extra``.
     """
     config, mem_dir, _other = env
     extra = mem_dir / "data.unindexed"
@@ -443,16 +447,94 @@ async def test_a_denied_root_is_not_said_to_hold_files_outside_the_indexable_set
     await _index_rows(config, extra)
     readable = _reports(config, mem_dir)[str(mem_dir.resolve())]
     assert _findings_by_check(readable)["db_extra"].items == [norm_path(extra)]
-    real = mod._probe
-    root = mem_dir.resolve()
-    monkeypatch.setattr(
-        mod, "_probe", lambda p: ("unchecked", "PermissionError") if p == root else real(p)
-    )
+    root = str(mem_dir.resolve())
+    real_scandir = os.scandir
 
-    report = _reports(config, mem_dir)[str(mem_dir.resolve())]
+    def scandir(path=".", *args):
+        if os.fspath(path) == root:
+            raise PermissionError(errno.EACCES, "Permission denied", root)
+        return real_scandir(path, *args)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    report = _reports(config, mem_dir)[root]
 
     assert report.unreadable
     assert "db_extra" not in _findings_by_check(report)
+    assert _unchecked(report)[0].startswith(f"{root} (")
+
+
+@pytest.mark.parametrize("how", _HOW)
+async def test_a_root_whose_own_stat_is_refused_is_reported_and_not_analysed(
+    env, deny, monkeypatch, how
+):
+    config, mem_dir, other_dir = env
+    await _index_rows(config, mem_dir / "ok.md")
+    if how == "chmod":
+        deny(mem_dir.parent, how)
+    else:
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(mem_dir):
+                raise PermissionError(errno.EACCES, "Permission denied", str(mem_dir))
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat)
+
+    reports = _reports(config, mem_dir, other_dir)
+
+    report = reports[str(mem_dir)]
+    assert (report.unreadable, report.exists, report.disk_indexable) == (True, False, 0)
+    assert [f.check for f in report.findings] == ["unchecked_path"]
+    assert _unchecked(report) == [f"{mem_dir} (the directory itself) [PermissionError]"]
+    assert reports[str(other_dir.resolve())].disk_indexable == 1
+
+
+@_real_denial
+@pytest.mark.requires_symlinks
+def test_a_configured_dir_behind_a_refused_look_is_not_swapped_for_another(
+    tmp_path, monkeypatch, deny
+):
+    """``memory -> locked/jump/../../other`` is ``actual/other``; unread, it resolves to ``other``.
+
+    The sibling ``other`` is a directory of its own. Its index is not reported
+    on under this root's name, and ``--fix --apply`` does not edit it.
+    """
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    project = tmp_path / ".claude" / "projects" / "-swapped-proj"
+    (project / "actual" / "a" / "b").mkdir(parents=True)
+    (project / "locked").mkdir()
+    (project / "locked" / "jump").symlink_to("../actual/a/b")
+    indexes = []
+    for target in (project / "actual" / "other", project / "other"):
+        target.mkdir()
+        (target / "MEMORY.md").write_text("- [Dead](gone.md) — d\n", encoding="utf-8")
+        indexes.append(target / "MEMORY.md")
+    memory = project / "memory"
+    memory.symlink_to("locked/jump/../../other")
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "doctor.db"
+    config.indexing.memory_dirs = [memory]
+    monkeypatch.setattr(mod, "_load_config_read_only", lambda: config)
+    assert (memory / "MEMORY.md").samefile(indexes[0])
+    deny(project / "locked", "chmod")
+
+    report = _reports(config, memory)[str(memory)]
+    result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--apply", "--json"])
+
+    assert report.path == str(memory)
+    assert _unchecked(report) == [f"{memory} (the directory itself) [PermissionError]"]
+    payload = json.loads(result.stdout)
+    assert (result.exit_code, payload["status"]) == (1, "error")
+    (entry,) = payload["files"]
+    assert (entry["path"], entry["removed"]) == (str(memory), [])
+    assert "PermissionError" in entry["error"]
+    assert [index.read_text(encoding="utf-8") for index in indexes] == [
+        "- [Dead](gone.md) — d\n"
+    ] * 2
 
 
 @pytest.mark.requires_symlinks
@@ -474,3 +556,49 @@ async def test_an_unchecked_entry_is_named_by_the_root_that_owns_it(env, deny, t
     assert _unchecked(reports[str(nested.resolve())]) == [
         f"{nested.resolve() / 'lnk.md'} [PermissionError]"
     ]
+
+
+# ── The engine walk ─────────────────────────────────────────────────
+
+
+@pytest.mark.requires_symlinks
+def test_the_walk_returns_the_same_files_with_and_without_the_collector(env):
+    config, mem_dir, _other = env
+    (mem_dir / "link.md").symlink_to("ok.md")
+    (mem_dir / "dangling.md").symlink_to("nowhere.md")
+    (mem_dir / "loop.md").symlink_to("loop.md")
+    engine = mod._build_discovery_engine(config)
+    root = mem_dir.resolve()
+
+    plain = engine.discover_indexable_files(mem_dir)
+    unchecked: list[tuple[Path, str]] = []
+    collected = engine.discover_indexable_files(mem_dir, unchecked=unchecked)
+
+    assert plain == collected == [root / "link.md", root / "ok.md", root / "sub" / "in.md"]
+    assert unchecked == []
+    assert engine.discover_indexable_files(mem_dir / "ok.md", unchecked=unchecked) == [
+        root / "ok.md"
+    ]
+    assert engine.discover_indexable_files(mem_dir / "gone.md", unchecked=unchecked) == []
+    assert unchecked == []
+
+
+@pytest.mark.requires_symlinks
+@pytest.mark.parametrize("how", _HOW)
+def test_the_walk_names_an_entry_it_could_not_check(env, deny, tmp_path, how):
+    config, mem_dir, _other = env
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "real.md").write_text("x", encoding="utf-8")
+    (vault / "pic.png").write_text("x", encoding="utf-8")
+    (mem_dir / "lnk.md").symlink_to(vault / "real.md")
+    (mem_dir / "pic.png").symlink_to(vault / "pic.png")  # no chunker takes it: not named
+    engine = mod._build_discovery_engine(config)
+    root = mem_dir.resolve()
+    deny(vault, how)
+
+    unchecked: list[tuple[Path, str]] = []
+    files = engine.discover_indexable_files(mem_dir, unchecked=unchecked)
+
+    assert files == [root / "ok.md", root / "sub" / "in.md"]
+    assert unchecked == [(root / "lnk.md", "PermissionError")]

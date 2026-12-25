@@ -164,7 +164,6 @@ import json
 import os
 import re
 import sqlite3
-import stat as stat_module
 from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
@@ -853,24 +852,12 @@ def _probe(path: Path) -> tuple[_PathState, str | None]:
     ``Path.exists()`` / ``is_file()`` / ``is_dir()``. For a ``stat`` that is
     denied those raise on Python 3.12 and 3.13 and answer ``False`` on 3.14, so
     the first ended the whole report and the second called a live file deleted
-    (#4438). ``absent`` is exactly what the three answered ``False`` for on
-    3.12 and 3.13 (a missing entry, a dangling link, a loop, a path the OS
-    cannot encode), so those keep the verdicts they had. ``unchecked`` is
-    everything they raised on, and it is evidence of nothing.
+    (#4438). ``absent`` keeps the verdicts those paths had; ``unchecked`` is
+    evidence of nothing (``indexing.dir_stats.stat_kind``).
     """
-    from memtomem.indexing.dir_stats import stat_error_means_absent
+    from memtomem.indexing.dir_stats import stat_kind
 
-    try:
-        mode = os.stat(path).st_mode
-    except ValueError:
-        return "absent", None
-    except OSError as exc:
-        if stat_error_means_absent(exc):
-            return "absent", None
-        return "unchecked", type(exc).__name__
-    if stat_module.S_ISREG(mode):
-        return "file", None
-    return ("dir" if stat_module.S_ISDIR(mode) else "other"), None
+    return stat_kind(path)
 
 
 # A URL needs an explicit ``scheme://`` (so a Windows drive ``C:\…`` isn't
@@ -1926,6 +1913,21 @@ def _label(path: Path, root: Path) -> str:
         return path.name
 
 
+def _unchecked_finding(unchecked: dict[str, str]) -> Finding:
+    """The ``unchecked_path`` finding for *unchecked*, a label -> error class map."""
+    return Finding(
+        check="unchecked_path",
+        severity="warn",
+        summary=(
+            f"{len(unchecked)} path(s) could not be checked — the operating system "
+            "refused the look, which says nothing about whether they exist, so they "
+            "are not reported as missing, stale or broken (restore read and search "
+            "permission on the path and its parent directories, then run this again)"
+        ),
+        items=[f"{label} [{error}]" for label, error in sorted(unchecked.items())],
+    )
+
+
 def _analyze_dir(
     *,
     dir_path: Path,
@@ -1955,16 +1957,32 @@ def _analyze_dir(
     from memtomem.indexing.engine import resolve_owning_memory_dir
     from memtomem.storage.sqlite_helpers import norm_path, resolve_path
 
-    resolved_dir = resolve_path(dir_path.expanduser())
+    configured = dir_path.expanduser()
+    resolved_dir = resolve_path(configured)
     # What could not be checked, by path, with the error class. Every entry is
-    # left out of the checks below, and named in ``unchecked_path`` at the end.
+    # named in ``unchecked_path`` at the end.
     unchecked: dict[str, str] = {}
-    dir_state, dir_error = _probe(resolved_dir)
+    # Asked of the dir as configured, before the resolved path is used for
+    # anything: a non-strict resolution drops a component it cannot read, and
+    # what is left can be another directory, which is not ours to report on.
+    dir_state, dir_error = _probe(configured)
+    if dir_state == "unchecked":
+        category = categorize_memory_dir(dir_path)
+        return DirReport(
+            path=str(configured),
+            category=category,
+            index_file=provider_index_file(category),
+            exists=False,
+            disk_indexable=0,
+            db_covered=0,
+            unreadable=True,
+            findings=[
+                _unchecked_finding({f"{configured} (the directory itself)": dir_error or "OSError"})
+            ],
+        )
     exists = dir_state == "dir"
-    unlisted = dir_state == "unchecked"
-    if unlisted:
-        unchecked[f"{resolved_dir} (the directory itself)"] = dir_error or "OSError"
-    elif exists:
+    unlisted = False
+    if exists:
         # A directory can be searched and not listed (mode 0111): what it holds
         # by name still answers, and what it holds that nothing names is unseen.
         try:
@@ -2343,19 +2361,7 @@ def _analyze_dir(
 
     report.unreadable = unlisted
     if unchecked:
-        report.findings.append(
-            Finding(
-                check="unchecked_path",
-                severity="warn",
-                summary=(
-                    f"{len(unchecked)} path(s) could not be checked — the operating system "
-                    "refused the look, which says nothing about whether they exist, so they "
-                    "are not reported as missing, stale or broken (restore read and search "
-                    "permission on the path and its parent directories, then run this again)"
-                ),
-                items=[f"{label} [{error}]" for label, error in sorted(unchecked.items())],
-            )
-        )
+        report.findings.append(_unchecked_finding(unchecked))
 
     return report
 
@@ -3219,8 +3225,29 @@ def _run_fix(
     Skipping is a per-*line* partition, not a whole-run refusal: one
     non-conforming line no longer blocks fixing the rest of the file.
     """
+    from memtomem.config import categorize_memory_dir, provider_index_file
+
     results: list[FixFileResult] = []
-    fixable, read_only_refused = _collect_fixable(inspect_dirs, read_only_roots)
+    checked_dirs: list[Path] = []
+    for d in inspect_dirs:
+        # Asked before the dir is resolved, as the report does: behind a refused
+        # look the resolved path can be another directory, and its index is not
+        # ours to edit (#4438). An error, not a skip: the repair was asked for.
+        state, error = _probe(d.expanduser())
+        toc = provider_index_file(categorize_memory_dir(d))
+        if state == "unchecked" and toc:
+            results.append(
+                FixFileResult(
+                    str(d.expanduser()),
+                    toc,
+                    applied=apply,
+                    removed=[],
+                    error=f"the directory could not be checked ({error})",
+                )
+            )
+        else:
+            checked_dirs.append(d)
+    fixable, read_only_refused = _collect_fixable(checked_dirs, read_only_roots)
     for resolved, index_path, index_file_name in fixable:
         try:
             # T1 (analysis snapshot). Terminator-stripped ``raw`` is CRLF-agnostic,

@@ -131,7 +131,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   pointer line. Such paths are now listed under a new `unchecked_path` warning with the error's
   class, are not reported as missing, stale or broken, and keep their pointer lines. The rest of the
   directory and the other directories are reported as before. A missing file, a dangling link and
-  a symlink loop are reported as they were.
+  a symlink loop are reported as they were. A memory directory whose own path is refused is shown
+  as `unreadable` and is not analysed, and `--fix` reports an error for it: a path that could not
+  be read can resolve to another directory, and that directory's index file was being edited.
 
 - **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
   #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
