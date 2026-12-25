@@ -1174,6 +1174,187 @@ def test_command_judges_the_main_worktree_git_names_by_containment_alone(
     assert _read_by_the_command() == ONLY_THE_USER_NOTE
 
 
+@pytest.fixture
+def projects_read(bm25_only_components, monkeypatch, tmp_path):
+    """Register projects by root and say whose notes a run from ``cwd`` reads."""
+    from memtomem.cli import cli
+
+    comp, _ = bm25_only_components
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}")
+    monkeypatch.setattr("memtomem.cli._bootstrap._CONFIG_PATH", config_path)
+    monkeypatch.setattr(
+        "memtomem.cli.memory_doctor_cmd._load_config_read_only", lambda: comp.config
+    )
+
+    def register(**roots: Path) -> None:
+        tiers = {name: root / ".memtomem" / "memories" for name, root in roots.items()}
+        for tier in tiers.values():
+            tier.mkdir(parents=True)
+        comp.config.indexing.project_memory_dirs = list(tiers.values())
+        for name, tier in tiers.items():
+            (tier / f"{name}.md").write_text(
+                f"## {name}\n\n> created: 2026-01-02T00:00:00+00:00\n\nSee src/{name}.py.\n",
+                encoding="utf-8",
+            )
+            asyncio.run(comp.index_engine.index_path(tier))
+
+    def read(cwd: Path, *args: str) -> list[str]:
+        monkeypatch.chdir(cwd)
+        result = CliRunner().invoke(cli, ["memory", "verify", "--json", "--all", *args])
+        assert result.exit_code == 0, result.output
+        return sorted(Path(m["source"]).stem for m in json.loads(result.output)["memories"])
+
+    return register, read
+
+
+def _repo_with_pkg(root: Path) -> Repo:
+    repo = Repo(root)
+    repo.write("pkg/a.py", "x\n")
+    repo.commit(day(0))
+    return repo
+
+
+@pytest.mark.parametrize("place", ["../linked", ".worktrees/linked"])
+def test_command_in_a_linked_worktree_reads_the_inner_project(projects_read, tmp_path, place):
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "main")
+    main.git("worktree", "add", "-q", "--detach", place)
+    register(outer=main.root, inner=main.root / "pkg")
+    for top in (main.root, main.root / place):
+        assert (top, read(top)) == (top, ["outer"])
+        assert (top, read(top / "pkg")) == (top, ["inner"])
+
+
+def test_command_prefers_the_main_checkout_to_a_directory_around_both(projects_read, tmp_path):
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "ws" / "main")
+    main.git("worktree", "add", "-q", "--detach", "../linked")
+    register(around=tmp_path / "ws", main=main.root)
+    assert read(tmp_path / "ws" / "linked") == ["main"]
+
+
+def test_command_keeps_the_project_a_linked_worktree_is_in(projects_read, tmp_path):
+    """Only a project inside the one already found is a better answer (ADR-0050 D1)."""
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "main")
+    linked, own = tmp_path / "ws" / "linked", tmp_path / "own"
+    main.git("worktree", "add", "-q", "--detach", str(linked))
+    main.git("worktree", "add", "-q", "--detach", str(own))
+    register(ws=tmp_path / "ws", own=own, main=main.root, inner=main.root / "pkg")
+    assert read(linked / "pkg") == ["ws"]
+    assert read(own / "pkg") == ["own"]
+
+
+def test_command_keeps_a_worktrees_own_project_around_the_main_checkout(projects_read, tmp_path):
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "linked" / "main")
+    # Git adds a worktree only to an empty directory.
+    main.git("worktree", "add", "-q", "--detach", str(tmp_path / "moved"))
+    (tmp_path / "linked" / "main").rename(tmp_path / "moved" / "main")
+    (tmp_path / "linked").rmdir()
+    main = Repo(tmp_path / "moved" / "main")
+    main.git("worktree", "repair", str(tmp_path / "moved"))
+    register(own=tmp_path / "moved", main=main.root)
+    assert read(tmp_path / "moved") == ["own"]
+
+
+def test_command_in_a_directory_only_the_linked_worktree_has(projects_read, tmp_path):
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "main")
+    linked = tmp_path / "linked"
+    main.git("worktree", "add", "-q", "--detach", str(linked))
+    (linked / "pkg" / "new").mkdir()
+    register(outer=main.root, inner=main.root / "pkg")
+    assert read(linked / "pkg" / "new") == ["inner"]
+    assert read(linked / "pkg" / "new", "--scope", "project_shared") == ["inner"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs unprivileged symlinks")
+def test_command_does_not_follow_a_link_in_the_main_worktree(projects_read, tmp_path):
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "main")
+    linked = tmp_path / "linked"
+    main.git("worktree", "add", "-q", "--detach", str(linked))
+    other = tmp_path / "other"
+    other.mkdir()
+    main.git("rm", "-rq", "pkg")
+    (main.root / "pkg").symlink_to(other, target_is_directory=True)
+    register(other=other)
+    assert read(linked / "pkg") == []
+
+
+def _submodule(tmp_path: Path) -> Repo:
+    source = _repo_with_pkg(tmp_path / "source")
+    parent = Repo(tmp_path / "parent")
+    allow = ("-c", "protocol.file.allow=always")
+    parent.git(*allow, "submodule", "--quiet", "add", source.root.as_posix(), "lib")
+    parent.commit(day(0))
+    # ``git init`` in a checkout is a no-op.
+    return Repo(parent.root / "lib")
+
+
+def test_command_in_a_submodules_linked_worktree_reads_its_project(projects_read, tmp_path):
+    register, read = projects_read
+    lib = _submodule(tmp_path).root
+    linked = tmp_path / "linked"
+    Repo(lib).git("worktree", "add", "-q", "--detach", str(linked))
+    register(parent=lib.parent, lib=lib, inner=lib / "pkg")
+    for top in (lib, linked):
+        assert (top, read(top)) == (top, ["lib"])
+        assert (top, read(top / "pkg")) == (top, ["inner"])
+
+
+def test_the_place_core_worktree_names_has_to_be_the_checkout(tmp_path):
+    lib = _submodule(tmp_path)
+    first, second = tmp_path / "first", tmp_path / "second"
+    for linked in (first, second):
+        lib.git("worktree", "add", "-q", "--detach", str(linked))
+    assert CodeVerifier(first).main_worktree_dir() == lib.root.resolve()
+    config = lib.root.parent / ".git" / "modules" / "lib" / "config"
+    other = tmp_path / "source"
+    for claimed in (second, second / "pkg", lib.root / "pkg", other, tmp_path / "gone"):
+        Repo(other).git("config", "--file", str(config), "core.worktree", claimed.as_posix())
+        assert (claimed, CodeVerifier(first).main_worktree_dir()) == (claimed, None)
+
+
+def test_a_bare_repository_has_no_main_worktree(tmp_path):
+    source = _repo_with_pkg(tmp_path / "source")
+    bare, linked = tmp_path / "bare", tmp_path / "linked"
+    source.git("clone", "-q", "--bare", ".", str(bare))
+    source.git("-C", str(bare), "worktree", "add", "-q", "--detach", str(linked))
+    assert CodeVerifier(linked).main_worktree_dir() is None
+
+
+@pytest.mark.parametrize("submodule", [False, True])
+@pytest.mark.parametrize(
+    "link",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="needs unprivileged symlinks"),
+        ),
+    ],
+)
+def test_command_with_another_worktrees_git_file_reads_no_project(
+    projects_read, tmp_path, submodule, link
+):
+    """Git answers there as in the worktree, but the repository lists another place."""
+    register, read = projects_read
+    main = _submodule(tmp_path) if submodule else _repo_with_pkg(tmp_path / "main")
+    linked, borrowed = tmp_path / "linked", tmp_path / "borrowed"
+    main.git("worktree", "add", "-q", "--detach", str(linked))
+    (borrowed / "pkg").mkdir(parents=True)
+    if link:
+        (borrowed / ".git").symlink_to(linked / ".git")
+    else:
+        (borrowed / ".git").write_bytes((linked / ".git").read_bytes())
+    register(outer=main.root, inner=main.root / "pkg")
+    assert read(linked / "pkg") == ["inner"]
+    assert read(borrowed / "pkg") == []
+
+
 def test_command_outside_every_project(configured, tmp_path, monkeypatch):
     from memtomem.cli import cli
 

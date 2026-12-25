@@ -127,15 +127,25 @@ async def _verify(
                 raise
             context = None
         else:
-            if context is None:
-                # A project in a subdirectory of its repository is out of the
-                # lookup's reach from a linked worktree (ADR-0050 D4). Git names
-                # the main worktree, and containment is judged there.
-                main = CodeVerifier(cwd).main_worktree_dir()
-                if main is not None:
-                    context = _resolve_project_context_from_dirs(
-                        project_dirs, anchor=main, scope=effective_scope, link_worktrees=False
-                    )
+            # The lookup does not reach a project in a subdirectory of its
+            # repository from a linked worktree (ADR-0050 D1, D4). Git names the
+            # main worktree, and containment is judged at the same place there.
+            verifier = CodeVerifier(cwd)
+            main = verifier.main_worktree_dir()
+            if main is not None:
+                # No ``scope``: with one, a place that only this worktree has
+                # would be refused. ``None`` is refused below.
+                there = _resolve_project_context_from_dirs(
+                    project_dirs, anchor=main, link_worktrees=False
+                )
+                # Only a project inside the one already found is a better
+                # answer, and never than one registered in this worktree.
+                if context is None or (
+                    there is not None
+                    and context in there.parents
+                    and not context.is_relative_to(verifier.top.resolve())
+                ):
+                    context = there
     except GitCheckError as e:
         raise click.ClickException(f"nothing was checked: {e}") from None
     if context is None and _reaches_project_tier(effective_scope):

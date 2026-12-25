@@ -101,9 +101,13 @@ Memories are read through `recall_chunks`, so held sources and other projects'
 notes stay out. Unknown and out-of-boundary chunk ids are reported alike, as a
 count. `mm memory verify` in a linked worktree uses the project that ADR-0050
 gives the worktree, which for one beside its repository is the main
-checkout's. Where that lookup finds no project, as for a project registered
-in a subdirectory of its repository, the command asks git for the main
-worktree and uses the registered project that contains the same place there.
+checkout's. The command also asks git for the main worktree and looks for the
+registered project that contains the same place there, not following a symbolic
+link in that worktree. It uses that project where the lookup finds none, and
+where it is inside the one the lookup finds, as for a project registered in a
+subdirectory of its repository (#4476). A worktree with a registered project of
+its own keeps it. The repository has to list the worktree at the place it is, as
+for that lookup, so one moved without `git worktree repair` gets no project this way.
 Where the lookup cannot tell whose worktree it is, because a worktree list
 cannot be read or two registered projects list the worktree, git is not
 asked. There, and outside every registered project, it reads user memories

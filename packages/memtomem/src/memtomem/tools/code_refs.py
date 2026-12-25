@@ -329,17 +329,51 @@ class CodeVerifier:
         self._last_copy: tuple[str, _Copy] | None = None
 
     def main_worktree_dir(self) -> Path | None:
-        """The counterpart of ``root`` in the main worktree, if this is a linked one."""
+        """The counterpart of ``root`` in the main worktree, if this is a linked one.
+
+        Where the main worktree has a symlink on the way, the directory holding
+        the link: what it points to is not the same place in this repository.
+        """
         main = self._main_top()
-        below = _below(self._root, self._real_top)
-        return None if main is None else main / (below or "")
+        if main is None:
+            return None
+        main = main.resolve()
+        place = main / (_below(self._root, self._real_top) or "")
+        while place != main and not _is_own_path(place):
+            place = place.parent
+        return place
 
     def _main_top(self) -> Path | None:
+        """The top of the main worktree, if this is a linked one and git tells.
+
+        The repository has to list this worktree at this place. Git also answers
+        in a directory that holds a copy of, or a link to, a worktree's ``.git``
+        file, and that must not reach a project (ADR-0050 D2).
+
+        A submodule's common directory is inside its superproject's, and names
+        the checkout in ``core.worktree``. That is a setting, so the ``.git`` file
+        there has to name the common directory. A bare repository has none.
+        """
+        from memtomem.indexing.dir_stats import _gitdir_target, _is_linked_worktree
+
         common = self._must("rev-parse", "--path-format=absolute", "--git-common-dir")
         git_dir = Path(common.removesuffix("\n"))
-        if git_dir.name != ".git" or git_dir.parent.resolve() == self._real_top:
+        if git_dir.name == ".git":
+            main = git_dir.parent
+        else:
+            setting = self._must(
+                f"--git-dir={git_dir}", "config", "--default", "", "--get", "core.worktree"
+            ).removesuffix("\n")
+            if not setting:
+                return None
+            main = git_dir / setting
+            named = _gitdir_target(main)
+            if named is None or named.resolve() != git_dir.resolve():
+                return None
+        if main.resolve() == self._real_top:
             return None
-        return git_dir.parent
+        marker = self._real_top / ".git"
+        return main if _is_own_path(marker) and _is_linked_worktree(self._real_top) else None
 
     def _project_prefix(self, project_root: Path) -> str:
         """Where the project is below the worktree's top, ``""`` or ending in a slash.
@@ -1216,6 +1250,14 @@ def _name_status(out: str) -> list[tuple[str, str, str]]:
 
 def _is_absolute(cited: str) -> bool:
     return re.match(r"/|[A-Za-z]:/", cited) is not None
+
+
+def _is_own_path(path: Path) -> bool:
+    """Whether no symlink is on the way to ``path``, which need not exist."""
+    try:
+        return path.resolve() == path
+    except (OSError, RuntimeError):
+        return False
 
 
 def _below(path: Path, top: Path) -> str | None:

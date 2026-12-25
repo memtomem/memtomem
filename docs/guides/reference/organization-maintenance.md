@@ -603,12 +603,13 @@ files next to it. The MCP tool runs in the server, which opens the store as
 usual, and checks the registered project root; to check a linked worktree, run the
 command inside it, where it reads the memories of the
 [project that worktree belongs to](../configuration.md#project-memory-from-a-git-worktree).
-The command reaches one layout more than those rules do: when they find no
-project, as for a project registered in a subdirectory of its repository, it
-asks git for the main worktree and uses the registered project that contains the
-same place there. It does not ask where the rules cannot tell whose worktree it
-is (an unreadable `.git/worktrees`, or two registered projects listing the
-worktree); a run there reads user memories only
+The command is more specific than those rules: it asks git for the main worktree
+and looks for the registered project that contains the same place there. It uses
+that project when the rules find none, or when it is inside the one they find, as
+for a project registered in a subdirectory of its repository. A worktree with a
+registered project of its own keeps it. The command does not ask where the rules
+cannot tell whose worktree it is (an unreadable `.git/worktrees`, or two
+registered projects listing the worktree); a run there reads user memories only
 ([ADR-0049](../../adr/0049-code-citations-verified-at-read-time.md)).
 
 ### Memory hygiene — `mm memory doctor`
