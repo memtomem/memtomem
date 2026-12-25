@@ -9,7 +9,7 @@ import stat as stat_module
 from collections.abc import Callable, Collection, Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from memtomem.chunking.code_languages import NEVER_INDEX_EXTENSIONS
 from memtomem.config import (
@@ -39,6 +39,43 @@ _GIT_MARKER_LIMIT = 4096
 # ``r--`` directory) propagates to return 0.
 _IGNORED_STAT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
 _IGNORED_STAT_WINERRORS = frozenset({21, 123, WINERROR_CANT_RESOLVE_FILENAME})
+
+
+def stat_error_means_absent(exc: OSError) -> bool:
+    """Whether a failed ``stat`` says the entry is not there.
+
+    ``False`` means the entry could not be checked (``EACCES`` is the usual
+    case), which is not an absence: Python 3.12 and 3.13 raise it out of
+    ``Path.is_file()`` and ``Path.exists()``, and 3.14 answers ``False`` (#4438).
+    """
+    return (
+        exc.errno in _IGNORED_STAT_ERRNOS
+        or getattr(exc, "winerror", None) in _IGNORED_STAT_WINERRORS
+    )
+
+
+StatKind = Literal["file", "dir", "other", "absent", "unchecked"]
+
+
+def stat_kind(path: str | os.PathLike[str]) -> tuple[StatKind, str | None]:
+    """What *path* is, following links, and the error class when that is unknown.
+
+    ``absent`` is exactly what ``Path.exists()``, ``is_file()`` and ``is_dir()``
+    answer ``False`` for on Python 3.12 and 3.13: a missing entry, a dangling
+    link, a loop, a path the OS cannot encode. ``unchecked`` is everything they
+    raise on there, and it is evidence of nothing (#4438).
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except ValueError:
+        return "absent", None
+    except OSError as exc:
+        if stat_error_means_absent(exc):
+            return "absent", None
+        return "unchecked", type(exc).__name__
+    if stat_module.S_ISREG(mode):
+        return "file", None
+    return ("dir" if stat_module.S_ISDIR(mode) else "other"), None
 
 
 def _read_git_marker(path: Path) -> str | None:
@@ -860,10 +897,7 @@ def _count_files_on_disk(
                     try:
                         st = os.stat(entry.path)
                     except OSError as exc:
-                        if (
-                            exc.errno in _IGNORED_STAT_ERRNOS
-                            or getattr(exc, "winerror", None) in _IGNORED_STAT_WINERRORS
-                        ):
+                        if stat_error_means_absent(exc):
                             continue
                         raise
                     if entry.is_dir(follow_symlinks=False):
