@@ -30,6 +30,11 @@ def webhook_error_cb(task: asyncio.Task) -> None:
         logger.warning("Webhook fire failed: %s", exc)
 
 
+def _has_unmatched_bracket(host_lower: str) -> bool:
+    """True when httpx percent-encoded an unmatched ``[`` or ``]`` in the host."""
+    return "%5b" in host_lower or "%5d" in host_lower
+
+
 def _validate_webhook_url(url: str, *, enforce_host_policy: bool = True) -> str | None:
     """Return an error message if the URL is unsafe, or None if valid.
 
@@ -51,30 +56,40 @@ def _validate_webhook_url(url: str, *, enforce_host_policy: bool = True) -> str 
         return "malformed URL: leading or trailing whitespace"
     try:
         parsed = httpx.URL(url)
+    except UnicodeError:
+        return "malformed URL"
     except httpx.InvalidURL:
         # A URL that parses once its port is left out failed on its port
-        # alone. Not httpx's own text: it quotes what it rejected, and the
-        # port can sit after ``user:password@``.
+        # alone. Not httpx's own text (it quotes what it rejected) and no
+        # host name (a password with ``#`` ends the authority early, making
+        # the user name parse as the host).
         try:
             hostname = httpx.URL(url, port=None).raw_host.decode("ascii", errors="replace")
-        except httpx.InvalidURL:
+        except (httpx.InvalidURL, UnicodeError):
             return "malformed URL"
-        if not hostname or hostname.startswith("%5B"):
+        if not hostname or _has_unmatched_bracket(hostname.lower()):
             return "malformed URL"
-        return f"malformed URL: invalid port for host '{hostname}'"
+        return "malformed URL: invalid port"
     if parsed.scheme not in ("http", "https"):
         # Not quoted: ``user:password@host`` parses with the user as its scheme.
         return "unsupported scheme (must be http or https)"
     # The ASCII (punycode) form httpx connects to: ``URL.host`` decodes IDNA
-    # and raises on a malformed label.
-    hostname = parsed.raw_host.decode("ascii", errors="replace")
+    # and raises on a malformed label. A scoped IPv6 address with a non-ASCII
+    # zone name still raises ``UnicodeError`` from ``raw_host``.
+    try:
+        raw_host = parsed.raw_host
+    except UnicodeError:
+        return "malformed URL"
+    hostname = raw_host.decode("ascii", errors="replace")
     host_lower = hostname.lower().rstrip(".")
     if not host_lower:
         return "malformed URL: missing hostname"
+    if _has_unmatched_bracket(host_lower):
+        return "malformed URL"
     port = parsed.port
     if port is not None and not 0 <= port <= 65535:
         # httpx keeps any integer; the socket cannot take this one.
-        return f"malformed URL: invalid port for host '{hostname}'"
+        return "malformed URL: invalid port"
     if not enforce_host_policy:
         return None
     if host_lower == "localhost" or host_lower.endswith((".localhost", ".local", ".internal")):
