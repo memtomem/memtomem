@@ -185,6 +185,7 @@ TABLE: dict[str, dict[str, str]] = {
         "mem_timeline": "topic since until namespace scope",
         "mem_unlink": "source_id target_id",
         "mem_update_coverage": "shas run_id",
+        "mem_verify_code": "chunk_ids source_filter tag_filter namespace scope output_format",
         "mem_watchdog": "command check",
     },
 }

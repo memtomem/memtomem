@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from memtomem._runtime_paths import scrub_text
 from memtomem.embedding.identity import (
     embedding_identity_complete,
+    identity_config_fix,
     model_mismatch_for_stamp,
 )
 from memtomem.errors import EmbeddingDimensionMismatchError, SchemaDowngradeError
@@ -522,21 +523,29 @@ def create_tables(
     # startup succeeds and every subsequent ``upsert_chunks`` crashes with
     # ``no such table: chunks_vec``. See issue #298.
     if dimension == 0 and (embedding_provider or "").lower() not in ("", "none"):
+        config_fix = identity_config_fix(embedding_provider, embedding_model)
         if strict_dim_check:
+            fix = (
+                f"To fix it, {config_fix}."
+                if config_fix
+                else "Run 'mm embedding-reset --mode apply-current' "
+                "(CLI) or mem_embedding_reset (MCP) to recreate chunks_vec "
+                "with the configured dimension."
+            )
             raise EmbeddingDimensionMismatchError(
                 f"DB embedding_dimension=0 but configured provider is "
                 f"'{embedding_provider}'. This usually means the DB was "
                 f"initialized with provider=none (NoopEmbedder) and the "
                 f"config was later switched to a real provider without "
-                f"resetting. Run 'mm embedding-reset --mode apply-current' "
-                f"(CLI) or mem_embedding_reset (MCP) to recreate chunks_vec "
-                f"with the configured dimension."
+                f"resetting. {fix}"
             )
         logger.warning(
             "DB embedding_dimension=0 but configured provider is '%s' — "
-            "continuing in recovery mode (strict_dim_check=False). "
-            "Run 'mm embedding-reset --mode apply-current' to fix.",
+            "continuing in recovery mode (strict_dim_check=False). %s",
             embedding_provider,
+            f"To fix it, {config_fix}."
+            if config_fix
+            else "Run 'mm embedding-reset --mode apply-current' to fix.",
         )
 
     if dimension > 0:

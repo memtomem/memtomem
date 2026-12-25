@@ -13,6 +13,7 @@ from typing import AsyncIterator, Sequence
 from uuid import UUID
 
 from memtomem.constants import NON_SYSTEM_NAMESPACES
+from memtomem.embedding.identity import EmbeddingIdentity
 from memtomem.errors import (
     ExhaustiveDenseSearchLimitError,
     QueryEmbeddingDimensionError,
@@ -431,6 +432,7 @@ class SearchOpsMixin:
         escalate: bool = True,
         path_visibility: bool = False,
         deadline: float | None = None,
+        probe_identity: EmbeddingIdentity | None = None,
     ) -> list[SearchResult]:
         """``escalate=False`` keeps a non-exhaustive search to its first KNN pass.
 
@@ -440,6 +442,11 @@ class SearchOpsMixin:
         filter would otherwise drive the larger attempts, up to a full-table
         pass, for a handful of rows; it gets fewer than ``top_k`` instead.
         ``exhaustive`` is one full pass already and ignores it.
+
+        ``probe_identity`` is the identity *embedding* was made under
+        (``embedder_identity``). Pass it for a vector fresh from an embedder:
+        ``StaleQueryEmbeddingError`` is raised when the store has another one.
+        Leave it out for a vector read from the store.
         """
         # bm25-only mode (dimension=0) — no chunks_vec table to query. Return
         # early instead of raising OperationalError that the search pipeline
@@ -447,7 +454,10 @@ class SearchOpsMixin:
         if not self._has_vec_table:
             return []
 
-        async with self._lease_read_db(deadline=deadline) as db:
+        async with (
+            self._lease_read_db(deadline=deadline) as db,
+            self._verified_probe(db, probe_identity),
+        ):
             # Validate the query width HERE, not by sniffing sqlite-vec's error on
             # the first MATCH. ``chunks_vec`` is legitimately empty while chunks
             # survive — ``reset_embedding_meta`` drops and recreates the vector

@@ -32,8 +32,10 @@ from memtomem.config import (
 )
 from memtomem.embedding.identity import (
     EmbeddingIdentity,
+    bind_embedding_identity,
     embedding_reset_counts,
     embedding_vector_count,
+    missing_identity_setting,
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
@@ -1684,6 +1686,9 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
             }
         ),
         configured=EmbeddingConfigInfo(**mismatch["configured"]),
+        missing_setting=missing_identity_setting(
+            mismatch["configured"].get("provider"), mismatch["configured"].get("model")
+        ),
         coverage=coverage_out,
         vector_count=vector_count,
     )
@@ -1867,6 +1872,12 @@ async def reset_embedding(
         policy_fingerprint=identity.policy_fingerprint,
         max_sequence_tokens=config.embedding.max_sequence_tokens,
     )
+    # The check above ignores spelling (the provider's case); searches compare
+    # the stamp verbatim, so the live embedder takes the spelling just stamped.
+    # The vectors are already gone here, so a missing embedder must not fail the reset.
+    embedder = getattr(request.app.state, "embedder", None)
+    if embedder is not None:
+        bind_embedding_identity(embedder, identity)
     message = (
         "Embedding metadata reset. No chunks or vectors were found before the reset."
         if was_empty
