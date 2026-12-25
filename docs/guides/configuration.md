@@ -745,36 +745,50 @@ once it holds 10,000 chunks or more, counting every chunk in the store. A smalle
 less from the rebuild and is not told. The notice is not shown while the same report has a
 `tokenizer_fallback` or `tokenizer_switch_pending` warning.
 
+A rebuild must run on a memtomem release later than 0.8.0: 0.8.0 gives the same reply but does
+not add the prefix index.
+
 To rebuild:
 
-1. Use a memtomem release that creates the prefix index, and that opens this store: the same
-   config, environment and working directory as the server you normally use, and the `korean`
-   extra if the store uses `kiwipiepy`.
-2. Check status there (`mem_status` or `mm status`). `search.tokenizer` must show the tokenizer
-   you want the index in; the rebuild uses that one. Resolve these warnings first, as
-   [Korean keyword search](korean-keyword-search.md) describes:
-   - `tokenizer_fallback`: the process is set to `kiwipiepy` but tokenizes with `unicode61`, and
-     a rebuild there would write the index with `unicode61`.
-   - `tokenizer_switch_pending`: the server still uses another tokenizer than the one configured,
-     and a rebuild would also make that switch.
-3. Rebuild once, in one of these ways. Setting the tokenizer to the value it already has always
-   rebuilds; give the value step 2 showed.
+1. Decide which tokenizer the store should use, `unicode61` or `kiwipiepy`. The store does not
+   record which one built its index, and status shows only what the reporting process uses, which
+   may have been set at runtime and never saved.
+2. Let running indexing commands finish, then stop every process that opens the store: the MCP
+   servers of all your agents, `mm web`, `mm shell`, and applications embedding memtomem. One left
+   on another tokenizer keeps writing its own kind of rows, after the rebuild too. Before you start
+   them again, make each one start with the tokenizer from step 1:
+   - Set `search.tokenizer` by hand in the config file it reads. `mm config set` would already
+     rebuild.
+   - Correct or remove a `MEMTOMEM_SEARCH__TOKENIZER` variable, or a `tokenizer` in a
+     `MEMTOMEM_SEARCH` JSON object, in its environment. Either overrides the file. An MCP server
+     can also get them from a `.env` file, as described at the top of this page.
+   - For `kiwipiepy`, give it the `korean` extra
+     ([how to do that for each agent](korean-keyword-search.md#one-server-per-host)).
+3. Start those processes again and check `mem_status` on each MCP server. Each must show the same
+   store, the tokenizer from step 1 as `search.tokenizer`, and neither `tokenizer_fallback` nor
+   `tokenizer_switch_pending`. A clean `mm status` in a shell says nothing about the servers.
+4. Skip this step if a tokenizer repair already rebuilt the index on a release later than 0.8.0,
+   its reply passes step 5, and no process has written to the store with another tokenizer since.
+   Rely on that reply: `keyword_index_no_prefix_index` can be absent for other reasons.
+
+   Otherwise rebuild once, from one of those servers through an MCP client that permits `mem_do`
+   (the OpenCode plugin denies it by default). Use a shell instead only if `mm status` there
+   passes the same check and no environment variable sets the tokenizer there: with one,
+   `mm config set` can remove the value you saved in step 2. Both commands request a rebuild even
+   when the value is unchanged.
 
    | From | `unicode61` | `kiwipiepy` |
    |------|-------------|-------------|
    | MCP client | `mem_do(action="config", params={"key": "search.tokenizer", "value": "unicode61"})` | `mem_do(action="config", params={"key": "search.tokenizer", "value": "kiwipiepy"})` |
    | Shell | `mm config set search.tokenizer unicode61` | `mm config set search.tokenizer kiwipiepy` |
 
-   A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured
-   there. It accepts requests from this machine only, and they need the Web UI's CSRF token.
-   Step 2 does not check the `mm web` process, so for either tokenizer prefer the MCP client or
-   the shell you checked.
-   Saving an unchanged tokenizer in the Web UI does not rebuild.
-4. Read the reply. It must say `FTS index rebuilt with` the tokenizer you expect, with no
-   fallback warning; the web endpoint returns the same in `tokenizer` and `warning`.
+5. Read the reply. It must say `FTS index rebuilt with` the tokenizer from step 1, with no
+   fallback warning.
 
-If `MEMTOMEM_SEARCH__TOKENIZER` is set, `mm config set` can change the value saved in
-`config.json`, which takes effect when the variable is removed; check the saved value afterwards.
+A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured there,
+and returns the outcome in `tokenizer` and `warning`. It accepts requests from this machine only,
+and by default they need the Web UI's CSRF token. No status report covers that process, so prefer
+step 4.
 
 The rebuild holds the store's write lock while it runs (about 9 seconds for 72,000 chunks with
 `unicode61` and 54 seconds with `kiwipiepy` on one machine); other processes' writes wait for it
