@@ -1333,12 +1333,33 @@ def test_the_place_core_worktree_names_has_to_be_the_checkout(tmp_path):
         assert (claimed, CodeVerifier(first).main_worktree_dir()) == (claimed, None)
 
 
-def test_a_bare_repository_has_no_main_worktree(tmp_path):
+@pytest.mark.parametrize("name", ["bare", "repo/.git"])
+def test_a_bare_repository_has_no_main_worktree(tmp_path, name):
     source = _repo_with_pkg(tmp_path / "source")
-    bare, linked = tmp_path / "bare", tmp_path / "linked"
+    bare, linked = tmp_path / name, tmp_path / "linked"
     source.git("clone", "-q", "--bare", ".", str(bare))
     source.git("-C", str(bare), "worktree", "add", "-q", "--detach", str(linked))
     assert CodeVerifier(linked).main_worktree_dir() is None
+
+
+def test_worktrees_beside_a_bare_dot_git_are_not_each_others_main(tmp_path):
+    """``repo/feat/main`` is a directory of the repository, and ``repo/main`` a worktree."""
+    source = _repo_with_pkg(tmp_path / "source")
+    source.write("main/b.py", "x\n")
+    source.commit(day(1))
+    bare = tmp_path / "repo" / ".git"
+    source.git("clone", "-q", "--bare", ".", str(bare))
+    for name in ("main", "feat"):
+        source.git("-C", str(bare), "worktree", "add", "-q", "--detach", str(bare.parent / name))
+    assert CodeVerifier(bare.parent / "feat" / "main").main_worktree_dir() is None
+
+
+def test_an_error_names_the_command_and_not_an_option_with_a_path(tmp_path):
+    verifier = CodeVerifier(_repo_with_pkg(tmp_path / "repo").root)
+    with pytest.raises(GitCheckError) as failed:
+        verifier._must(f"--git-dir={tmp_path / 'secret'}", "config", "--get", "core.bare")
+    assert str(failed.value).startswith("git config failed;")
+    assert "secret" not in str(failed.value)
 
 
 def test_a_separate_git_directory_names_no_main_worktree(tmp_path):

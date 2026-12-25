@@ -357,7 +357,9 @@ class CodeVerifier:
 
         A submodule's common directory is inside its superproject's, and names
         the checkout in ``core.worktree``. That is a setting, so the ``.git`` file
-        there has to name the common directory. A bare repository has none.
+        there has to name the common directory. A bare repository has none,
+        whatever its directory is called: with a bare ``repo/.git`` the worktrees
+        are beside each other in ``repo``, which is no checkout.
         """
         from memtomem.indexing.dir_stats import _worktree_names_admin
 
@@ -365,6 +367,18 @@ class CodeVerifier:
         git_dir = Path(common.removesuffix("\n"))
         if git_dir.name == ".git":
             main = git_dir.parent
+            if main.resolve() == self._real_top:
+                return None
+            bare = self._must(
+                f"--git-dir={git_dir}",
+                "config",
+                "--type=bool",
+                "--default=false",
+                "--get",
+                "core.bare",
+            )
+            if bare.strip() == "true":
+                return None
         else:
             setting = self._must(
                 f"--git-dir={git_dir}", "config", "--default", "", "--get", "core.worktree"
@@ -444,15 +458,17 @@ class CodeVerifier:
         finally:
             timer.cancel()
         if expired.is_set():
-            raise _LimitReached(f"git {args[0]} took too long")
+            raise _LimitReached(f"git {_subcommand(args)} took too long")
         if len(out) > _MAX_GIT_OUTPUT_BYTES:
-            raise _LimitReached(f"git {args[0]} returned too much")
+            raise _LimitReached(f"git {_subcommand(args)} returned too much")
         return os.fsdecode(out) if process.returncode == 0 else None
 
     def _must(self, *args: str) -> str:
         out = self._git(*args)
         if out is None:
-            raise GitCheckError(f"git {args[0]} failed; is {self._cwd} inside a Git worktree?")
+            raise GitCheckError(
+                f"git {_subcommand(args)} failed; is {self._cwd} inside a Git worktree?"
+            )
         return out
 
     # -- what is here now --
@@ -1269,6 +1285,11 @@ def _is_own_directory(path: Path) -> bool:
         return path.is_dir() and path.resolve() == path
     except (OSError, RuntimeError):
         return False
+
+
+def _subcommand(args: tuple[str, ...]) -> str:
+    """What an error calls the command: not an option before it, which can hold a path."""
+    return next((arg for arg in args if not arg.startswith("-")), "")
 
 
 def _below(path: Path, top: Path) -> str | None:

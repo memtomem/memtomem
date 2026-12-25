@@ -74,7 +74,7 @@ can still get a definite verdict.
 The MCP server did not run `git` for `mem_update_coverage`, where the caller
 already held the SHAs. Here the answer *is* Git's. The calls are fixed
 subcommands (`cat-file`, `check-attr`, `config --get`, `diff-index --cached`,
-`diff-tree`, `log`, `ls-files`, `rev-list`, `rev-parse`) with optional
+`diff-tree`, `log`, `ls-files`, `rev-list`, `rev-parse`, `worktree list`) with optional
 locks, external diff drivers, textconv, the fsmonitor hook and lazy fetches turned off. Memory text reaches Git only as a path after `--`
 or after `<commit>:`, and only once it has matched a file in the worktree or
 its history; a tag reaches it only as 40 hexadecimal digits. The
