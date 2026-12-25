@@ -497,27 +497,166 @@ def test_what_is_certainly_not_a_worktree_is_no_project_under_a_project_tier_sco
     assert resolve([tier], sibling, scope="project_local") is None
 
 
-@pytest.mark.asyncio
-async def test_bind_names_its_target_by_containment_alone(
-    bm25_only_components, base: Path, main: Path, tier: Path, sibling: Path, monkeypatch
-) -> None:
-    """The workflows that bind compare the bound root with their live Git root.
-
-    Binding the main checkout from a worktree would make them stop where they
-    read user-scope memory today.
-    """
+@pytest.fixture
+def outside(bm25_only_components, base: Path, monkeypatch: pytest.MonkeyPatch) -> AppContext:
+    """A stdio server started in a plugin's directory, as Antigravity and Cursor do."""
     comp, _mem_dir = bm25_only_components
-    comp.config.indexing.project_memory_dirs = [tier]
     monkeypatch.setattr(server_context, "_server_transport", "stdio")
     plugin = base / "plugins" / "memtomem"
     plugin.mkdir(parents=True)
     monkeypatch.chdir(plugin)
-    app = AppContext.from_components(comp)
+    return AppContext.from_components(comp)
 
-    out = await mem_project_bind(project_root=str(sibling), ctx=StubCtx(app))
 
-    assert out.startswith("Error: no registered project tier covers"), out
-    assert app.bound_project_root is None
+async def bind(app: AppContext, path: Path) -> list[str]:
+    return (await mem_project_bind(project_root=str(path), ctx=StubCtx(app))).splitlines()
+
+
+async def section(app: AppContext, path: Path) -> dict[str, str]:
+    """The section ``mem_status(project_dir=...)`` adds, by key."""
+    out = await mem_status(project_dir=str(path), ctx=StubCtx(app))
+    _report, _, tail = out.partition("\nProject for directory\n")
+    assert tail, out
+    return dict(line.split(": ", 1) for line in tail.splitlines()[1:])
+
+
+@pytest.mark.asyncio
+async def test_bind_from_a_worktree_binds_the_main_checkout_and_says_so(
+    outside: AppContext, base: Path, main: Path, tier: Path, sibling: Path
+) -> None:
+    """The workflows accept the different root only with the second line."""
+    outside.config.indexing.project_memory_dirs = [tier]
+    nested = add_worktree(main, main / "wt" / "in", "in")
+
+    first = await bind(outside, sibling)
+    assert first[:2] == [f"Bound project root: {main}", f"Linked worktree: {sibling}"]
+    for top in (sibling, nested):
+        assert await bind(outside, top) == [
+            f"Project root already bound: {main}",
+            f"Linked worktree: {top}",
+        ]
+    assert await bind(outside, main) == [f"Project root already bound: {main}"]
+    assert outside.bound_project_root == main
+
+
+@pytest.mark.asyncio
+async def test_bind_does_not_call_anything_else_a_worktree(
+    outside: AppContext, main: Path, tier: Path, sibling: Path
+) -> None:
+    """A repository inside a worktree is another repository."""
+    outside.config.indexing.project_memory_dirs = [tier]
+    inner = make_repo(sibling, "vendor")
+    for path in (inner, sibling / "src"):
+        assert not any(line.startswith("Linked") for line in await bind(outside, path))
+
+
+@pytest.mark.asyncio
+async def test_bind_keeps_a_worktrees_own_tier(
+    outside: AppContext, tier: Path, sibling: Path
+) -> None:
+    outside.config.indexing.project_memory_dirs = [tier, register(sibling)]
+    assert (await bind(outside, sibling))[0] == f"Bound project root: {sibling}"
+
+
+@UNREADABLE
+@pytest.mark.asyncio
+async def test_bind_refuses_a_target_whose_owner_cannot_be_read(
+    outside: AppContext, main: Path, tier: Path, sibling: Path
+) -> None:
+    outside.config.indexing.project_memory_dirs = [tier]
+    listing = main / ".git" / "worktrees"
+    mode = listing.stat().st_mode
+    listing.chmod(0)
+    try:
+        refused = await bind(outside, sibling)
+        status = await section(outside, sibling)
+        # Bound, then unregistered: a path in the bound project is still a repeat.
+        outside.bound_project_root = sibling
+        repeat = await bind(outside, sibling)
+    finally:
+        listing.chmod(mode)
+    assert refused[0].startswith("Error: a registered project's list of git worktrees")
+    assert str(sibling) in refused[0]
+    assert status["project_root"] == "unknown" and "server_project" not in status
+    assert repeat == [f"Project root already bound: {sibling}"]
+
+
+# ---------------------------------------------------------------------------
+# Which project a workflow's directory is in: mem_status(project_dir=...)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_status_names_the_project_of_a_directory(
+    outside: AppContext, base: Path, main: Path, tier: Path, sibling: Path, monkeypatch
+) -> None:
+    outside.config.indexing.project_memory_dirs = [tier]
+    monkeypatch.chdir(main)
+    nested = add_worktree(main, main / "wt" / "in", "in")
+    for path, relation in (
+        (main, "root"),
+        (sibling, "linked_worktree"),
+        (nested, "linked_worktree"),
+        (sibling / "src", "inside"),
+        (make_repo(sibling, "vendor"), "inside"),
+        (make_repo(main, "sub"), "inside"),
+    ):
+        assert await section(outside, path) == {
+            "project_dir": str(path),
+            "project_root": str(main),
+            "relation": relation,
+            "project_slug": "main",
+            "server_project": "same",
+        }
+    unrelated = make_repo(base, "unrelated")
+    assert await section(outside, unrelated) == {
+        "project_dir": str(unrelated),
+        "project_root": "none",
+        "relation": "none",
+    }
+
+
+@pytest.mark.asyncio
+async def test_status_tells_a_worktree_with_its_own_tier_from_the_servers_project(
+    outside: AppContext, main: Path, tier: Path, sibling: Path, monkeypatch
+) -> None:
+    """The case a comparison of git directories in the workflow would accept."""
+    outside.config.indexing.project_memory_dirs = [tier, register(sibling)]
+    assert (await section(outside, sibling))["server_project"] == "none"
+    monkeypatch.chdir(main)
+    found = await section(outside, sibling)
+    assert found["project_root"] == str(sibling)
+    assert found["server_project"] == f"different ({main})"
+    # A binding decides which project the server uses, not its directory.
+    outside.bound_project_root = sibling
+    assert (await section(outside, sibling))["server_project"] == "same"
+
+
+@pytest.mark.asyncio
+async def test_status_and_coverage_name_the_same_root(
+    outside: AppContext, base: Path, monkeypatch
+) -> None:
+    """A name that looks like the report's own ``(bound)`` suffix is still exact."""
+    odd = make_repo(base, "x (bound)")
+    outside.config.indexing.project_memory_dirs = [register(odd)]
+    top = add_worktree(odd, base / "trees" / "odd", "odd")
+    monkeypatch.chdir(top)
+    found = await section(outside, top)
+    reply = await mem_update_coverage(shas=SHAS, ctx=StubCtx(outside))
+    assert reply.splitlines()[0] == f"project_root: {found['project_root']}"
+    assert found["project_slug"] == "x-bound-"
+
+
+@pytest.mark.asyncio
+async def test_status_without_a_directory_has_no_section_and_a_bad_one_is_refused(
+    outside: AppContext, base: Path, tier: Path
+) -> None:
+    outside.config.indexing.project_memory_dirs = [tier]
+    assert "Project for directory" not in await mem_status(ctx=StubCtx(outside))
+    # A missing directory under the project would otherwise match by its spelling.
+    for bad in (str(tier / "gone"), "relative", ""):
+        out = await mem_status(project_dir=bad, ctx=StubCtx(outside))
+        assert out.startswith("Error: project_dir "), out
 
 
 # ---------------------------------------------------------------------------

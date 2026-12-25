@@ -27,6 +27,72 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal, NamedTuple
+
+
+class DirectoryProject(NamedTuple):
+    """The registered project a directory belongs to, and how."""
+
+    root: Path | None
+    #: ``root``: the directory is the project root. ``linked_worktree``: it is the
+    #: top of a git worktree the project's own repository lists. ``inside``: it is
+    #: anywhere else in the project, which includes a separate repository in it or
+    #: in one of its worktrees. ``none``: no registered project covers it.
+    relation: Literal["root", "linked_worktree", "inside", "none"]
+
+
+def resolve_directory_argument(value: object, name: str) -> Path:
+    """The resolved directory a tool argument names; ``ValueError`` says what is wrong.
+
+    The resolver judges a directory that does not exist by its spelling. A
+    caller naming a directory has to be told it is not there.
+    """
+    # mem_do passes params through unvalidated.
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty absolute path.")
+    given = Path(value)
+    if not given.is_absolute():
+        raise ValueError(f"{name} must be an absolute path, got {value!r}.")
+    try:
+        resolved = given.resolve(strict=True)
+    except OSError:
+        raise ValueError(f"{name} does not exist: {value}") from None
+    if not resolved.is_dir():
+        raise ValueError(f"{name} is not a directory: {value}")
+    return resolved
+
+
+def is_linked_worktree_top(directory: Path, root: Path) -> bool:
+    """Whether resolved ``directory`` is the top of a worktree that ``root``'s repository lists.
+
+    Raises :class:`~memtomem.errors.ProjectWorktreesUnreadable` when the list
+    cannot be read far enough to tell.
+    """
+    from memtomem.errors import ProjectWorktreesUnreadable
+    from memtomem.indexing.dir_stats import WorktreeListUnreadable, linked_worktree_owner
+
+    try:
+        return linked_worktree_owner(directory, [root], strict=True) == (root, directory)
+    except WorktreeListUnreadable:
+        raise ProjectWorktreesUnreadable() from None
+
+
+def project_of_directory(project_memory_dirs, directory: Path) -> DirectoryProject:
+    """The project of a resolved, existing ``directory``, whatever project the caller is in.
+
+    Raises :class:`~memtomem.errors.ProjectWorktreesUnreadable` when that
+    cannot be told.
+    """
+    root = _resolve_project_context_from_dirs(
+        project_memory_dirs, anchor=directory, strict_worktrees=True
+    )
+    if root is None:
+        return DirectoryProject(None, "none")
+    if root == directory:
+        return DirectoryProject(root, "root")
+    if is_linked_worktree_top(directory, root):
+        return DirectoryProject(root, "linked_worktree")
+    return DirectoryProject(root, "inside")
 
 
 def _reaches_project_tier(scope: str | None) -> bool:
@@ -89,7 +155,7 @@ def _resolve_project_context_from_dirs(
     order keeps every answer containment gives, a worktree with a tier of its
     own included, and a path under a worktree is judged by its spelling the
     way a path under a registered root is. ``link_worktrees=False`` asks for
-    containment alone; ``mem_project_bind`` names its target that way.
+    containment alone; ``mm memory verify`` judges git's main worktree that way.
 
     A registered repository whose worktree list is there and cannot be read
     leaves it unknown whether the path is one of its worktrees. For a filter
@@ -103,8 +169,8 @@ def _resolve_project_context_from_dirs(
 
     ``strict_worktrees`` asks for that refusal without a project-tier filter
     and changes nothing else: the cwd or ``anchor`` still resolves the way it
-    does without one. ``mem_project_bind`` passes it for the server's own
-    directory, because its answer outlasts the call, while a directory that
+    does without one. ``mem_project_bind`` passes it for its target and for the
+    server's own directory, because its answer outlasts the call, while a directory that
     cannot be resolved is the state a bind is the remedy for (#4050).
     """
     from memtomem.config import resolve_registered_project_dir

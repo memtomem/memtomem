@@ -17,12 +17,12 @@ already landed). Registration is checked here; after an unregistration the
 binding stays until the server restarts, while the write paths that check
 registration themselves keep refusing adds to the tier.
 
-The target is named by containment alone. A path in a linked git worktree
-beside a registered main checkout is still answered "no registered project
-tier covers" here, although a server running in that worktree reads the main
-checkout's project (#3948): the workflows that call this compare the bound root
-with their live Git root and stop on a difference, so binding the main checkout
-from a worktree would take away the user-scope fallback they have today. The
+The target is resolved the way a read resolves a directory: containment first,
+then the linked git worktrees of the registered main checkouts (#3948). A
+worktree beside its main checkout binds that checkout's project, and the
+result says so on a ``Linked worktree:`` line, because the workflows that call
+this accept a root other than their live Git root only for a worktree of it.
+A target whose project cannot be told is refused. The
 server's own directory is judged the way a read judges it, linked worktrees
 included, so a bind cannot move a server out of the project its reads already
 resolve. While a registered repository's worktree list, or a worktree it
@@ -46,12 +46,40 @@ from memtomem.errors import (
     PROJECT_WORKTREES_UNREADABLE_REMEDY,
     ProjectWorktreesUnreadable,
 )
-from memtomem.runtime.project_context import _resolve_project_context_from_dirs
+from memtomem.runtime.project_context import (
+    _resolve_project_context_from_dirs,
+    is_linked_worktree_top,
+    resolve_directory_argument,
+)
 from memtomem.server import mcp
 from memtomem.server.client_paths import client_cwd_of
 from memtomem.server.context import CtxType, _get_app_initialized, _get_server_transport
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
+
+
+def _worktree_line(directory: Path, root: Path) -> str:
+    """The extra result line for the top of a linked worktree of ``root``, else ``""``."""
+    try:
+        linked = directory != root and is_linked_worktree_top(directory, root)
+    except ProjectWorktreesUnreadable:
+        # The root itself is known. Without the line a workflow stops on the difference.
+        linked = False
+    return f"\nLinked worktree: {directory}" if linked else ""
+
+
+def _unknown_target(project_root: str, unknown: ProjectWorktreesUnreadable) -> str:
+    if unknown.ambiguous:
+        return (
+            f"Error: two registered projects list the same git worktree, so which of them "
+            f"{project_root} belongs to is unknown, and nothing was bound. "
+            + PROJECT_WORKTREE_OWNER_AMBIGUOUS_REMEDY
+        )
+    return (
+        "Error: a registered project's list of git worktrees could not be read, so "
+        f"{project_root} may be one of that project's worktrees, and nothing was bound. Make "
+        + PROJECT_WORKTREES_UNREADABLE_REMEDY
+    )
 
 
 @mcp.tool()
@@ -74,34 +102,33 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
             "Error: project_bind works only on a stdio server, where one client owns the "
             f"process (this server's transport: {transport or 'unknown'})."
         )
-    # mem_do passes params through unvalidated.
-    if not isinstance(project_root, str) or not project_root.strip():
-        return "Error: project_root must be a non-empty absolute path."
-    given = Path(project_root)
-    if not given.is_absolute():
-        return f"Error: project_root must be an absolute path, got {project_root!r}."
     try:
-        resolved = given.resolve(strict=True)
-    except OSError:
-        return f"Error: project_root does not exist: {project_root}"
-    if not resolved.is_dir():
-        return f"Error: project_root is not a directory: {project_root}"
+        resolved = resolve_directory_argument(project_root, "project_root")
+    except ValueError as invalid:
+        return f"Error: {invalid}"
 
     app = await _get_app_initialized(ctx)
-    # Containment alone names the target (see the module docstring); the
-    # server's own directory, below, is judged the way a read judges it.
-    root = _resolve_project_context_from_dirs(
-        app.config.indexing.project_memory_dirs, anchor=resolved, link_worktrees=False
-    )
     # No await from here to the assignment, so two concurrent binds cannot both
     # pass the check.
     bound = app.bound_project_root
+    try:
+        root = _resolve_project_context_from_dirs(
+            app.config.indexing.project_memory_dirs, anchor=resolved, strict_worktrees=True
+        )
+    except ProjectWorktreesUnreadable as unknown:
+        # Raised only when no registered root contains the path, so a path in the
+        # bound project is one whose tier was unregistered: a repeat, as below.
+        if bound is None or not resolved.is_relative_to(bound):
+            return _unknown_target(project_root, unknown)
+        root = None
     if bound is not None:
         # A path in the bound project repeats the binding even after its tier
         # was unregistered, when registration finds nothing (``None``) or the
         # registered parent; only a deeper registered project is a different one.
-        if resolved.is_relative_to(bound) and (root is None or bound.is_relative_to(root)):
-            return f"Project root already bound: {bound}"
+        if root == bound or (
+            resolved.is_relative_to(bound) and (root is None or bound.is_relative_to(root))
+        ):
+            return f"Project root already bound: {bound}{_worktree_line(resolved, bound)}"
         return (
             f"Error: this server is already bound to {bound}; restart the server to bind "
             f"{root or resolved} instead."
@@ -109,7 +136,9 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
     if root is None:
         return (
             f"Error: no registered project tier covers {resolved}. Register one with: "
-            f"cd {resolved} && mm mem init --scope project_local"
+            f"cd {resolved} && mm mem init --scope project_local (in a linked git worktree, "
+            "run it in the repository's main checkout instead; a tier registered in the "
+            "worktree is a separate project)"
         )
     try:
         # ``None`` for "cannot tell" would let the bind through, and nothing
@@ -140,6 +169,6 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
         )
     app.bound_project_root = root
     return (
-        f"Bound project root: {root}\n"
+        f"Bound project root: {root}{_worktree_line(resolved, root)}\n"
         "Project-scoped memory now resolves against it for the rest of this server process."
     )

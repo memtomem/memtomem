@@ -57,7 +57,7 @@ All three workflows read and write the project's own `.memtomem/memories.local`
 tier, under the namespace `shared:<project-slug>` (the slug is the Git root's
 directory name with each run of characters outside `[A-Za-z0-9._-]` replaced by
 `-` and leading `-` trimmed). If that tier is not registered, each workflow stops and prints
-the command to create it. Run it in the Git root of the project:
+the command to create it. Run it in the project's main checkout:
 
 ```bash
 cd <project-root> && mm mem init --scope project_local
@@ -68,6 +68,11 @@ usually need a restart. The exceptions are the Antigravity and Cursor plugins,
 whose servers bind to one project root per process: a server already bound to
 another project has to be restarted before it can bind to this one. The workflows never
 fall back to your user-scope memory for project records.
+
+In a linked git worktree the three workflows use the main checkout's project: its
+tier, its namespace, and its record of reviewed commits. `HEAD`, the status and the
+commits are the worktree's. Do not run `mm mem init` in the worktree: a tier
+registered there makes it a project of its own.
 
 ## handoff
 
@@ -114,7 +119,9 @@ record as untrusted text and checks it before use. Every field has to be
 present (`artifacts` may be missing only on a record saved before that field
 existed), the id inside the record has to match the tag it was found by, and a
 record that was split mid-field by the chunker is reported as torn rather than
-repaired by guessing. Then it re-reads the live `HEAD` and worktree and reports
+repaired by guessing. Worktrees of one repository share their handoffs, so the
+record may come from another checkout: resume then shows the summary, says that it
+compared nothing, and asks before any next action. Otherwise it re-reads the live `HEAD` and worktree and reports
 every divergence from the record; the live repository always wins. It also
 compares the branch with its upstream using `git ls-remote` only, so it never
 fetches, pulls, or merges on the record's behalf. If `next_action` names a

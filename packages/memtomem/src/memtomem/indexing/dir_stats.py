@@ -381,7 +381,20 @@ def linked_worktree_main_root(
     ``path`` must already be resolved. The deepest worktree top wins, as the
     deepest registered root does for containment.
     """
-    best_root: Path | None = None
+    found = linked_worktree_owner(path, main_roots, strict=strict)
+    return None if found is None else found[0]
+
+
+def linked_worktree_owner(
+    path: Path, main_roots: Iterable[Path], *, strict: bool = False
+) -> tuple[Path, Path] | None:
+    """:func:`linked_worktree_main_root` with the top of the worktree it found.
+
+    ``(root, top)``. ``path`` can be below ``top``, and a separate repository
+    inside a worktree is: a caller that asks about a repository, not about a
+    directory, has to compare ``top`` with that repository's own root.
+    """
+    best: tuple[Path, Path] | None = None
     best_depth = -1
     # Something whose worktree cannot be placed, and the deepest worktree
     # holding ``path`` whose ``.git`` file could not be read.
@@ -442,10 +455,10 @@ def linked_worktree_main_root(
             if confirmed is None:
                 unreadable_depth = max(unreadable_depth, depth)
             elif confirmed and depth > best_depth:
-                best_root = root
+                best = (root, top)
                 best_depth = depth
                 contested = False
-            elif confirmed and depth == best_depth and root != best_root:
+            elif confirmed and depth == best_depth and best is not None and root != best[0]:
                 contested = True
     if unplaced or unreadable_depth > best_depth:
         if strict:
@@ -455,7 +468,7 @@ def linked_worktree_main_root(
         if strict:
             raise WorktreeOwnerAmbiguous
         return None
-    return best_root
+    return best
 
 
 #: Memo for one walk, purge or audit. Keys are ``(fact, directory)`` and hold

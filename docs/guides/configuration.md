@@ -1365,13 +1365,14 @@ Limits to know:
   `mem_project_bind` are refused with a message saying so, and other calls
   behave as they do outside any project. Keep one of the two in
   `indexing.project_memory_dirs`.
-- **`mem_project_bind` does not follow worktrees.** On a host that starts the
-  server outside the project (the Antigravity and Cursor plugins), a worktree
-  in the second row of the table, which no registered project directory
-  contains and which has no tier of its own, still has no project tier.
-- **The project workflows do not use this yet.** `brief`, `harvest` and
-  `handoff` still take the project's name from the worktree's directory
-  (#3948).
+- **The project workflows need the worktree's top.** `brief`, `harvest` and
+  `handoff` ask the server which project their Git root is in, with
+  `mem_status(project_dir=...)`, and use the main checkout's memory in every row
+  of the table that names it. They stop in a separate repository kept inside a
+  registered directory or inside a worktree: it is in that project's directory,
+  and it is not that project's repository.
+- **One list of handoffs.** All worktrees that share a project share its
+  handoffs. Resume asks before it acts on one saved in another checkout.
 
 ### Provider memory folders (opt-in via `mm init`)
 

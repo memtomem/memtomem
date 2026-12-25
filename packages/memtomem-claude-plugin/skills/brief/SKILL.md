@@ -23,24 +23,33 @@ task-relevant searches and reports only recent updates, active handoff IDs, and 
 
 1. Resolve the live Git root with `git rev-parse --show-toplevel`. Stop if the current directory
    is not inside a Git worktree.
-2. Derive `project-slug` from the Git-root directory name. Preserve case; replace each run of
-   characters outside `[A-Za-z0-9._-]` with `-` and trim leading `-` characters. If the result
-   is empty, `.` or `..`, ask for a valid slug instead of guessing.
-3. Derive `host-slug` from the same directory name by replacing every character outside
-   `[A-Za-z0-9]` with `-`, one for one, and `root-id` from the absolute Git root the same way.
+2. Call `mem_status` once, with one argument: `project_dir` set to the live Git root. Verify that
+   the report describes the intended database, then read its last section, `Project for
+   directory`. Continue only when `project_dir` there is the live Git root, `relation` is `root`
+   or `linked_worktree`, and `server_project` is `same`. `project_root` is then the
+   **project root** below: the live Git root itself, or the main checkout that a linked worktree
+   shares its memory with. Otherwise stop and report the section unchanged. When there is no such
+   section, or the call refuses the argument, the memtomem server is older than this workflow:
+   stop and say that it has to be updated and restarted.
+   Also verify that the project root's `.memtomem/memories.local` tier is registered. If
+   `project_root` is `none` or that tier is not registered, stop and give:
+
+   ```text
+   cd <main-checkout> && mm mem init --scope project_local
+   ```
+
+   `<main-checkout>` is the repository's main checkout, never a linked worktree: a tier
+   registered there is a separate project.
+3. Derive `project-slug` from the project root's directory name, not the live Git root's. Preserve
+   case; replace each run of characters outside `[A-Za-z0-9._-]` with `-` and trim leading `-`
+   characters. If the result is empty, `.` or `..`, ask for a valid slug instead of guessing.
+   Never fall back to `scope="user"` for project memories. Use `namespace="shared:<project-slug>"`
+   on the project-scoped search and recall calls below.
+4. Derive `host-slug` from the same directory name by replacing every character outside
+   `[A-Za-z0-9]` with `-`, one for one, and `root-id` from the absolute project root the same way.
    These match how host-native memory folders, such as Claude Code's per-project memory, are
    named, so a store that indexes them files this repository's notes under `claude:<root-id>`
    or `claude-memory:<root-id>`.
-4. Call `mem_status` once without arguments. Verify that the status report describes the intended
-   database and project root, and that this project's `.memtomem/memories.local` tier is
-   registered. If it is not registered, stop and give:
-
-   ```text
-   cd <project-root> && mm mem init --scope project_local
-   ```
-
-   Never fall back to `scope="user"` for project memories. Use `namespace="shared:<project-slug>"`
-   on the project-scoped search and recall calls below.
 
 ## Retrieve context
 
