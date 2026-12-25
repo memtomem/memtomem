@@ -73,6 +73,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **A git worktree outside its main checkout shares the main checkout's project memory
+  (#3948).** A linked worktree placed beside a repository, as tools that run one agent per
+  worktree place them, had no project: `mem_add(scope="project_local")` was refused there and a
+  read with a project-tier `scope` covered every project. When no registered project directory
+  contains the working directory, memtomem now reads the worktree records in the `.git` of each
+  registered main checkout, and a directory that repository lists, whose own `.git` file points
+  back, resolves to that checkout's project. `mem_status` prints a `Linked worktree:` line there
+  and `mm status --json` reports `"project_context_source": "linked_worktree"`. What resolved
+  before resolves the same way, including a worktree with a tier of its own. Four things to
+  know:
+  - A confirmed `project_shared` write from such a worktree is written to the main checkout's
+    working tree, as it already was from a worktree inside the main checkout.
+  - If a registered repository's `.git/worktrees` exists and cannot be read, a read with a
+    project-tier `scope` from outside every registered project directory is refused, where it
+    used to read every project, and so is `mem_project_bind` on a server running there. Other
+    calls there behave as they do outside any project.
+  - If two registered project directories reach the same git directory, as a repository
+    bind-mounted at a second path and registered under both does, a worktree both list, which
+    no registered project directory contains, resolves to neither. A read with a project-tier
+    `scope` and `mem_project_bind` are refused there with a message saying so, and other calls
+    behave as they do outside any project.
+  - `mem_project_bind` still names its target by path containment, so the Antigravity and
+    Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
+    still take the project's name from the worktree's directory.
+  See [Project memory from a git worktree](docs/guides/configuration.md#project-memory-from-a-git-worktree)
+  and ADR-0050.
+
 - **Keyword search on a large store is faster for long queries (#3331).** The keyword index of a
   new store now has a prefix index for prefixes of one to three characters. Every plain query
   word is matched as a prefix, and without that index SQLite merged the entries of all words
@@ -129,6 +156,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
+
+- **The refusal of a forced re-index on a file in several namespaces no longer advises a run
+  without `--force` (#4442).** After `mm embedding-reset --mode apply-current` that run restored no
+  vectors and pointed back to `mm index --force`, which was refused again. The error now names
+  `mm index --force --namespace <name> <file>` and `mm index --reassign-namespaces <file>`, and says
+  that a plain `mm index` does not restore missing vectors for chunks it reports as unchanged.
+
+- **The Web UI no longer replaces the saved memory directories while an environment variable sets
+  them (#4451).** Adding or removing a directory saved the variable's list over the one in
+  `config.json`, and the edit was gone after a restart. Both now answer HTTP 409 and name the
+  variable, also for a directory that is already listed; index such a directory with its Index or
+  Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
+  entry is refused too, because a configuration with both can keep memtomem from starting.
 
 - **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
   #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
@@ -244,6 +284,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `{"md": false, "py": true}` both extensions were turned on. As with any other wrong value, that
   file's `[indexing]` section is now ignored with a warning, or, when it also sets
   `read_only_memory_dirs`, the config does not load, so that the protection is not lost unnoticed.
+- **Settings that hold a URL are shown without the credentials in it (#4378).** A user name,
+  password, query or secret path in `embedding.base_url`, `llm.base_url`, `webhook.url`,
+  `webhook.proxy` or `session_trace.langfuse_host` was printed wherever the setting was: by
+  `mm config`, the `mm init` summary, `mem_config` or the Web API. Such a URL is now shown as
+  `https://***@host/v1?***`. A path other than a usual API path such as `/v1` is shown as `/***`,
+  and so is the path of a webhook, unless it is only `/`. A value that is not a plain URL is shown
+  as `***`, except that an API endpoint written as `localhost:11434` or `127.0.0.1:11434` stays
+  readable. `session_trace.langfuse_public_key` is masked too. `config.json` is unchanged, but a
+  script that reads one of these from `mm config show --json` or `mem_config` gets the masked form.
+  The three `session_trace.langfuse_*` text settings refuse a new value that contains `***`, so a
+  masked one cannot be saved over the real one.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
@@ -268,6 +319,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mem_config` tool and the Web UI did the same. The saved value now stays unless the save is of
   that field. A value that an older version copied from a variable also stays while the variable is
   set; remove it with `mm config unset`.
+
+- **Saving a setting no longer removes a `config.json` value while a `config.d` fragment for the same
+  section is ignored (#4386).** A value that equals the default looks redundant while the fragment
+  that sets another one is not valid. The next save of any setting removed it, and the fragment's
+  value took over once the fragment was fixed. A save of another field now leaves such a value alone;
+  the configuration guide lists the limits.
 
 - **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
   `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
