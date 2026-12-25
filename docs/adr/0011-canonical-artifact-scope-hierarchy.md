@@ -877,7 +877,7 @@ linked git worktree resolves to that checkout's project. Containment is
 judged first, so no answer it gives changes. A worktree list that is there
 and cannot be read refuses a filter that reaches a project tier, for the
 reason an unresolvable directory does. Details and the trust boundary are in
-[ADR-0049](0049-linked-worktrees-share-the-main-checkouts-project.md).
+[ADR-0050](0050-linked-worktrees-share-the-main-checkouts-project.md).
 
 **Amended 2026-10-31 (#2923): re-indexing keeps a project row's scope.** A
 re-index classifies by path against the tiers registered at that moment, so

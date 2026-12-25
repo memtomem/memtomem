@@ -1,4 +1,4 @@
-# ADR-0049: A registered project answers for its repository's linked worktrees
+# ADR-0050: A registered project answers for its repository's linked worktrees
 
 **Status:** Accepted
 **Date:** 2026-12-24

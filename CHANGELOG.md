@@ -86,7 +86,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
     still take the project's name from the worktree's directory.
   See [Project memory from a git worktree](docs/guides/configuration.md#project-memory-from-a-git-worktree)
-  and ADR-0049.
+  and ADR-0050.
 
 - **Keyword search on a large store is faster for long queries (#3331).** The keyword index of a
   new store now has a prefix index for prefixes of one to three characters. Every plain query
