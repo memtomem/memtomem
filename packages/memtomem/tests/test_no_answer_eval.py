@@ -72,9 +72,9 @@ class _Stub:
         self.calls = [(50, "e5", [None, 0.0])]
 
     @staticmethod
-    def score(text: str, topics) -> float:
+    def score(language: str, text: str, topics) -> float:
         missing = [index for index, topic in enumerate(TOPICS, 1) if topic not in topics]
-        return zlib.crc32(text.encode()) - sum(missing) / 1000
+        return zlib.crc32(f"{language} {text}".encode()) - sum(missing) / 100_000
 
     async def create_components(self, config, **kwargs):
         store = SimpleNamespace(config=config, kwargs=kwargs, texts=[], files=[])
@@ -110,7 +110,8 @@ class _Stub:
                     raise ValueError("search failed")
                 store.texts.append(text)
                 store.search_kwargs = kwargs
-                own = stub.score(text, {name.split("/")[1] for name in store.files})
+                language = store.files[0].split("/")[0]
+                own = stub.score(language, text, {name.split("/")[1] for name in store.files})
                 for top_k, identity, scores in stub.calls:
                     await components.storage.dense_search(
                         [0.0],
@@ -165,8 +166,8 @@ def test_every_query_is_measured_on_its_own_stores(evaluation, stub):
         for query in mine:
             topic = query.targets[0].split("/")[0]
             left = 0.0 if query.query_id in nothing_left else 0.5
-            full = stub.score(query.text, TOPICS)
-            reduced = stub.score(query.text, set(TOPICS) - {topic})
+            full = stub.score(language, query.text, TOPICS)
+            reduced = stub.score(language, query.text, set(TOPICS) - {topic})
             assert reduced < full
             expected += [
                 evaluation.Row(language, "answerable", query.query_id, None, 1.0, full),
@@ -174,7 +175,7 @@ def test_every_query_is_measured_on_its_own_stores(evaluation, stub):
             ]
         expected += [
             evaluation.Row(
-                language, "far_domain", q["id"], None, None, stub.score(q["text"], TOPICS)
+                language, "far_domain", q["id"], None, None, stub.score(language, q["text"], TOPICS)
             )
             for q in far_domain
             if q["language"] == language
@@ -303,7 +304,7 @@ def test_summary_and_json_hold_the_measured_rows(evaluation, capsys, tmp_path):
     measured = rows(
         "en",
         [("a", 0.60004), ("b", 0.7), ("c", 0.8)],
-        [("f1", 0.60001), ("f2", 0.60004), ("f3", 0.7)],
+        [("f1", 0.60001), ("f2", 0.60004), ("f3", 0.65), ("f4", 0.7)],
         [("c", 0.0, 0.7), ("a", 0.0, 0.60001), ("b", 0.0, 0.7), ("c", 0.5, 0.9)],
     ) + rows(
         "ko",
@@ -314,7 +315,7 @@ def test_summary_and_json_hold_the_measured_rows(evaluation, capsys, tmp_path):
     evaluation.print_summary(measured[::-1])
     printed = [line for line in capsys.readouterr().out.splitlines() if line.startswith("| ")]
     assert [line for line in printed if line[2:4] in ("EN", "KO")] == [
-        "| EN | 3 | 3 | 2 | 2 | 0.778 |",
+        "| EN | 3 | 4 | 2 | 3 | 0.750 |",
         "| KO | 2 | 2 | 0 | 0 | 1.000 |",
         "| EN | none | 3 | 2 | 1 | 0 | 2 | 0.667 |",
         "| EN | grade 0.5 | 1 | 0 | 0 | 1 | 1 | 0.000 |",

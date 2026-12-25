@@ -18,7 +18,7 @@ uv run --frozen python tools/retrieval-eval/measure_no_answer.py --json rows.jso
 ```
 
 The JSON holds one row per search with its unrounded score. The tables below
-were measured with this runner on main `5efeb287d`, on macOS arm64 with
+were measured with this runner on main `e4fa1609c`, on macOS arm64 with
 Python 3.13.9, FastEmbed 0.9.1, ONNX Runtime 1.24.4, sqlite-vec 0.1.9, and the
 E5 snapshot `614241f622f53c4eeff9890bdc4f31cfecc418b3`. Two runs gave the same
 150 scores.
@@ -38,8 +38,8 @@ dense call returned, `1 / (1 + L2 distance)`, before fusion.
 - **Topic files removed**: the same 30 holdout queries, each on a store built
   without the four files of its topic, which leaves 80 chunks. For some
   queries a chunk of another topic still carries the query's tag as a
-  secondary one (grade 0.5), so the store can still answer them in part. The
-  others have no tagged chunk left. Those are near-domain misses: the store
+  secondary one (grade 0.5). Whether that chunk answers them was not checked.
+  The others have no tagged chunk left. Those are near-domain misses: the store
   holds five other technical topics.
 
 ## Far-domain queries
