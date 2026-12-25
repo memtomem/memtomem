@@ -1421,8 +1421,8 @@ button:disabled { cursor: not-allowed; }
   font-family: var(--mono); font-size: var(--text-sm); color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   /* Let the auto grid track shrink below content so a long unbroken tag name
-     truncates with an ellipsis instead of pushing the actions column to
-     overflow the row (#688). */
+     truncates with an ellipsis instead of pushing the bar and the count out
+     of the row (#688). */
   min-width: 0;
 }
 .tag-bar-wrap { background: var(--border); border-radius: 2px; height: 4px; overflow: hidden; }
@@ -1432,14 +1432,16 @@ button:disabled { cursor: not-allowed; }
 /* Per-tag manage actions — hover/focus revealed (#688). They float over the
    end of the row while shown and take no column: a column for three hidden
    buttons pushed the row out of a narrow card. The fill repeats the row's
-   hover tint over the card surface, so the bar and count do not show through. */
+   hover tint over the card surface, so the bar and count do not show through.
+   While hidden they take no clicks either: they cover the count, and a click
+   there belongs to the row, which searches for the tag. */
 .tag-actions {
   position: absolute; top: 50%; right: 8px; transform: translateY(-50%);
   display: flex; gap: 2px; padding-left: 6px;
   background: linear-gradient(var(--surface-hover), var(--surface-hover)), var(--surface);
-  opacity: 0; transition: opacity 0.12s;
+  opacity: 0; pointer-events: none; transition: opacity 0.12s;
 }
-.tag-row:hover .tag-actions, .tag-row:focus-within .tag-actions { opacity: 1; }
+.tag-row:hover .tag-actions, .tag-row:focus-within .tag-actions { opacity: 1; pointer-events: auto; }
 /* Same look as the Sources row actions. */
 .tag-action-btn {
   background: var(--fill); border: 1px solid transparent; cursor: pointer; padding: 3px 8px;

@@ -12,7 +12,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from .conftest import goto_after_i18n_init, install_default_stubs
-from .test_l5_btn_danger_contrast import _disable_transitions
+from .test_l5_btn_danger_contrast import _contrast_ratio, _disable_transitions
 
 pytestmark = pytest.mark.browser
 
@@ -56,8 +56,26 @@ CHUNKS = [
 ]
 
 
-def _boot(page: Page, url: str, *, width: int = 1280, height: int = 800, theme: str = "light"):
-    """Open the app with two files of one chunk each, three tags and a timeline."""
+TALL = "\n".join(
+    f"Line {number} of a chunk that is taller than the fold." for number in range(1, 31)
+)
+
+
+def _boot(
+    page: Page,
+    url: str,
+    *,
+    width: int = 1280,
+    height: int = 800,
+    theme: str = "light",
+    files: int = 2,
+    tall: bool = False,
+):
+    """Open the app with ``files`` files in one folder, three tags and a timeline.
+
+    Each file has one short chunk. With ``tall``, ``first.md`` has that chunk
+    and six that are taller than the 120px fold.
+    """
     page.set_viewport_size({"width": width, "height": height})
     page.add_init_script(f"try {{ localStorage.setItem('m2m-theme', '{theme}'); }} catch (e) {{}}")
     install_default_stubs(page)
@@ -66,13 +84,20 @@ def _boot(page: Page, url: str, *, width: int = 1280, height: int = 800, theme: 
         "provider": "user",
         "category": "user",
         "exists": True,
-        "chunk_count": 2,
-        "file_count": 2,
-        "source_file_count": 2,
+        "chunk_count": files,
+        "file_count": files,
+        "source_file_count": files,
     }
+    names = ["first.md", "second.md"] + [f"note-{number:02d}.md" for number in range(3, files + 1)]
     sources = [
-        {"path": chunk["source_file"], "memory_dir": MEMORY_DIR, "chunk_count": 1}
-        for chunk in CHUNKS
+        {
+            "path": f"{MEMORY_DIR}/{name}",
+            "memory_dir": MEMORY_DIR,
+            "chunk_count": 1,
+            "namespaces": ["work"],
+            "last_indexed_at": "2026-12-22T03:00:00Z",
+        }
+        for name in names
     ]
     tags = [
         {"tag": "alpha", "count": 5},
@@ -84,12 +109,22 @@ def _boot(page: Page, url: str, *, width: int = 1280, height: int = 800, theme: 
         rows = [
             chunk for chunk in CHUNKS if str(chunk["source_file"]).rsplit("/", 1)[1] in request.url
         ]
+        if tall and "first.md" in request.url:
+            rows += [
+                _chunk(10 + n, name="first.md", created="2026-12-20T03:00:00Z", content=TALL)
+                for n in range(6)
+            ]
         route.fulfill(json={"chunks": rows, "total": len(rows)})
 
     page.route("**/api/memory-dirs/status", lambda route: route.fulfill(json={"dirs": [directory]}))
     page.route(
         "**/api/sources?limit=10000",
         lambda route: route.fulfill(json={"sources": sources, "total": len(sources)}),
+    )
+    # Home draws its recent sources from the statistics.
+    page.route(
+        "**/api/stats",
+        lambda route: route.fulfill(json={"home_sources": sources, "home_recent_sources": sources}),
     )
     page.route("**/api/chunks?source=**", listing)
     page.route("**/api/tags", lambda route: route.fulfill(json={"tags": tags, "total": len(tags)}))
@@ -104,7 +139,7 @@ def _boot(page: Page, url: str, *, width: int = 1280, height: int = 800, theme: 
 def _open(page: Page, tab: str, first_click: str | None = None) -> None:
     page.click(f'.tab-btn[data-tab="{tab}"]')
     if tab == "sources":
-        expect(page.locator(".source-item")).to_have_count(2)
+        expect(page.locator(".source-item").first).to_be_visible()
     elif tab == "tags":
         expect(page.locator(".tag-cloud-item").first).to_be_visible()
     elif tab == "timeline":
@@ -133,6 +168,40 @@ def _token(page: Page, name: str, prop: str = "background-color") -> str:
         }""",
         [name if not name.startswith("--") else f"var({name})", prop],
     )
+
+
+def _contrast(page: Page, selector: str, index: int = 0) -> float:
+    """Text contrast of an element against what is painted behind it.
+
+    Backgrounds here are translucent tints, so every ancestor's fill is drawn
+    in turn on one canvas pixel, and the text colour on top of the result.
+    """
+    fg, bg = (
+        page.locator(selector)
+        .nth(index)
+        .evaluate(
+            """el => {
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 1;
+          const pen = canvas.getContext('2d', {willReadFrequently: true});
+          const pixel = () => [...pen.getImageData(0, 0, 1, 1).data].slice(0, 3);
+          const chain = [];
+          for (let node = el; node; node = node.parentElement) chain.unshift(node);
+          pen.fillStyle = '#fff';
+          pen.fillRect(0, 0, 1, 1);
+          for (const node of chain) {
+            pen.fillStyle = getComputedStyle(node).backgroundColor;
+            pen.fillRect(0, 0, 1, 1);
+          }
+          const bg = pixel();
+          pen.fillStyle = getComputedStyle(el).color;
+          pen.fillRect(0, 0, 1, 1);
+          return [pixel(), bg];
+        }"""
+        )
+    )
+    assert fg != bg, (selector, fg, bg)
+    return _contrast_ratio(tuple(fg), tuple(bg))
 
 
 def _items(page: Page, track: str, item: str, selected: str) -> list[dict[str, object]]:
@@ -204,11 +273,14 @@ def test_segment_paints_the_selected_item_as_a_raised_bordered_one(
     assert painted(hovered) == {**off, "color": on["color"]}, hovered
 
     button.click()
+    # The pointer is still on the item it selected: selected and hovered.
+    assert painted(_items(page, track, item, selected)[target]) == on
     _park_pointer(page)
     after = _items(page, track, item, selected)
     assert [i for i, row in enumerate(after) if row["selected"]] == [target], after
-    for row in after:
+    for index, row in enumerate(after):
         assert painted(row) == (on if row["selected"] else off), row
+        assert _contrast(page, f"{track} {item}", index) >= 4.5, (index, row)
     assert [row["box"] for row in after] == [row["box"] for row in before]
 
 
@@ -289,14 +361,19 @@ def test_segment_focus_ring_is_inside_the_item_and_leaves_the_selection(
 ) -> None:
     _boot(page, mm_web_url)
     _open(page, tab, first_click)
-    _park_pointer(page)
-    page.keyboard.press("Tab")  # keyboard modality, so :focus-visible applies
-    page.locator(f"{track} {item}.{selected}").focus()
-    row = next(row for row in _items(page, track, item, selected) if row["selected"])
-    assert row["outline"] == ["solid", "2px", "-2px"], row
-    assert row["shadow"] == "none", row
-    assert row["background"] == _token(page, "--surface-raised"), row
-    assert row["border"] == ["1px", "solid", _token(page, "--border-strong")], row
+    count = len(_items(page, track, item, selected))
+    # The first and the last item: a ring outside the item would be cut there.
+    for end in (count - 1, 0):
+        page.locator(f"{track} {item}").nth(end).click()
+        _park_pointer(page)
+        page.keyboard.press("Tab")  # keyboard modality, so :focus-visible applies
+        page.locator(f"{track} {item}").nth(end).focus()
+        row = _items(page, track, item, selected)[end]
+        assert row["selected"], (end, row)
+        assert row["outline"] == ["solid", "2px", "-2px"], (end, row)
+        assert row["shadow"] == "none", (end, row)
+        assert row["background"] == _token(page, "--surface-raised"), (end, row)
+        assert row["border"] == ["1px", "solid", _token(page, "--border-strong")], (end, row)
 
 
 def test_tags_system_switch_sits_outside_the_sort_track(page: Page, mm_web_url: str) -> None:
@@ -343,7 +420,8 @@ def test_sources_shows_one_full_height_pane_up_to_760px(
     for box in ("#tab-sources", ".sources-layout"):
         assert _pane(page, box)["overflowY"] == "hidden", box
 
-    page.locator(".source-item").first.click()
+    chosen = page.locator(".source-item").first
+    chosen.click()
     expect(page.locator(".chunks-browser")).to_be_visible()
     detail = _pane(page, ".chunks-browser")
     assert not _pane(page, ".sources-sidebar")["shown"]
@@ -352,6 +430,7 @@ def test_sources_shows_one_full_height_pane_up_to_760px(
     expect(back).to_be_in_viewport()
     back.click()
     expect(page.locator(".sources-sidebar")).to_be_visible()
+    expect(chosen).to_be_focused()
     assert not _pane(page, ".chunks-browser")["shown"]
 
 
@@ -376,7 +455,9 @@ def _row_mark(page: Page, selector: str) -> dict[str, object]:
                       cs.borderLeftWidth],
             bar: bar.content === 'none' ? null
               : {width: bar.width, background: bar.backgroundColor, position: bar.position,
-                 edges: [bar.left, bar.top, bar.bottom], tall: parseFloat(bar.height) > 0},
+                 edges: [bar.left, bar.top, bar.bottom],
+                 // The row's padding box, less the 8px inset at each end.
+                 tall: Math.abs(parseFloat(bar.height) - (el.clientHeight - 16)) <= 1},
           };
         }""",
         selector,
@@ -452,6 +533,15 @@ def test_chunk_delete_is_red_text_on_the_neutral_button(
     )
     assert seen["delete"] == [_token(page, "--danger"), seen["edit"][1]], seen
     assert seen["edit"][1] == _token(page, "--fill"), seen
+    assert _contrast(page, ".chunk-card .card-delete-btn") >= 4.5
+
+    delete = page.locator(".chunk-card .card-delete-btn").first
+    delete.hover()
+    hovered = delete.evaluate(
+        "el => { const cs = getComputedStyle(el); return [cs.color, cs.backgroundColor]; }"
+    )
+    assert hovered == [_token(page, "--danger"), _token(page, "--fill-strong")], hovered
+    assert _contrast(page, ".chunk-card .card-delete-btn") >= 4.5
 
 
 def test_index_panel_is_a_plain_card(page: Page, mm_web_url: str) -> None:
@@ -464,12 +554,20 @@ def test_index_panel_is_a_plain_card(page: Page, mm_web_url: str) -> None:
     assert seen == [_token(page, "--radius", "border-top-left-radius"), "none"]
 
 
-@pytest.mark.parametrize(("tab", "field"), [("index", "add-title"), ("tags", "autotag-source")])
+@pytest.mark.parametrize(
+    ("tab", "field"),
+    [("index", "add-title"), ("tags", "autotag-source"), ("settings", "exp-source")],
+)
 def test_field_labels_are_sentence_case_body_text(
     page: Page, mm_web_url: str, tab: str, field: str
 ) -> None:
+    """One class serves the Index and Tags forms and Settings > Export."""
     _boot(page, mm_web_url)
     _open(page, tab)
+    if tab == "settings":
+        page.click('.settings-nav-group[data-group="data"]')  # collapsed at first
+        page.click('.settings-nav-btn[data-section="export"]')
+    expect(page.locator(f'label[for="{field}"]')).to_be_visible()
     seen = page.evaluate(
         """field => { const cs = getComputedStyle(document.querySelector(`label[for="${field}"]`));
                       return [cs.textTransform, cs.letterSpacing, cs.fontSize, cs.color]; }""",
@@ -662,12 +760,15 @@ def test_sources_sort_track_scrolls_in_the_narrowest_sidebar(page: Page, mm_web_
     page.evaluate(
         "document.querySelector('.sources-layout').style.setProperty('--sources-width', '200px')"
     )
+    page.locator(".sources-sort-btn").first.focus()
+    for _ in range(3):
+        page.keyboard.press("Tab")
+    expect(page.locator(".sources-sort-btn").last).to_be_focused()
     seen = page.evaluate(
         """() => {
           const row = document.querySelector('.sources-sort-row');
           const side = document.querySelector('.sources-sidebar');
           const last = row.querySelector('.sources-sort-btn:last-child');
-          last.focus();
           const box = last.getBoundingClientRect(), track = row.getBoundingClientRect();
           return {sidebar: side.getBoundingClientRect().width, overflowX: getComputedStyle(row).overflowX,
                   needsScroll: row.scrollWidth > row.clientWidth, scrolled: row.scrollLeft > 0,
@@ -687,36 +788,156 @@ def test_sources_sort_track_scrolls_in_the_narrowest_sidebar(page: Page, mm_web_
 
 
 @pytest.mark.parametrize("width", [320, 390, 760, 769, 901, 1280])
+@pytest.mark.parametrize("tag", ["alpha", LONG_TAG], ids=["short", "long"])
 def test_tag_list_actions_float_over_the_row_and_stay_in_the_card(
-    page: Page, mm_web_url: str, width: int
+    page: Page, mm_web_url: str, width: int, tag: str
 ) -> None:
     _boot(page, mm_web_url, width=width)
     _open(page, "tags")
     page.click("#tags-list-btn")
-    row = page.locator(".tag-row").first
-    expect(row).to_be_visible()
+    row = page.locator(".tag-row").filter(has=page.locator(f'.tag-name[title="{tag}"]'))
+    expect(row).to_have_count(1)
     _park_pointer(page)
 
     def read() -> dict[str, object]:
         return row.evaluate(
             """row => {
-              const card = document.querySelector('.tags-left'), actions = row.querySelector('.tag-actions');
+              const card = document.querySelector('.tags-left');
+              const actions = row.querySelector('.tag-actions');
               const a = actions.getBoundingClientRect(), r = row.getBoundingClientRect();
               const c = card.getBoundingClientRect();
-              return {opacity: getComputedStyle(actions).opacity, buttons: actions.children.length,
-                      inRow: a.left >= r.left && a.right <= r.right && a.top >= r.top - 0.5
-                             && a.bottom <= r.bottom + 0.5,
-                      inCard: a.right <= c.right, rowInCard: r.right <= c.right,
-                      card: card.scrollWidth - card.clientWidth,
-                      page: document.documentElement.scrollWidth - innerWidth};
+              const centre = box => document.elementFromPoint(
+                box.left + box.width / 2, box.top + box.height / 2);
+              const count = row.querySelector('.tag-count');
+              return {
+                opacity: getComputedStyle(actions).opacity,
+                // Each button is what a click on its centre would reach.
+                reachable: [...actions.children].map(
+                  button => centre(button.getBoundingClientRect()) === button),
+                // The count is under the actions; a click there reaches the row.
+                countHit: row.contains(centre(count.getBoundingClientRect()))
+                  && !actions.contains(centre(count.getBoundingClientRect())),
+                inRow: a.left >= r.left && a.right <= r.right && a.top >= r.top - 0.5
+                       && a.bottom <= r.bottom + 0.5,
+                inCard: a.right <= c.right, rowInCard: r.right <= c.right,
+                nameAndCount: row.querySelector('.tag-name').getBoundingClientRect().width > 0
+                  && count.getBoundingClientRect().right <= r.right,
+                card: card.scrollWidth - card.clientWidth,
+                page: document.documentElement.scrollWidth - innerWidth,
+              };
             }"""
         )
 
-    fits = {"buttons": 3, "inRow": True, "inCard": True, "rowInCard": True, "card": 0, "page": 0}
-    assert read() == {**fits, "opacity": "0"}
+    fits = {
+        "inRow": True,
+        "inCard": True,
+        "rowInCard": True,
+        "nameAndCount": True,
+        "card": 0,
+        "page": 0,
+    }
+    hidden = {**fits, "opacity": "0", "reachable": [False] * 3, "countHit": True}
+    shown = {**fits, "opacity": "1", "reachable": [True] * 3, "countHit": False}
+    assert read() == hidden
     row.hover(position={"x": 5, "y": 5})
-    assert read() == {**fits, "opacity": "1"}
+    assert read() == shown
     _park_pointer(page)
+    assert read() == hidden
     page.keyboard.press("Tab")
     row.locator(".tag-action-btn").first.focus()
-    assert read() == {**fits, "opacity": "1"}
+    assert read() == shown
+
+
+def test_a_click_on_a_tag_rows_count_searches_for_the_tag(page: Page, mm_web_url: str) -> None:
+    """The hidden actions lie over the count; they must not take its click."""
+    page.emulate_media()
+    _boot(page, mm_web_url, width=390)
+    _open(page, "tags")
+    page.click("#tags-list-btn")
+    row = page.locator(".tag-row").first
+    expect(row).to_be_visible()
+    box = row.locator(".tag-count").bounding_box()
+    # A bare mouse click with no move first: nothing is hovered beforehand,
+    # as with a tap.
+    _park_pointer(page)
+    page.evaluate(
+        """([x, y]) => document.elementFromPoint(x, y).dispatchEvent(
+             new MouseEvent('click', {bubbles: true, cancelable: true, clientX: x, clientY: y}))""",
+        [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2],
+    )
+    expect(page.locator(".tab-btn.active")).to_have_attribute("data-tab", "search")
+    expect(page.locator("#tag-manage-modal, .tag-manage-dialog").first).to_be_hidden()
+
+
+@pytest.mark.parametrize("width", [640, 1280])
+def test_sources_list_is_the_box_that_scrolls_and_loads_more(
+    page: Page, mm_web_url: str, width: int
+) -> None:
+    """Scrolling the list, with no click, shows the next ten files of a folder."""
+    _boot(page, mm_web_url, width=width, height=700, files=30)
+    _open(page, "sources")
+    expect(page.locator(".source-item")).to_have_count(10)
+    expect(page.locator(".source-category-more-row[data-auto-more]")).to_have_count(1)
+
+    page.locator("#sources-list").evaluate("el => el.scrollTo(0, el.scrollHeight)")
+    expect(page.locator(".source-item")).to_have_count(20)
+    seen = page.evaluate(
+        """() => {
+          const list = document.querySelector('#sources-list');
+          const head = document.querySelector('.source-vendor-product-header');
+          const side = document.querySelector('.sources-sidebar');
+          return {
+            list: list.scrollTop > 0,
+            others: ['#tab-sources', '.sources-view', '.sources-layout', '.sources-sidebar']
+              .map(sel => document.querySelector(sel).scrollTop),
+            // The folder's header stays at the top of the list, on the sidebar's surface.
+            pinned: Math.abs(head.getBoundingClientRect().top - list.getBoundingClientRect().top) <= 1,
+            head: getComputedStyle(head).backgroundColor,
+            side: getComputedStyle(side).backgroundColor,
+          };
+        }"""
+    )
+    assert seen["list"] and seen["others"] == [0, 0, 0, 0] and seen["pinned"], seen
+    assert seen["head"] == seen["side"] == _token(page, "--surface"), seen
+
+
+def test_sources_detail_scrolls_under_its_back_button(page: Page, mm_web_url: str) -> None:
+    _boot(page, mm_web_url, width=640, height=700, tall=True)
+    _open(page, "sources", ".source-item")
+    expect(page.locator(".chunk-card")).to_have_count(7)
+    detail = page.locator(".chunks-browser")
+    detail.evaluate("el => el.scrollTo(0, el.scrollHeight)")
+    assert detail.evaluate("el => el.scrollTop") > 0
+    assert page.evaluate("document.querySelector('#tab-sources').scrollTop") == 0
+    expect(page.locator(".sources-mobile-back")).to_be_in_viewport()
+
+
+def test_only_a_chunk_taller_than_the_fold_can_be_opened(page: Page, mm_web_url: str) -> None:
+    """The fold is 120px in the stylesheet and in the script that marks the cards."""
+    _boot(page, mm_web_url, tall=True)
+    _open(page, "sources", ".source-item")
+    cards = page.locator(".chunk-card")
+    expect(cards).to_have_count(7)
+    expect(page.locator(".chunk-card-collapsible")).to_have_count(6)
+    expect(cards.first).not_to_have_class("chunk-card chunk-card-collapsible")
+
+    folded = page.locator(".chunk-card-collapsible").first
+    content = folded.locator(".chunk-card-content")
+    assert content.evaluate("el => [el.clientHeight, el.scrollHeight > 120]") == [120, True]
+    content.click()
+    expect(content).to_have_class("chunk-card-content expanded")
+    assert content.evaluate("el => el.clientHeight >= el.scrollHeight - 1 && el.clientHeight > 120")
+    content.click()
+    expect(content).to_have_class("chunk-card-content")
+    assert content.evaluate("el => el.clientHeight") == 120
+
+
+def test_home_namespace_badge_uses_the_caption_size(page: Page, mm_web_url: str) -> None:
+    """The badge class comes from Sources and is also drawn on Home."""
+    _boot(page, mm_web_url)
+    page.click('.tab-btn[data-tab="home"]')
+    badge = page.locator(".home-recent-item .source-ns-badge").first
+    expect(badge).to_be_visible()
+    assert badge.evaluate("el => getComputedStyle(el).fontSize") == _token(
+        page, "--text-xs", "font-size"
+    )
