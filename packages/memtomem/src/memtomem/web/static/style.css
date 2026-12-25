@@ -1037,7 +1037,11 @@ mark {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-.source-del-btn:hover { color: var(--danger); background: var(--fill-strong); }
+/* Opaque: a translucent fill adds to the tint of an open or hovered row, and
+   the red text on both is too faint in the dark theme. */
+.source-del-btn:hover {
+  color: var(--danger); background: color-mix(in srgb, var(--text) 11%, var(--surface));
+}
 
 /* Sources stats bar */
 /* A caption, not a box: the list below is the content. */
@@ -1472,7 +1476,9 @@ button:disabled { cursor: not-allowed; }
   font-family: inherit; white-space: nowrap;
 }
 .tag-action-btn:hover { background: var(--fill-strong); }
-.tag-action-btn.tag-action-danger:hover { background: var(--fill-strong); color: var(--danger); }
+.tag-action-btn.tag-action-danger:hover {
+  color: var(--danger); background: color-mix(in srgb, var(--text) 11%, var(--surface));
+}
 /* Keep actions reachable by keyboard even before hover reveals them. */
 .tag-action-btn:focus-visible { opacity: 1; outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -2029,13 +2035,16 @@ button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; f
 .source-group-header:hover .source-group-actions,
 .source-group-header:focus-within .source-group-actions { opacity: 1; }
 /* With a pointer the actions float over the end of the path line while they
-   are shown, so they leave no empty line behind while hidden. Touch and
-   narrow windows show them all the time, on a line of their own. */
+   are shown, so they leave no empty line behind while hidden. While hidden
+   they take no clicks: they cover the path, and a tap there opens the folder.
+   Touch and narrow windows show them all the time, on a line of their own. */
 @media (hover: hover) and (min-width: 761px) {
   .source-group-actions {
     position: absolute; top: 2px; right: 8px;
-    padding-left: 6px; background: var(--surface);
+    padding-left: 6px; background: var(--surface); pointer-events: none;
   }
+  .source-group-header:hover .source-group-actions,
+  .source-group-header:focus-within .source-group-actions { pointer-events: auto; }
 }
 .source-group-actions .btn-xs { font-size: var(--text-xs); padding: 2px 6px; }
 .source-group-remove:not(:disabled):hover { color: var(--danger); }

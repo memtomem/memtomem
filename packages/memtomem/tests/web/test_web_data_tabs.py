@@ -606,6 +606,30 @@ def test_chunk_delete_is_red_text_on_the_neutral_button(
     assert _contrast(page, ".chunk-card .card-delete-btn") >= 4.5
 
 
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_hovered_delete_actions_stay_readable_on_a_tinted_row(
+    page: Page, mm_web_url: str, theme: str
+) -> None:
+    """The row under the button is tinted too: open, or hovered with it."""
+    _boot(page, mm_web_url, theme=theme)
+    _open(page, "sources")
+    row = page.locator(".source-item").first
+    delete = row.locator(".source-del-btn")
+    delete.hover()
+    contrast = {"hovered row": _contrast(page, ".source-item .source-del-btn")}
+    row.click(position={"x": 5, "y": 5})
+    expect(row).to_have_class("source-item active")
+    delete.hover()
+    contrast["open row"] = _contrast(page, ".source-item .source-del-btn")
+
+    _open(page, "tags")
+    page.click("#tags-list-btn")
+    page.locator(".tag-row").first.hover(position={"x": 5, "y": 5})
+    page.locator(".tag-row .tag-action-danger").first.hover()
+    contrast["tag row"] = _contrast(page, ".tag-row .tag-action-danger")
+    assert {name: ratio for name, ratio in contrast.items() if ratio < 4.5} == {}, contrast
+
+
 def test_index_panel_is_a_plain_card(page: Page, mm_web_url: str) -> None:
     _boot(page, mm_web_url)
     _open(page, "index")
@@ -1149,11 +1173,12 @@ def test_source_actions_show_on_hover_and_on_keyboard_focus(page: Page, mm_web_u
     assert page.evaluate("matchMedia('(hover: hover)').matches")
     _open(page, "sources")
     _park_pointer(page)
+    # The hidden folder actions lie over the path, so they take no clicks.
     hidden = {
-        "folder": {**FOLDER_ACTIONS, "opacity": "0", "floats": True},
+        "folder": {**FOLDER_ACTIONS, "opacity": "0", "floats": True, "reachable": False},
         "file": {**FILE_ACTIONS, "opacity": "0", "floats": False},
     }
-    folder_shown = {**hidden, "folder": {**hidden["folder"], "opacity": "1"}}
+    folder_shown = {**hidden, "folder": {**hidden["folder"], "opacity": "1", "reachable": True}}
     file_shown = {**hidden, "file": {**hidden["file"], "opacity": "1"}}
     assert _source_actions(page) == hidden
 
