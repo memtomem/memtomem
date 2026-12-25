@@ -16,12 +16,14 @@ class NamespaceMixedUnderForceError(Exception):
     one, moving agent-scoped content into a searchable namespace with no way
     back (the day-file name encoding is one-way, so nothing on disk can
     restore it). Permanent, not retryable: re-running changes nothing. The
-    caller picks an out — an explicit namespace, ``reassign_namespaces=True``,
-    or splitting the file.
+    caller picks an out — ``force`` with an explicit namespace,
+    ``reassign_namespaces=True``, or a separate file per namespace. A run
+    without ``force`` is not one: it leaves unchanged chunks without the
+    vectors an embedding reset removed.
 
-    The message carries ``file_path.name`` only. Bulk error strings are echoed
-    verbatim through the web complete event and API responses, which redact
-    host paths.
+    The message carries no path and no filename. The web complete event and
+    API responses forward bulk error strings verbatim, so a host path must not
+    be in one, and the bulk paths prefix the basename themselves.
     """
 
     retryable = False
