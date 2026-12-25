@@ -3635,9 +3635,8 @@ class IndexEngine:
 
         if ns_decision.reason == "mixed_force_refused":
             # Reached only when a namespace-bearing upsert would follow. The
-            # absolute path goes to the log; the raised message carries the
-            # bare name because bulk error strings are echoed verbatim through
-            # the web complete event, which redacts host paths.
+            # absolute path goes to the log and stays out of the raised message:
+            # the web complete event forwards bulk error strings verbatim.
             logger.error(
                 "Refusing forced re-index of %s: chunks span namespaces %s",
                 file_path,
@@ -3647,13 +3646,20 @@ class IndexEngine:
             # flatten a per-file exception, and prefixing in two layers renders
             # ``mixed.md: mixed.md: …``. The single-file callers surface the
             # exception type itself, which names the file in the log above.
+            # Each sentence is pinned by a test. The last one is worded after
+            # ``print_missing_vector_advisory``, whose remedy leads back here.
             raise NamespaceMixedUnderForceError(
                 f"chunks span several namespaces "
                 f"({', '.join(sorted(ns_decision.stored))}) and a forced re-index "
-                "rewrites every one of them, so all rows would collapse into one "
-                "namespace. Re-run without --force, pass an explicit namespace to "
-                "choose the target, use --reassign-namespaces to apply the current "
-                "rules on purpose, or split the file per namespace."
+                "would put every current chunk in one namespace, so this file was "
+                "skipped. To do that on purpose, run "
+                "`mm index --force --namespace <name> <file>`, or "
+                "`mm index --reassign-namespaces <file>` to use the namespace the "
+                "current rules give. With embeddings enabled, a successful run of "
+                "either command also re-embeds the file. A forced re-index that "
+                "keeps the namespaces apart needs a separate file for each. A plain "
+                "`mm index <file>` does not restore missing vectors for chunks it "
+                "reports as unchanged."
             )
 
         # Always run hash-aware diff: ``compute_diff`` reuses existing chunk

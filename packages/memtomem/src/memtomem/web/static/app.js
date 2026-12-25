@@ -2863,10 +2863,17 @@ function renderEmbMismatchBanner() {
     }));
   }
   let text = t('banner.emb_mismatch', { details: parts.join(' / ') });
-  if (data.missing_setting) {
+  if (data.changed_while_open) {
+    text += ` ${t('banner.emb_changed_while_open')}`;
+  } else if (data.missing_setting) {
     text += ` ${t('banner.emb_missing_setting', { setting: data.missing_setting })}`;
   }
   msgEl.textContent = text;
+  // The server refuses a reset while the configured identity is incomplete. A
+  // server older than the store's stamp would apply the settings it started
+  // with and delete the vectors built since.
+  const resetBtn = qs('emb-reset-btn');
+  if (resetBtn) resetBtn.hidden = Boolean(data.missing_setting || data.changed_while_open);
 }
 
 async function checkEmbeddingMismatch() {
@@ -2882,8 +2889,6 @@ async function checkEmbeddingMismatch() {
     // Cache + render now; re-rendered on langchange if init wins the race.
     _embMismatchData = data;
     renderEmbMismatchBanner();
-    // The server refuses a reset while the configured identity is incomplete.
-    qs('emb-reset-btn').hidden = Boolean(data.missing_setting);
     show(banner);
 
     // Dismiss button
@@ -2903,6 +2908,13 @@ async function checkEmbeddingMismatch() {
         const current = await api('GET', '/api/embedding-status');
         if (!current.has_mismatch) {
           hide(banner);
+          return;
+        }
+        if (current.changed_while_open) {
+          // The stamp moved after the banner was drawn: show the restart
+          // advice, which also hides this button, and ask nothing.
+          _embMismatchData = current;
+          renderEmbMismatchBanner();
           return;
         }
         const empty = current.coverage?.total === 0 && current.vector_count === 0;

@@ -230,6 +230,7 @@ def _build_config(
     embedding_context: EmbeddingConfig | None = None,
     _override_snapshot: _ConfigFileSnapshot | None = None,
     _fragment_snapshots: tuple[_ConfigFileSnapshot, ...] | None = None,
+    _environ: Mapping[str, str] | None = None,
 ) -> Mem2MemConfig:
     """Shared layer replay, with normalization after the final profile selection.
 
@@ -237,6 +238,11 @@ def _build_config(
     Only non-mutable embedding inputs come from that context: copying its
     batch size would make a user pin compare equal to itself. Revalidate from
     explicit inputs so generated E5 defaults remain unpinned.
+
+    ``_environ`` replays the layers under that environment in place of the
+    process's, for the ``MEMTOMEM_*`` settings: the values the config starts
+    from, and which file values a variable holds back. It cannot be combined
+    with ``migrate``: :func:`load_config_overrides` refuses the pair.
     """
     # Writers supply the target file already read under its write lock.
     # This also avoids consulting the default file for an explicit config_path.
@@ -253,7 +259,7 @@ def _build_config(
         if not isinstance(override.data, dict):
             raise ValueError(f"config overrides in {override.path} must be a JSON object")
 
-    cfg = Mem2MemConfig()
+    cfg = Mem2MemConfig() if _environ is None else Mem2MemConfig.from_environment(_environ)
     # A save shares these reads between identity resolution and its comparand.
     # An explicitly empty snapshot must not pick up newly created fragments.
     fragments = (
@@ -261,13 +267,16 @@ def _build_config(
         if _fragment_snapshots is not None
         else tuple(_read_config_fragments(_config_d_path()))
     )
-    profile_context = _resolve_embedding_context(cfg, fragments, override, embedding_context)
+    profile_context = _resolve_embedding_context(
+        cfg, fragments, override, embedding_context, _environ
+    )
     load_config_d(
         cfg,
         quiet=quiet,
         strict=strict_fragments,
         indexing_profile_context=profile_context,
         _snapshots=fragments,
+        _environ=_environ,
     )
     if include_overrides:
         load_config_overrides(
@@ -276,6 +285,7 @@ def _build_config(
             strict=strict_overrides,
             indexing_profile_context=profile_context,
             _snapshot=override,
+            _environ=_environ,
         )
     if embedding_context is not None:
         cfg.embedding = rebase_embedding(embedding_context, cfg.embedding)
@@ -296,6 +306,7 @@ def _resolve_embedding_context(
     fragments: tuple[_ConfigFileSnapshot, ...],
     override: _ConfigFileSnapshot | None,
     embedding_context: EmbeddingConfig | None,
+    environ: Mapping[str, str] | None = None,
 ) -> EmbeddingConfig:
     """Resolve only embedding from an untouched seed and the captured inputs.
 
@@ -311,10 +322,15 @@ def _resolve_embedding_context(
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         _apply_config_fragments(
-            projection, (fragment.embedding_only() for fragment in fragments), report=False
+            projection,
+            (fragment.embedding_only() for fragment in fragments),
+            report=False,
+            environ=environ,
         )
         if override is not None:
-            _apply_override_snapshot(projection, override.embedding_only(), report=False)
+            _apply_override_snapshot(
+                projection, override.embedding_only(), report=False, environ=environ
+            )
     if embedding_context is not None:
         return rebase_embedding(embedding_context, projection.embedding)
     return projection.embedding

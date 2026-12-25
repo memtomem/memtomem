@@ -18,7 +18,7 @@ from memtomem.config import (
     coerce_and_validate,
 )
 from memtomem.inference_endpoints import InferenceEndpoint, remote_endpoints
-from memtomem.secret_masking import is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +212,7 @@ def config_set(key: str, value: str) -> None:
     fresh = _fresh_effective_config()
     effective = getattr(getattr(fresh, section_name), field_name)
 
-    click.echo(f"{key}: {_masked(field_name, old_val)} -> {_masked(field_name, coerced)}")
+    click.echo(f"{key}: {_masked(key, old_val)} -> {_masked(key, coerced)}")
     for line in _effect_lines(key, section_name, field_name, coerced, receipt, effective):
         click.echo(line)
     for line in egress_before.new_egress_lines(_EgressSnapshot.of(fresh)):
@@ -472,7 +472,7 @@ def _effect_lines(
         lines.append(
             click.style(
                 f"warning: {binding.name} {supplies} — the effective value is "
-                f"still {_masked(field_name, effective)}. config.json holds your value and "
+                f"still {_masked(key, effective)}. config.json holds your value and "
                 f"{remedy}",
                 fg="yellow",
             )
@@ -483,8 +483,8 @@ def _effect_lines(
         lines.append(
             click.style(
                 f"warning: a fresh load does not put {key} at "
-                f"{_masked(field_name, coerced)} — the effective value is "
-                f"{_masked(field_name, effective)}. Run 'mm config show' and check the "
+                f"{_masked(key, coerced)} — the effective value is "
+                f"{_masked(key, effective)}. Run 'mm config show' and check the "
                 f"log for the reason.",
                 fg="yellow",
             )
@@ -497,14 +497,12 @@ def _effect_lines(
         lower = "a lower layer (default, embedding profile, or config.d)"
         where = f"{env_var} or {lower}" if env_var else lower
         displaced = (
-            f" (it held {_masked(field_name, pinned_before)})"
-            if pruned
-            else " (it had no entry for it)"
+            f" (it held {_masked(key, pinned_before)})" if pruned else " (it had no entry for it)"
         )
         lines.append(
             click.style(
                 f"note: config.json does not pin {key}{displaced} — "
-                f"{_masked(field_name, coerced)} already comes from {where}, so the "
+                f"{_masked(key, coerced)} already comes from {where}, so the "
                 f"delta-only write had nothing to store. Use 'mm config unset {key}' "
                 f"when removal is the goal.",
                 fg="yellow",
@@ -513,10 +511,9 @@ def _effect_lines(
     return lines
 
 
-def _masked(field_name: str, value: object) -> str:
+def _masked(key: str, value: object) -> str:
     """Mask secrets before escaping a value for the CLI's text-only reports."""
-    masked = ("***" if value else "") if is_secret_key(field_name) else value
-    return _one_line(masked)
+    return _one_line(mask_secrets(value, key))
 
 
 def _unpinned_sources(keys: list[str]) -> dict[str, str]:
@@ -586,16 +583,14 @@ def _unpinned_sources(keys: list[str]) -> dict[str, str]:
             carries = "carries it in its JSON payload" if bindings[0].whole_section else "is set"
             out[key] = (
                 f"nothing to remove — {bindings[0].name} {carries} and supplies "
-                f"{_masked(field_name, effective)}"
+                f"{_masked(key, effective)}"
             )
         elif effective == default:
             out[key] = "already at default"
         else:
             # The value, not a layer: that it differs from the default does not
             # establish where it came from. See the docstring.
-            out[key] = (
-                f"nothing to remove — a fresh load puts it at {_masked(field_name, effective)}"
-            )
+            out[key] = f"nothing to remove — a fresh load puts it at {_masked(key, effective)}"
     return out
 
 

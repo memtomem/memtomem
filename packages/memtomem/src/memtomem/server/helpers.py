@@ -6,6 +6,7 @@ import re
 
 from memtomem.config import Mem2MemConfig
 from memtomem.embedding.identity import embedding_mismatch_config_fix
+from memtomem.secret_masking import mask_secrets
 
 #: The two partial-period spellings ``_parse_recall_date`` accepts. Matched
 #: against the whole value so a suffix cannot ride along unread.
@@ -157,8 +158,11 @@ def _dim_mismatch_hint(app: object) -> str | None:
         embedding_mismatch_config_fix(mismatch)
         or "`uv run mm embedding-reset --mode apply-current`"
     )
+    # A stamp that changed under this process need not differ in width, and
+    # the fix that follows asks the reader to compare every setting.
+    kind = "settings" if mismatch.get("changed_while_open") else "dimension"
     return (
-        f"Note: embedding dimension mismatch — DB stored "
+        f"Note: embedding {kind} mismatch — DB stored "
         f"{stored['provider']}/{stored['model']} ({stored['dimension']}d), "
         f"config uses {configured['provider']}/{configured['model']} "
         f"({configured['dimension']}d). Semantic search falls back to BM25 "
@@ -298,7 +302,4 @@ def _set_config_key(config: Mem2MemConfig, key: str, value: str) -> str:
     except ValueError as exc:
         return f"Cannot set '{key}': {exc}"
 
-    show_val = coerced
-    if field_name == "langfuse_secret_key" or field_name == "api_key":
-        show_val = "***" if coerced else ""
-    return f"Set {key} = {show_val!r}"
+    return f"Set {key} = {mask_secrets(coerced, key)!r}"

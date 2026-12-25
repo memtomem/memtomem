@@ -107,6 +107,17 @@ def _read_git_marker(path: Path) -> str | None:
     a 40 MB file at a plausible name cost 40 MB of resident memory on every
     discovery walk, status count and audit (measured).
     """
+    raw = _read_git_marker_bytes(path)
+    return None if raw is None else raw.decode("utf-8", errors="replace")
+
+
+def _read_git_marker_bytes(path: Path) -> bytes | None:
+    """:func:`_read_git_marker` before decoding, for a caller that needs the path it names.
+
+    Decoding with replacement is fine for telling a worktree from a submodule,
+    and wrong for a path that is then compared with another: a name that is not
+    UTF-8 would come back as a different name.
+    """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
         descriptor = os.open(path, flags)
@@ -122,7 +133,7 @@ def _read_git_marker(path: Path) -> str | None:
         os.close(descriptor)
     if len(raw) > _GIT_MARKER_LIMIT:
         return None
-    return raw.decode("utf-8", errors="replace")
+    return raw
 
 
 def _gitdir_target(directory: Path) -> Path | None:
@@ -250,6 +261,238 @@ def _is_main_checkout(directory: Path) -> bool:
         return stat_module.S_ISDIR(os.stat(directory / ".git").st_mode)
     except (OSError, ValueError):
         return False
+
+
+_GITFILE_PREFIX = b"gitdir: "
+
+
+def _marker_path(raw: bytes | None, base: Path, *, prefix: bytes = b"") -> Path | None:
+    """The one path a git metadata file names, byte for byte.
+
+    The file is ``prefix``, the path, and a line ending, which is what git
+    writes. Anything else is ``None`` instead of a best guess: a second line,
+    an empty path, a NUL, bytes the platform cannot decode. Only the line ending
+    is trimmed, so a name that ends in a space stays that name, and the bytes go
+    through ``os.fsdecode``, so on POSIX a name that is not UTF-8 stays that
+    name too. A relative path is relative to ``base``.
+    """
+    if raw is None:
+        return None
+    body = raw.rstrip(b"\r\n")
+    if prefix:
+        if not body.startswith(prefix):
+            return None
+        body = body[len(prefix) :]
+    if not body or b"\n" in body or b"\r" in body or b"\0" in body:
+        return None
+    try:
+        named = Path(os.fsdecode(body))
+    except UnicodeDecodeError:
+        # Windows decodes strictly: bytes that are no path there name nothing.
+        return None
+    return named if named.is_absolute() else base / named
+
+
+def _is_own_directory(path: Path) -> bool | None:
+    """Whether ``path`` is a directory in its own right: not a symlink, not a junction.
+
+    ``None`` when it cannot be examined. Absent answers False.
+    """
+    try:
+        status = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        return None
+    return stat_module.S_ISDIR(status.st_mode) and not os.path.isjunction(path)
+
+
+class WorktreeListUnreadable(Exception):
+    """A registered repository's record of its worktrees is there and could not be read."""
+
+
+class WorktreeOwnerAmbiguous(WorktreeListUnreadable):
+    """Two registered roots are confirmed for the deepest worktree holding the path.
+
+    A subclass, because the caller is in the same position: the path may
+    belong to a project, and which one is not known.
+    """
+
+
+def _is_no_marker(path: Path) -> bool:
+    """Whether ``path``, which :func:`_read_git_marker_bytes` gave nothing for, holds no marker.
+
+    True for what is certainly not one: nothing there, a directory, a file over
+    the size limit. False for a regular file of a readable size that still
+    could not be read, and for anything that cannot be examined. The read
+    itself already happened on one descriptor; this second look only sorts a
+    failure into "not a worktree" or "cannot tell", and a change between the
+    two moves an answer between those and nowhere else.
+    """
+    try:
+        status = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        # ``ValueError``: an embedded NUL, which no file's name has.
+        return True
+    except OSError:
+        return False
+    return not stat_module.S_ISREG(status.st_mode) or status.st_size > _GIT_MARKER_LIMIT
+
+
+def _worktree_names_admin(top: Path, admin: Path) -> bool | None:
+    """Whether ``top/.git`` is a git file naming the administration directory ``admin``.
+
+    Compared as files, not as spellings, so a relative path, a symlinked parent
+    or another letter case of the same directory still agree. ``None`` when it
+    cannot be told: the file is there and unreadable, or the comparison failed
+    for a reason other than a missing directory.
+    """
+    marker = top / ".git"
+    raw = _read_git_marker_bytes(marker)
+    if raw is None:
+        return False if _is_no_marker(marker) else None
+    forward = _marker_path(raw, top, prefix=_GITFILE_PREFIX)
+    if forward is None:
+        return False
+    try:
+        return os.path.samefile(forward, admin)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        return None
+
+
+def linked_worktree_main_root(
+    path: Path, main_roots: Iterable[Path], *, strict: bool = False
+) -> Path | None:
+    """The root in ``main_roots`` whose repository has a linked worktree holding ``path``.
+
+    For project memory, not for indexing: it decides which registered project
+    a directory outside all of them belongs to, so the question is asked from
+    the side that is already trusted. Each root in ``main_roots`` is a
+    registered project. If it is its repository's main checkout
+    (``<root>/.git`` is a directory), git keeps that repository's linked
+    worktrees in ``<root>/.git/worktrees/<name>/gitdir``, one file per
+    worktree, naming the worktree's own ``.git`` file. ``path`` belongs to the
+    root when it is at or below such a worktree's top and the worktree's
+    ``.git`` file names that same administration directory.
+
+    Nothing in ``path``'s own directory can claim a project: a ``.git`` file
+    there counts only where the registered repository already lists the
+    directory. The second half removes a stale listing — a worktree deleted
+    without ``git worktree prune`` whose path now holds something else. That
+    makes the rule the one git applies: a directory git itself treats as this
+    repository's worktree is this project's. It is not a stronger rule than
+    that. A directory put at a listed path, with a ``.git`` file naming the
+    listed administration directory, is the worktree as far as git and this
+    function can tell.
+
+    A root that is not a main checkout lists nothing: a project registered
+    above its repository or in a subdirectory of it, a bare repository, a
+    checkout whose git directory is elsewhere. So does one whose ``.git``,
+    ``.git/worktrees`` or record directory is a symlink or a junction. Git
+    follows those; this does not, because two registered roots that reach one
+    administration directory would both be confirmed for the same worktree,
+    and which of them answered would depend on the order they are listed in.
+    Read from each root's own directories, a worktree has one owner as far as
+    links go. Any other way two roots reach one administration directory, a
+    bind mount for one, is caught by what it does: when two roots are confirmed
+    for the deepest worktree holding ``path``, neither answers. With ``strict``
+    that raises :class:`WorktreeOwnerAmbiguous`; without, the answer is
+    ``None``.
+
+    A list, a record or a worktree's ``.git`` file that is there and cannot be
+    read is a different case from one that is absent: ``path`` may or may not
+    be a worktree of that project. With ``strict`` that raises
+    :class:`WorktreeListUnreadable` when it could change the answer, because
+    the caller is about to read with a filter for which "no project" means
+    every project. It could when the worktree it belongs to cannot be placed
+    (the list, a record, or the directory a record names), and when it is the
+    ``.git`` file of a worktree deeper than the deepest one confirmed. A
+    confirmed worktree is the answer whatever could not be read above it, so
+    the order of ``main_roots`` never matters. Without ``strict`` the same
+    condition answers ``None``, not the shallower worktree that was confirmed:
+    a write is placed by this answer too, and must not land in a project the
+    directory may not belong to.
+
+    ``path`` must already be resolved. The deepest worktree top wins, as the
+    deepest registered root does for containment.
+    """
+    best_root: Path | None = None
+    best_depth = -1
+    # Something whose worktree cannot be placed, and the deepest worktree
+    # holding ``path`` whose ``.git`` file could not be read.
+    unplaced = False
+    unreadable_depth = -1
+    # A second root confirmed for the deepest worktree found so far.
+    contested = False
+    seen: set[Path] = set()
+    for root in main_roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        worktrees = root / ".git" / "worktrees"
+        own = _is_own_directory(root / ".git")
+        if own:
+            own = _is_own_directory(worktrees)
+        if own is None:
+            unplaced = True
+        if not own:
+            continue
+        try:
+            with os.scandir(worktrees) as entries:
+                names = sorted(
+                    entry.name
+                    for entry in entries
+                    if not entry.is_symlink() and not entry.is_junction()
+                )
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            unplaced = True
+            continue
+        for name in names:
+            admin = worktrees / name
+            backlink = admin / "gitdir"
+            raw = _read_git_marker_bytes(backlink)
+            if raw is None:
+                unplaced = unplaced or not _is_no_marker(backlink)
+                continue
+            marker = _marker_path(raw, admin)
+            if marker is None or marker.name != ".git":
+                continue
+            try:
+                # Strictly: a part of the way that cannot be examined would
+                # otherwise come back as its spelling and compare as "not here".
+                top = marker.parent.resolve(strict=True)
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                # No such directory, so nothing is in it.
+                continue
+            except (OSError, RuntimeError):
+                # ``RuntimeError``: a symlink loop on the way (3.12).
+                unplaced = True
+                continue
+            if not path.is_relative_to(top):
+                continue
+            depth = len(top.parts)
+            confirmed = _worktree_names_admin(top, admin)
+            if confirmed is None:
+                unreadable_depth = max(unreadable_depth, depth)
+            elif confirmed and depth > best_depth:
+                best_root = root
+                best_depth = depth
+                contested = False
+            elif confirmed and depth == best_depth and root != best_root:
+                contested = True
+    if unplaced or unreadable_depth > best_depth:
+        if strict:
+            raise WorktreeListUnreadable
+        return None
+    if contested:
+        if strict:
+            raise WorktreeOwnerAmbiguous
+        return None
+    return best_root
 
 
 #: Memo for one walk, purge or audit. Keys are ``(fact, directory)`` and hold

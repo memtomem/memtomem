@@ -75,9 +75,9 @@ Placement matters twice:
   namespace, so there is nothing to collapse, and refusing first would strand
   a deleted file's chunks as permanently searchable content.
 
-The message carries the file's bare name. Bulk error strings are echoed
-verbatim through the web complete event and API responses, which redact host
-paths; the absolute path goes to the server log.
+The message carries neither the file's name nor its path. The bulk paths
+prefix the basename, and the web complete event and API responses forward bulk
+error strings verbatim; the absolute path goes to the server log.
 
 A caller that pins the namespace explicitly *bypasses* this refusal — an
 explicit namespace is caller intent and always wins. That is a hazard for the

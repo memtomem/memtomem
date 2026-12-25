@@ -71,6 +71,15 @@ CREATE_CHUNKS_FTS_SQL = (
     "USING fts5(content, source_file, tokenize='unicode61', prefix='1 2 3')"
 )
 
+# What ``sqlite_master`` holds for the table of a store created before the
+# prefix index, with each run of whitespace as one space: SQLite keeps the
+# statement's text from the table name on, and that statement was written over
+# two indented lines. ``SqliteBackend.keyword_index_is_legacy`` compares with
+# this and nothing else: only a table with that definition matches (#4428).
+LEGACY_CHUNKS_FTS_STORED_SQL = (
+    "CREATE VIRTUAL TABLE chunks_fts USING fts5(content, source_file, tokenize='unicode61')"
+)
+
 # One-shot adoption key for consolidation summaries written before
 # ``chunks.origin`` existed (#2161). Bump (``..._v2``) to re-run.
 _ORIGIN_BACKFILL_KEY = "origin_backfill_v1"
