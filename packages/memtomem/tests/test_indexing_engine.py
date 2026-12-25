@@ -2278,7 +2278,22 @@ class TestBulkNamespacePrepass:
 
         # Named exactly once: the exception carries no filename because the
         # bulk wrapper prefixes the basename when it flattens per-file errors.
-        assert [err for err in stats.errors if err.count("mixed.md") == 1]
+        (refusal,) = [err for err in stats.errors if err.count("mixed.md") == 1]
+        # The whole text, so that dropping any sentence fails here (#4442).
+        # The old first remedy, a re-run without --force, restores no vectors
+        # after an embedding reset; TestMixedNamespaceRefusalRemedies checks
+        # what each sentence claims.
+        assert refusal.endswith(
+            "chunks span several namespaces (aaa, bbb) and a forced re-index would "
+            "put every current chunk in one namespace, so this file was skipped. "
+            "To do that on purpose, run `mm index --force --namespace <name> <file>`, "
+            "or `mm index --reassign-namespaces <file>` to use the namespace the "
+            "current rules give. With embeddings enabled, either command also "
+            "re-embeds the file. A forced re-index that keeps the namespaces apart "
+            "needs a separate file for each. A plain `mm index <file>` does not "
+            "restore missing vectors for chunks it reports as unchanged."
+        )
+        assert "without --force" not in refusal
         # Permanent: re-running changes nothing, so it must not be queued for
         # retry alongside genuine store outages.
         assert stats.retryable_errors == ()
@@ -2567,6 +2582,123 @@ class TestBulkNamespacePrepass:
         assert stats.namespaces_preserved_against_rules == 0
         assert stats.namespaces_reassigned == 0
         assert stats.namespace_moves == ()
+
+
+class TestMixedNamespaceRefusalRemedies:
+    """#4442: what the mixed-namespace refusal says about each way out.
+
+    The state is the one the refusal meets after
+    ``mm embedding-reset --mode apply-current``: a file whose two chunks sit in
+    two namespaces, a rule that names a third, and no vectors.
+    """
+
+    _BODY_ONE = "first section sentence here. " * 40
+    _BODY_TWO = "second section sentence here. " * 40
+
+    @classmethod
+    def _text(cls, tag: str) -> str:
+        return f"# t\n\n## one\n\n> tags: [{tag}]\n\n{cls._BODY_ONE}\n\n## two\n\n{cls._BODY_TWO}\n"
+
+    @staticmethod
+    async def _rows(components, fp) -> dict[str, str]:
+        chunks = await components.storage.list_chunks_by_source(fp)
+        return {str(c.id): c.metadata.namespace for c in chunks}
+
+    async def _seed(self, components, memory_dir):
+        engine = components.index_engine
+        embedder = AsyncMock()
+        embedder.embed_texts = AsyncMock(
+            side_effect=lambda texts, **_: [[0.1] * 1024 for _ in texts]
+        )
+        embedder.dimension = 1024
+        embedder.model_name = "stub"
+        engine._embedder = embedder
+        fp = memory_dir / "mixed.md"
+        fp.write_text(self._text("alpha"), encoding="utf-8")
+        await engine.index_file(fp, namespace="first", ingress_guarded=True)
+        chunks = await components.storage.list_chunks_by_source(fp)
+        assert len(chunks) == 2
+        moved = str(chunks[1].id)
+        db = components.storage._get_db()
+        db.execute("UPDATE chunks SET namespace = ? WHERE id = ?", ("second", moved))
+        db.commit()
+        rows = await self._rows(components, fp)
+        assert sorted(rows.values()) == ["first", "second"]
+        assert len(await components.storage.get_embeddings_for_chunks(list(rows))) == 2
+        _install_rules(
+            engine,
+            [NamespacePolicyRule(path_glob=f"{memory_dir.as_posix()}/**", namespace="ruled")],
+        )
+        await components.storage.reset_embedding_meta(
+            dimension=1024, provider="onnx", model="bge-m3"
+        )
+        assert await components.storage.get_embeddings_for_chunks(list(rows)) == {}
+        embedder.embed_texts.reset_mock()
+        return fp, rows, embedder
+
+    async def test_force_skips_the_file_and_embeds_nothing(self, components, memory_dir):
+        fp, rows, embedder = await self._seed(components, memory_dir)
+
+        stats = await components.index_engine.index_path(memory_dir, force=True)
+
+        assert [err for err in stats.errors if "so this file was skipped" in err]
+        assert await self._rows(components, fp) == rows
+        assert await components.storage.get_embeddings_for_chunks(list(rows)) == {}
+        embedder.embed_texts.assert_not_awaited()
+
+    async def test_a_plain_run_leaves_unchanged_chunks_without_vectors(
+        self, components, memory_dir
+    ):
+        fp, rows, _ = await self._seed(components, memory_dir)
+
+        stats = await components.index_engine.index_path(memory_dir)
+
+        assert not stats.errors
+        assert stats.chunks_missing_vectors == 2
+        assert await self._rows(components, fp) == rows
+        assert await components.storage.get_embeddings_for_chunks(list(rows)) == {}
+
+    async def test_a_plain_run_after_a_tag_edit_restores_no_vector_either(
+        self, components, memory_dir
+    ):
+        """A tag edit is written without embedding, so that chunk is still
+        one the run reports as unchanged."""
+        fp, rows, embedder = await self._seed(components, memory_dir)
+        fp.write_text(self._text("beta"), encoding="utf-8")
+
+        stats = await components.index_engine.index_path(memory_dir)
+
+        assert not stats.errors
+        chunks = await components.storage.list_chunks_by_source(fp)
+        assert {str(c.id) for c in chunks} == set(rows)
+        assert any("beta" in c.metadata.tags for c in chunks)
+        assert stats.chunks_missing_vectors == 2
+        assert await components.storage.get_embeddings_for_chunks(list(rows)) == {}
+        embedder.embed_texts.assert_not_awaited()
+
+    async def test_force_with_a_namespace_moves_and_embeds_every_chunk(
+        self, components, memory_dir
+    ):
+        fp, rows, _ = await self._seed(components, memory_dir)
+
+        stats = await components.index_engine.index_path(memory_dir, force=True, namespace="chosen")
+
+        assert not stats.errors
+        after = await self._rows(components, fp)
+        assert sorted(after.values()) == ["chosen", "chosen"]
+        assert set(await components.storage.get_embeddings_for_chunks(list(after))) == set(after)
+
+    async def test_reassign_moves_to_the_ruled_namespace_and_embeds_every_chunk(
+        self, components, memory_dir
+    ):
+        fp, rows, _ = await self._seed(components, memory_dir)
+
+        stats = await components.index_engine.index_path(memory_dir, reassign_namespaces=True)
+
+        assert not stats.errors
+        after = await self._rows(components, fp)
+        assert sorted(after.values()) == ["ruled", "ruled"]
+        assert set(await components.storage.get_embeddings_for_chunks(list(after))) == set(after)
 
 
 class TestBoundNewSourceNamespace:

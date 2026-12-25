@@ -123,6 +123,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The refusal of a forced re-index on a file in several namespaces no longer advises a run
+  without `--force` (#4442).** After `mm embedding-reset --mode apply-current` that run restored no
+  vectors and pointed back to `mm index --force`, which was refused again. The error now names
+  `mm index --force --namespace <name> <file>` and `mm index --reassign-namespaces <file>`, and says
+  that a plain `mm index` does not restore missing vectors for chunks it reports as unchanged.
+
 - **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
   #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
   say so, and when the change turns off reranking with Cohere, they add that those servers may still
