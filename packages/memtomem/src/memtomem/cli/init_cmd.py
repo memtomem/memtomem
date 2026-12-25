@@ -39,7 +39,7 @@ from memtomem._claude_plugin_contract import LAUNCH_ENV
 from memtomem._runtime_paths import _hint_quote, scrub_text
 from memtomem.cli.init_presets import PRESETS, _VALID_PRESETS, get_preset
 from memtomem.config import EmbeddingConfig, validate_default_namespace_write
-from memtomem.secret_masking import MASK, is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets, shown_name
 from memtomem.cli.wizard import (
     StepRetry,
     WizardCancel,
@@ -1782,14 +1782,9 @@ def _fmt_config_value(v: object) -> str:
 
 
 def _fmt_config_setting(key: str, v: object) -> str:
-    """:func:`_fmt_config_value` for the flat *key*, with a credential masked
-    as ``mm config show`` masks it.
-
-    Every segment of *key* counts, because flattening leaves a value nested
-    under a secret key with an ordinary last segment."""
-    if any(is_secret_key(part) for part in key.split(".")) and v not in (None, ""):
-        return MASK
-    return _fmt_config_value(mask_secrets(v))
+    """:func:`_fmt_config_value` for the flat *key*, without the credentials in it,
+    as ``mm config show`` prints it."""
+    return _fmt_config_value(mask_secrets(v, key))
 
 
 # Canonical config keys that hold credentials, endpoints, or user-curated
@@ -1925,7 +1920,7 @@ def _emit_reset_block(
     )
     for key, value, default_val in sorted(drops):
         click.secho(
-            f"    [-] {scrub_text(key)} = {_fmt_config_setting(key, value)}   "
+            f"    [-] {scrub_text(shown_name(key))} = {_fmt_config_setting(key, value)}   "
             f"(built-in default: {_fmt_config_setting(key, default_val)})",
             fg="cyan",
         )
@@ -1984,7 +1979,7 @@ def _emit_preserved_block(
     )
     for key, value, default_val in sorted(flagged):
         click.secho(
-            f"    [!] {scrub_text(key)} = {_fmt_config_setting(key, value)}   "
+            f"    [!] {scrub_text(shown_name(key))} = {_fmt_config_setting(key, value)}   "
             f"(built-in default: {_fmt_config_setting(key, default_val)})",
             fg="yellow",
         )

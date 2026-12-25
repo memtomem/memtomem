@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1058,6 +1059,119 @@ def test_command_reads_paths_below_a_project_in_a_subdirectory(
             (memory,) = json.loads(result.output)["memories"]
             (one,) = memory["citations"]
             assert (cwd, one["status"], one["current_path"]) == (cwd, "moved", "app/src/moved.py")
+
+
+def _add_user_note(comp) -> None:
+    """A user-tier note, which tells "no project" from "nothing was read"."""
+    (user_dir,) = comp.config.indexing.memory_dirs
+    (user_dir / "mine.md").write_text(
+        "## Mine\n\n> created: 2026-01-02T00:00:00+00:00\n\nSee src/client.py.\n",
+        encoding="utf-8",
+    )
+    asyncio.run(comp.index_engine.index_path(user_dir))
+
+
+def _read_by_the_command() -> tuple[int, list[str]]:
+    """How many memories a run without ``--scope`` scanned, and the files of those citing code."""
+    from memtomem.cli import cli
+
+    result = CliRunner().invoke(cli, ["memory", "verify", "--json", "--all"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    return payload["scanned"], sorted(Path(m["source"]).name for m in payload["memories"])
+
+
+#: The project's three notes, two of which cite code, and the user note.
+WITH_THE_PROJECT = (4, ["mine.md", "n.md", "n.md"])
+ONLY_THE_USER_NOTE = (1, ["mine.md"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs unprivileged symlinks")
+def test_command_in_a_worktree_two_projects_list_reads_neither(
+    configured, repo, tmp_path, monkeypatch
+):
+    """The lookup gives no project there (ADR-0050), and git is not asked for another answer."""
+    from memtomem.cli import cli
+    from memtomem.indexing import dir_stats
+
+    linked = tmp_path / "linked"
+    repo.git("worktree", "add", "-q", "--detach", str(linked))
+    monkeypatch.chdir(linked)
+    _add_user_note(configured)
+    runner = CliRunner()
+    assert _read_by_the_command() == WITH_THE_PROJECT
+
+    # A second registered root that reaches the same git directory. A symlink stands
+    # in for a bind mount, with the check that refuses links switched off.
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    (alias / ".git").symlink_to(repo.root / ".git", target_is_directory=True)
+    monkeypatch.setattr(dir_stats, "_is_own_directory", lambda _path: True)
+    tier = alias / ".memtomem" / "memories"
+    tier.mkdir(parents=True)
+    indexing = configured.config.indexing
+    monkeypatch.setattr(indexing, "project_memory_dirs", [*indexing.project_memory_dirs, tier])
+    (tier / "theirs.md").write_text(
+        "## Theirs\n\n> created: 2026-01-02T00:00:00+00:00\n\nSee src/client.py.\n",
+        encoding="utf-8",
+    )
+    asyncio.run(configured.index_engine.index_path(tier))
+
+    assert _read_by_the_command() == ONLY_THE_USER_NOTE
+    refused = runner.invoke(cli, ["memory", "verify", "--scope", "project_shared"])
+    assert refused.exit_code == 1
+    assert "Two registered projects list the same git worktree" in refused.output
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs a file mode that denies reading",
+)
+def test_command_in_a_worktree_whose_record_cannot_be_read_reads_no_project(
+    configured, repo, tmp_path, monkeypatch
+):
+    """Git still names the main worktree there, which the lookup declines to go by."""
+    from memtomem.cli import cli
+
+    linked = tmp_path / "linked"
+    repo.git("worktree", "add", "-q", "--detach", str(linked))
+    monkeypatch.chdir(linked)
+    _add_user_note(configured)
+    runner = CliRunner()
+    assert _read_by_the_command() == WITH_THE_PROJECT
+
+    (record,) = (repo.root / ".git" / "worktrees").glob("*/gitdir")
+    record.chmod(0)
+    try:
+        read = _read_by_the_command()
+        refused = runner.invoke(cli, ["memory", "verify", "--scope", "project_shared"])
+    finally:
+        record.chmod(0o644)
+    assert read == ONLY_THE_USER_NOTE
+    assert refused.exit_code == 1
+    assert "list of git worktrees could not be read" in refused.output
+
+
+def test_command_judges_the_main_worktree_git_names_by_containment_alone(
+    configured, repo, tmp_path, monkeypatch
+):
+    """The place git names is not this directory, so a worktree found there is not its project."""
+    other = Repo(tmp_path / "other")
+    other.write("a.py", "x\n")
+    other.commit(day(0))
+    # The registered repository's worktree, nested in the unregistered one.
+    nested = other.root / "sub"
+    repo.git("worktree", "add", "-q", "--detach", str(nested))
+    linked = tmp_path / "linked"
+    other.git("worktree", "add", "-q", "--detach", str(linked))
+    (linked / "sub").mkdir()
+    _add_user_note(configured)
+
+    monkeypatch.chdir(nested)
+    assert _read_by_the_command() == WITH_THE_PROJECT
+    # ``linked/sub`` has ``other/sub`` for its counterpart and is no worktree of ``repo``.
+    monkeypatch.chdir(linked / "sub")
+    assert _read_by_the_command() == ONLY_THE_USER_NOTE
 
 
 def test_command_outside_every_project(configured, tmp_path, monkeypatch):

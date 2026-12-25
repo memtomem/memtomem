@@ -280,6 +280,62 @@ class ProjectContextUnresolved(RuntimeError):
         super().__init__(PROJECT_CONTEXT_UNRESOLVED_MESSAGE)
 
 
+# What could not be read may be the list itself, a record in it, a worktree it
+# names or that worktree's ``.git`` file, so the remedy names all of them.
+PROJECT_WORKTREES_UNREADABLE_REMEDY = (
+    "the .git directory of every registered project, and each linked worktree it lists with "
+    "the .git file in it, readable to memtomem and try again."
+)
+
+PROJECT_WORKTREES_UNREADABLE_MESSAGE = (
+    "A registered project's list of git worktrees could not be read, so whether the working "
+    "directory is one of that project's worktrees is unknown and a project-tier scope cannot "
+    'be limited to it. Leave the project tiers out of scope (omit it, or pass "user"), or '
+    "make " + PROJECT_WORKTREES_UNREADABLE_REMEDY
+)
+
+
+# Two registered roots that reach one git directory, by a bind mount for one.
+PROJECT_WORKTREE_OWNER_AMBIGUOUS_REMEDY = (
+    "Keep one of those projects in indexing.project_memory_dirs and try again."
+)
+
+PROJECT_WORKTREE_OWNER_AMBIGUOUS_MESSAGE = (
+    "Two registered projects list the same git worktree, so which of them the working "
+    "directory belongs to is unknown and a project-tier scope cannot be limited to it. Leave "
+    'the project tiers out of scope (omit it, or pass "user"). '
+    + PROJECT_WORKTREE_OWNER_AMBIGUOUS_REMEDY
+)
+
+
+class ProjectWorktreesUnreadable(ProjectContextUnresolved):
+    """A read names a project tier, and a registered repository's worktrees cannot be read (#3948).
+
+    Raised by the project-context lookup for a directory that no registered
+    root contains, only for a ``scope`` that reaches a project tier: the
+    directory may be a linked worktree of the project whose list is
+    unreadable, and answering "outside every project" would read every
+    project's rows. A subclass, so every surface that reports
+    :class:`ProjectContextUnresolved` reports this with its own message; the
+    remedy differs, the kind of refusal does not. The message names no path,
+    since the repository may be another project's.
+
+    ``ambiguous`` is the other way the owner is unknown: everything could be
+    read, and two registered projects are confirmed for the same worktree.
+    One class, because every caller treats the two alike; the flag picks the
+    message, whose remedy differs.
+    """
+
+    def __init__(self, *, ambiguous: bool = False) -> None:
+        self.ambiguous = ambiguous
+        RuntimeError.__init__(
+            self,
+            PROJECT_WORKTREE_OWNER_AMBIGUOUS_MESSAGE
+            if ambiguous
+            else PROJECT_WORKTREES_UNREADABLE_MESSAGE,
+        )
+
+
 class FeedbackConflictError(ValueError):
     """Raised when relevance feedback would silently overwrite a different judgment.
 

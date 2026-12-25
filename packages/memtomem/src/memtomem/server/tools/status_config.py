@@ -45,7 +45,7 @@ from memtomem.server.helpers import (
     _set_config_key,
     mcp_saved_fields,
 )
-from memtomem.secret_masking import is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
 if TYPE_CHECKING:
@@ -435,6 +435,39 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
     }
 
 
+# A store this large or larger is told when its keyword index has no prefix
+# index. The saving grew with the store and showed no crossover in six
+# sub-samples of one 48,519-chunk store: with 100 questions (median 14 words)
+# the keyword statements of 10,000 chunks went from 119 to 51 ms at the median,
+# and those of 1,000 chunks from 15 to 7 ms (#4428).
+_PREFIX_INDEX_NOTICE_MIN_CHUNKS = 10_000
+
+
+async def _prefix_index_warning(storage: object, total_chunks: int) -> dict | None:
+    """The notice for a large store whose keyword index has no prefix index (#4428).
+
+    *total_chunks* is every chunk row of the store. The ``fix`` names the
+    guide and no command: its steps check the store and the tokenizer before
+    the rebuild, which this report cannot do for another process.
+    """
+    if total_chunks < _PREFIX_INDEX_NOTICE_MIN_CHUNKS:
+        return None
+    probe = getattr(storage, "keyword_index_is_legacy", None)
+    if probe is None or not await probe():
+        return None
+    return {
+        "kind": "keyword_index_no_prefix_index",
+        "chunks": total_chunks,
+        "detail": "This store's keyword index has no prefix index. Search still works, "
+        "but keyword matching can be slower, especially for long queries.",
+        "fix": "rebuild the keyword index once, following the steps in the guide: "
+        "before rebuilding, check the store and the intended tokenizer, and afterwards "
+        "the tokenizer the rebuild reports. The rebuild holds the store's write lock "
+        "while it runs",
+        "doc": "docs/guides/configuration.md#prefix-index-of-the-keyword-table",
+    }
+
+
 def _shared_daemon_runtime(app: AppContext) -> dict[str, object]:
     """``{"shared_daemon": {...}}`` inside a shared daemon (#3381), else ``{}``.
 
@@ -490,6 +523,14 @@ async def collect_status_report(app: AppContext) -> dict:
         project_root = None
         project_context_unavailable = True
     bound_root = getattr(app, "bound_project_root", None)
+    # Containment gives a root the cwd is in. One it is not in was reached
+    # through a linked git worktree of that project's main checkout (#3948).
+    through_worktree = (
+        project_root is not None
+        and bound_root is None
+        and cwd is not None
+        and not cwd.is_relative_to(project_root)
+    )
 
     stored = getattr(app.storage, "stored_embedding_info", None)
     if stored:
@@ -692,6 +733,17 @@ async def collect_status_report(app: AppContext) -> dict:
     tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
+    else:
+        # Not beside a tokenizer warning: both of those remedies end in a
+        # rebuild of the keyword index, and every rebuild creates the table
+        # with the prefix index. A store still without it shows this in the
+        # next report. An advisory, so a failed read reports nothing.
+        try:
+            prefix_warning = await _prefix_index_warning(app.storage, stats["total_chunks"])
+            if prefix_warning is not None:
+                warnings.append(prefix_warning)
+        except Exception:
+            logger.debug("keyword index probe failed", exc_info=True)
     # #1619: an explicitly enabled MMR silently does nothing without dense
     # retrieval (no vectors to diversify over) — surface the mismatch where
     # BM25-only operators will see it. MMR defaults to disabled, so this
@@ -791,6 +843,8 @@ async def collect_status_report(app: AppContext) -> dict:
                 if bound_root is not None
                 else "unavailable"
                 if project_context_unavailable
+                else "linked_worktree"
+                if through_worktree
                 else "cwd"
             ),
             **_shared_daemon_runtime(app),
@@ -1193,6 +1247,16 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
             ),
         ),
     ]
+    # Its own line: workflows read ``Project root:`` as a path with at most a
+    # trailing `` (bound)``.
+    if runtime.get("project_context_source") == "linked_worktree":
+        lines.append(
+            StatusLine(
+                "kv",
+                key="Linked worktree:".ljust(17),
+                value="CWD is a git worktree of this project's main checkout",
+            )
+        )
     if shared := runtime.get("shared_daemon"):
         lines.append(
             StatusLine(
@@ -1598,8 +1662,6 @@ async def mem_config(
 
             suffix = _persistence_suffix(key, receipt)
             result += suffix
-            if is_secret_key(key.rsplit(".", 1)[-1]):
-                return f"Set {key} = '***'{suffix}"
         return result
 
     config_dict = mask_secrets(app.config.model_dump())
