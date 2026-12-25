@@ -128,7 +128,13 @@ def test_a_stored_case_spelling_that_became_a_link_does_not_change_owners(roots)
     nested = named / "child"
     nested.mkdir()
     key = str(other / "child" / "old.md")
-    assert not swept_on_remove(key, norm_dir_prefix(nested), [])
+    prefix = norm_dir_prefix(nested)
+    assert root_relative_path(key, prefix) is None
+    assert _longest_owning_prefix(key, [prefix]) is None
+    assert resolve_owning_memory_dir(Path(key), [nested], resolved=True) is None
+    assert not swept_on_remove(key, prefix, [])
+    # Nor does it protect the row when the spelling it was stored under goes.
+    assert swept_on_remove(key, str(other), [prefix])
 
 
 @pytest.mark.parametrize(

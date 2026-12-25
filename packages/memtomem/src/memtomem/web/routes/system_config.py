@@ -1041,8 +1041,8 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
 
     ``IndexingConfig.check_read_only_roots_disjoint`` refuses the two lists
     together on the next load, which can keep memtomem from starting (#4451).
-    That check compares spellings. This one also knows an existing directory
-    under another case, since the caller creates the directory next.
+    Here it is asked before the caller creates the directory. Both checks know
+    an existing directory under another case.
     """
     for entry in protected:
         if resolves_under_any_root(resolved, [entry]) or resolves_under_any_root(entry, [resolved]):

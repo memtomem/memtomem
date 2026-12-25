@@ -7060,13 +7060,17 @@ class TestRemoveMemoryDirChunkCleanup:
         assert self._deleted(app) == [key]
 
     @pytest.mark.usefixtures("folds_unicode_forms")
+    @pytest.mark.parametrize(
+        ("stored_under", "survivor"),
+        [("Notes", "keep"), pytest.param("notes", "Notes", id="the-alias-stays-a-root")],
+    )
     async def test_remove_keeps_rows_under_a_case_alias(
-        self, app, client: AsyncClient, tmp_path: Path, monkeypatch
+        self, app, client: AsyncClient, tmp_path: Path, monkeypatch, stored_under, survivor
     ) -> None:
         base = tmp_path.resolve()
-        removed, other = base / "notes", base / "Notes"
-        key = other / CAFE_NFC / "stored.md"
-        app.state.config.indexing.memory_dirs = [removed, base / "keep"]
+        removed = base / "notes"
+        key = base / stored_under / CAFE_NFC / "stored.md"
+        app.state.config.indexing.memory_dirs = [removed, base / survivor]
         self._serve_rows(app, [(key, 4)])
         monkeypatch.setattr("memtomem.storage.sqlite_helpers._source_identity", lambda p: (1, 1))
         with patch("memtomem.web.routes.system.save_config_overrides"):
