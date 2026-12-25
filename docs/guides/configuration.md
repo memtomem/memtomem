@@ -232,8 +232,10 @@ A save is refused when a restart would not accept a section you changed. This
 happens when your change does not fit another value that a restart uses. For
 example, with `rerank.min_pool` 100 saved and 10 set at runtime, persisting
 `rerank.max_pool` 50 is refused. `embedding` and `indexing` are checked together.
-A fault in a section you did not change does not refuse the save, and stays in
-the file. `mm config show` lists the values that are set now, also when a restart
+This check does not refuse the save for a fault in a section you did not change,
+and the fault stays in the file. The checks that ran before it still apply: `mm
+config set` refuses an edit of another setting while the chunk sizes do not fit
+the embedding profile. `mm config show` lists the values that are set now, also when a restart
 would not accept them. What helps depends on where the other value comes from:
 
 - You changed it at runtime only: save both in one change, or the other one
@@ -244,13 +246,17 @@ would not accept them. What helps depends on where the other value comes from:
 
 `POST /api/config/save` saves the running configuration without naming fields.
 It writes every value that differs from the lower layers, runtime changes
-included, and removes the entries that match them, with two exceptions. It does
+included, and removes the entries that match them, with three exceptions. It
+leaves a section of `config.json` that
+[failed validation](#a-section-that-failed-validation) as it is. It does
 not remove an entry that an environment variable hides. It also does not remove
 the entries of a section that a `config.d/` fragment sets while that section, or
 the whole fragment, is ignored because it is not valid; `indexing` counts as
-such a section while a fragment's `embedding` is ignored. The second exception
-does not cover an entry whose value you changed at runtime,
-`indexing.memory_dirs`, or a fragment of which only one field is skipped
+such a section while a fragment's `embedding` is ignored. This last exception
+covers an entry only while the running value equals the one the file gives when
+the save reads it: not after you changed the value at runtime, and not after
+another process changed the entry. It does not cover `indexing.memory_dirs`, or
+a fragment of which only one field is skipped
 ([#4437](https://github.com/memtomem/memtomem/issues/4437)).
 
 An entry that stays can conflict with a fragment that you fix later, and the

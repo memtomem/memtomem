@@ -179,7 +179,6 @@ def test_the_first_unnamed_save_after_the_fix_removes_a_redundant_entry(path: Pa
     assert "rerank" not in _disk(path)
 
 
-@CHANGED
 @pytest.mark.parametrize(
     ("at_load", "at_save", "kept"),
     [
@@ -187,12 +186,8 @@ def test_the_first_unnamed_save_after_the_fix_removes_a_redundant_entry(path: Pa
         pytest.param(REJECTED, {}, False, id="fixed-after-the-load"),
     ],
 )
-def test_the_fragment_as_the_save_reads_it_decides(
-    path: Path,
-    at_load: dict[str, Any],
-    at_save: dict[str, Any],
-    kept: bool,
-    changed: set[str] | None,
+def test_the_fragment_as_an_unnamed_save_reads_it_decides(
+    path: Path, at_load: dict[str, Any], at_save: dict[str, Any], kept: bool
 ) -> None:
     """Not the one the running config was loaded with."""
     _write(path, PIN)
@@ -200,9 +195,31 @@ def test_the_fragment_as_the_save_reads_it_decides(
     config = _load()
     config.search.default_top_k = 7
     _fragment(path, at_save)
-    save_config_overrides(config, changed=changed)
+    save_config_overrides(config)
 
     assert ("rerank" in _disk(path)) is kept
+
+
+@pytest.mark.parametrize(
+    ("at_load", "at_save", "written"),
+    [
+        pytest.param({}, {"search": {"default_top_k": 7}}, False, id="set-after-the-load"),
+        pytest.param({"search": {"default_top_k": 7}}, {}, True, id="removed-after-the-load"),
+    ],
+)
+def test_the_fragment_as_a_named_save_reads_it_decides(
+    path: Path, at_load: dict[str, Any], at_save: dict[str, Any], written: bool
+) -> None:
+    """A named save leaves ``rerank`` alone (#4431), so its own field shows it."""
+    _write(path, PIN)
+    _fragment(path, at_load)
+    config = _load()
+    config.search.default_top_k = 7
+    _fragment(path, at_save)
+    save_config_overrides(config, changed={TOP_K})
+
+    assert ("search" in _disk(path)) is written
+    assert "rerank" in _disk(path)
 
 
 def test_a_runtime_edit_is_not_combined_with_the_value_it_replaced(path: Path) -> None:

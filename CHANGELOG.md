@@ -344,7 +344,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   A redundant `indexing.memory_dirs` is still removed, unless a variable sets it or `indexing` or
   `embedding` is ignored. And a persisted edit is refused when a restart would not accept the
   section, for example because it is valid only beside a runtime value that is not saved. `POST
-  /api/config/save` still saves every running value.
+  /api/config/save` still saves running values without naming fields; the configuration guide
+  lists what it leaves alone.
 
 - **The `auto_discover` migration no longer saves `MEMTOMEM_INDEXING__MEMORY_DIRS` over the
   `memory_dirs` in `config.json` (#4388).** Starting with the variable set replaced the saved
