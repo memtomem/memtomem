@@ -85,6 +85,12 @@ Checks (per configured ``memory_dir``):
   availability or reindexing is unresolved, including present files that
   cannot be indexed. Advisory; repair and reindex wanted files, or explicitly
   purge confirmed deletions with ``mm gc orphan-sources --apply``.
+* **unchecked_path** — paths the OS refused a ``stat`` of (no search
+  permission on a directory above them, mostly): a file of the dir, a stored
+  source, a link target, or the dir itself. A refusal is not an absence, so
+  such a path is not reported as gone, stale or broken, and ``--fix`` leaves
+  its pointer (#4438). Such a pointer is no evidence of a listing either: the
+  file it may name can still be an ``index_orphan``. Advisory.
 * **convention_violation** — an index/meta file (``MEMORY.md`` / ``README.md``
   for a ``claude-memory`` dir) indexed as searchable content despite the
   provider convention.
@@ -155,6 +161,7 @@ does.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from collections import Counter
@@ -833,7 +840,43 @@ def parse_memory_index(text: str) -> ParsedIndex:
 
 # ── Pure: link classification ───────────────────────────────────────
 
-LinkClass = Literal["ok", "missing_target", "outside_root", "url", "anchor"]
+LinkClass = Literal["ok", "missing_target", "outside_root", "url", "anchor", "unchecked_target"]
+
+_PathState = Literal["file", "dir", "other", "absent", "unchecked"]
+
+
+def _probe(path: Path) -> tuple[_PathState, str | None]:
+    """What *path* is, following links, and the error class when that is unknown.
+
+    The one question this command asks of a memory path, in place of
+    ``Path.exists()`` / ``is_file()`` / ``is_dir()``. For a ``stat`` that is
+    denied those raise on Python 3.12 and 3.13 and answer ``False`` on 3.14, so
+    the first ended the whole report and the second called a live file deleted
+    (#4438). ``absent`` keeps the verdicts those paths had; ``unchecked`` is
+    evidence of nothing (``indexing.dir_stats.stat_kind``).
+    """
+    from memtomem.indexing.dir_stats import stat_kind
+
+    return stat_kind(path)
+
+
+def _probe_memory_dir(configured: Path) -> tuple[_PathState, str | None]:
+    """What a memory dir is: a refusal of either spelling, else the resolved one's answer.
+
+    A refusal of the dir as configured comes first, because a non-strict
+    resolution drops a component it cannot read, and what is left can be
+    another directory. Everything else is asked of the resolved path, which is
+    the one the walk reads: ``gone/../notes`` is ``notes`` to it, and nothing
+    at all to the OS.
+    """
+    from memtomem.storage.sqlite_helpers import resolve_path
+
+    state, error = _probe(configured)
+    resolved = resolve_path(configured)
+    if state == "unchecked" or resolved == configured:
+        return state, error
+    return _probe(resolved)
+
 
 # A URL needs an explicit ``scheme://`` (so a Windows drive ``C:\…`` isn't
 # misread as a scheme) plus the ``mailto:`` special case.
@@ -845,7 +888,14 @@ def _is_url(target: str) -> bool:
 
 
 def classify_link(target: str, *, root: Path, source_dir: Path) -> LinkClass:
+    """Classify a link target relative to the memory dir (:func:`_classify_link`)."""
+    return _classify_link(target, root=root, source_dir=source_dir)[0]
+
+
+def _classify_link(target: str, *, root: Path, source_dir: Path) -> tuple[LinkClass, str | None]:
     """Classify an index/markdown link target.
+
+    The second value is the error class behind an ``unchecked_target``.
 
     ``root`` is the memory dir (links may not escape it); ``source_dir`` is
     the directory of the file the link lives in (for resolving relatives).
@@ -855,24 +905,38 @@ def classify_link(target: str, *, root: Path, source_dir: Path) -> LinkClass:
     """
     t = target.strip()
     if not t or t.startswith("#"):
-        return "anchor"  # in-page anchor or empty — not a file reference
+        return "anchor", None  # in-page anchor or empty — not a file reference
     if _is_url(t):
-        return "url"
+        return "url", None
     path_part = t.split("#", 1)[0]  # strip ``file.md#section`` anchor suffix
     if not path_part:
-        return "anchor"
+        return "anchor", None
     raw = Path(path_part).expanduser()
     base = raw if raw.is_absolute() else (source_dir / raw)
+    # A refusal is looked for on the target as written, which the OS follows
+    # itself: the non-strict resolution below drops a component it cannot
+    # read, so behind a denied directory ``resolved`` can name a path that was
+    # never the target. It only ever adds ``unchecked_target``. Every other
+    # answer is the one the resolved path gives, as before: ``gone/../ok.md``
+    # is ``ok.md`` to ``resolve()`` and nothing at all to the OS.
+    written, written_error = _probe(base)
     try:
         resolved = base.resolve()
         root_resolved = root.resolve()
     except (OSError, RuntimeError):
-        return "missing_target"
+        if written == "unchecked":
+            return "unchecked_target", written_error
+        return "missing_target", None
     try:
         resolved.relative_to(root_resolved)
     except ValueError:
-        return "outside_root"
-    return "ok" if resolved.exists() else "missing_target"
+        return "outside_root", None
+    if written == "unchecked":
+        return "unchecked_target", written_error
+    state, error = _probe(resolved)
+    if state == "unchecked":
+        return "unchecked_target", error
+    return ("missing_target" if state == "absent" else "ok"), None
 
 
 # ── Pure: budget measurement ────────────────────────────────────────
@@ -960,6 +1024,9 @@ class DirReport:
     disk_indexable: int
     db_covered: int
     findings: list[Finding] = field(default_factory=list)
+    # The dir could not be read at all, which ``exists=False`` alone would
+    # print as "missing". Not part of the JSON: the finding carries it there.
+    unreadable: bool = False
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -1049,6 +1116,11 @@ _SOURCE_SIGNALS_SQL = (
 )
 
 
+def _store_file_present(db: Path) -> bool:
+    """Whether the store file is there to open; one that cannot be checked is not."""
+    return _probe(db)[0] not in ("absent", "unchecked")
+
+
 def _read_source_signals(
     db_path: Path,
 ) -> list[tuple[Path, int, str | None, int, float, float]] | None:
@@ -1070,7 +1142,7 @@ def _read_source_signals(
     db = db_path.expanduser()
     if not db.is_absolute():
         db = db.absolute()
-    if not db.exists():
+    if not _store_file_present(db):
         return None
     conn: sqlite3.Connection | None = None
     try:
@@ -1091,7 +1163,7 @@ def _read_source_signals(
 def _read_held_source_paths(db_path: Path) -> set[str]:
     """Read persisted visibility holds without opening a writing backend."""
     db = db_path.expanduser().absolute()
-    if not db.exists():
+    if not _store_file_present(db):
         return set()
     conn: sqlite3.Connection | None = None
     try:
@@ -1121,7 +1193,7 @@ def _open_readonly_db(db_path: Path) -> sqlite3.Connection | None:
     db = db_path.expanduser()
     if not db.is_absolute():
         db = db.absolute()
-    if not db.exists():
+    if not _store_file_present(db):
         return None
     conn: sqlite3.Connection | None = None
     try:
@@ -1491,6 +1563,14 @@ def _read_dir_namespaces(db_path: Path, dir_key: str) -> dict[str, set[str]] | N
     return namespaces
 
 
+class _TargetUnchecked(Exception):
+    """The file a link resolves to could not be checked, so no namespace is claimed for it.
+
+    Not the ``None`` of :func:`_rebuild_namespace`, which says the rebuild
+    writes no row: that is an answer, and this is the lack of one.
+    """
+
+
 def _rebuild_namespace(
     engine: object,
     path: Path,
@@ -1512,7 +1592,13 @@ def _rebuild_namespace(
     if fold_path_form(str(target)) != source_key:
         return None  # relinked since discovery: the rows are another file's
     if not same_resolution(target, path):
-        if not engine.discover_indexable_files(target):  # type: ignore[attr-defined]
+        unchecked: list[tuple[Path, str]] = []
+        found = engine.discover_indexable_files(  # type: ignore[attr-defined]
+            target, unchecked=unchecked
+        )
+        if unchecked:
+            raise _TargetUnchecked
+        if not found:
             return None
         writes_rows = _rechunk(engine, target).writes_rows
     if not writes_rows:
@@ -1845,6 +1931,21 @@ def _label(path: Path, root: Path) -> str:
         return path.name
 
 
+def _unchecked_finding(unchecked: dict[str, str]) -> Finding:
+    """The ``unchecked_path`` finding for *unchecked*, a label -> error class map."""
+    return Finding(
+        check="unchecked_path",
+        severity="warn",
+        summary=(
+            f"{len(unchecked)} path(s) could not be checked — the operating system "
+            "refused the look, which says nothing about whether they exist, so they "
+            "are not reported as missing, stale or broken (restore read and search "
+            "permission on the path and its parent directories, then run this again)"
+        ),
+        items=[f"{label} [{error}]" for label, error in sorted(unchecked.items())],
+    )
+
+
 def _analyze_dir(
     *,
     dir_path: Path,
@@ -1874,8 +1975,40 @@ def _analyze_dir(
     from memtomem.indexing.engine import resolve_owning_memory_dir
     from memtomem.storage.sqlite_helpers import norm_path, resolve_path
 
-    resolved_dir = resolve_path(dir_path.expanduser())
-    exists = resolved_dir.is_dir()
+    configured = dir_path.expanduser()
+    resolved_dir = resolve_path(configured)
+    # What could not be checked, by path, with the error class. Every entry is
+    # named in ``unchecked_path`` at the end.
+    unchecked: dict[str, str] = {}
+    # Asked before the resolved path is used for anything: behind a refused look
+    # it can be another directory, which is not ours to report on.
+    dir_state, dir_error = _probe_memory_dir(configured)
+    if dir_state == "unchecked":
+        category = categorize_memory_dir(dir_path)
+        return DirReport(
+            path=str(configured),
+            category=category,
+            index_file=provider_index_file(category),
+            exists=False,
+            disk_indexable=0,
+            db_covered=0,
+            unreadable=True,
+            findings=[
+                _unchecked_finding({f"{configured} (the directory itself)": dir_error or "OSError"})
+            ],
+        )
+    exists = dir_state == "dir"
+    unlisted = False
+    if exists:
+        # A directory can be searched and not listed (mode 0111): what it holds
+        # by name still answers, and what it holds that nothing names is unseen.
+        try:
+            os.scandir(resolved_dir).close()
+        except OSError as exc:
+            unlisted = True
+            unchecked[f"{resolved_dir} (could not be listed, so files in it are not seen)"] = type(
+                exc
+            ).__name__
     category = categorize_memory_dir(dir_path)
     index_file_name = provider_index_file(category)
     excluded = index_excluded_filenames(category)
@@ -1885,7 +2018,24 @@ def _analyze_dir(
     # faithful to the real indexer), keeping only the files this dir is the
     # most-specific owner of (symmetry with the DB bucketing in
     # ``_gather_reports`` — a nested child root owns its own subtree).
-    disk_files = engine.discover_indexable_files(resolved_dir)  # type: ignore[attr-defined]
+    walk_unchecked: list[tuple[Path, str]] = []
+    disk_files = engine.discover_indexable_files(  # type: ignore[attr-defined]
+        resolved_dir, unchecked=walk_unchecked
+    )
+    for entry, error in walk_unchecked:
+        if entry != resolved_dir:
+            # Named by the root that owns the entry where it sits, without
+            # resolving it: where it leads is what could not be read. An entry
+            # whose owner cannot be told stays here. By full path, as a stored
+            # source is named, so a file that is both shows once.
+            owning = resolve_owning_memory_dir(entry, memory_dirs, resolved=True)
+            if owning is None or norm_path(owning) == dir_key:
+                unchecked[str(entry)] = error
+        elif not unlisted:
+            unlisted = True
+            unchecked[f"{resolved_dir} (the walk stopped early, so files in it are not seen)"] = (
+                error
+            )
     disk_norm: dict[str, Path] = {}
     # Kept apart from ``disk_norm``, whose keys are resolved paths: a ``z.py``
     # symlink to ``a.md`` takes that note's slot there.
@@ -1986,9 +2136,13 @@ def _analyze_dir(
             if not stored or key in emptied:
                 emptied.add(key)
                 continue
-            rebuilt = _rebuild_namespace(
-                engine, candidate_path, key, writes_rows[key], resolved_roots
-            )
+            try:
+                rebuilt = _rebuild_namespace(
+                    engine, candidate_path, key, writes_rows[key], resolved_roots
+                )
+            except _TargetUnchecked:
+                not_compared += 1
+                continue
             if rebuilt is not None and stored != {rebuilt}:
                 names = ", ".join(sorted(stored))
                 moved.append(f"{_label(candidate_path, resolved_dir)}: {names} -> {rebuilt}")
@@ -2078,22 +2232,35 @@ def _analyze_dir(
     stale: list[str] = []
     archived: list[str] = []
     held_missing: list[str] = []
+    held = held_sources or set()
+    # One look per stored source that either check below asks about. A source
+    # that could not be checked is in neither: not gone, not held, not extra.
+    absent_sources: set[str] = set()
+    for k, row in db_norm.items():
+        if k in disk_norm and k not in held:
+            continue
+        probe_state, probe_error = _probe(Path(row[0]))
+        if probe_state == "unchecked":
+            unchecked[str(row[0])] = probe_error or "OSError"
+        elif probe_state == "absent":
+            absent_sources.add(k)
+    unchecked_sources = {k for k, row in db_norm.items() if str(row[0]) in unchecked}
     held_present = [
         str(row[0])
         for k, row in db_norm.items()
-        if k in (held_sources or set()) and Path(row[0]).exists()
+        if k in held and k not in absent_sources and k not in unchecked_sources
     ]
     violations: list[str] = []
     unexpected: list[str] = []
     for k, row in db_norm.items():
-        if k in disk_norm:
+        if k in disk_norm or k in unchecked_sources:
             continue
         src = row[0]
-        if not Path(src).exists():
+        if k in absent_sources:
             if k in (held_sources or set()):
                 held_missing.append(str(src))
-            # ``exists()`` is also False for errors such as a symlink loop;
-            # only a confirmed absence makes a retained source an archive.
+            # ``absent`` also covers errors such as a symlink loop; only a
+            # confirmed absence makes a retained source an archive.
             elif retain.retains_key(str(src)) and source_state(Path(src)) == "missing":
                 archived.append(str(src))
             else:
@@ -2152,7 +2319,8 @@ def _analyze_dir(
                 items=sorted(violations),
             )
         )
-    if unexpected:
+    # "Outside the indexable set" is a statement about a walk that saw the dir.
+    if unexpected and not unlisted:
         report.findings.append(
             Finding(
                 check="db_extra",
@@ -2205,7 +2373,12 @@ def _analyze_dir(
             index_file_name=index_file_name,
             disk_norm=disk_norm,
             norm_path=norm_path,
+            unchecked=unchecked,
         )
+
+    report.unreadable = unlisted
+    if unchecked:
+        report.findings.append(_unchecked_finding(unchecked))
 
     return report
 
@@ -2217,6 +2390,7 @@ def _analyze_index_file(
     index_file_name: str,
     disk_norm: dict[str, Path],
     norm_path: object,
+    unchecked: dict[str, str],
 ) -> None:
     """Broken-link, dangling-wikilink, index-orphan and budget checks against
     the TOC file."""
@@ -2285,12 +2459,17 @@ def _analyze_index_file(
             ambiguous_items.append(f"L{entry.line_no} [{entry.unreadable_reason}] {entry.target}")
             ambiguous_line_nos.add(entry.line_no)
             continue
-        cls = classify_link(entry.target, root=root, source_dir=root)
+        cls, error = _classify_link(entry.target, root=root, source_dir=root)
         if cls in ("missing_target", "outside_root"):
             broken.append(f"L{entry.line_no} [{cls}] {entry.target}")
         elif cls == "ok":
             resolved = (root / entry.target.split("#", 1)[0]).resolve()
             listed_norm.add(norm_path(resolved))  # type: ignore[operator]
+        elif cls == "unchecked_target":
+            # Not counted as listed: which file the pointer names is the thing
+            # that could not be read, and a guess could hide another file's
+            # ``index_orphan``.
+            unchecked[f"{index_file_name} L{entry.line_no} → {entry.target}"] = error or "OSError"
     # A line that meant a pointer the parser could not resolve has no entry to
     # speak for it, so it is reported from the source text. It is reported
     # whether or not a readable pointer shares the line: an unread ``[B](b.md``
@@ -2350,9 +2529,11 @@ def _analyze_index_file(
         if not name:
             continue
         candidate = name if name.endswith(".md") else name + ".md"
-        cls = classify_link(candidate, root=root, source_dir=root)
+        cls, error = _classify_link(candidate, root=root, source_dir=root)
         if cls in ("missing_target", "outside_root"):
             dangling.append(f"L{line_no} [{cls}] [[{target}]] → {candidate}")
+        elif cls == "unchecked_target":
+            unchecked[f"{index_file_name} L{line_no} → [[{target}]]"] = error or "OSError"
     if dangling:
         report.findings.append(
             Finding(
@@ -2575,7 +2756,9 @@ def _emit_human(reports: list[DirReport]) -> None:
             continue
         header = f"{r.path}"
         suffix = []
-        if not r.exists:
+        if r.unreadable:
+            suffix.append("unreadable")
+        elif not r.exists:
             suffix.append("missing")
         if r.index_file:
             suffix.append(f"index={r.index_file}")
@@ -3059,8 +3242,29 @@ def _run_fix(
     Skipping is a per-*line* partition, not a whole-run refusal: one
     non-conforming line no longer blocks fixing the rest of the file.
     """
+    from memtomem.config import categorize_memory_dir, provider_index_file
+
     results: list[FixFileResult] = []
-    fixable, read_only_refused = _collect_fixable(inspect_dirs, read_only_roots)
+    checked_dirs: list[Path] = []
+    for d in inspect_dirs:
+        # Asked before the dir is resolved, as the report does: behind a refused
+        # look the resolved path can be another directory, and its index is not
+        # ours to edit (#4438). An error, not a skip: the repair was asked for.
+        state, error = _probe_memory_dir(d.expanduser())
+        toc = provider_index_file(categorize_memory_dir(d))
+        if state == "unchecked" and toc:
+            results.append(
+                FixFileResult(
+                    str(d.expanduser()),
+                    toc,
+                    applied=apply,
+                    removed=[],
+                    error=f"the directory could not be checked ({error})",
+                )
+            )
+        else:
+            checked_dirs.append(d)
+    fixable, read_only_refused = _collect_fixable(checked_dirs, read_only_roots)
     for resolved, index_path, index_file_name in fixable:
         try:
             # T1 (analysis snapshot). Terminator-stripped ``raw`` is CRLF-agnostic,
