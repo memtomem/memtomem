@@ -25,6 +25,7 @@ from memtomem.config import (
     env_bindings_for,
     memory_dir_kind,
     persistence_suffix,
+    rejected_embedding_files,
     rejected_section_error,
     rejected_sections,
     UnusableConfigFileError,
@@ -1691,7 +1692,9 @@ async def memory_dirs_status(
 
 
 @router.get("/embedding-status", response_model=EmbeddingStatusResponse)
-async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusResponse:
+async def get_embedding_status(
+    request: Request, storage=Depends(get_storage)
+) -> EmbeddingStatusResponse:
     # ``stored_embedding_info`` reads the writer synchronously; wait for
     # another task's transaction first, with no ``await`` before the read (#3182).
     await wait_for_writer(storage, detail=WRITER_BUSY_READ_DETAIL)
@@ -1732,6 +1735,8 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
 
     # Only the reset dialog needs the raw count, including orphan vectors.
     vector_count = await embedding_vector_count(storage)
+    # Read after the last ``await``: a reload may have replaced it meanwhile.
+    config = request.app.state.config
     return EmbeddingStatusResponse(
         has_mismatch=True,
         dimension_mismatch=mismatch["dimension_mismatch"],
@@ -1745,8 +1750,13 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
             }
         ),
         configured=EmbeddingConfigInfo(**mismatch["configured"]),
-        missing_setting=missing_identity_setting(
-            mismatch["configured"].get("provider"), mismatch["configured"].get("model")
+        # What the reset route judges now, not what the store was opened with:
+        # a hot reload replaces the config and leaves both the record and the
+        # embedder alone (#4458).
+        rejected_config=rejected_embedding_files(config),
+        missing_setting=missing_identity_setting(config.embedding.provider, config.embedding.model),
+        restart_required=_config_left_live_embedder(
+            config, getattr(request.app.state, "live_embedding_identity", None)
         ),
         changed_while_open=bool(mismatch.get("changed_while_open")),
         coverage=coverage_out,
@@ -1866,6 +1876,17 @@ async def get_model_readiness(
         embedder=embedder_component,
         reranker=reranker_component,
     )
+
+
+def _config_left_live_embedder(config, live: EmbeddingIdentity | None) -> bool:
+    """Whether the reset route would refuse because the config was reloaded."""
+    if live is None:
+        return False
+    try:
+        return not EmbeddingIdentity.from_config(config.embedding).same_vectors_as(live)
+    except ValueError:
+        # An unreadable artifact manifest. The status still has to answer.
+        return False
 
 
 def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: EmbeddingIdentity) -> str:

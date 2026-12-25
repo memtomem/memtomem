@@ -2835,6 +2835,14 @@ checkEmbeddingMismatch();
 // feedback_i18n_init_order_race.
 let _embMismatchData = null;
 
+/** Whether the server would refuse a reset, or it could delete newer vectors. */
+function _embResetBlocked(data) {
+  return Boolean(
+    data.changed_while_open || data.rejected_config?.length
+    || data.missing_setting || data.restart_required
+  );
+}
+
 /** Build the banner message from the cached payload using the current
  *  locale. Safe to call repeatedly (langchange); no-op when no mismatch
  *  is showing or the banner DOM isn't present. */
@@ -2865,15 +2873,19 @@ function renderEmbMismatchBanner() {
   let text = t('banner.emb_mismatch', { details: parts.join(' / ') });
   if (data.changed_while_open) {
     text += ` ${t('banner.emb_changed_while_open')}`;
+  } else if (data.rejected_config?.length) {
+    text += ` ${t('banner.emb_rejected_config', { files: data.rejected_config.join(', ') })}`;
   } else if (data.missing_setting) {
     text += ` ${t('banner.emb_missing_setting', { setting: data.missing_setting })}`;
+  } else if (data.restart_required) {
+    text += ` ${t('banner.emb_restart_required')}`;
   }
   msgEl.textContent = text;
   // The server refuses a reset while the configured identity is incomplete. A
   // server older than the store's stamp would apply the settings it started
   // with and delete the vectors built since.
   const resetBtn = qs('emb-reset-btn');
-  if (resetBtn) resetBtn.hidden = Boolean(data.missing_setting || data.changed_while_open);
+  if (resetBtn) resetBtn.hidden = _embResetBlocked(data);
 }
 
 async function checkEmbeddingMismatch() {
@@ -2910,9 +2922,9 @@ async function checkEmbeddingMismatch() {
           hide(banner);
           return;
         }
-        if (current.changed_while_open) {
-          // The stamp moved after the banner was drawn: show the restart
-          // advice, which also hides this button, and ask nothing.
+        if (_embResetBlocked(current)) {
+          // Something changed after the banner was drawn: show what to do
+          // instead, which also hides this button, and ask nothing.
           _embMismatchData = current;
           renderEmbMismatchBanner();
           return;

@@ -212,3 +212,49 @@ describe('stamp changed while the server ran (#4444)', () => {
     window.close();
   });
 });
+
+describe('reasons the server refuses a reset (#4458)', () => {
+  const REASONS = [
+    ['missing_setting', 'embedding.model', 'set embedding.model in your configuration', 'embedding.model 값을 지정'],
+    ['rejected_config', ['config.json', 'config.d/20.json'], 'could not be used: config.json, config.d/20.json.', '설정 파일이 있습니다: config.json, config.d/20.json.'],
+    ['restart_required', true, 'The configuration changed after `mm web` started.', '시작된 뒤 설정이 바뀌었습니다'],
+  ];
+
+  it.each(REASONS)('%s hides the reset and says what to do', async (key, value, en, ko) => {
+    const { window } = await bootApp({
+      apiResponses: { '/api/embedding-status': { ...MISMATCH, [key]: value } },
+    });
+    await flush(window);
+    const msg = window.document.getElementById('emb-banner-msg');
+    expect(msg.textContent).toContain(en);
+    expect(window.document.getElementById('emb-reset-btn').hidden).toBe(true);
+    await window.I18N.setLang('ko');
+    await flush(window);
+    expect(msg.textContent).toContain(ko);
+    window.close();
+  });
+
+  it.each(REASONS)('%s found at the click opens no confirmation', async (key, value, en) => {
+    const apiResponses = {
+      '/api/embedding-status': { ...MISMATCH, rejected_config: [], restart_required: false },
+    };
+    const { window } = await bootApp({ apiResponses });
+    await flush(window);
+    const { document } = window;
+    const button = document.getElementById('emb-reset-btn');
+    expect(button.hidden).toBe(false);
+    const modal = document.getElementById('confirm-modal');
+    let opened = false;
+    new window.MutationObserver(() => { if (!modal.hidden) opened = true; })
+      .observe(modal, { attributes: true });
+
+    apiResponses['/api/embedding-status'] = { ...MISMATCH, [key]: value };
+    button.click();
+    await flush(window);
+
+    expect(opened).toBe(false);
+    expect(button.hidden).toBe(true);
+    expect(document.getElementById('emb-banner-msg').textContent).toContain(en);
+    window.close();
+  });
+});

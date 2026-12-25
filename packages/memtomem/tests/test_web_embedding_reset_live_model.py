@@ -484,3 +484,146 @@ async def test_a_stamp_that_changed_under_the_server_is_reported(site) -> None:
         assert status["changed_while_open"] is True
         assert status["missing_setting"] is None
         assert (status["stored"]["model"], status["configured"]["model"]) == ("model-b", "model-a")
+
+
+EMPTY = {**OLLAMA_A, "model": ""}
+BROKEN = {"embedding": "invalid"}
+#: What each reason leaves in ``GET /api/embedding-status`` when it is absent.
+NO_REASON = {"missing_setting": None, "rejected_config": [], "restart_required": False}
+
+
+def _fragment(site, content: dict) -> None:
+    folder = site._config.parent / "config.d"
+    folder.mkdir(exist_ok=True)
+    (folder / "20.json").write_text(json.dumps(content), encoding="utf-8")
+
+
+async def _index_error(server, site) -> str:
+    site.note.write_text(site.note.read_text(encoding="utf-8") + "\nmore\n", encoding="utf-8")
+    stats = await server.app.state.index_engine.index_file(site.note, force=True)
+    (error,) = stats.errors
+    return error
+
+
+@pytest.mark.parametrize(
+    "started, reloaded, reasons",
+    [
+        pytest.param(OLLAMA_B, None, {}, id="unchanged"),
+        pytest.param(
+            OLLAMA_B,
+            EMPTY,
+            {"missing_setting": "embedding.model", "restart_required": True},
+            id="to-no-model",
+        ),
+        pytest.param(EMPTY, OLLAMA_B, {"restart_required": True}, id="from-no-model"),
+        pytest.param(OLLAMA_B, OLLAMA_A, {"restart_required": True}, id="back-to-the-stored"),
+    ],
+)
+async def test_the_status_gives_a_reason_exactly_when_the_reset_is_refused(
+    site, started: dict, reloaded: dict | None, reasons: dict
+) -> None:
+    """Both judge the live config, not the one the store was opened with (#4458)."""
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+    site.configure(started)
+    async with site.serve() as server:
+        if reloaded is not None:
+            site.configure(reloaded)
+            await _reload(server)
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["has_mismatch"] is True
+        assert {key: status[key] for key in NO_REASON} == NO_REASON | reasons
+
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == (409 if reasons else 200), resp.text
+
+
+@pytest.mark.parametrize("model", [OLLAMA_B, EMPTY], ids=["model", "no-model"])
+async def test_advice_names_a_config_file_that_could_not_be_used(site, model: dict) -> None:
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+    site.configure(model)
+    _fragment(site, {"embedding": {"batch_size": -17}})
+    async with site.serve() as server:
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["rejected_config"] == ["config.d/20.json"]
+        error = await _index_error(server, site)
+        assert "config.d/20.json" in error
+        assert "apply-current" not in error
+        # The reason quotes the value; the file name is enough here.
+        assert "-17" not in error
+        assert (await server.client.post("/api/embedding-reset")).status_code == 409
+
+
+async def test_advice_follows_a_config_file_that_breaks_or_is_repaired(site) -> None:
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+    site.configure(OLLAMA_B)
+    async with site.serve() as server:
+        assert "apply-current" in await _index_error(server, site)
+
+        _fragment(site, BROKEN)
+        await _reload(server)
+        error = await _index_error(server, site)
+        assert "config.d/20.json" in error and "apply-current" not in error
+
+        _fragment(site, {})
+        await _reload(server)
+        error = await _index_error(server, site)
+        assert "apply-current" in error and "config.d" not in error
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert {key: status[key] for key in NO_REASON} == NO_REASON
+        assert (await server.client.post("/api/embedding-reset")).status_code == 200
+
+
+async def test_advice_names_a_file_found_broken_by_a_save(site) -> None:
+    """A save banks the new signature, so no reload replaces the config after it."""
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+    site.configure(OLLAMA_B)
+    async with site.serve() as server:
+        _fragment(site, BROKEN)
+        hot_reload.commit_writer_signature(server.app)
+        error = await _index_error(server, site)
+        assert "config.d/20.json" in error and "apply-current" not in error
+
+
+async def test_the_status_reads_the_config_after_its_last_wait(site, monkeypatch) -> None:
+    from memtomem.web.routes import system_config
+
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+    site.configure(OLLAMA_B)
+    async with site.serve() as server:
+        real = system_config.embedding_vector_count
+
+        async def reload_meanwhile(storage):
+            count = await real(storage)
+            config = server.app.state.config.model_copy(deep=True)
+            config.embedding.model = ""
+            server.app.state.config = config
+            return count
+
+        monkeypatch.setattr(system_config, "embedding_vector_count", reload_meanwhile)
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["missing_setting"] == "embedding.model"
+
+
+async def test_an_unreadable_identity_does_not_fail_the_status(site, monkeypatch) -> None:
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+    site.configure(OLLAMA_B)
+    async with site.serve() as server:
+
+        def unreadable(config):
+            raise ValueError("no manifest")
+
+        monkeypatch.setattr(EmbeddingIdentity, "from_config", unreadable)
+        resp = await server.client.get("/api/embedding-status")
+        assert (resp.status_code, resp.json()["restart_required"]) == (200, False)

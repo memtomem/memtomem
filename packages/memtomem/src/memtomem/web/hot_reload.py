@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 from memtomem.config import (
     _config_d_path,
     _override_path,
+    rejected_embedding_files,
 )
 from memtomem.config_signature import (
     Signature as _Signature,
@@ -266,6 +267,14 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
 
     listed = {_key(entry) for entry in kept}
     diagnostics[:] = kept + [entry for entry in fresh.load_diagnostics if _key(entry) not in listed]
+    _tell_storage_rejected_files(app)
+
+
+def _tell_storage_rejected_files(app: FastAPI) -> None:
+    """Keep the store's mismatch advice on the files the live config is without (#4458)."""
+    record = getattr(getattr(app.state, "storage", None), "set_rejected_embedding_config", None)
+    if record is not None:
+        record(rejected_embedding_files(app.state.config))
 
 
 def initialize_reload_state(app: FastAPI) -> None:
@@ -427,6 +436,7 @@ async def reload_if_stale(
 
     old_cfg = getattr(app.state, "config", None)
     app.state.config = new_cfg
+    _tell_storage_rejected_files(app)
     index_engine = getattr(app.state, "index_engine", None)
     if index_engine is not None:
         # Routes resolve the engine before calling ``reload_if_stale``. Update
