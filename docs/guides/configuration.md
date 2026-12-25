@@ -133,7 +133,10 @@ APPEND semantics.
 The Web UI server re-reads `config.json` and `config.d/*.json` on every
 `GET /api/config` and at the top of every config-writing endpoint
 (`PATCH /api/config`, `POST /api/config/save`, `POST /api/memory-dirs/add`,
-`POST /api/memory-dirs/remove`). This means:
+`POST /api/memory-dirs/remove`). The two `memory-dirs` endpoints refuse
+before that while an
+[environment variable sets the list](#memory-directories-set-by-an-environment-variable).
+This means:
 
 - `mm config set ...` or a manual editor save while the server is running
   becomes visible on the next UI interaction (or when the tab regains
@@ -181,6 +184,19 @@ Change detection is a cheap `os.stat` on `config.json` plus every
 fragment in `config.d/`, so GET latency is effectively unchanged. No
 filesystem watchdog is involved.
 
+### Memory directories set by an environment variable
+
+While `MEMTOMEM_INDEXING__MEMORY_DIRS`, or a `MEMTOMEM_INDEXING` JSON value with a
+`memory_dirs` key, sets the memory directories, the Web UI does not add or remove one.
+`POST /api/memory-dirs/add` and `POST /api/memory-dirs/remove` answer HTTP 409 and name the
+variable, also when the directory to add is already in the list. The list saved in
+`config.json` stays as it is, no directory is created and no chunks are deleted. Change the
+list in the variable, or unset the variable to use the saved list again, and restart `mm web`.
+In a `MEMTOMEM_INDEXING` value, remove only the `memory_dirs` key to keep its other settings.
+When both variables carry the list, clear both, and clear every upper- or lower-case spelling
+of a name. To index a directory the variable lists, use
+its **Index** or **Reindex** button, or `mm index <dir>`.
+
 ### Delta-only save semantics
 
 A save adds to `config.json` only values that differ from the merged lower
@@ -206,6 +222,22 @@ only the delta. Three kinds of silent leftovers this prevents:
 - **Fragment leftovers.** Saving an unrelated field does not copy
   `config.d/` fragment values into `config.json`. Fragment edits stay
   the source of truth and take effect on the next load.
+
+While a fragment's section, or the whole fragment, is ignored because it is not
+valid, a save cannot tell whether an entry in the same section of `config.json`
+is redundant. A save of another field then does not remove the entry if its
+value is still the one the running process uses. While a fragment's `embedding`
+section is ignored, this covers `indexing` entries too. Once the fragment is
+fixed, the usual comparison applies again. Three limits apply:
+
+- `indexing.memory_dirs` is not covered: an entry that matches the lower layers
+  still in use is removed.
+- When only one field of a fragment is skipped, the entry for that field is
+  also removed if it matches them
+  ([#4437](https://github.com/memtomem/memtomem/issues/4437)).
+- A kept entry can conflict with the fixed fragment, and the section of
+  `config.json` then [fails validation](#a-section-that-failed-validation).
+  Remove the entry with `mm config unset`.
 
 On-disk leftovers from older versions are cleaned up automatically on
 the next save, provided the stale value now matches the comparand. A section
@@ -892,6 +924,9 @@ Two rules are worth knowing before you set it:
   directory pointing into a protected one, or a path derived without
   being registered at all). Sibling directories that merely share a
   prefix (`~/vault` and `~/vault2`) are disjoint and both allowed.
+  Adding an overlapping directory in the Web UI is refused with HTTP 409.
+  That check uses the protected list in effect, so it misses an entry
+  that an environment variable currently hides.
 - **A configuration that asks for protection and fails to load is
   fatal.** An invalid `[indexing]` section is normally warned about and
   ignored, but ignoring one that set `read_only_memory_dirs` would leave
@@ -1248,6 +1283,75 @@ report how many they skipped. Writing the file would succeed but its re-index
 would be skipped, so new content would never become searchable and old text would
 stay searchable. Remove the matching pattern, or register a nested worktree as
 its own memory dir, to write there.
+
+### Project memory from a git worktree
+
+The section above is about what gets indexed. Which project a memory call
+belongs to is a separate question. For a linked worktree the answer is:
+
+| Where the worktree is | Its project |
+|---|---|
+| inside a registered project directory, such as its own main checkout (`<repo>/.claude/worktrees/x`) | that directory's, because it contains the worktree; the deepest one when several do |
+| inside no registered project directory (`~/trees/x`), main checkout registered with `mm mem init` | the main checkout's |
+| anywhere, with a tier registered in the worktree itself | its own |
+
+Containment is judged first: the main checkout answers only for a worktree
+that no registered project directory contains.
+
+So run `mm mem init` once, in the main checkout. An agent working in a
+worktree of that repository then reads and writes the same `project_local`
+memory, unless the worktree has a tier of its own or sits inside another
+registered project directory, as the table says. Running `mm mem init` inside
+a worktree gives that worktree a project of its own.
+
+`mem_status` shows which case applies. `Project root:` names the project. When
+it was reached through the second row of the table, the report also has a
+`Linked worktree:` line under it and `mm status --json` gives
+`"project_context_source": "linked_worktree"`.
+
+What it rests on: git records each linked worktree in the main checkout's
+`.git/worktrees/`, and memtomem reads that record. A directory counts when the
+registered repository lists it and its own `.git` file points back, which is
+what makes it a worktree for git too. Not covered: a project registered above
+its repository or in a subdirectory of it, a bare repository, a main checkout
+whose `.git` is a symlink, and a worktree that was moved without
+`git worktree repair`.
+
+Limits to know:
+
+- **From a worktree that resolves to the main checkout, `project_shared`
+  writes land in the main checkout.** They are still refused without
+  `confirm_project_shared`, and a confirmed one is written to the main
+  checkout's working tree, on the branch checked out there, not to the
+  worktree's branch. A worktree in the first or third row of the table writes
+  to the project named there.
+- **An unreadable `.git/worktrees` refuses project-tier reads and binds.** If a
+  registered repository's worktree list exists and memtomem cannot read it, a
+  read with a project-tier `scope` from outside every registered project
+  directory is refused with a message saying so, because the
+  directory may be one of that repository's worktrees. `mem_project_bind` on a
+  server running in such a directory is refused for the same reason, since a
+  binding lasts until the server restarts. Other calls there
+  behave as they do outside any project: a default read covers the user tier,
+  and a `project_local` write is refused for want of a project.
+- **A worktree that two registered projects both list belongs to neither.**
+  That takes two registered directories that reach one git directory, as a
+  repository bind-mounted at a second path and registered under both does.
+  It applies where the second row of the table would: a worktree inside a
+  registered project directory still belongs to that directory, and a
+  worktree nested in the contested one, listed by one project only, belongs
+  to that project. From the contested worktree a read with a project-tier
+  `scope` and
+  `mem_project_bind` are refused with a message saying so, and other calls
+  behave as they do outside any project. Keep one of the two in
+  `indexing.project_memory_dirs`.
+- **`mem_project_bind` does not follow worktrees.** On a host that starts the
+  server outside the project (the Antigravity and Cursor plugins), a worktree
+  in the second row of the table, which no registered project directory
+  contains and which has no tier of its own, still has no project tier.
+- **The project workflows do not use this yet.** `brief`, `harvest` and
+  `handoff` still take the project's name from the worktree's directory
+  (#3948).
 
 ### Provider memory folders (opt-in via `mm init`)
 
