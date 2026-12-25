@@ -8,8 +8,10 @@ which element scrolls.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Browser, Page, expect
 
 from .conftest import goto_after_i18n_init, install_default_stubs
 from .test_l5_btn_danger_contrast import _contrast_ratio, _disable_transitions
@@ -20,6 +22,7 @@ MEMORY_DIR = "/notes"
 TRANSPARENT = "rgba(0, 0, 0, 0)"
 LONG_TAG = "a-tag-name-that-is-far-too-long-to-fit-on-one-line-of-a-narrow-phone-screen-9000"
 SYSTEM_TAG = "from-claude-code"
+LONG_FILE = "a-very-long-file-name-that-does-not-fit-on-a-narrow-phone-screen-at-all.md"
 
 # id, tab, selector to click first (or None), track, item, class of the selected item
 SEGMENTS = [
@@ -70,11 +73,16 @@ def _boot(
     theme: str = "light",
     files: int = 2,
     tall: bool = False,
+    tier: str | None = None,
+    more_tags: int = 0,
+    timeline: list[dict[str, object]] | None = None,
 ):
     """Open the app with ``files`` files in one folder, three tags and a timeline.
 
     Each file has one short chunk. With ``tall``, ``first.md`` has that chunk
-    and six that are taller than the 120px fold.
+    and six that are taller than the 120px fold. ``tier`` is the folder's
+    tier (a ``"user"`` folder also gets a Remove action), ``more_tags`` adds
+    that many short tags, and ``timeline`` replaces the two timeline entries.
     """
     page.set_viewport_size({"width": width, "height": height})
     page.add_init_script(f"try {{ localStorage.setItem('m2m-theme', '{theme}'); }} catch (e) {{}}")
@@ -88,6 +96,8 @@ def _boot(
         "file_count": files,
         "source_file_count": files,
     }
+    if tier:
+        directory["tier"] = tier
     names = ["first.md", "second.md"] + [f"note-{number:02d}.md" for number in range(3, files + 1)]
     sources = [
         {
@@ -103,7 +113,7 @@ def _boot(
         {"tag": "alpha", "count": 5},
         {"tag": LONG_TAG, "count": 2},
         {"tag": SYSTEM_TAG, "count": 1},
-    ]
+    ] + [{"tag": f"topic-{number:02d}", "count": 1} for number in range(1, more_tags + 1)]
 
     def listing(route, request) -> None:
         rows = [
@@ -130,9 +140,12 @@ def _boot(
     page.route("**/api/tags", lambda route: route.fulfill(json={"tags": tags, "total": len(tags)}))
     page.route(
         "**/api/timeline?**",
-        lambda route: route.fulfill(json={"chunks": CHUNKS, "has_more": False}),
+        lambda route: route.fulfill(json={"chunks": timeline or CHUNKS, "has_more": False}),
     )
     goto_after_i18n_init(page, url, lang="en")
+    # Both themes of a parametrized test would measure one if the stored
+    # choice stopped being read.
+    assert page.locator("html").get_attribute("data-theme") == theme
     _disable_transitions(page)
 
 
@@ -153,6 +166,27 @@ def _park_pointer(page: Page) -> None:
     """Move the pointer to a corner, so nothing under test is hovered."""
     size = page.viewport_size
     page.mouse.move(size["width"] - 2, size["height"] - 2)
+
+
+@pytest.fixture
+def touch_page(browser: Browser) -> Iterator[Page]:
+    """A page on a touch screen: no hover, and taps instead of clicks.
+
+    Seeded like the ``page`` of every browser spec here (``_returning_install``),
+    or Simple mode would hide the Tags and Timeline tabs.
+    """
+    context = browser.new_context(has_touch=True, is_mobile=True)
+    page = context.new_page()
+    page.add_init_script(
+        "try {"
+        " localStorage.setItem('m2m-app-initialized', '1');"
+        " localStorage.setItem('m2m-app-simple', '0');"
+        " } catch (e) {}"
+    )
+    try:
+        yield page
+    finally:
+        context.close()
 
 
 def _token(page: Page, name: str, prop: str = "background-color") -> str:
@@ -450,7 +484,7 @@ def _row_mark(page: Page, selector: str) -> dict[str, object]:
           const el = document.querySelector(sel);
           const cs = getComputedStyle(el), bar = getComputedStyle(el, '::before');
           return {
-            background: cs.backgroundColor,
+            background: cs.backgroundColor, shadow: cs.boxShadow,
             borders: [cs.borderTopWidth, cs.borderRightWidth, cs.borderBottomWidth,
                       cs.borderLeftWidth],
             bar: bar.content === 'none' ? null
@@ -490,6 +524,7 @@ def test_open_row_is_a_tint_with_a_leading_bar_and_no_card_border(
 
     row = _row_mark(page, opened)
     assert row["background"] == _token(page, "--fill"), row
+    assert row["shadow"] == "none", row
     assert row["bar"] == {
         "width": "2px",
         "background": _token(page, "--accent"),
@@ -498,6 +533,10 @@ def test_open_row_is_a_tint_with_a_leading_bar_and_no_card_border(
         "tall": True,
     }, row
     assert row["borders"][1:] == ["0px", "0px", "0px"], row
+    # Hovering the open row changes none of it: the tint is not the hover fill.
+    page.locator(opened).first.hover(position={"x": 5, "y": 5})
+    assert _row_mark(page, opened) == row
+    _park_pointer(page)
 
     other = _row_mark(page, closed)
     assert other["bar"] is None, other
@@ -848,23 +887,17 @@ def test_tag_list_actions_float_over_the_row_and_stay_in_the_card(
     assert read() == shown
 
 
-def test_a_click_on_a_tag_rows_count_searches_for_the_tag(page: Page, mm_web_url: str) -> None:
-    """The hidden actions lie over the count; they must not take its click."""
-    page.emulate_media()
+def test_a_tap_on_a_tag_rows_count_searches_for_the_tag(touch_page: Page, mm_web_url: str) -> None:
+    """The hidden actions lie over the count; they must not take its tap."""
+    page = touch_page
     _boot(page, mm_web_url, width=390)
+    assert page.evaluate("matchMedia('(hover: none)').matches")
     _open(page, "tags")
     page.click("#tags-list-btn")
     row = page.locator(".tag-row").first
     expect(row).to_be_visible()
     box = row.locator(".tag-count").bounding_box()
-    # A bare mouse click with no move first: nothing is hovered beforehand,
-    # as with a tap.
-    _park_pointer(page)
-    page.evaluate(
-        """([x, y]) => document.elementFromPoint(x, y).dispatchEvent(
-             new MouseEvent('click', {bubbles: true, cancelable: true, clientX: x, clientY: y}))""",
-        [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2],
-    )
+    page.touchscreen.tap(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
     expect(page.locator(".tab-btn.active")).to_have_attribute("data-tab", "search")
     expect(page.locator("#tag-manage-modal, .tag-manage-dialog").first).to_be_hidden()
 
@@ -941,3 +974,178 @@ def test_home_namespace_badge_uses_the_caption_size(page: Page, mm_web_url: str)
     assert badge.evaluate("el => getComputedStyle(el).fontSize") == _token(
         page, "--text-xs", "font-size"
     )
+
+
+@pytest.mark.parametrize(("width", "cut"), [(320, True), (520, True), (1280, False)])
+def test_long_timeline_file_name_is_cut_short_inside_its_row(
+    page: Page, mm_web_url: str, width: int, cut: bool
+) -> None:
+    """A file name wider than the row ends in an ellipsis; it widens nothing."""
+    entries = [
+        _chunk(1, name=LONG_FILE, created="2026-12-20T03:00:00Z"),
+        _chunk(2, name="second.md", created="2026-12-22T03:00:00Z"),
+    ]
+    _boot(page, mm_web_url, width=width, timeline=entries)
+    _open(page, "timeline")
+    page.click("#tl-view-files")
+    row = page.locator(".timeline-file-item").filter(
+        has=page.locator(f'.timeline-file-name[title$="{LONG_FILE}"]')
+    )
+    expect(row).to_have_count(1)
+    # On a phone the stacked controls push the list below the first screen.
+    row.scroll_into_view_if_needed()
+    _park_pointer(page)
+    seen = row.evaluate(
+        """row => {
+          const part = sel => row.querySelector(sel);
+          const box = sel => part(sel).getBoundingClientRect();
+          const name = part('.timeline-file-name'), list = document.querySelector('.timeline-list');
+          const r = row.getBoundingClientRect(), open = box('.tl-file-open-source');
+          const centre = b => document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+          return {
+            list: list.scrollWidth - list.clientWidth,
+            page: document.documentElement.scrollWidth - innerWidth,
+            cut: name.scrollWidth > name.clientWidth,
+            ellipsis: getComputedStyle(name).textOverflow,
+            name: box('.timeline-file-name').width,
+            // Left to right, nothing over anything else, all of it in the row.
+            order: box('.timeline-file-name').right <= box('.tl-file-count').left
+              && box('.tl-file-count').right <= box('.tl-file-time').left
+              && box('.tl-file-time').right <= open.left && open.right <= r.right,
+            shown: ['.tl-file-count', '.tl-file-time'].map(sel => box(sel).width > 0),
+            nameHit: centre(box('.timeline-file-name')) === name,
+            openHit: centre(open) === part('.tl-file-open-source'),
+          };
+        }"""
+    )
+    # Narrowest at 320px, where the 44px-tall Open button and the time leave
+    # the name 38px: cut short, not squeezed out.
+    assert seen.pop("name") >= 30, seen
+    assert seen == {
+        "list": 0,
+        "page": 0,
+        "cut": cut,
+        "ellipsis": "ellipsis",
+        "order": True,
+        "shown": [True, True],
+        "nameHit": True,
+        "openHit": True,
+    }
+
+    row.locator(".timeline-file-name").click()
+    expect(row).to_have_class("timeline-file-item tl-file-expanded")
+    row.locator(".tl-file-open-source").click()
+    expect(page.locator(".tab-btn.active")).to_have_attribute("data-tab", "sources")
+
+
+@pytest.mark.parametrize("width", [901, 1280])
+def test_a_long_tag_list_scrolls_inside_the_tags_tab(
+    page: Page, mm_web_url: str, width: int
+) -> None:
+    """Wider than 768px the tab is the box that scrolls; nothing else was."""
+    _boot(page, mm_web_url, width=width, height=700, more_tags=40)
+    _open(page, "tags")
+    page.click("#tags-list-btn")
+    rows = page.locator(".tag-row")
+    expect(rows).to_have_count(42)
+    last = rows.last
+    expect(last).not_to_be_in_viewport()
+
+    # The wheel, as a user turns it: a script can scroll a box that hides its
+    # overflow, a wheel cannot.
+    rows.first.hover(position={"x": 5, "y": 5})
+    page.mouse.wheel(0, 20000)
+    expect(last).to_be_in_viewport(ratio=1)
+    seen = last.evaluate(
+        """row => {
+          const tab = document.querySelector('#tab-tags'), box = row.getBoundingClientRect();
+          return {tab: tab.scrollTop > 0, overflowX: getComputedStyle(tab).overflowX,
+                  page: [scrollY, document.documentElement.scrollTop, document.body.scrollTop],
+                  hit: row.contains(document.elementFromPoint(box.left + 20, box.top + box.height / 2))};
+        }"""
+    )
+    assert seen == {"tab": True, "overflowX": "hidden", "page": [0, 0, 0], "hit": True}
+    # The Auto-Tag card follows the scroll, so it stays beside any row.
+    expect(page.locator(".tags-right")).to_be_in_viewport(ratio=1)
+
+
+def _source_actions(page: Page) -> dict[str, dict[str, object]]:
+    """The folder's actions and the first file's: shown or not, and where."""
+    return page.evaluate(
+        """() => {
+          const centre = b => document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+          const read = (sel, host) => {
+            const el = document.querySelector(sel), box = el.getBoundingClientRect();
+            const row = el.closest(host).getBoundingClientRect();
+            return {
+              opacity: getComputedStyle(el).opacity,
+              floats: getComputedStyle(el).position === 'absolute',
+              labels: [...el.children].map(button => button.textContent.trim()),
+              // Each button is what a click on its centre would reach.
+              reachable: [...el.children].every(
+                button => centre(button.getBoundingClientRect()) === button),
+              inRow: box.left >= row.left - 0.5 && box.right <= row.right + 0.5
+                && box.top >= row.top - 0.5 && box.bottom <= row.bottom + 0.5,
+            };
+          };
+          return {folder: read('.source-group-actions', '.source-group-header'),
+                  file: read('.source-item-actions', '.source-item')};
+        }"""
+    )
+
+
+FOLDER_ACTIONS = {"labels": ["Open", "Reindex", "Delete"], "reachable": True, "inRow": True}
+FILE_ACTIONS = {"labels": ["Reindex", "Delete"], "reachable": True, "inRow": True}
+
+
+def test_source_actions_show_on_hover_and_on_keyboard_focus(page: Page, mm_web_url: str) -> None:
+    """With a pointer the actions are hidden until the row is hovered or focused."""
+    _boot(page, mm_web_url, tier="user")
+    assert page.evaluate("matchMedia('(hover: hover)').matches")
+    _open(page, "sources")
+    _park_pointer(page)
+    hidden = {
+        "folder": {**FOLDER_ACTIONS, "opacity": "0", "floats": True},
+        "file": {**FILE_ACTIONS, "opacity": "0", "floats": False},
+    }
+    folder_shown = {**hidden, "folder": {**hidden["folder"], "opacity": "1"}}
+    file_shown = {**hidden, "file": {**hidden["file"], "opacity": "1"}}
+    assert _source_actions(page) == hidden
+
+    page.locator(".source-group-header").first.hover(position={"x": 5, "y": 5})
+    assert _source_actions(page) == folder_shown
+    _park_pointer(page)
+    assert _source_actions(page) == hidden
+    page.locator(".source-item").first.hover(position={"x": 5, "y": 5})
+    assert _source_actions(page) == file_shown
+    _park_pointer(page)
+    assert _source_actions(page) == hidden
+
+    page.keyboard.press("Tab")
+    page.locator(".source-group-actions button").first.focus()
+    assert _source_actions(page) == folder_shown
+    page.locator(".source-action-btn").first.focus()
+    assert _source_actions(page) == file_shown
+
+
+def test_source_actions_are_always_shown_on_a_wide_touch_screen(
+    touch_page: Page, mm_web_url: str
+) -> None:
+    """No hover to show them: the folder's go on a line of their own."""
+    page = touch_page
+    _boot(page, mm_web_url, tier="user")
+    assert page.evaluate("matchMedia('(hover: none)').matches && innerWidth") == 1280
+    _open(page, "sources")
+    assert _source_actions(page) == {
+        "folder": {**FOLDER_ACTIONS, "opacity": "1", "floats": False},
+        "file": {**FILE_ACTIONS, "opacity": "1", "floats": False},
+    }
+
+
+def test_folder_actions_are_always_shown_in_a_narrow_window(page: Page, mm_web_url: str) -> None:
+    """At 760px and below the folder's actions do not wait for a hover."""
+    _boot(page, mm_web_url, width=760, tier="user")
+    assert page.evaluate("matchMedia('(hover: hover)').matches")
+    _open(page, "sources")
+    _park_pointer(page)
+    assert _source_actions(page)["folder"] == {**FOLDER_ACTIONS, "opacity": "1", "floats": False}

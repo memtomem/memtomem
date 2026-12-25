@@ -941,7 +941,7 @@ mark {
 .source-item-row1 { display: flex; align-items: center; gap: 6px; }
 .source-type-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 .source-name { font-family: var(--mono); font-size: var(--text-sm); font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
-.source-ns-badge { font-size: var(--text-xs); padding: 0 6px; line-height: 1.4; }
+.source-ns-badge { font-size: var(--text-xs); line-height: 1.4; }
 .source-item-row2 {
   font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums;
   padding-left: 14px;
@@ -1398,6 +1398,9 @@ button:disabled { cursor: not-allowed; }
   display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; align-items: start;
   padding: var(--space-5);
 }
+/* The tab is the box that scrolls, at every width: a tag list or an Auto-Tag
+   result taller than the window has no other one. */
+#tab-tags { overflow-y: auto; }
 .tags-left h2, .tags-right h2 { margin: 0 0 6px; font-size: var(--text-md); font-weight: 600; }
 .tags-header-row {
   display: flex; align-items: center; gap: 10px; margin-bottom: 12px;
@@ -1444,14 +1447,20 @@ button:disabled { cursor: not-allowed; }
    buttons pushed the row out of a narrow card. The fill repeats the row's
    hover tint over the card surface, so the bar and count do not show through.
    While hidden they take no clicks either: they cover the count, and a click
-   there belongs to the row, which searches for the tag. */
+   there belongs to the row, which searches for the tag. A touch screen puts
+   :hover on the row a tap lands on before it sends the tap's click, so hover
+   shows them only where the pointer can hover; a tap on the count would
+   otherwise open the action under the finger. */
 .tag-actions {
   position: absolute; top: 50%; right: 8px; transform: translateY(-50%);
   display: flex; gap: 2px; padding-left: 6px;
   background: linear-gradient(var(--surface-hover), var(--surface-hover)), var(--surface);
   opacity: 0; pointer-events: none; transition: opacity 0.12s;
 }
-.tag-row:hover .tag-actions, .tag-row:focus-within .tag-actions { opacity: 1; pointer-events: auto; }
+.tag-row:focus-within .tag-actions { opacity: 1; pointer-events: auto; }
+@media (hover: hover) {
+  .tag-row:hover .tag-actions { opacity: 1; pointer-events: auto; }
+}
 /* Same look as the Sources row actions. */
 .tag-action-btn {
   background: var(--fill); border: 1px solid transparent; cursor: pointer; padding: 3px 8px;
@@ -2258,9 +2267,13 @@ kbd {
   display: flex; align-items: center; gap: 8px; padding: 9px 12px;
 }
 .tl-file-chevron { font-size: 0.6rem; color: var(--muted); width: 10px; flex-shrink: 0; }
+/* The name gives way before the count, the time and the Open button do: a
+   name wider than the row ends in an ellipsis instead of widening the list.
+   The folder takes only the width the name leaves. */
 .timeline-file-name {
   font-size: var(--text-sm); font-weight: 600; color: var(--text); font-family: var(--mono);
-  white-space: nowrap; flex-shrink: 0;
+  flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .timeline-file-dir {
   font-size: var(--text-xs); color: var(--muted); flex: 1;
@@ -3290,7 +3303,6 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 
   /* Tags, Export: single column */
   .tags-layout { grid-template-columns: minmax(0, 1fr); }
-  #tab-tags { overflow-y: auto; }
   .export-layout { grid-template-columns: 1fr; }
   #tab-export { overflow-y: auto; }
 
