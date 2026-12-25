@@ -333,9 +333,13 @@ class CodeVerifier:
 
         Where the main worktree has a symlink on the way, the directory holding
         the link: what it points to is not the same place in this repository.
+
+        The repository has to list a worktree here. Git also answers in a
+        directory that holds a copy of, or a link to, a worktree's ``.git`` file,
+        and that must not reach a project (ADR-0050 D2).
         """
         main = self._main_top()
-        if main is None:
+        if main is None or not self._is_listed():
             return None
         main = main.resolve()
         place = main / (_below(self._root, self._real_top) or "")
@@ -343,18 +347,18 @@ class CodeVerifier:
             place = place.parent
         return place
 
+    def seconds_left(self) -> float:
+        """What is left of the time limit, for a second verifier in the same run."""
+        return self._deadline - time.monotonic()
+
     def _main_top(self) -> Path | None:
         """The top of the main worktree, if this is a linked one and git tells.
-
-        The repository has to list this worktree at this place. Git also answers
-        in a directory that holds a copy of, or a link to, a worktree's ``.git``
-        file, and that must not reach a project (ADR-0050 D2).
 
         A submodule's common directory is inside its superproject's, and names
         the checkout in ``core.worktree``. That is a setting, so the ``.git`` file
         there has to name the common directory. A bare repository has none.
         """
-        from memtomem.indexing.dir_stats import _gitdir_target, _is_linked_worktree
+        from memtomem.indexing.dir_stats import _worktree_names_admin
 
         common = self._must("rev-parse", "--path-format=absolute", "--git-common-dir")
         git_dir = Path(common.removesuffix("\n"))
@@ -367,13 +371,19 @@ class CodeVerifier:
             if not setting:
                 return None
             main = git_dir / setting
-            named = _gitdir_target(main)
-            if named is None or named.resolve() != git_dir.resolve():
+            if not _worktree_names_admin(main, git_dir):
                 return None
-        if main.resolve() == self._real_top:
-            return None
-        marker = self._real_top / ".git"
-        return main if _is_own_path(marker) and _is_linked_worktree(self._real_top) else None
+        return None if main.resolve() == self._real_top else main
+
+    def _is_listed(self) -> bool:
+        """Whether the repository lists a worktree at this place."""
+        listed = self._must("worktree", "list", "--porcelain").split("\n")
+        prefix = "worktree "
+        return any(
+            _below(self._real_top, Path(line[len(prefix) :])) == ""
+            for line in listed
+            if line.startswith(prefix)
+        )
 
     def _project_prefix(self, project_root: Path) -> str:
         """Where the project is below the worktree's top, ``""`` or ending in a slash.

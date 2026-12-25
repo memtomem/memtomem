@@ -1187,8 +1187,8 @@ def projects_read(bm25_only_components, monkeypatch, tmp_path):
         "memtomem.cli.memory_doctor_cmd._load_config_read_only", lambda: comp.config
     )
 
-    def register(**roots: Path) -> None:
-        tiers = {name: root / ".memtomem" / "memories" for name, root in roots.items()}
+    def register(tier: str = "memories", **roots: Path) -> None:
+        tiers = {name: root / ".memtomem" / tier for name, root in roots.items()}
         for tier in tiers.values():
             tier.mkdir(parents=True)
         comp.config.indexing.project_memory_dirs = list(tiers.values())
@@ -1259,15 +1259,17 @@ def test_command_keeps_a_worktrees_own_project_around_the_main_checkout(projects
     assert read(tmp_path / "moved") == ["own"]
 
 
-def test_command_in_a_directory_only_the_linked_worktree_has(projects_read, tmp_path):
+@pytest.mark.parametrize("outer_too", [True, False])
+def test_command_in_a_directory_only_the_linked_worktree_has(projects_read, tmp_path, outer_too):
     register, read = projects_read
     main = _repo_with_pkg(tmp_path / "main")
     linked = tmp_path / "linked"
     main.git("worktree", "add", "-q", "--detach", str(linked))
     (linked / "pkg" / "new").mkdir()
-    register(outer=main.root, inner=main.root / "pkg")
+    outer = {"outer": main.root} if outer_too else {}
+    register("memories.local", inner=main.root / "pkg", **outer)
     assert read(linked / "pkg" / "new") == ["inner"]
-    assert read(linked / "pkg" / "new", "--scope", "project_shared") == ["inner"]
+    assert read(linked / "pkg" / "new", "--scope", "project_local") == ["inner"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs unprivileged symlinks")
@@ -1324,6 +1326,91 @@ def test_a_bare_repository_has_no_main_worktree(tmp_path):
     source.git("clone", "-q", "--bare", ".", str(bare))
     source.git("-C", str(bare), "worktree", "add", "-q", "--detach", str(linked))
     assert CodeVerifier(linked).main_worktree_dir() is None
+
+
+def test_a_separate_git_directory_names_no_main_worktree(tmp_path):
+    source = _repo_with_pkg(tmp_path / "source")
+    away, linked = tmp_path / "away", tmp_path / "linked"
+    source.git("clone", "-q", "--separate-git-dir", str(tmp_path / "git"), ".", str(away))
+    source.git("-C", str(away), "worktree", "add", "-q", "--detach", str(linked))
+    assert CodeVerifier(linked).main_worktree_dir() is None
+
+
+@pytest.mark.parametrize("ending", ["extra\n", "\0\n"])
+def test_a_submodule_checkout_with_a_malformed_git_file_is_not_used(tmp_path, ending):
+    lib = _submodule(tmp_path)
+    linked = tmp_path / "linked"
+    lib.git("worktree", "add", "-q", "--detach", str(linked))
+    marker = lib.root / ".git"
+    text = marker.read_text(encoding="utf-8")
+    marker.write_text(
+        (text if ending == "extra\n" else text.rstrip("\n")) + ending, encoding="utf-8"
+    )
+    assert CodeVerifier(linked).main_worktree_dir() is None
+
+
+@pytest.mark.parametrize("break_it", ["record_elsewhere", "malformed_record", "moved"])
+def test_command_in_a_worktree_the_repository_does_not_list_reads_no_project(
+    projects_read, tmp_path, break_it
+):
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "main")
+    linked = tmp_path / "linked"
+    main.git("worktree", "add", "-q", "--detach", str(linked))
+    register(outer=main.root, inner=main.root / "pkg")
+    assert read(linked / "pkg") == ["inner"]
+    records = main.root / ".git" / "worktrees"
+    if break_it == "record_elsewhere":
+        kept = records.rename(records.with_name("kept"))
+        (linked / ".git").write_text(f"gitdir: {(kept / 'linked').as_posix()}\n", encoding="utf-8")
+    elif break_it == "malformed_record":
+        with (records / "linked" / "gitdir").open("a", encoding="utf-8") as record:
+            record.write("extra\n")
+    else:
+        linked = linked.rename(tmp_path / "moved")
+    assert read(linked / "pkg") == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the name is written as UTF-8 bytes")
+def test_a_worktree_below_a_name_with_a_line_separator_is_listed(tmp_path):
+    main = _repo_with_pkg(tmp_path / "main")
+    linked = tmp_path / "a\u2028b" / "linked"
+    main.git("worktree", "add", "-q", "--detach", str(linked))
+    assert CodeVerifier(linked).main_worktree_dir() == main.root.resolve()
+
+
+def test_a_stale_listing_does_not_move_the_paths_of_the_project_around_it(tmp_path):
+    """The project is known by containment; only choosing one needs the list."""
+    r = Repo(tmp_path / "mono")
+    r.write("src/x.py", body("top"))
+    r.write("app/src/x.py", body("app"))
+    r.commit(day(0))
+    r.git("worktree", "add", "-q", "--detach", "app/wt")
+    moved = (r.root / "app" / "wt").rename(r.root / "app" / "moved")
+    (result,) = CodeVerifier(moved, project_root=r.root / "app").check(
+        [MemoryText("src/x.py", day(1))]
+    )
+    assert result.citations[0].current_path == "app/src/x.py"
+
+
+def test_command_spends_one_time_limit(projects_read, tmp_path, monkeypatch):
+    """Finding the project and checking the citations share it (ADR-0049 D6)."""
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "main")
+    register(main=main.root)
+    given = []
+    real = CodeVerifier.__init__
+
+    def record(self, root, *, max_seconds=code_refs.MAX_SECONDS, **kwargs):
+        given.append(max_seconds)
+        real(self, root, max_seconds=max_seconds, **kwargs)
+        self._deadline -= 45
+
+    monkeypatch.setattr(CodeVerifier, "__init__", record)
+    assert read(main.root) == ["main"]
+    first, second = given
+    assert first == code_refs.MAX_SECONDS
+    assert second <= first - 45
 
 
 @pytest.mark.parametrize("submodule", [False, True])

@@ -100,7 +100,7 @@ async def _verify(
     from memtomem.services.code_verification import format_report, report_payload, verify_code
     from memtomem.services.search_service import validate_scope_vocabulary
     from memtomem.storage.read_only import open_store_read_only
-    from memtomem.tools.code_refs import CodeVerifier, GitCheckError
+    from memtomem.tools.code_refs import MAX_SECONDS, CodeVerifier, GitCheckError
 
     if not _bootstrap._CONFIG_PATH.exists():
         raise click.ClickException("memtomem is not configured. Run 'mm init' to set up.")
@@ -114,6 +114,7 @@ async def _verify(
     config = _load_config_read_only()
     cwd = Path.cwd()
     project_dirs = config.indexing.project_memory_dirs
+    max_seconds = MAX_SECONDS
     try:
         try:
             context = _resolve_project_context_from_dirs(
@@ -146,6 +147,7 @@ async def _verify(
                     and not context.is_relative_to(verifier.top.resolve())
                 ):
                     context = there
+            max_seconds = verifier.seconds_left()
     except GitCheckError as e:
         raise click.ClickException(f"nothing was checked: {e}") from None
     if context is None and _reaches_project_tier(effective_scope):
@@ -170,6 +172,7 @@ async def _verify(
                 ),
                 scope_filter=scope_filter,
                 limit=limit,
+                max_seconds=max_seconds,
             )
         except GitCheckError as e:
             raise click.ClickException(f"nothing was checked: {e}") from None

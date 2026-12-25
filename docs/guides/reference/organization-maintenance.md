@@ -607,9 +607,11 @@ The command is more specific than those rules: it asks git for the main worktree
 and looks for the registered project that contains the same place there. It uses
 that project when the rules find none, or when it is inside the one they find, as
 for a project registered in a subdirectory of its repository. A worktree with a
-registered project of its own keeps it. The command does not ask where the rules
-cannot tell whose worktree it is (an unreadable `.git/worktrees`, or two
-registered projects listing the worktree); a run there reads user memories only
+registered project of its own keeps it. `git worktree list` has to name the
+worktree at the place it is; after a move that left the list stale, run
+`git worktree repair`. The command does not ask where the rules cannot tell whose
+worktree it is (an unreadable `.git/worktrees`, or two registered projects listing
+the worktree); a run there reads user memories only
 ([ADR-0049](../../adr/0049-code-citations-verified-at-read-time.md)).
 
 ### Memory hygiene — `mm memory doctor`
