@@ -206,7 +206,7 @@ def test_segment_paints_the_selected_item_as_a_raised_bordered_one(
     button.click()
     _park_pointer(page)
     after = _items(page, track, item, selected)
-    assert [row["selected"] for row in after].index(True) == target, after
+    assert [i for i, row in enumerate(after) if row["selected"]] == [target], after
     for row in after:
         assert painted(row) == (on if row["selected"] else off), row
     assert [row["box"] for row in after] == [row["box"] for row in before]
@@ -240,11 +240,25 @@ def test_segment_selection_survives_forced_colors_without_moving_an_item(
     page.locator(f"{track} {item}").nth(target).click()
     _park_pointer(page)
     after = _items(page, track, item, selected)
-    assert [row["background"] == highlight for row in after].index(True) == target, after
+    assert [i for i, row in enumerate(after) if row["background"] == highlight] == [target], after
     assert [row["box"] for row in after] == [row["box"] for row in before]
 
+    # The ring on the highlighted item is a system colour too, not the accent.
+    page.keyboard.press("Tab")
+    page.locator(f"{track} {item}").nth(target).focus()
+    ring = (
+        page.locator(f"{track} {item}")
+        .nth(target)
+        .evaluate(
+            "el => { const cs = getComputedStyle(el); return [cs.outlineStyle, cs.outlineColor]; }"
+        )
+    )
+    assert ring == ["solid", _token(page, "HighlightText", "color")], ring
 
-@pytest.mark.parametrize(("width", "height"), [(521, 44), (760, 44), (761, 28), (1280, 28)])
+
+@pytest.mark.parametrize(
+    ("width", "height"), [(520, 44), (521, 44), (760, 44), (761, 28), (1280, 28)]
+)
 def test_segment_items_are_touch_sized_only_on_narrow_screens(
     page: Page, mm_web_url: str, width: int, height: int
 ) -> None:
@@ -341,9 +355,10 @@ def test_sources_shows_one_full_height_pane_up_to_760px(
     assert not _pane(page, ".chunks-browser")["shown"]
 
 
-def test_sources_keeps_both_panes_above_760px(page: Page, mm_web_url: str) -> None:
+@pytest.mark.parametrize("width", [761, 768])
+def test_sources_keeps_both_panes_above_760px(page: Page, mm_web_url: str, width: int) -> None:
     """The other side of the 760px edge: one pixel wider, both panes still show."""
-    _boot(page, mm_web_url, width=761, height=900)
+    _boot(page, mm_web_url, width=width, height=900)
     _open(page, "sources", ".source-item")
     expect(page.locator(".chunk-card")).to_have_count(1)
     assert _pane(page, ".sources-sidebar")["shown"]
@@ -360,7 +375,8 @@ def _row_mark(page: Page, selector: str) -> dict[str, object]:
             borders: [cs.borderTopWidth, cs.borderRightWidth, cs.borderBottomWidth,
                       cs.borderLeftWidth],
             bar: bar.content === 'none' ? null
-              : {width: bar.width, background: bar.backgroundColor, position: bar.position},
+              : {width: bar.width, background: bar.backgroundColor, position: bar.position,
+                 edges: [bar.left, bar.top, bar.bottom], tall: parseFloat(bar.height) > 0},
           };
         }""",
         selector,
@@ -397,6 +413,8 @@ def test_open_row_is_a_tint_with_a_leading_bar_and_no_card_border(
         "width": "2px",
         "background": _token(page, "--accent"),
         "position": "absolute",
+        "edges": ["0px", "8px", "8px"],
+        "tall": True,
     }, row
     assert row["borders"][1:] == ["0px", "0px", "0px"], row
 
@@ -423,6 +441,8 @@ def test_chunk_delete_is_red_text_on_the_neutral_button(
 ) -> None:
     _boot(page, mm_web_url, theme=theme)
     _open(page, "sources", ".source-item")
+    for name in ("delete", "edit"):
+        expect(page.locator(f".chunk-card .card-{name}-btn")).to_be_visible()
     _park_pointer(page)
     seen = page.evaluate(
         """() => Object.fromEntries(['delete', 'edit'].map(name => {
@@ -529,6 +549,11 @@ def test_long_tag_wraps_inside_its_pill_and_keeps_its_count(
             page: document.documentElement.scrollWidth - innerWidth,
             left: wide('.tags-left'), sort: wide('.tags-sort-seg'),
             label: pill.getAttribute('aria-label'),
+            lines: (() => { const range = document.createRange();
+                            range.selectNodeContents(pill.firstChild);
+                            return new Set([...range.getClientRects()]
+                              .map(line => Math.round(line.top))).size; })(),
+            fits: pill.scrollWidth <= pill.clientWidth,
             pill: [box.left, box.right, box.top, box.bottom],
             count: [count.left, count.right, count.top, count.bottom, count.width],
             card: document.querySelector('.tags-left').getBoundingClientRect().right,
@@ -538,7 +563,10 @@ def test_long_tag_wraps_inside_its_pill_and_keeps_its_count(
     )
     # The Auto-Tag card is left out: its hidden help tooltip is positioned past
     # the card's edge and counts towards ``scrollWidth`` without being seen.
-    assert [seen[key] for key in ("page", "left")] == [0, 0], seen
+    assert [seen[key] for key in ("page", "left", "sort")] == [0, 0, 0], seen
+    assert seen["fits"], seen
+    if width <= 390:
+        assert seen["lines"] > 1, seen
     assert LONG_TAG in seen["label"], seen
     left, right, top, bottom = seen["pill"]
     assert right <= seen["card"], seen
@@ -625,3 +653,70 @@ def test_selected_day_differs_from_a_hovered_one(page: Page, mm_web_url: str) ->
     page.click(".tl-date-filter-clear")
     _park_pointer(page)
     assert _day(page, 0) == resting
+
+
+def test_sources_sort_track_scrolls_in_the_narrowest_sidebar(page: Page, mm_web_url: str) -> None:
+    """The divider lets the sidebar go down to 200px, less than four labels need."""
+    _boot(page, mm_web_url)
+    _open(page, "sources")
+    page.evaluate(
+        "document.querySelector('.sources-layout').style.setProperty('--sources-width', '200px')"
+    )
+    seen = page.evaluate(
+        """() => {
+          const row = document.querySelector('.sources-sort-row');
+          const side = document.querySelector('.sources-sidebar');
+          const last = row.querySelector('.sources-sort-btn:last-child');
+          last.focus();
+          const box = last.getBoundingClientRect(), track = row.getBoundingClientRect();
+          return {sidebar: side.getBoundingClientRect().width, overflowX: getComputedStyle(row).overflowX,
+                  needsScroll: row.scrollWidth > row.clientWidth, scrolled: row.scrollLeft > 0,
+                  sidebarMoved: side.scrollLeft, lastInside: box.right <= track.right + 0.5,
+                  under: document.elementFromPoint(box.right - 4, box.top + box.height / 2) === last};
+        }"""
+    )
+    assert seen == {
+        "sidebar": 200,
+        "overflowX": "auto",
+        "needsScroll": True,
+        "scrolled": True,
+        "sidebarMoved": 0,
+        "lastInside": True,
+        "under": True,
+    }
+
+
+@pytest.mark.parametrize("width", [320, 390, 760, 769, 901, 1280])
+def test_tag_list_actions_float_over_the_row_and_stay_in_the_card(
+    page: Page, mm_web_url: str, width: int
+) -> None:
+    _boot(page, mm_web_url, width=width)
+    _open(page, "tags")
+    page.click("#tags-list-btn")
+    row = page.locator(".tag-row").first
+    expect(row).to_be_visible()
+    _park_pointer(page)
+
+    def read() -> dict[str, object]:
+        return row.evaluate(
+            """row => {
+              const card = document.querySelector('.tags-left'), actions = row.querySelector('.tag-actions');
+              const a = actions.getBoundingClientRect(), r = row.getBoundingClientRect();
+              const c = card.getBoundingClientRect();
+              return {opacity: getComputedStyle(actions).opacity, buttons: actions.children.length,
+                      inRow: a.left >= r.left && a.right <= r.right && a.top >= r.top - 0.5
+                             && a.bottom <= r.bottom + 0.5,
+                      inCard: a.right <= c.right, rowInCard: r.right <= c.right,
+                      card: card.scrollWidth - card.clientWidth,
+                      page: document.documentElement.scrollWidth - innerWidth};
+            }"""
+        )
+
+    fits = {"buttons": 3, "inRow": True, "inCard": True, "rowInCard": True, "card": 0, "page": 0}
+    assert read() == {**fits, "opacity": "0"}
+    row.hover(position={"x": 5, "y": 5})
+    assert read() == {**fits, "opacity": "1"}
+    _park_pointer(page)
+    page.keyboard.press("Tab")
+    row.locator(".tag-action-btn").first.focus()
+    assert read() == {**fits, "opacity": "1"}

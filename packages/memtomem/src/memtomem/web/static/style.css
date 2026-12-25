@@ -1045,9 +1045,10 @@ mark {
   font-size: var(--text-xs); color: var(--muted); margin: 4px 0 0;
 }
 
-/* Sources sort row */
-.sources-sort-row { margin-bottom: 6px; }
-.sources-sort-btn { flex: 1; }
+/* Sources sort row. The sidebar can be dragged down to 200px, less than
+   the four labels need: the track then scrolls instead of being cut off. */
+.sources-sort-row { margin-bottom: 6px; overflow-x: auto; }
+.sources-sort-btn { flex: 1 0 auto; }
 #sources-list {
   flex: 1 1 auto;
   min-height: 0;
@@ -1296,6 +1297,12 @@ button:disabled { cursor: not-allowed; }
     background: Highlight; border-color: Highlight; color: HighlightText;
     forced-color-adjust: none;
   }
+  /* The accent outline is not guaranteed to show on the system highlight. */
+  :is(.sources-sort-row .sources-sort-btn.active, .view-mode-toggle .view-mode-btn.active, .index-mode-toggle .btn-ghost.btn-active,
+      .compose-mode-toggle .btn-ghost.btn-active, .tags-view-toggle .btn-ghost.btn-active,
+      .tags-sort-seg .tags-sort-btn.btn-active, .tl-view-toggle .tl-view-btn.tl-view-active):focus-visible {
+    outline-color: HighlightText;
+  }
 }
 
 /* ── Dedup Tab ── */
@@ -1402,12 +1409,13 @@ button:disabled { cursor: not-allowed; }
 .tags-stats-label { font-weight: 600; color: var(--text); }
 .tags-stats-sep { opacity: 0.4; }
 .tag-row {
-  display: grid; grid-template-columns: minmax(80px, auto) 1fr 44px auto;
+  position: relative;
+  display: grid; grid-template-columns: minmax(80px, auto) 1fr 44px;
   align-items: center; gap: 12px; padding: 7px 8px;
   border-bottom: 1px solid var(--border);
   transition: background-color var(--motion-fast);
 }
-.tag-row:hover { background: var(--surface-hover); }
+.tag-row:hover, .tag-row:focus-within { background: var(--surface-hover); }
 .tag-row:last-child { border-bottom: none; }
 .tag-name {
   font-family: var(--mono); font-size: var(--text-sm); color: var(--text);
@@ -1421,9 +1429,15 @@ button:disabled { cursor: not-allowed; }
 .tag-bar { height: 100%; background: var(--accent); border-radius: 2px; transition: width 0.3s; }
 .tag-count { font-size: var(--text-xs); color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
 
-/* Per-tag manage actions — hover/focus revealed (#688) */
+/* Per-tag manage actions — hover/focus revealed (#688). They float over the
+   end of the row while shown and take no column: a column for three hidden
+   buttons pushed the row out of a narrow card. The fill repeats the row's
+   hover tint over the card surface, so the bar and count do not show through. */
 .tag-actions {
-  display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s;
+  position: absolute; top: 50%; right: 8px; transform: translateY(-50%);
+  display: flex; gap: 2px; padding-left: 6px;
+  background: linear-gradient(var(--surface-hover), var(--surface-hover)), var(--surface);
+  opacity: 0; transition: opacity 0.12s;
 }
 .tag-row:hover .tag-actions, .tag-row:focus-within .tag-actions { opacity: 1; }
 /* Same look as the Sources row actions. */
@@ -5320,6 +5334,8 @@ button.ctx-runtime-chip--greyed:focus-visible {
   .checkbox-row label,
   .index-risk-content label,
   .bulk-select-all-wrap { min-height: 44px; }
+  /* Room for the touch-sized actions that float over the row's end. */
+  .tag-row { min-height: 58px; }
   .skip-link { min-height: 44px; }
   .help-tip[tabindex] {
     display: inline-flex;
