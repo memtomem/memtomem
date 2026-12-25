@@ -73,6 +73,10 @@ async def verify_code(
 ) -> VerificationReport:
     """Check the newest ``limit`` memories, or exactly ``chunk_ids``, against ``root``.
 
+    ``root`` only names the worktree. Cited paths are read relative to
+    ``project_context_root``, so the answer does not depend on the directory the
+    check runs in.
+
     The rows come from ``recall_chunks``, so held sources and other projects'
     memories stay out the way they do everywhere else. A memory whose validity
     window has closed is already retired and is left out.
@@ -97,7 +101,7 @@ async def verify_code(
     memories = [MemoryText(c.content, c.created_at, c.metadata.tags) for c in chunks]
 
     def run() -> tuple[CodeVerifier, list[MemoryCheck | None]]:
-        verifier = CodeVerifier(root)
+        verifier = CodeVerifier(root, project_root=project_context_root)
         return verifier, verifier.check(memories)
 
     verifier, checks = await asyncio.to_thread(run)
