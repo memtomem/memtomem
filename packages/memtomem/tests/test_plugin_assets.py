@@ -1724,8 +1724,10 @@ def test_project_workflows_take_the_project_from_the_server_in_every_delivery(
             # Before the catch-all, or the command is never given.
             "`project_root` is `none`: this repository has no registered project",
             "to be run in the repository's main checkout, never in a linked worktree",
-            "`project_dir` is the live Git root, `relation` is `root` or `linked_worktree`, and "
-            "`server_project` is `same`: continue",
+            # Git prints ``C:/repo`` on Windows and the server ``C:\\repo``.
+            "`project_dir` is the live Git root (the identical path, except that on Windows `/` "
+            "and `\\` count as one separator and letter case is ignored), `relation` is `root` or "
+            "`linked_worktree`, and `server_project` is `same`: continue",
             "Anything else: stop and report the section unchanged",
             # A worktree with only a shared tier is its own project: its root, not the main one.
             "cd <project-root> && mm mem init --scope project_local",

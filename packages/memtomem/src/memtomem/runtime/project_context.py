@@ -26,6 +26,7 @@ depends on how the consumer binds the name:
 from __future__ import annotations
 
 import os
+import unicodedata
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -41,22 +42,36 @@ class DirectoryProject(NamedTuple):
     relation: Literal["root", "linked_worktree", "inside", "none"]
 
 
+def has_control_character(text: str) -> bool:
+    """Whether printing ``text`` could start a new line or move a terminal's cursor."""
+    return any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in text)
+
+
 def resolve_directory_argument(value: object, name: str) -> Path:
     """The resolved directory a tool argument names; ``ValueError`` says what is wrong.
 
     The resolver judges a directory that does not exist by its spelling. A
-    caller naming a directory has to be told it is not there.
+    caller naming a directory has to be told it is not there. Every message
+    starts with ``name``, which the workflows look for.
+
+    A path with a line break is refused, as given or as resolved: the replies
+    print the path on a line of its own, and the workflows read those lines, so
+    a directory's name could add a line that answers for the server.
     """
     # mem_do passes params through unvalidated.
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty absolute path.")
+    if has_control_character(value):
+        raise ValueError(f"{name} has a line break or another control character in it.")
     given = Path(value)
     if not given.is_absolute():
         raise ValueError(f"{name} must be an absolute path, got {value!r}.")
     try:
         resolved = given.resolve(strict=True)
-    except OSError:
+    except (OSError, RuntimeError, ValueError):  # Python 3.12: RuntimeError for a link loop
         raise ValueError(f"{name} does not exist: {value}") from None
+    if has_control_character(str(resolved)):
+        raise ValueError(f"{name} leads to a path with a control character in it.")
     if not resolved.is_dir():
         raise ValueError(f"{name} is not a directory: {value}")
     return resolved

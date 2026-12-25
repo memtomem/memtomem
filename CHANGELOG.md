@@ -107,7 +107,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   registered main checkout, and a directory that repository lists, whose own `.git` file points
   back, resolves to that checkout's project. `mem_status` prints a `Linked worktree:` line there
   and `mm status --json` reports `"project_context_source": "linked_worktree"`. What resolved
-  before resolves the same way, including a worktree with a tier of its own. Four things to
+  before resolves the same way, including a worktree with a tier of its own. Three things to
   know:
   - A confirmed `project_shared` write from such a worktree is written to the main checkout's
     working tree, as it already was from a worktree inside the main checkout.
@@ -120,9 +120,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     no registered project directory contains, resolves to neither. A read with a project-tier
     `scope` and `mem_project_bind` are refused there with a message saying so, and other calls
     behave as they do outside any project.
-  - `mem_project_bind` still names its target by path containment, so the Antigravity and
-    Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
-    still take the project's name from the worktree's directory.
   See [Project memory from a git worktree](docs/guides/configuration.md#project-memory-from-a-git-worktree)
   and ADR-0050.
 

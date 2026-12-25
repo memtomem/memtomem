@@ -51,9 +51,11 @@ task-relevant searches and reports only recent updates, active handoff IDs, and 
    - `project_root` is `none`: this repository has no registered project. Stop and give the
      command `mm mem init --scope project_local`, to be run in the repository's main checkout,
      never in a linked worktree, where it would register a separate project.
-   - `project_dir` is the live Git root, `relation` is `root` or `linked_worktree`, and
-     `server_project` is `same`: continue. `project_root` is the **project root** below. It is
-     the live Git root itself, or the main checkout that a linked worktree shares its memory with.
+   - `project_dir` is the live Git root (the identical path, except that on Windows `/` and `\`
+     count as one separator and letter case is ignored), `relation` is `root` or
+     `linked_worktree`, and `server_project` is `same`: continue. `project_root` is the **project
+     root** below. It is the live Git root itself, or the main checkout that a linked worktree
+     shares its memory with.
    - Anything else: stop and report the section unchanged.
 
    Then verify that the project root's own `.memtomem/memories.local` tier is registered. If it
