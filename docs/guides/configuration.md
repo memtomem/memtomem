@@ -199,10 +199,11 @@ its **Index** or **Reindex** button, or `mm index <dir>`.
 
 ### Delta-only save semantics
 
-A save adds to `config.json` only values that differ from the merged lower
-layers (defaults + env vars + `config.d/` fragments), and removes entries that
-match them. It keeps an entry that an environment variable hides, unless you
-save that field. When you save through any path — `mm config set`,
+A save handles the fields you changed. It adds to `config.json` only values
+that differ from the merged lower layers (defaults + env vars + `config.d/`
+fragments), and removes an entry whose new value matches them. Entries of
+other fields stay as they are, also when you changed one at runtime without
+persisting it. When you save through any path — `mm config set`,
 `PATCH /api/config`, the Web UI's section "Save" buttons, or `memory-dirs/add|remove` — memtomem
 computes the difference against a freshly built comparand and writes
 only the delta. Three kinds of silent leftovers this prevents:
@@ -216,35 +217,38 @@ only the delta. Three kinds of silent leftovers this prevents:
   `config.json` already holds for that field stays there when you save
   another field. Once the variable is unset it applies again, if it is valid
   with the rest of its section.
-  There is one exception: if you changed that field at runtime without
-  persisting it, saving another field writes the runtime value over the saved
-  one ([#4431](https://github.com/memtomem/memtomem/issues/4431)).
 - **Fragment leftovers.** Saving an unrelated field does not copy
   `config.d/` fragment values into `config.json`. Fragment edits stay
   the source of truth and take effect on the next load.
 
-While a fragment's section, or the whole fragment, is ignored because it is not
-valid, a save cannot tell whether an entry in the same section of `config.json`
-is redundant. A save of another field then does not remove the entry if its
-value is still the one the running process uses. While a fragment's `embedding`
-section is ignored, this covers `indexing` entries too. Once the fragment is
-fixed, the usual comparison applies again. Three limits apply:
+An entry that no longer changes anything therefore stays until you save that
+field or run `mm config unset`. Until then it hides a `config.d/` fragment that
+you add for the same field later. `indexing.memory_dirs` is an exception: any
+save removes a list that equals the lower layers, unless an environment variable
+sets it.
 
-- `indexing.memory_dirs` is not covered: an entry that matches the lower layers
-  still in use is removed.
-- When only one field of a fragment is skipped, the entry for that field is
-  also removed if it matches them
-  ([#4437](https://github.com/memtomem/memtomem/issues/4437)).
-- A kept entry can conflict with the fixed fragment, and the section of
-  `config.json` then [fails validation](#a-section-that-failed-validation).
-  Remove the entry with `mm config unset`.
+A save is refused when a restart would not accept the file with it. This
+happens when your change is valid only beside a value that is not in the file:
+one you changed at runtime without persisting it, or one an environment
+variable sets differently. For example, with `rerank.min_pool` 100 saved and 10
+set at runtime, persisting `rerank.max_pool` 50 is refused. `mm config show`
+lists the values a restart uses. Save the values that belong together in one
+change, or in an order that is valid at each step.
 
-On-disk leftovers from older versions are cleaned up automatically on
-the next save, provided the stale value now matches the comparand. A section
-that [failed validation](#a-section-that-failed-validation) is left alone. A
-save of another field also leaves the value of a field that an environment
-variable sets: the file's value is not in use, so the save cannot tell whether
-it is stale. Remove it with `mm config unset`.
+`POST /api/config/save` saves the running configuration without naming fields.
+It writes every value that differs from the lower layers and removes the
+entries that match them, with two exceptions. It keeps an entry that an
+environment variable hides. It also does not remove an entry whose value is
+still the one the running process uses, in a section that a `config.d/` fragment
+sets, while that section, or the whole fragment, is ignored because it is not
+valid; `indexing` counts as such a section while a fragment's `embedding` is
+ignored. This does not cover `indexing.memory_dirs`, or a
+fragment of which only one field is skipped
+([#4437](https://github.com/memtomem/memtomem/issues/4437)).
+
+An entry that stays can conflict with a fragment that you fix later, and the
+section of `config.json` then [fails validation](#a-section-that-failed-validation).
+Remove the entry with `mm config unset`.
 
 Two consequences are visible from `mm config set`, which reports them
 rather than leaving you to discover the divergence later (issue #2108):
