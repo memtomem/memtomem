@@ -41,6 +41,7 @@ from memtomem.embedding.identity import (
 from memtomem.embedding.runtime import publish_onnx_batch_size
 from memtomem.errors import RetryableError, TransactionOwnedError
 from memtomem.search.reranker.factory import create_reranker, load_reranker
+from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import fold_path_form, norm_path, resolve_path
 from memtomem.web import hot_reload as _hot_reload
@@ -257,12 +258,12 @@ def _build_config_response(
             provider=cfg.embedding.provider,
             model=cfg.embedding.model,
             dimension=cfg.embedding.dimension,
-            base_url=cfg.embedding.base_url,
+            base_url=mask_secrets(cfg.embedding.base_url, "embedding.base_url"),
             batch_size=cfg.embedding.batch_size,
             onnx_batch_size=cfg.embedding.onnx_batch_size,
             max_sequence_tokens=cfg.embedding.max_sequence_tokens,
             onnx_cpu_mem_arena=cfg.embedding.onnx_cpu_mem_arena,
-            api_key="***" if cfg.embedding.api_key else "",
+            api_key=mask_secrets(cfg.embedding.api_key, "embedding.api_key"),
             threads=cfg.embedding.threads,
             onnx_variant=_cfg_value(cfg.embedding, EmbeddingConfig, "onnx_variant"),
             onnx_artifact_path=_cfg_value(cfg.embedding, EmbeddingConfig, "onnx_artifact_path"),
@@ -709,11 +710,9 @@ async def _apply_patch_attempt(
             pending_rerank_config = candidate_rerank if candidate_rerank.enabled else None
 
             for key, old_val, coerced in pending_changes:
-                old_show = str(old_val)
-                new_show = str(coerced)
-                if "api_key" in key or "secret_key" in key:
-                    old_show = "***" if old_val else ""
-                    new_show = "***" if coerced else ""
+                full_key = f"{section_name}.{key}"
+                old_show = str(mask_secrets(old_val, full_key))
+                new_show = str(mask_secrets(coerced, full_key))
                 applied.append(
                     ConfigPatchChange(
                         field=f"{section_name}.{key}",
@@ -779,11 +778,8 @@ async def _apply_patch_attempt(
             if full_key == "indexing.supported_extensions":
                 extensions_changed = True
 
-            old_show = str(old_val)
-            new_show = str(coerced)
-            if "api_key" in key or "secret_key" in key:
-                old_show = "***" if old_val else ""
-                new_show = "***" if coerced else ""
+            old_show = str(mask_secrets(old_val, full_key))
+            new_show = str(mask_secrets(coerced, full_key))
 
             applied.append(
                 ConfigPatchChange(
