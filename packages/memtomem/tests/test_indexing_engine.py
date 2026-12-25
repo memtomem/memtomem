@@ -1208,6 +1208,19 @@ class TestResolveNamespace:
 # ===========================================================================
 
 
+#: What both bulk paths report for ``mixed.md`` stored under ``aaa`` and ``bbb``.
+_MIXED_FORCE_REFUSAL = (
+    "mixed.md: chunks span several namespaces (aaa, bbb) and a forced re-index "
+    "would put every current chunk in one namespace, so this file was skipped. "
+    "To do that on purpose, run `mm index --force --namespace <name> <file>`, "
+    "or `mm index --reassign-namespaces <file>` to use the namespace the "
+    "current rules give. With embeddings enabled, a successful run of either "
+    "command also re-embeds the file. A forced re-index that keeps the "
+    "namespaces apart needs a separate file for each. A plain `mm index <file>` "
+    "does not restore missing vectors for chunks it reports as unchanged."
+)
+
+
 def _install_rules(engine, rules, *, enable_auto_ns=False, default_namespace="default"):
     """Swap an engine's namespace config + rebuild its pre-compiled rule specs.
 
@@ -2283,22 +2296,13 @@ class TestBulkNamespacePrepass:
         # The old first remedy, a re-run without --force, restores no vectors
         # after an embedding reset; TestMixedNamespaceRefusalRemedies checks
         # what each sentence claims.
-        assert refusal == (
-            "mixed.md: chunks span several namespaces (aaa, bbb) and a forced re-index would "
-            "put every current chunk in one namespace, so this file was skipped. "
-            "To do that on purpose, run `mm index --force --namespace <name> <file>`, "
-            "or `mm index --reassign-namespaces <file>` to use the namespace the "
-            "current rules give. With embeddings enabled, a successful run of "
-            "either command also re-embeds the file. A forced re-index that keeps the namespaces apart "
-            "needs a separate file for each. A plain `mm index <file>` does not "
-            "restore missing vectors for chunks it reports as unchanged."
-        )
+        assert refusal == _MIXED_FORCE_REFUSAL
         assert "without --force" not in refusal
         # Permanent: re-running changes nothing, so it must not be queued for
         # retry alongside genuine store outages.
         assert stats.retryable_errors == ()
-        # The absolute path stays in the log — bulk error strings are echoed
-        # verbatim through the web complete event, which redacts host paths.
+        # The absolute path stays in the log: the web complete event forwards
+        # bulk error strings verbatim.
         assert not any(str(memory_dir) in err for err in stats.errors)
         # The clean file in the same run was still indexed.
         assert stats.indexed_chunks >= 1
@@ -2322,7 +2326,7 @@ class TestBulkNamespacePrepass:
         ]
 
         complete = next(ev for ev in events if ev["type"] == "complete")
-        assert any("mixed.md" in err for err in complete["errors"])
+        assert [err for err in complete["errors"] if "mixed.md" in err] == [_MIXED_FORCE_REFUSAL]
         assert complete["retryable_errors"] == []
         assert complete["indexed_chunks"] >= 1
 
