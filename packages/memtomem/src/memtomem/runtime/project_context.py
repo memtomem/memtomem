@@ -38,7 +38,12 @@ def _reaches_project_tier(scope: str | None) -> bool:
 
 
 def _resolve_project_context_from_dirs(
-    project_memory_dirs, anchor: Path | None = None, *, scope: str | None = None
+    project_memory_dirs,
+    anchor: Path | None = None,
+    *,
+    scope: str | None = None,
+    link_worktrees: bool = True,
+    strict_worktrees: bool = False,
 ) -> Path | None:
     """Same as :func:`_resolve_project_context_root` but takes the dirs
     list directly (no ``app`` / ``comp`` wrapper), and ignores any binding.
@@ -74,6 +79,33 @@ def _resolve_project_context_from_dirs(
     anchor that runs through a loop gets in first. A
     directory that does not exist yet still counts by its spelling, and one
     that cannot be resolved for another ``OSError`` is still skipped.
+
+    Containment is judged first and decides whenever it finds a root. Only
+    when no registered root contains the path does a linked git worktree
+    count: a registered project that is its repository's main checkout also
+    answers for the worktrees that repository lists
+    (:func:`~memtomem.indexing.dir_stats.linked_worktree_main_root`), so a
+    worktree beside the main checkout shares its project memory (#3948). The
+    order keeps every answer containment gives, a worktree with a tier of its
+    own included, and a path under a worktree is judged by its spelling the
+    way a path under a registered root is. ``link_worktrees=False`` asks for
+    containment alone; ``mem_project_bind`` names its target that way.
+
+    A registered repository whose worktree list is there and cannot be read
+    leaves it unknown whether the path is one of its worktrees. For a filter
+    that reaches a project tier that raises
+    :class:`~memtomem.errors.ProjectWorktreesUnreadable`, for the reason an
+    unresolvable cwd raises; otherwise the answer is ``None``, which also
+    keeps a project-tier write from being placed in a project the path may
+    not belong to. Two registered roots confirmed for the same worktree leave
+    it unknown too, and are answered the same way, with ``ambiguous`` set on
+    the exception.
+
+    ``strict_worktrees`` asks for that refusal without a project-tier filter
+    and changes nothing else: the cwd or ``anchor`` still resolves the way it
+    does without one. ``mem_project_bind`` passes it for the server's own
+    directory, because its answer outlasts the call, while a directory that
+    cannot be resolved is the state a bind is the remedy for (#4050).
     """
     from memtomem.config import resolve_registered_project_dir
     from memtomem.errors import ProjectContextUnresolved
@@ -98,6 +130,7 @@ def _resolve_project_context_from_dirs(
         return None
     best_root: Path | None = None
     best_depth = -1
+    project_roots: list[Path] = []
     for resolved in registered:
         # ``resolved`` is expected to be ``<root>/.memtomem/memories``
         # or ``<root>/.memtomem/memories.local``. Project root is
@@ -105,6 +138,7 @@ def _resolve_project_context_from_dirs(
         if resolved.parent.name != ".memtomem":
             continue
         project_root = resolved.parent.parent
+        project_roots.append(project_root)
         try:
             cwd.relative_to(project_root)
         except ValueError:
@@ -113,6 +147,22 @@ def _resolve_project_context_from_dirs(
         if depth > best_depth:
             best_depth = depth
             best_root = project_root
+    if best_root is None and link_worktrees and project_roots:
+        from memtomem.errors import ProjectWorktreesUnreadable
+        from memtomem.indexing.dir_stats import (
+            WorktreeListUnreadable,
+            WorktreeOwnerAmbiguous,
+            linked_worktree_main_root,
+        )
+
+        try:
+            best_root = linked_worktree_main_root(
+                cwd, project_roots, strict=names_project_tier or strict_worktrees
+            )
+        except WorktreeOwnerAmbiguous:
+            raise ProjectWorktreesUnreadable(ambiguous=True) from None
+        except WorktreeListUnreadable:
+            raise ProjectWorktreesUnreadable() from None
     return best_root
 
 
@@ -130,7 +180,8 @@ def _resolve_project_context_root(app, *, scope: str | None = None) -> Path | No
     ``.memtomem/memories[.local]`` entry); if the current cwd lives
     under that root, return it. Multiple matching roots → return the
     deepest match (most specific project context wins for nested
-    project layouts).
+    project layouts). A cwd that no root contains, in a linked git worktree
+    of a registered main checkout, returns that checkout's root (#3948).
 
     Empty ``project_memory_dirs`` → ``None``. A cwd that cannot be resolved →
     ``None``, or :class:`~memtomem.errors.ProjectContextUnresolved` when

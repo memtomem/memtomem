@@ -489,6 +489,14 @@ async def collect_status_report(app: AppContext) -> dict:
         project_root = None
         project_context_unavailable = True
     bound_root = getattr(app, "bound_project_root", None)
+    # Containment gives a root the cwd is in. One it is not in was reached
+    # through a linked git worktree of that project's main checkout (#3948).
+    through_worktree = (
+        project_root is not None
+        and bound_root is None
+        and cwd is not None
+        and not cwd.is_relative_to(project_root)
+    )
 
     stored = getattr(app.storage, "stored_embedding_info", None)
     if stored:
@@ -790,6 +798,8 @@ async def collect_status_report(app: AppContext) -> dict:
                 if bound_root is not None
                 else "unavailable"
                 if project_context_unavailable
+                else "linked_worktree"
+                if through_worktree
                 else "cwd"
             ),
             **_shared_daemon_runtime(app),
@@ -1192,6 +1202,16 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
             ),
         ),
     ]
+    # Its own line: workflows read ``Project root:`` as a path with at most a
+    # trailing `` (bound)``.
+    if runtime.get("project_context_source") == "linked_worktree":
+        lines.append(
+            StatusLine(
+                "kv",
+                key="Linked worktree:".ljust(17),
+                value="CWD is a git worktree of this project's main checkout",
+            )
+        )
     if shared := runtime.get("shared_daemon"):
         lines.append(
             StatusLine(
