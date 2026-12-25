@@ -15170,27 +15170,66 @@ class TestRetainedModelSettingsValidation:
     def test_section_variable_is_judged_with_its_other_fields_kept(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A documented limit: refused, though it loads with the variable and with it unset.
+        """A documented limit: refused, though the candidate loads with the variable and without.
 
         The variable's ``target_chunk_tokens`` is what lets the fragment through
         once the project roots are the fragment's again.
         """
-        from memtomem.config_signature import _build_config
+        from memtomem import config_signature
+        from memtomem.cli.init_cmd import _validate_runtime_embedding_and_budget
 
+        build = config_signature._build_config
+        loads: list[dict] = []
+
+        def recording(*args: object, **kwargs: object) -> object:
+            if "_fragment_snapshots" in kwargs:
+                loads.append(kwargs)
+            return build(*args, **kwargs)
+
+        monkeypatch.setattr(config_signature, "_build_config", recording)
         vault = [str(tmp_path / "vault")]
         prior = {"indexing": {"read_only_memory_dirs": vault}}
         home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
         before = config_path.read_bytes()
-        self._add_fragments(config_path, {"project_memory_dirs": vault, "max_chunk_tokens": 256})
+        maximum = 256  # below the model's own target, above the variable's
+        self._add_fragments(
+            config_path, {"project_memory_dirs": vault, "max_chunk_tokens": maximum}
+        )
         payload = {"project_memory_dirs": [], "target_chunk_tokens": 128}
         monkeypatch.setenv("MEMTOMEM_INDEXING", json.dumps(payload))
 
         result = self._init(monkeypatch, home, "multilingual-e5-small")
 
-        self._assert_refused(result, home, before, "index roots set by MEMTOMEM_INDEXING)")
-        _build_config(quiet=True, strict_overrides=True)
+        self._assert_refused(
+            result,
+            home,
+            before,
+            "overlaps the writable index root",
+            "index roots set by MEMTOMEM_INDEXING)",
+        )
+        first, second = loads
+        assert first["_environ"] is None and second["_environ"] is not None
+
+        # The candidate init judged, in the two environments a server can start in.
+        used = build(**first)
+        _validate_runtime_embedding_and_budget(used)
+        assert used.embedding.model == "multilingual-e5-small"
+        assert used.indexing.memory_dirs == [home / "memories"]
+        assert list(used.load_diagnostics) == []
+        assert used.indexing.project_memory_dirs == []
+        assert used.indexing.max_chunk_tokens == maximum
+
         monkeypatch.delenv("MEMTOMEM_INDEXING")
-        _build_config(quiet=True, strict_overrides=True)
+        dropped = build(**first)
+        _validate_runtime_embedding_and_budget(dropped)
+        assert dropped.embedding.model == "multilingual-e5-small"
+        assert dropped.indexing.memory_dirs == [home / "memories"]
+        # Without the variable's target the fragment is not used, roots included.
+        assert [(entry.layer, entry.section) for entry in dropped.load_diagnostics] == [
+            ("config.d", "indexing")
+        ]
+        assert dropped.indexing.project_memory_dirs == []
+        assert dropped.indexing.max_chunk_tokens != maximum
 
     def test_section_variable_keeps_its_other_fields_for_the_check(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
