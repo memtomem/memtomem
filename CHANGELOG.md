@@ -150,6 +150,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The Web UI no longer replaces the saved memory directories while an environment variable sets
+  them (#4451).** Adding or removing a directory saved the variable's list over the one in
+  `config.json`, and the edit was gone after a restart. Both now answer HTTP 409 and name the
+  variable, also for a directory that is already listed; index such a directory with its Index or
+  Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
+  entry is refused too, because a configuration with both can keep memtomem from starting.
+
 - **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
   #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
   say so, and when the change turns off reranking with Cohere, they add that those servers may still
