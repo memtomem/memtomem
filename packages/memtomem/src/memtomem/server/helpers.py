@@ -6,6 +6,7 @@ import re
 
 from memtomem.config import Mem2MemConfig
 from memtomem.embedding.identity import embedding_mismatch_config_fix
+from memtomem.secret_masking import mask_secrets
 
 #: The two partial-period spellings ``_parse_recall_date`` accepts. Matched
 #: against the whole value so a suffix cannot ride along unread.
@@ -298,7 +299,4 @@ def _set_config_key(config: Mem2MemConfig, key: str, value: str) -> str:
     except ValueError as exc:
         return f"Cannot set '{key}': {exc}"
 
-    show_val = coerced
-    if field_name == "langfuse_secret_key" or field_name == "api_key":
-        show_val = "***" if coerced else ""
-    return f"Set {key} = {show_val!r}"
+    return f"Set {key} = {mask_secrets(coerced, key)!r}"

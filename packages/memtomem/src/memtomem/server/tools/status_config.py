@@ -44,7 +44,7 @@ from memtomem.server.helpers import (
     _set_config_key,
     mcp_saved_fields,
 )
-from memtomem.secret_masking import is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
 if TYPE_CHECKING:
@@ -1617,8 +1617,6 @@ async def mem_config(
 
             suffix = _persistence_suffix(key, receipt)
             result += suffix
-            if is_secret_key(key.rsplit(".", 1)[-1]):
-                return f"Set {key} = '***'{suffix}"
         return result
 
     config_dict = mask_secrets(app.config.model_dump())
