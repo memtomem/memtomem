@@ -100,14 +100,21 @@ def test_a_named_value_equal_to_the_default_is_removed(path: Path) -> None:
     assert _disk(path) == {"indexing": MIGRATED}
 
 
-def test_a_value_stays_when_only_that_field_of_a_fragment_is_skipped(path: Path) -> None:
-    """The named-save half of #4437."""
+@pytest.mark.parametrize("named", [True, False])
+def test_a_value_beside_a_skipped_fragment_field_stays_only_in_a_named_save(
+    path: Path, named: bool
+) -> None:
+    """An unnamed save still removes it (#4437)."""
     default = list(Mem2MemConfig().search.rrf_weights)
     _write(path, {"search": {"rrf_weights": default}, "indexing": MIGRATED})
-    write_new_revision(path.parent / "config.d" / "a.json", '{"search": {"rrf_weights": [-1, 0]}}')
-    save_config_overrides(_load(), changed={"mmr.enabled"})
+    fragment = {"search": {"rrf_weights": [-1, 0], "rrf_k": 81}}
+    write_new_revision(path.parent / "config.d" / "a.json", json.dumps(fragment))
+    config = _load()
+    assert config.search.rrf_k == 81  # only the one field is skipped
+    assert config.load_diagnostics == ()
+    save_config_overrides(config, changed={"mmr.enabled"} if named else None)
 
-    assert _disk(path)["search"] == {"rrf_weights": default}
+    assert _disk(path).get("search") == ({"rrf_weights": default} if named else None)
 
 
 def test_an_unrelated_section_stays_as_it_is(path: Path) -> None:
@@ -170,7 +177,7 @@ def test_an_edit_valid_only_beside_a_runtime_value_is_refused(path: Path) -> Non
     assert isinstance(refused.value, UnusableConfigFileError)
     assert path.read_bytes() == before
 
-    # Both orders the message offers.
+    # What the guide offers: the other value first, or both at once.
     save_config_overrides(config, changed={"rerank.min_pool"})
     save_config_overrides(config, changed={"rerank.max_pool"})
     assert _disk(path)["rerank"] == {"min_pool": 10, "max_pool": 50}
@@ -207,16 +214,66 @@ def test_an_edit_that_would_stop_the_next_start_is_refused(path: Path) -> None:
     assert path.read_bytes() == before
 
 
-def test_a_file_that_did_not_load_before_does_not_refuse_the_edit(path: Path) -> None:
-    _write(path, {"indexing": MIGRATED})
+@pytest.mark.parametrize(
+    ("indexing", "edit"),
+    [
+        ({"target_chunk_tokens": 400}, {"embedding.batch_size": 32}),
+        # The edit would add a second fault, which `mm config set` cannot repair.
+        (
+            {"target_chunk_tokens": 400, "read_only_memory_dirs": ["~/vault"]},
+            {"indexing.max_chunk_tokens": 350},
+        ),
+        # A fault in another edited section must not pass behind the first one.
+        (
+            {"target_chunk_tokens": 400},
+            {"embedding.batch_size": 32, "rerank.max_pool": 50},
+        ),
+    ],
+    ids=["unrelated-field", "second-fault", "two-sections"],
+)
+def test_a_file_that_did_not_load_before_refuses_the_edit(
+    path: Path, indexing: dict[str, Any], edit: dict[str, int]
+) -> None:
+    """The running config is older than the file."""
+    _write(path, {"embedding": E5, "indexing": MIGRATED})
     config = _load()
-    _write(path, {"embedding": E5, "indexing": {**MIGRATED, "target_chunk_tokens": 400}})
+    _write(path, {**POOLS, "embedding": E5, "indexing": {**MIGRATED, **indexing}})
+    before = path.read_bytes()
     with pytest.raises(ValueError):
         _build_config(migrate=False, quiet=True, validate_profile=True)
-    config.embedding.batch_size = 32
-    save_config_overrides(config, changed={"embedding.batch_size"})
+    config.rerank.min_pool = 10
+    for name, value in edit.items():
+        section, key = name.split(".")
+        setattr(getattr(config, section), key, value)
+    with pytest.raises(UnsavedDependencyError):
+        save_config_overrides(config, changed=set(edit))
 
-    assert _disk(path)["embedding"]["batch_size"] == 32
+    assert path.read_bytes() == before
+
+
+def test_a_refusal_names_only_the_section_at_fault(path: Path) -> None:
+    """``embedding`` is ignored, so the indexing edit is checked too, but it is valid."""
+    _write(path, {**POOLS, "embedding": {**E5, "dimension": 999}})
+    config = _load()
+    config.indexing.max_chunk_tokens = 600
+    config.rerank.min_pool, config.rerank.max_pool = 10, 50
+    with pytest.raises(UnsavedDependencyError) as refused:
+        save_config_overrides(config, changed={"indexing.max_chunk_tokens", "rerank.max_pool"})
+
+    assert "[indexing]" not in str(refused.value)
+
+
+def test_a_refusal_does_not_log_that_the_file_is_wrong(
+    path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write(path, POOLS)
+    config = _load()
+    config.rerank.min_pool, config.rerank.max_pool = 10, 50
+    caplog.clear()
+    with pytest.raises(UnsavedDependencyError):
+        save_config_overrides(config, changed={"rerank.max_pool"})
+
+    assert caplog.records == []
 
 
 def test_a_conflict_in_another_section_does_not_refuse_the_edit(path: Path) -> None:

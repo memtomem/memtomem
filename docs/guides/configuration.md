@@ -202,8 +202,8 @@ its **Index** or **Reindex** button, or `mm index <dir>`.
 A save handles the fields you changed. It adds to `config.json` only values
 that differ from the merged lower layers (defaults + env vars + `config.d/`
 fragments), and removes an entry whose new value matches them. Entries of
-other fields stay as they are, also when you changed one at runtime without
-persisting it. When you save through any path — `mm config set`,
+other fields keep their value, also when you changed one at runtime without
+persisting it; only a path under `$HOME` is rewritten as `~/...`. When you save through any path — `mm config set`,
 `PATCH /api/config`, the Web UI's section "Save" buttons, or `memory-dirs/add|remove` — memtomem
 computes the difference against a freshly built comparand and writes
 only the delta. Three kinds of silent leftovers this prevents:
@@ -225,24 +225,29 @@ An entry that no longer changes anything therefore stays until you save that
 field or run `mm config unset`. Until then it hides a `config.d/` fragment that
 you add for the same field later. `indexing.memory_dirs` is an exception: any
 save removes a list that equals the lower layers, unless an environment variable
-sets it.
+sets it or the `indexing` or `embedding` section of `config.json` is
+[ignored](#a-section-that-failed-validation).
 
 A save is refused when a restart would not accept the file with it. This
-happens when your change is valid only beside a value that is not in the file:
-one you changed at runtime without persisting it, or one an environment
-variable sets differently. For example, with `rerank.min_pool` 100 saved and 10
-set at runtime, persisting `rerank.max_pool` 50 is refused. `mm config show`
-lists the values a restart uses. Save the values that belong together in one
-change, or in an order that is valid at each step.
+happens when your change does not fit a value that a restart uses. For example,
+with `rerank.min_pool` 100 saved and 10 set at runtime, persisting
+`rerank.max_pool` 50 is refused. `mm config show` lists the values a restart
+uses now. What helps depends on where the other value comes from:
+
+- You changed it at runtime only: save both in one change, or the other one
+  first.
+- An environment variable sets it: change or unset the variable.
+- It is wrong in the file, also when another process wrote it there: correct it
+  in the file.
 
 `POST /api/config/save` saves the running configuration without naming fields.
-It writes every value that differs from the lower layers and removes the
-entries that match them, with two exceptions. It keeps an entry that an
-environment variable hides. It also does not remove an entry whose value is
-still the one the running process uses, in a section that a `config.d/` fragment
-sets, while that section, or the whole fragment, is ignored because it is not
-valid; `indexing` counts as such a section while a fragment's `embedding` is
-ignored. This does not cover `indexing.memory_dirs`, or a
+It writes every value that differs from the lower layers, runtime changes
+included, and removes the entries that match them, with two exceptions. It does
+not remove an entry that an environment variable hides. It also does not remove
+an entry whose value is still the one the running process uses, in a section
+that a `config.d/` fragment sets, while that section, or the whole fragment, is
+ignored because it is not valid; `indexing` counts as such a section while a
+fragment's `embedding` is ignored. This does not cover `indexing.memory_dirs`, or a
 fragment of which only one field is skipped
 ([#4437](https://github.com/memtomem/memtomem/issues/4437)).
 
