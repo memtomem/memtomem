@@ -1748,7 +1748,11 @@ def _save_or_restore(
     Timeouts and validation failures become :class:`_PersistRefused` with the
     message ``mem_config`` returns; anything else propagates after the restore.
     """
-    from memtomem.config import UnusableConfigFileError, save_config_overrides
+    from memtomem.config import (
+        UnsavedDependencyError,
+        UnusableConfigFileError,
+        save_config_overrides,
+    )
 
     try:
         return save_config_overrides(config, mcp_saved_fields(), changed={key})
@@ -1760,7 +1764,7 @@ def _save_or_restore(
                 "Could not persist config: another process is writing "
                 "config.json. Runtime change rolled back; retry in a moment."
             ) from e
-        if isinstance(e, UnusableConfigFileError):
+        if isinstance(e, UnusableConfigFileError) and not isinstance(e, UnsavedDependencyError):
             # This process keeps the config it loaded, so after the file is
             # fixed a save would write its older values over the new ones.
             raise _PersistRefused(
