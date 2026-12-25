@@ -106,13 +106,15 @@ registered project that contains the same place there, not following a symbolic
 link in that worktree. It uses that project where the lookup finds none, and
 where it is inside the one the lookup finds, as for a project registered in a
 subdirectory of its repository (#4476). A worktree with a registered project of
-its own keeps it. The command takes the main worktree's project only where
-`git worktree list` names the worktree at the place it is, so a listing left stale
-by a move gives none until `git worktree repair`.
-Where the lookup cannot tell whose worktree it is, because a worktree list
-cannot be read or two registered projects list the worktree, git is not
-asked. There, and outside every registered project, it reads user memories
-only and refuses a project `--scope`.
+its own keeps it. The command looks in the main worktree only where
+`git worktree list` names the worktree at the place it is. With a listing left
+stale by a move, until `git worktree repair`, it has only the project the lookup
+finds, such as one registered around the worktree. Where the main worktree does
+not have the directory, the nearest one above that it has is the place. Where the
+lookup cannot tell whose worktree it is, because a worktree list cannot be read or
+two registered projects list the worktree, git is not asked. There, and outside
+every registered project, it reads user memories only and refuses a project
+`--scope`.
 
 ### D6 — Limits are reported
 

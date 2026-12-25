@@ -1272,6 +1272,19 @@ def test_command_in_a_directory_only_the_linked_worktree_has(projects_read, tmp_
     assert read(linked / "pkg" / "new", "--scope", "project_local") == ["inner"]
 
 
+def test_command_does_not_take_a_file_in_the_main_worktree_for_the_project(projects_read, tmp_path):
+    """``main/pkg`` is still registered, but no project is there any more."""
+    register, read = projects_read
+    main = _repo_with_pkg(tmp_path / "main")
+    linked = tmp_path / "linked"
+    main.git("worktree", "add", "-q", "--detach", str(linked))
+    (linked / "pkg" / "sub").mkdir()
+    register(outer=main.root, inner=main.root / "pkg")
+    (main.root / "pkg").rename(tmp_path / "gone")
+    (main.root / "pkg").write_text("x\n", encoding="utf-8")
+    assert read(linked / "pkg" / "sub") == ["outer"]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs unprivileged symlinks")
 def test_command_does_not_follow_a_link_in_the_main_worktree(projects_read, tmp_path):
     register, read = projects_read

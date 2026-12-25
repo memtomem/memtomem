@@ -331,8 +331,9 @@ class CodeVerifier:
     def main_worktree_dir(self) -> Path | None:
         """The counterpart of ``root`` in the main worktree, if this is a linked one.
 
-        Where the main worktree has a symlink on the way, the directory holding
-        the link: what it points to is not the same place in this repository.
+        Where the main worktree has no such directory, the nearest one above that
+        it has. A symlink there is not followed: what it points to is not the same
+        place in this repository.
 
         The repository has to list a worktree here. Git also answers in a
         directory that holds a copy of, or a link to, a worktree's ``.git`` file,
@@ -343,7 +344,7 @@ class CodeVerifier:
             return None
         main = main.resolve()
         place = main / (_below(self._root, self._real_top) or "")
-        while place != main and not _is_own_path(place):
+        while place != main and not _is_own_directory(place):
             place = place.parent
         return place
 
@@ -1262,10 +1263,10 @@ def _is_absolute(cited: str) -> bool:
     return re.match(r"/|[A-Za-z]:/", cited) is not None
 
 
-def _is_own_path(path: Path) -> bool:
-    """Whether no symlink is on the way to ``path``, which need not exist."""
+def _is_own_directory(path: Path) -> bool:
+    """Whether ``path`` is a directory with no symlink on the way to it."""
     try:
-        return path.resolve() == path
+        return path.is_dir() and path.resolve() == path
     except (OSError, RuntimeError):
         return False
 

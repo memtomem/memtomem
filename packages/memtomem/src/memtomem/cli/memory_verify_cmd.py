@@ -134,10 +134,8 @@ async def _verify(
             verifier = CodeVerifier(cwd)
             main = verifier.main_worktree_dir()
             if main is not None:
-                # No ``scope``: with one, a place that only this worktree has
-                # would be refused. ``None`` is refused below.
                 there = _resolve_project_context_from_dirs(
-                    project_dirs, anchor=main, link_worktrees=False
+                    project_dirs, anchor=main, scope=effective_scope, link_worktrees=False
                 )
                 # Only a project inside the one already found is a better
                 # answer, and never than one registered in this worktree.
