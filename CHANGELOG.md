@@ -496,6 +496,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `GET /api/search` reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
   `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
 
+- **After a refused vector write, a process that predates the store's embedding model no longer
+  advises a reset (#4444).** When another process resets the store to a new model, a process that
+  was already running has its next vector write refused. After that refusal its messages
+  recommended a reset, which deletes the new model's vectors;
+  `mem_embedding_reset(mode="apply_current")`, run in that process, also stamps the store back to
+  the old model. They now say to
+  check its configuration against the stored settings and restart it: the "indexing blocked"
+  refusal of the MCP tools, the note under `mem_add` and `mem_search`, the `mem_stats` line, the `mem_status` warning's `fix`,
+  `mem_embedding_reset(mode="status")`, `mem_watchdog`, the search notice, the similar-chunks
+  error and the write refusal itself. The Web UI banner says the same and hides its Reset button,
+  and `GET /api/embedding-status` reports `changed_while_open`. The same holds when a mismatch that
+  was there at startup is followed by another change. A mismatch that is still the one found at
+  startup keeps its advice. The reset itself is not refused from such a process (#4465).
 - **A configured path with an unknown `~user` is reported with its setting (#4421).** `mm init` and the
   config loader said only "Could not determine home directory." when they checked such a path. For
   the memory directories, checked when `indexing.read_only_memory_dirs` is set, and for
