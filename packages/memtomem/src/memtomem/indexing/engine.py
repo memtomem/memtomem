@@ -5009,9 +5009,8 @@ class IndexEngine:
                 except StopIteration:
                     break
                 except OSError as exc:
-                    # Python 3.12's ``rglob`` probes the directories it walks
-                    # and lets a denied one raise. What it had not reached yet
-                    # is unknown, and the caller is told so.
+                    # The walk itself can raise part way. What it had not
+                    # reached yet is unknown, and the caller is told so.
                     unchecked.append((directory, type(exc).__name__))
                     break
                 refused: list[tuple[Path, str]] = []

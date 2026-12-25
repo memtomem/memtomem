@@ -465,6 +465,33 @@ async def test_a_dir_that_could_not_be_listed_is_not_said_to_hold_extra_files(en
     assert _unchecked(report)[0].startswith(f"{root} (")
 
 
+async def test_a_walk_that_raises_part_way_says_its_files_were_not_all_seen(env, monkeypatch):
+    """What came before the error is kept, and nothing is said to be outside the set."""
+    config, mem_dir, _other = env
+    root = mem_dir.resolve()
+    extra = mem_dir / "data.unindexed"
+    extra.write_text("x", encoding="utf-8")
+    await _index_rows(config, extra)
+    real_rglob = Path.rglob
+
+    def rglob(self, pattern, **kwargs):
+        if self != root:
+            yield from real_rglob(self, pattern, **kwargs)
+            return
+        yield root / "ok.md"
+        raise PermissionError(errno.EACCES, "Permission denied", str(root / "sub"))
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+
+    report = _reports(config, mem_dir)[str(root)]
+
+    assert (report.exists, report.unreadable, report.disk_indexable) == (True, True, 1)
+    assert _unchecked(report) == [
+        f"{root} (the walk stopped early, so files in it are not seen) [PermissionError]"
+    ]
+    assert "db_extra" not in _findings_by_check(report)
+
+
 @pytest.mark.parametrize("how", _HOW)
 async def test_a_root_whose_own_stat_is_refused_is_reported_and_not_analysed(
     env, deny, monkeypatch, how

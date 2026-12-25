@@ -166,8 +166,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   class, are not reported as missing, stale or broken, and keep their pointer lines. The rest of the
   directory and the other directories are reported as before. A missing file, a dangling link and
   a symlink loop are reported as they were. A memory directory whose own path is refused is shown
-  as `unreadable` and is not analysed, and `--fix` reports an error for it: a path that could not
-  be read can resolve to another directory, and that directory's index file was being edited.
+  as `unreadable` and is not analysed. `--fix` reports an error for one that has an index file such
+  as `MEMORY.md`: a path that could not be read can resolve to another directory, and that
+  directory's index file was being edited.
 
 - **The refusal of a forced re-index on a file in several namespaces no longer advises a run
   without `--force` (#4442).** After `mm embedding-reset --mode apply-current` that run restored no
