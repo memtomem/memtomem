@@ -43,6 +43,7 @@
   "banner.emb_mismatch_dimension": "차원: DB {db} ≠ 설정 {config}",
   "banner.emb_mismatch_model": "모델: DB {db} ≠ 설정 {config}",
   "banner.emb_mismatch_policy": "최대 시퀀스 토큰: DB {db} ≠ 설정 {config}",
+  "banner.emb_missing_setting": "해결하려면 설정에서 {setting} 값을 지정한 뒤 `mm web`을 다시 시작하세요.",
   "home.quick_search_placeholder": "기억 빠른 검색...",
   "home.search_btn": "검색",
   "home.setup.title": "memtomem 설정을 마쳐 주세요",

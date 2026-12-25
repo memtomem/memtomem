@@ -1911,7 +1911,7 @@ To enable tracing, set `MEMTOMEM_SESSION_TRACE__LANGFUSE_ENABLED=true` or enable
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_TOOL_MODE` | `core` | Which MCP names are exposed: `core` (9), `standard` (39 incl. `mem_do`), `full` (96 tools) |
+| `MEMTOMEM_TOOL_MODE` | `core` | Which MCP names are exposed: `core` (9), `standard` (39 incl. `mem_do`), `full` (97 tools) |
 | `MEMTOMEM_EXTRA_TOOLS` | *(unset)* | Comma-separated registered tool names exposed individually on top of the mode (no effect in `full`). List the tools a skill needs so its allowlist can name them individually without granting `mem_do`. Bundled plugins and registrations created by `mm init --mcp` include `mem_update_coverage` for `harvest` outside `topic` mode. Add it to manual registrations and to entries created by `mm init` in memtomem 0.7.2 or earlier. If you also set it in the environment your MCP client inherits, use the same combined list (your names plus `mem_update_coverage`) in both places, or unset the inherited one and keep the combined list in the entry. This setting controls which registered tools appear. It does not grant access. The server logs and ignores unknown names. |
 
 In `core` mode, use `mem_do(action="...", params={...})` to access any non-core action; `mem_do(action="help")` lists them. Fewer tools means less context usage for AI agents.

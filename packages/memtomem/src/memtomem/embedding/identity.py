@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from memtomem.embedding.aliases import resolve_embedder_id
 
@@ -61,6 +62,25 @@ def missing_identity_setting(provider: str | None, model: str | None) -> str | N
     if embedding_identity_complete(provider, model):
         return None
     return "embedding.model" if (provider or "").strip() else "embedding.provider"
+
+
+def identity_config_fix(provider: str | None, model: str | None) -> str | None:
+    """What to fix first when a reset to this configured identity would be refused.
+
+    ``None`` when the identity is complete. ``apply-current`` rejects a real
+    provider with no model (#4335), so advice about a mismatch must not
+    recommend it there (#4354).
+    """
+    key = missing_identity_setting(provider, model)
+    if key is None:
+        return None
+    return f"set {key} in your configuration, then restart any running MCP server and `mm web`"
+
+
+def embedding_mismatch_config_fix(mismatch: Mapping[str, Any]) -> str | None:
+    """:func:`identity_config_fix` for a storage backend's ``embedding_mismatch``."""
+    configured = mismatch["configured"]
+    return identity_config_fix(configured.get("provider"), configured.get("model"))
 
 
 def model_mismatch_for_stamp(
@@ -182,6 +202,26 @@ class EmbeddingIdentity:
             # Its model may be a leftover name (see ``same_model_as``).
             return "none (BM25-only)"
         return f"{embedding_identity_label(self.provider, self.model)} ({self.dimension}d)"
+
+
+def bind_embedding_identity(embedder: object, identity: EmbeddingIdentity) -> None:
+    """Record on *embedder* the identity its vectors are made under.
+
+    On the embedder rather than read from the storage backend at search time:
+    ``revert_to_stored`` rewrites the backend's fields in place while a search
+    may still await the embedder they used to describe (#4439).
+    """
+    setattr(embedder, "embedding_identity", identity)
+
+
+def embedder_identity(embedder: object) -> EmbeddingIdentity | None:
+    """The identity bound to *embedder*, or None when it carries none.
+
+    An embedder not built by ``create_embedder`` has none, and a ``Mock``
+    fabricates the attribute, so only a real identity counts.
+    """
+    identity = getattr(embedder, "embedding_identity", None)
+    return identity if isinstance(identity, EmbeddingIdentity) else None
 
 
 async def embedding_reset_counts(storage: object) -> tuple[int | None, int | None]:

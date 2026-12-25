@@ -32,6 +32,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
+  there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
+  of your newest memories and compare each with the commit the memory was written against. A
+  renamed file is reported with its current path and a deleted one with the commit that deleted
+  it. An edit elsewhere in a file does not flag a memory that cites specific lines. A path that was
+  never in the branch, or was already gone when the memory was written, is reported as not
+  checkable, not as stale. No model is called, no memory, configuration or repository file is
+  changed, and no Git filter or other command configured in the repository is run. The command
+  also never creates or upgrades the store. `--exit-code` exits 1 when a memory is stale. In
+  `core` mode agents reach it as `mem_do(action="verify_code")`; `full` mode now has 97 tools. See
+  [Check cited code](docs/guides/reference/organization-maintenance.md#check-cited-code--mm-memory-verify)
+  and [ADR-0049](docs/adr/0049-code-citations-verified-at-read-time.md).
+
 - **`mm memory doctor` reports chunks that a directory also stores under another source (#4411).**
   `copied_chunks` gives, for each configured directory, how many of its chunks of 200 or more
   characters have the same content hash as a chunk under another source file, and how many of
@@ -409,6 +422,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   may not be read, the refusal says to restore access instead of suggesting `mm init --fresh`,
   which cannot back such a file up. Restoring the permissions also takes effect without another
   edit; before, saves stayed refused because the file's modification time had not changed.
+
+- **More embedding-mismatch messages name a missing model setting instead of a reset (#4354).** With
+  a real provider and no model name, the reset is refused, but `mm index`, `mem_watchdog`, the
+  similar-chunks error of the Web UI and the storage recovery message still recommended it. They now
+  say which setting to add. The Web UI banner says so too, and hides its reset button in that case.
+
+- **A search no longer compares a query with another model's vectors (#4439).** When another
+  process reset the store to a new embedding model of the same dimension, a server, `mm web` or
+  other process still running on the old model kept ranking the new vectors against its old
+  queries, without a warning. Search now checks the store's recorded model after each such lookup.
+  On a difference it leaves those vectors out, so only keyword results remain if keyword search is
+  on. The search notice of the CLI and MCP says to restart the process. It does not point at
+  `mm embedding-reset`, which would delete the new vectors. The web page shows no notice yet:
+  `GET /api/search` reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
+  `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
 
 ### Security
 

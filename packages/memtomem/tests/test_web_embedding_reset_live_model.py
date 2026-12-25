@@ -357,6 +357,27 @@ async def test_a_provider_adopted_from_the_store_is_not_the_embedders(site, monk
         assert _stamp(server) == ("ollama", "model-b", DIM, "ollama:v1")
 
 
+async def test_a_reset_that_respells_the_provider_leaves_search_working(site, monkeypatch) -> None:
+    """The reset accepts another case of the provider's name; so must the searches after it."""
+    from memtomem.embedding import factory
+
+    monkeypatch.setattr(factory, "_build_embedder", _FakeEmbedder)
+    monkeypatch.setattr("memtomem.runtime.components.create_embedder", factory.create_embedder)
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+        site.configure({**OLLAMA_A, "provider": "Ollama"})
+        await _reload(server)
+        resp = await server.client.post("/api/embedding-reset")
+        assert resp.status_code == 200, resp.text
+        assert _stamp(server)[0] == "Ollama"
+        await _index(server, site)
+
+        stats = (await server.client.get("/api/search?q=falcon")).json()["retrieval_stats"]
+        assert stats["dense_suppressed_mismatch"] is False
+        assert stats["dense_candidates"] == 1
+
+
 async def test_a_bm25_only_server_is_not_refused_over_a_leftover_model_name(site) -> None:
     """Resetting to ``none`` keeps the old model row, and startup copies it.
 
@@ -423,6 +444,8 @@ async def test_a_real_provider_without_a_model_is_refused(site, provider: str) -
         status = (await server.client.get("/api/embedding-status")).json()
         assert status["has_mismatch"] is True
         assert status["model_mismatch"] is True
+        # The banner names this instead of offering the reset refused below (#4354).
+        assert status["missing_setting"] == "embedding.model"
 
         resp = await server.client.post("/api/embedding-reset")
         assert (resp.status_code, _stamp(server), _vectors(server)) == (
