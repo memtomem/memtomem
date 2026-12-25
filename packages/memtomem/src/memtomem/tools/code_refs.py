@@ -277,9 +277,19 @@ class _Copy:
 
 
 class CodeVerifier:
-    """Checks citations against one worktree. Build one per run: it caches Git's answers."""
+    """Checks citations against one worktree. Build one per run: it caches Git's answers.
 
-    def __init__(self, root: Path, *, max_seconds: float = MAX_SECONDS) -> None:
+    ``root`` is any directory in the worktree. Cited paths are relative to
+    ``project_root``, or to the worktree's top when there is no project.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        project_root: Path | None = None,
+        max_seconds: float = MAX_SECONDS,
+    ) -> None:
         git = shutil.which("git")
         if git is None:
             raise GitCheckError("git was not found on PATH")
@@ -301,11 +311,8 @@ class CodeVerifier:
             raise GitCheckError("the repository has no commit yet")
         self.head = head.strip()
         self.shallow = self._must("rev-parse", "--is-shallow-repository").strip() == "true"
-        try:
-            prefix = root.resolve().relative_to(self._real_top).as_posix()
-        except ValueError:
-            prefix = "."
-        self._prefix = "" if prefix == "." else f"{prefix}/"
+        self._root = root
+        self._prefix = self._project_prefix(project_root) if project_root else ""
         #: False when the branch was too long to walk within the limits.
         self.history_read = True
         #: True when a limit left some citations unchecked.
@@ -322,14 +329,29 @@ class CodeVerifier:
         self._last_copy: tuple[str, _Copy] | None = None
 
     def main_worktree_dir(self) -> Path | None:
-        """This directory's counterpart in the main worktree, if this is a linked one."""
-        common = self._git("rev-parse", "--path-format=absolute", "--git-common-dir")
-        if common is None:
-            return None
+        """The counterpart of ``root`` in the main worktree, if this is a linked one."""
+        main = self._main_top()
+        below = _below(self._root, self._real_top)
+        return None if main is None else main / (below or "")
+
+    def _main_top(self) -> Path | None:
+        common = self._must("rev-parse", "--path-format=absolute", "--git-common-dir")
         git_dir = Path(common.removesuffix("\n"))
         if git_dir.name != ".git" or git_dir.parent.resolve() == self._real_top:
             return None
-        return git_dir.parent / self._prefix
+        return git_dir.parent
+
+    def _project_prefix(self, project_root: Path) -> str:
+        """Where the project is below the worktree's top, ``""`` or ending in a slash.
+
+        A linked worktree has the project of its main worktree, at the same place
+        in the tree. A project around the whole repository adds nothing.
+        """
+        below = _below(project_root, self._real_top)
+        if below is None:
+            main = self._main_top()
+            below = None if main is None else _below(project_root, main)
+        return f"{below}/" if below else ""
 
     # -- running git --
 
@@ -665,22 +687,72 @@ class CodeVerifier:
         """Whether the fate of ``path`` after ``after`` is clear, and what deleted it.
 
         It is not clear once the name came back or was deleted twice, by a
-        revert, on another branch or for an unrelated file.
+        revert, on another branch or for an unrelated file, or once a commit
+        copied the file while changing it, which is also how a rename looks
+        when the same commit gives the old name to a new file.
         """
-        if self._history is None:
+        if self._history is None or self._copied is None:
             return False, None
         additions = self._history.additions.get(path, [])
         deletions = self._history.deletions.get(path, [])
-        if not additions and not deletions:
+        copies = self._copied.get(path, frozenset())
+        if not additions and not deletions and not copies:
             return True, None
         if after not in self._later:
             out = self._git("rev-list", f"{after}..HEAD")
             self._later[after] = None if out is None else frozenset(out.split())
         later = self._later[after]
-        if later is None or any(c.sha in later for c in additions):
+        if later is None or any(c.sha in later for c in additions) or copies & later:
             return False, None
         deleted = [c for c in deletions if c.sha in later]
         return len(deleted) <= 1, deleted[0] if deleted else None
+
+    @cached_property
+    def _copied(self) -> dict[str, frozenset[str]] | None:
+        """The commits in which each path was changed and also copied to a new one.
+
+        A second walk, because ``_history`` needs renames as deletions. A path
+        that the same commit also renamed is gone from there, not used again.
+        Merges are left out: next to its other parent, a merge repeats copies
+        made long before it.
+        """
+        try:
+            out = self._git(
+                "log",
+                *_DIFF_FLAGS,
+                "-C",
+                "--diff-filter=CR",
+                "--name-status",
+                "-z",
+                "--format=%x01%H",
+                "HEAD",
+                "--",
+            )
+        except _LimitReached:
+            out = None
+        if out is None:
+            self.history_read = False
+            return None
+        copied: dict[str, set[str]] = {}
+        renamed: set[tuple[str, str]] = set()
+        sha = ""
+        parts = iter(_fields(out))
+        for part in parts:
+            part = part.lstrip("\n")
+            if part.startswith("\x01"):
+                sha = part[1:]
+            elif part:
+                old = next(parts, "")
+                if part[0] in "RC":
+                    next(parts, "")
+                if part[0] == "C":
+                    copied.setdefault(old, set()).add(sha)
+                elif part[0] == "R":
+                    renamed.add((old, sha))
+        return {
+            path: frozenset(sha for sha in commits if (path, sha) not in renamed)
+            for path, commits in copied.items()
+        }
 
     def _renames_in(self, commit: str) -> dict[str, str] | None:
         if commit not in self._renames:
@@ -875,10 +947,16 @@ class CodeVerifier:
                 return verdict("unverifiable", "not checked out (sparse checkout)", path)
             if base is None or path in base.added:
                 return verdict("unverifiable", _NOT_AT_BASELINE)
+            never = self._never_there(citation, path, base)
+            if never is not None:
+                return verdict("unverifiable", never)
             return self._traced(citation, self._trace(path, base))
         if path not in self._index.blobs:
             if base is not None and path in base.deleted:
                 return verdict("unverifiable", "exists, no longer tracked by Git", path)
+            unseen = self._not_in_untracked(citation, path)
+            if unseen is not None:
+                return verdict("unverifiable", unseen, path)
             return verdict("ok", "exists, not tracked by Git", path)
 
         if base is not None and path in base.modified:
@@ -893,6 +971,36 @@ class CodeVerifier:
 
         return self._check_contents(citation, path, base)
 
+    def _never_there(self, citation: Citation, path: str, base: _Baseline) -> str | None:
+        """Why the baseline's ``path`` did not hold what is cited, or ``None`` if it did."""
+        if citation.line is not None:
+            count = self._lines_at(base.commit, path)
+            if count is None:
+                return "the cited lines could not be compared"
+            if not _within(citation, count):
+                return f"the file had {count} lines at the baseline"
+        if citation.symbol:
+            before = self._git("cat-file", "blob", f"{base.commit}:{path}")
+            if before is None:
+                return "its baseline could not be read"
+            name = _last_name(citation.symbol)
+            if not _mentions(os.fsencode(before), name):
+                return f"{path} never mentioned {name}"
+        return None
+
+    def _not_in_untracked(self, citation: Citation, path: str) -> str | None:
+        """Why a file Git does not track does not hold what is cited, or ``None``."""
+        if citation.line is None and not citation.symbol:
+            return None
+        data = self._read(path)
+        if data is None or (citation.symbol and b"\0" in data):
+            return "not tracked by Git, and it cannot be read as text"
+        if citation.line is not None and not _within(citation, _count_lines(data)):
+            return f"not tracked by Git; the file has {_count_lines(data)} lines"
+        if citation.symbol and not _mentions(data, _last_name(citation.symbol)):
+            return f"not tracked by Git; {path} does not mention {_last_name(citation.symbol)}"
+        return None
+
     def _check_contents(
         self, citation: Citation, path: str, base: _Baseline | None
     ) -> CheckedCitation:
@@ -906,16 +1014,16 @@ class CodeVerifier:
         known = base is not None and path not in base.added
         committed = base is not None and path in base.modified
         if not known or citation.line is None:
+            if citation.line is not None and copy.data is not None:
+                count = _count_lines(copy.data)
+                if not _within(citation, count):
+                    return verdict("unverifiable", f"the file has {count} lines")
             if edited:
                 return verdict("changed", "edited in the worktree (not committed)")
             if base is not None and committed:
                 return self._edited_since(citation, path, base, "edited since")
             if edited is None:
                 return verdict("unverifiable", _NOT_COMPARED)
-            if citation.line is not None and copy.data is not None:
-                count = _count_lines(copy.data)
-                if not _within(citation, count):
-                    return verdict("unverifiable", f"the file has {count} lines")
             if base is None:
                 return verdict("ok", "exists; no baseline commit to compare with")
             return verdict("ok", "exists; added after the baseline" if not known else "unchanged")
@@ -982,7 +1090,7 @@ class CodeVerifier:
         def unknown(detail: str) -> CheckedCitation:
             return CheckedCitation(citation, "unverifiable", detail, path)
 
-        name = re.split(r"::|\.", citation.symbol or "")[-1]
+        name = _last_name(citation.symbol or "")
         copy = self._copy(path)
         if copy.data is None or b"\0" in copy.data:
             return unknown("the file cannot be read as text")
@@ -1108,6 +1216,19 @@ def _name_status(out: str) -> list[tuple[str, str, str]]:
 
 def _is_absolute(cited: str) -> bool:
     return re.match(r"/|[A-Za-z]:/", cited) is not None
+
+
+def _below(path: Path, top: Path) -> str | None:
+    """``path`` relative to ``top``: ``""`` for ``top`` itself, ``None`` outside it."""
+    try:
+        below = path.resolve().relative_to(top.resolve()).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return "" if below == "." else below
+
+
+def _last_name(symbol: str) -> str:
+    return re.split(r"::|\.", symbol)[-1]
 
 
 def _name(path: str) -> str:
