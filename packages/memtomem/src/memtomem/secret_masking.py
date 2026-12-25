@@ -61,7 +61,8 @@ def _shown_url(url: str, *, api_path: bool) -> str:
 
 
 def _is_under(setting: str, parent: str) -> bool:
-    return f"{setting}.".startswith(f"{parent}.")
+    """Whatever the case: ``mm init`` also lists a misspelled ``webhook.URL``."""
+    return f"{setting.lower()}.".startswith(f"{parent}.")
 
 
 def _url_setting(setting: str) -> str | None:
@@ -75,7 +76,8 @@ def shown_name(setting: str) -> str:
     A name below one comes from a value of the wrong type, and can be the URL itself:
     ``{"webhook": {"url": {"https://host/token": true}}}``.
     """
-    return _url_setting(setting) or setting
+    url = _url_setting(setting)
+    return setting[: len(url)] if url else setting
 
 
 def refuse_masked(value: object) -> None:
@@ -99,7 +101,7 @@ def mask_secrets(value: Any, setting: str = "") -> Any:
         return MASK
     url = _url_setting(setting)
     if url is not None:
-        shown = isinstance(value, str) and url == setting
+        shown = isinstance(value, str) and url == setting.lower()
         return _shown_url(value, api_path=_URL_SETTINGS[url]) if shown else MASK
     if isinstance(value, dict):
         prefix = f"{setting}." if setting else ""

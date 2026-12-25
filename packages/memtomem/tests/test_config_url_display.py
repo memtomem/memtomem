@@ -129,16 +129,13 @@ def test_init(home: Path, options: list[str]) -> None:
         assert f"webhook.url = {WEBHOOK}" in output
 
 
-def test_an_init_that_stops_masks_what_it_lists(home: Path) -> None:
+def test_init_masks_a_setting_whose_name_has_the_wrong_case(home: Path) -> None:
     path = home / ".memtomem" / "config.json"
-    config = json.loads(path.read_text(encoding="utf-8"))
-    config["embedding"]["threads"] = {"api_key": "secretmark"}
-    path.write_text(json.dumps(config), encoding="utf-8")
+    path.write_text(json.dumps({"webhook": {"URL": _url("hookmark")}}), encoding="utf-8")
     argv = ["init", "--non-interactive", "--provider", "none", "--mcp", "skip"]
-    result = CliRunner().invoke(cli, [*argv, "--memory-dir", str(home / "notes")])
-    assert result.exit_code == 1
-    assert "embedding.threads" in result.output
-    assert not shown(result.output)
+    output = _mm(*argv, "--memory-dir", str(home / "notes"))
+    assert not shown(output)
+    assert f"webhook.URL = {WEBHOOK}" in output
 
 
 async def test_mem_config(home: Path) -> None:
@@ -152,7 +149,8 @@ async def test_mem_config(home: Path) -> None:
         everything = await mem_config(ctx=ctx)
         one = await mem_config(key="webhook.url", ctx=ctx)
         # MCP may not change these; the refusal must not repeat the value either.
-        refused = await mem_config(key="session_trace.langfuse_host", value=_url("v1"), ctx=ctx)
+        refused = await mem_config(key="session_trace.langfuse_host", value=_url("v2"), ctx=ctx)
+        assert components.config.session_trace.langfuse_host == _url("v1")
     finally:
         await close_components(components)
     assert not shown(everything + one + refused)
@@ -184,12 +182,18 @@ async def test_web(home: Path) -> None:
             assert not shown(response.text)
         # What the page shows cannot replace what the file holds.
         path = home / ".memtomem" / "config.json"
-        for name, masked in (("langfuse_host", ENDPOINT), ("langfuse_secret_key", "***")):
+        before = path.read_bytes()
+        for name, masked in (
+            ("langfuse_host", ENDPOINT),
+            ("langfuse_public_key", "***"),
+            ("langfuse_secret_key", "***"),
+        ):
             response = await client.patch(
                 "/api/config?persist=true", json={"session_trace": {name: masked}}
             )
             assert not response.json()["applied"], response.text
-            assert response.json()["rejected"], response.text
+            assert "hidden part" in str(response.json()["rejected"]), response.text
+            assert path.read_bytes() == before
         response = await client.patch("/api/config?persist=true", json={"mmr": {"enabled": True}})
         assert response.json()["applied"], response.text
     saved = json.loads(path.read_text(encoding="utf-8"))

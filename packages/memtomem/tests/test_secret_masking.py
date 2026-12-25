@@ -165,6 +165,11 @@ def test_a_flattened_name_below_a_setting_follows_that_setting() -> None:
     assert mask_secrets("x", "webhook.urlish") == "x"
 
 
+def test_the_case_of_a_name_does_not_matter() -> None:
+    assert mask_secrets("https://u:p@h/x", "webhook.URL") == "https://***@h/***"
+    assert mask_secrets("pk", "session_trace.LANGFUSE_PUBLIC_KEY") == "***"
+
+
 def test_a_public_key_is_masked_by_its_full_name_only() -> None:
     assert mask_secrets("pk", "session_trace.langfuse_public_key") == "***"
     assert mask_secrets({"session_trace": {"langfuse_public_key": "pk"}}) == {
@@ -180,6 +185,7 @@ def test_a_public_key_is_masked_by_its_full_name_only() -> None:
         ("webhook.url.https://h/token", "webhook.url"),
         ("webhook.urlish.child", "webhook.urlish.child"),
         ("custom.secret.value", "custom.secret.value"),
+        ("webhook.Proxy.https://h/token", "webhook.Proxy"),
         ("mmr.enabled", "mmr.enabled"),
     ],
 )

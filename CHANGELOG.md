@@ -237,11 +237,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `{"md": false, "py": true}` both extensions were turned on. As with any other wrong value, that
   file's `[indexing]` section is now ignored with a warning, or, when it also sets
   `read_only_memory_dirs`, the config does not load, so that the protection is not lost unnoticed.
-- **Settings that hold a URL are shown without the credentials in it (#4378).** `mm config show`,
-  `set` and `unset`, the `mm init` summary, `mem_config`, and the Web UI's settings printed the user
-  info, query and path of `embedding.base_url`, `llm.base_url`, `webhook.url`, `webhook.proxy` and
-  `session_trace.langfuse_host`. They now show `https://***@host/v1?***`. A path other than a usual
-  API path such as `/v1` is shown as `/***`, and so is every webhook path. A value that is not a
+- **Settings that hold a URL are shown without the credentials in it (#4378).** A user
+  name, password, query or secret path in `embedding.base_url`, `llm.base_url`, `webhook.url`,
+  `webhook.proxy` or `session_trace.langfuse_host` was printed wherever the setting was: by
+  `mm config`, the `mm init` summary, `mem_config` or the Web API. Such a URL is now shown as
+  `https://***@host/v1?***`. A path other than a usual API path such as `/v1` is shown as `/***`,
+  and so is the path of a webhook, unless it is only `/`. A value that is not a
   plain URL is shown as `***`. `session_trace.langfuse_public_key` is masked too. `config.json` is
   unchanged, but a script that reads one of these from `mm config show --json` or `mem_config` gets
   the masked form. The three `session_trace.langfuse_*` text settings refuse a new value that
