@@ -414,7 +414,7 @@ This comparison predates `multilingual-e5-small`, which is now the ONNX default 
    {"embedding": {"model": "bge-m3", "dimension": 1024}}
    ```
    Defaults the E5 profile generated are released on the switch; E5 budgets or a `chunk_input_prefix` you set explicitly stay until you remove them.
-2. **Stop any running `mm web` / MCP server / `mm index` first** — resetting a live DB can leave old- and new-model vectors mixed (see [Switching Models on an Existing Index](../embeddings.md#switching-models-on-an-existing-index)).
+2. **Stop any running `mm web` / MCP server / `mm index` first** — one left running keeps the old model: it cannot index, searches by keyword only, and can make `mm index --force` skip a file it is embedding (see [Switching Models on an Existing Index](../embeddings.md#switching-models-on-an-existing-index)).
 3. Drop the old vectors and re-embed:
    ```
    mm embedding-reset --mode apply-current   # deletes all vectors
