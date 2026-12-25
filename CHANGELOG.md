@@ -171,6 +171,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
+  (#4445).** The model loads on first use, so files replaced after the start could be loaded under
+  the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
+  model had loaded, `mem_embedding_reset(mode="apply_current")` recorded the new files while the
+  server kept embedding with the old ones. It now refuses, deletes nothing and says to restart.
+
 - **`mm memory doctor` goes on when it is refused a look at a path, and no longer calls such a
   file deleted (#4438).** A path whose `stat` the operating system refuses, usually for lack of
   search permission on a directory above it, ended the whole report with a traceback on Python
