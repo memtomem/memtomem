@@ -385,6 +385,41 @@ def test_top_bar_keeps_its_logo_while_indexing_a_large_store(
     assert page.evaluate(state, False) == [True, False, counts, counts]
 
 
+@pytest.mark.parametrize("lang", ["en", "ko"])
+@pytest.mark.parametrize("width", [520, 390, 320])
+def test_phones_show_the_indexing_label_on_its_own_row(
+    page, mm_web_url: str, width: int, lang: str
+) -> None:
+    _boot(page, mm_web_url, width=width, lang=lang)
+    state = """indexing => {
+        const pill = document.getElementById('indexing-indicator');
+        pill.hidden = !indexing;
+        document.getElementById('stat-chunks').textContent = '128,456 chunks';
+        const box = s => document.querySelector(s).getBoundingClientRect();
+        const p = pill.getBoundingClientRect();
+        return {shown: pill.checkVisibility(),
+                counts: document.getElementById('stat-chunks').checkVisibility(),
+                logo: box('header h1').width,
+                nav: box('.tab-nav').top,
+                inside: p.left >= 0 && p.right <= innerWidth
+                  && p.top >= box('.header-actions').bottom && p.bottom <= box('.tab-nav').top,
+                sideways: document.documentElement.scrollWidth > innerWidth};
+    }"""
+    idle = page.evaluate(state, False)
+    busy = page.evaluate(state, True)
+    assert (idle["shown"], idle["counts"], idle["sideways"]) == (False, False, False)
+    assert (busy["shown"], busy["counts"], busy["sideways"]) == (True, False, False)
+    assert busy["inside"], "between the controls and the tabs"
+    assert busy["logo"] == idle["logo"]
+    assert (
+        page.locator("header").evaluate(
+            "h => h.querySelector('.header-actions').getBoundingClientRect().bottom"
+        )
+        == idle["nav"]
+    ), "no empty row while idle"
+    assert page.evaluate(state, False) == idle
+
+
 def test_source_vendor_tabs_fit_a_narrow_pane(page, mm_web_url: str) -> None:
     """Large counts make one row wider than the pane just above the breakpoint."""
     _boot(page, mm_web_url, width=901)
@@ -684,3 +719,49 @@ def test_help_button_keeps_its_contrast_with_hints_off(page, mm_web_url: str, th
     assert button.evaluate("el => getComputedStyle(el).opacity") == "1"
     assert button.evaluate(_TEXT_CONTRAST) >= 3
     assert button.evaluate(struck), "off must not look the same as on"
+
+
+def test_help_button_follows_the_hints_when_the_choice_cannot_be_saved(
+    page, mm_web_url: str
+) -> None:
+    _boot(page, mm_web_url)
+    page.evaluate(
+        """() => { Storage.prototype.setItem = () => {
+            throw new DOMException('full', 'QuotaExceededError'); }; }"""
+    )
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    state = """() => [document.body.classList.contains('help-hidden'),
+                      document.getElementById('help-toggle').getAttribute('aria-pressed')]"""
+    page.click("#help-toggle")
+    assert page.evaluate(state) == [True, "false"]
+    page.keyboard.press("h")
+    assert page.evaluate(state) == [False, "true"]
+    assert errors == []
+
+
+def test_a_dismissed_hint_stays_away_when_that_cannot_be_saved(page, mm_web_url: str) -> None:
+    _boot(page, mm_web_url)
+    page.click('.tab-btn[data-tab="search"]')
+    page.evaluate(
+        """() => { Storage.prototype.setItem = () => {
+            throw new DOMException('full', 'QuotaExceededError'); }; }"""
+    )
+    hint = page.locator("#help-search")
+    assert hint.is_visible()
+    hint.locator("button").click()
+    assert not hint.is_visible()
+    page.click("#help-toggle")
+    page.click("#help-toggle")
+    assert not hint.is_visible()
+
+
+def test_the_page_starts_when_storage_cannot_be_read(page, mm_web_url: str) -> None:
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script(
+        "Storage.prototype.getItem = () => { throw new DOMException('no', 'SecurityError'); };"
+    )
+    _boot(page, mm_web_url)
+    page.wait_for_selector("html[data-booted='true']", state="attached", timeout=5000)
+    assert errors == []

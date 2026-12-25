@@ -138,3 +138,77 @@ describe('incomplete configured identity (#4354)', () => {
     window.close();
   });
 });
+
+describe('stamp changed while the server ran (#4444)', () => {
+  const CHANGED = { ...MISMATCH, changed_while_open: true };
+
+  const EN = 'The stored embedding settings changed while `mm web` was running. Check your '
+    + 'configuration against them, then restart `mm web`; resetting from here could delete '
+    + 'existing vectors.';
+  const KO = '`mm web` 실행 중에 저장된 임베딩 설정이 바뀌었습니다. 설정을 저장된 값과 대조한 뒤 '
+    + '`mm web`을 다시 시작하세요. 여기서 재설정하면 기존 벡터가 삭제될 수 있습니다.';
+
+  it.each([
+    ['en', null, EN],
+    ['ko', null, KO],
+    // With a missing setting as well: the restart sentence replaces that one.
+    ['en', 'embedding.model', EN],
+  ])('%s (missing setting: %s) names the restart and offers no reset', async (lang, missing_setting, sentence) => {
+    const status = { ...CHANGED, missing_setting };
+    const { window } = await bootApp({ apiResponses: { '/api/embedding-status': status } });
+    await flush(window);
+    const { document } = window;
+    // The first render, before any language event repaints the banner.
+    expect(document.getElementById('emb-reset-btn').hidden).toBe(true);
+    expect(document.getElementById('emb-banner-msg').textContent.endsWith(EN)).toBe(true);
+    await window.I18N.setLang(lang);
+    await flush(window);
+    const text = document.getElementById('emb-banner-msg').textContent;
+    expect(document.getElementById('embedding-mismatch-banner').hidden).toBe(false);
+    expect(text.endsWith(sentence)).toBe(true);
+    expect(text).not.toContain('embedding.model');
+    expect(text).not.toContain('banner.emb_');
+    expect(document.getElementById('emb-reset-btn').hidden).toBe(true);
+    window.close();
+  });
+
+  it('stops at the click when the stamp changed after the banner was drawn', async () => {
+    const apiResponses = { '/api/embedding-status': { ...MISMATCH } };
+    const { window } = await bootApp({ apiResponses });
+    await flush(window);
+    const { document } = window;
+    const button = document.getElementById('emb-reset-btn');
+    const msg = document.getElementById('emb-banner-msg');
+    expect(button.hidden).toBe(false);
+    expect(msg.textContent).not.toContain('restart `mm web`');
+
+    // Hidden at the end is not enough: the dialog must never have opened.
+    const modal = document.getElementById('confirm-modal');
+    let opened = false;
+    new window.MutationObserver(() => { if (!modal.hidden) opened = true; })
+      .observe(modal, { attributes: true });
+
+    const posts = [];
+    const fetch = window.fetch;
+    window.fetch = async (url, init) => {
+      if ((init?.method || 'GET') !== 'GET') posts.push(String(url));
+      return fetch(url, init);
+    };
+    apiResponses['/api/embedding-status'] = CHANGED;
+    button.click();
+    await flush(window);
+
+    expect(opened).toBe(false);
+    expect(modal.hidden).toBe(true);
+    expect(posts).toEqual([]);
+    expect(button.hidden).toBe(true);
+    expect(msg.textContent.endsWith(EN)).toBe(true);
+
+    // The fresh status is what later renders use.
+    await window.I18N.setLang('ko');
+    await flush(window);
+    expect(msg.textContent.endsWith(KO)).toBe(true);
+    expect(button.hidden).toBe(true);
+    window.close();
+  });
+});

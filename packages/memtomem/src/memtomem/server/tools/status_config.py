@@ -23,6 +23,7 @@ from memtomem._instance_registry import (
     store_digest_for as _store_digest_for,
 )
 from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
     bind_embedding_identity,
     embedder_identity,
     embedding_mismatch_config_fix,
@@ -44,7 +45,7 @@ from memtomem.server.helpers import (
     _set_config_key,
     mcp_saved_fields,
 )
-from memtomem.secret_masking import is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
 if TYPE_CHECKING:
@@ -434,6 +435,39 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
     }
 
 
+# A store this large or larger is told when its keyword index has no prefix
+# index. The saving grew with the store and showed no crossover in six
+# sub-samples of one 48,519-chunk store: with 100 questions (median 14 words)
+# the keyword statements of 10,000 chunks went from 119 to 51 ms at the median,
+# and those of 1,000 chunks from 15 to 7 ms (#4428).
+_PREFIX_INDEX_NOTICE_MIN_CHUNKS = 10_000
+
+
+async def _prefix_index_warning(storage: object, total_chunks: int) -> dict | None:
+    """The notice for a large store whose keyword index has no prefix index (#4428).
+
+    *total_chunks* is every chunk row of the store. The ``fix`` names the
+    guide and no command: its steps check the store and the tokenizer before
+    the rebuild, which this report cannot do for another process.
+    """
+    if total_chunks < _PREFIX_INDEX_NOTICE_MIN_CHUNKS:
+        return None
+    probe = getattr(storage, "keyword_index_is_legacy", None)
+    if probe is None or not await probe():
+        return None
+    return {
+        "kind": "keyword_index_no_prefix_index",
+        "chunks": total_chunks,
+        "detail": "This store's keyword index has no prefix index. Search still works, "
+        "but keyword matching can be slower, especially for long queries.",
+        "fix": "rebuild the keyword index once, following the steps in the guide: "
+        "before rebuilding, check the store and the intended tokenizer, and afterwards "
+        "the tokenizer the rebuild reports. The rebuild holds the store's write lock "
+        "while it runs",
+        "doc": "docs/guides/configuration.md#prefix-index-of-the-keyword-table",
+    }
+
+
 def _shared_daemon_runtime(app: AppContext) -> dict[str, object]:
     """``{"shared_daemon": {...}}`` inside a shared daemon (#3381), else ``{}``.
 
@@ -699,6 +733,17 @@ async def collect_status_report(app: AppContext) -> dict:
     tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
+    else:
+        # Not beside a tokenizer warning: both of those remedies end in a
+        # rebuild of the keyword index, and every rebuild creates the table
+        # with the prefix index. A store still without it shows this in the
+        # next report. An advisory, so a failed read reports nothing.
+        try:
+            prefix_warning = await _prefix_index_warning(app.storage, stats["total_chunks"])
+            if prefix_warning is not None:
+                warnings.append(prefix_warning)
+        except Exception:
+            logger.debug("keyword index probe failed", exc_info=True)
     # #1619: an explicitly enabled MMR silently does nothing without dense
     # retrieval (no vectors to diversify over) — surface the mismatch where
     # BM25-only operators will see it. MMR defaults to disabled, so this
@@ -1617,8 +1662,6 @@ async def mem_config(
 
             suffix = _persistence_suffix(key, receipt)
             result += suffix
-            if is_secret_key(key.rsplit(".", 1)[-1]):
-                return f"Set {key} = '***'{suffix}"
         return result
 
     config_dict = mask_secrets(app.config.model_dump())
@@ -2226,6 +2269,11 @@ async def mem_embedding_reset(
                 lines.append("\nNo mismatch — DB and config are in sync.")
         else:
             lines.append("\nWarning: Mismatch detected!")
+            if mismatch.get("changed_while_open"):
+                # Neither option below: both act from the settings this server
+                # started with, which the store has moved away from (#4444).
+                lines.append(f"  To fix it, {STALE_PROCESS_FIX}.")
+                return "\n".join(lines)
             if not blocked:
                 chunks, vectors = await embedding_reset_counts(app.storage)
                 if store_has_nothing_to_reset(chunks, vectors):
