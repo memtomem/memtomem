@@ -1117,6 +1117,9 @@ def test_a_deeper_worktree_with_one_owner_wins_over_a_contested_one(
     dirs = [tier, shared_admin, register(other)]
 
     for order in (dirs, dirs[::-1]):
+        with pytest.raises(ProjectWorktreesUnreadable) as refused:
+            resolve(order, sibling, scope="project_local")
+        assert refused.value.ambiguous
         assert resolve(order, inner, scope="project_local") == other
         assert resolve(order, inner) == other
 

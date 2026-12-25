@@ -74,7 +74,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   registered main checkout, and a directory that repository lists, whose own `.git` file points
   back, resolves to that checkout's project. `mem_status` prints a `Linked worktree:` line there
   and `mm status --json` reports `"project_context_source": "linked_worktree"`. What resolved
-  before resolves the same way, including a worktree with a tier of its own. Three things to
+  before resolves the same way, including a worktree with a tier of its own. Four things to
   know:
   - A confirmed `project_shared` write from such a worktree is written to the main checkout's
     working tree, as it already was from a worktree inside the main checkout.
@@ -82,6 +82,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     project-tier `scope` from outside every registered project directory is refused, where it
     used to read every project, and so is `mem_project_bind` on a server running there. Other
     calls there behave as they do outside any project.
+  - If two registered project directories reach the same git directory, as a repository
+    bind-mounted at a second path and registered under both does, a worktree both list resolves
+    to neither. A read with a project-tier `scope` and `mem_project_bind` are refused there
+    with a message saying so, and other calls behave as they do outside any project.
   - `mem_project_bind` still names its target by path containment, so the Antigravity and
     Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
     still take the project's name from the worktree's directory.

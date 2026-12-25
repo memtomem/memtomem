@@ -89,9 +89,11 @@ opened the store as usual, which can create or upgrade it.
 
 Memories are read through `recall_chunks`, so held sources and other projects'
 notes stay out. Unknown and out-of-boundary chunk ids are reported alike, as a
-count. `mm memory verify` in a linked worktree uses the project of the main
-worktree. Outside every registered project it reads user memories only and
-refuses a project `--scope`.
+count. `mm memory verify` in a linked worktree uses the project that ADR-0050
+gives the worktree, which for one beside its repository is the main
+checkout's; it does not ask git for the main worktree. Outside every
+registered project, and where ADR-0050 gives a worktree none, it reads user
+memories only and refuses a project `--scope`.
 
 ### D6 — Limits are reported
 

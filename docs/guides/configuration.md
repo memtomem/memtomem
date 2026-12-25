@@ -1299,6 +1299,13 @@ Limits to know:
   binding lasts until the server restarts. Other calls there
   behave as they do outside any project: a default read covers the user tier,
   and a `project_local` write is refused for want of a project.
+- **A worktree that two registered projects both list belongs to neither.**
+  That takes two registered directories that reach one git directory, as a
+  repository bind-mounted at a second path and registered under both does.
+  From such a worktree a read with a project-tier `scope` and
+  `mem_project_bind` are refused with a message saying so, and other calls
+  behave as they do outside any project. Keep one of the two in
+  `indexing.project_memory_dirs`.
 - **`mem_project_bind` does not follow worktrees.** On a host that starts the
   server outside the project (the Antigravity and Cursor plugins), a worktree
   in the second row of the table, which no registered project directory

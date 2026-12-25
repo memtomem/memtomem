@@ -99,7 +99,7 @@ async def _verify(
     from memtomem.services.code_verification import format_report, report_payload, verify_code
     from memtomem.services.search_service import validate_scope_vocabulary
     from memtomem.storage.read_only import open_store_read_only
-    from memtomem.tools.code_refs import CodeVerifier, GitCheckError
+    from memtomem.tools.code_refs import GitCheckError
 
     if not _bootstrap._CONFIG_PATH.exists():
         raise click.ClickException("memtomem is not configured. Run 'mm init' to set up.")
@@ -113,19 +113,9 @@ async def _verify(
     config = _load_config_read_only()
     cwd = Path.cwd()
     project_dirs = config.indexing.project_memory_dirs
-    try:
-        context = _resolve_project_context_from_dirs(
-            project_dirs, anchor=cwd, scope=effective_scope
-        )
-        if context is None:
-            # A linked worktree lies outside the project it belongs to.
-            main = CodeVerifier(cwd).main_worktree_dir()
-            if main is not None:
-                context = _resolve_project_context_from_dirs(
-                    project_dirs, anchor=main, scope=effective_scope
-                )
-    except GitCheckError as e:
-        raise click.ClickException(f"nothing was checked: {e}") from None
+    # A linked worktree gets its project here too, and none when its owner is in
+    # doubt (ADR-0050). Asking git for the main worktree would answer past that.
+    context = _resolve_project_context_from_dirs(project_dirs, anchor=cwd, scope=effective_scope)
     if context is None and _reaches_project_tier(effective_scope):
         # Without a context the filter would admit every project's memories.
         raise click.ClickException(

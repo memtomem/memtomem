@@ -601,7 +601,9 @@ never creates or upgrades the store, so one written by an older release has to b
 upgraded first, for example by `mm status`; SQLite may leave `-wal` and `-shm`
 files next to it. The MCP tool runs in the server, which opens the store as
 usual, and checks the registered project root; to check a linked worktree, run the
-command inside it, where it reads the memories of the main worktree's project ([ADR-0049](../../adr/0049-code-citations-verified-at-read-time.md)).
+command inside it, where it reads the memories of the
+[project that worktree belongs to](../configuration.md#project-memory-from-a-git-worktree)
+([ADR-0049](../../adr/0049-code-citations-verified-at-read-time.md)).
 
 ### Memory hygiene — `mm memory doctor`
 

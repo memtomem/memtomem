@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -798,6 +799,68 @@ def test_command_in_a_linked_worktree_reads_its_project(configured, repo, tmp_pa
         assert result.exit_code == 0, result.output
         assert "now src/parser.py" in result.output
         assert linked.name in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs unprivileged symlinks")
+def test_command_in_a_worktree_two_projects_list_reads_neither(
+    configured, repo, tmp_path, monkeypatch
+):
+    """The lookup gives no project there (ADR-0050), and git is not asked for another answer."""
+    from memtomem.cli import cli
+    from memtomem.indexing import dir_stats
+
+    linked = tmp_path / "linked"
+    repo.git("worktree", "add", "-q", "--detach", str(linked))
+    monkeypatch.chdir(linked)
+    runner = CliRunner()
+    assert "now src/parser.py" in runner.invoke(cli, ["memory", "verify"]).output
+
+    # A second registered root that reaches the same git directory. A symlink stands
+    # in for a bind mount, with the check that refuses links switched off.
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    (alias / ".git").symlink_to(repo.root / ".git", target_is_directory=True)
+    monkeypatch.setattr(dir_stats, "_is_own_directory", lambda _path: True)
+    tier = alias / ".memtomem" / "memories"
+    tier.mkdir(parents=True)
+    indexing = configured.config.indexing
+    monkeypatch.setattr(indexing, "project_memory_dirs", [*indexing.project_memory_dirs, tier])
+
+    plain = runner.invoke(cli, ["memory", "verify"])
+    assert plain.exit_code == 0, plain.output
+    assert "Checked 0 memories" in plain.output
+    refused = runner.invoke(cli, ["memory", "verify", "--scope", "project_shared"])
+    assert refused.exit_code == 1
+    assert "Two registered projects list the same git worktree" in refused.output
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs a file mode that denies reading",
+)
+def test_command_in_a_worktree_whose_record_cannot_be_read_reads_no_project(
+    configured, repo, tmp_path, monkeypatch
+):
+    """Git still names the main worktree there, which the lookup declines to go by."""
+    from memtomem.cli import cli
+
+    linked = tmp_path / "linked"
+    repo.git("worktree", "add", "-q", "--detach", str(linked))
+    monkeypatch.chdir(linked)
+    runner = CliRunner()
+    assert "now src/parser.py" in runner.invoke(cli, ["memory", "verify"]).output
+
+    (record,) = (repo.root / ".git" / "worktrees").glob("*/gitdir")
+    record.chmod(0)
+    try:
+        plain = runner.invoke(cli, ["memory", "verify"])
+        refused = runner.invoke(cli, ["memory", "verify", "--scope", "project_shared"])
+    finally:
+        record.chmod(0o644)
+    assert plain.exit_code == 0, plain.output
+    assert "Checked 0 memories" in plain.output
+    assert refused.exit_code == 1
+    assert "list of git worktrees could not be read" in refused.output
 
 
 def test_command_outside_every_project(configured, tmp_path, monkeypatch):

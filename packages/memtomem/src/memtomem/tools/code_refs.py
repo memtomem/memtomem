@@ -321,16 +321,6 @@ class CodeVerifier:
         #: The last file read. Only one, so that a run does not hold every file.
         self._last_copy: tuple[str, _Copy] | None = None
 
-    def main_worktree_dir(self) -> Path | None:
-        """This directory's counterpart in the main worktree, if this is a linked one."""
-        common = self._git("rev-parse", "--path-format=absolute", "--git-common-dir")
-        if common is None:
-            return None
-        git_dir = Path(common.removesuffix("\n"))
-        if git_dir.name != ".git" or git_dir.parent.resolve() == self._real_top:
-            return None
-        return git_dir.parent / self._prefix
-
     # -- running git --
 
     def _git(self, *args: str) -> str | None:
