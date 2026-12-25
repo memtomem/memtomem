@@ -97,6 +97,7 @@ from memtomem.indexing.dir_stats import (  # noqa: F401
     norm_dir_prefix,
     remove_sweeps_nothing,
     resolve_owning_memory_dir,
+    stat_error_means_absent,
     swept_on_remove,
 )
 from memtomem.indexing.namespace_resolver import (  # noqa: F401
@@ -1267,6 +1268,7 @@ class IndexEngine:
         *,
         path_scope: PathScope = "configured",
         index_roots: IndexRoots | None = None,
+        unchecked: list[tuple[Path, str]] | None = None,
     ) -> list[Path]:
         """Enumerate files ``index_path`` would visit for ``path``.
 
@@ -1275,9 +1277,25 @@ class IndexEngine:
         future surface that needs to introspect the file set go through
         here. Mirrors the file-vs-dir branching at the top of
         ``_index_path_inner`` so the preview cannot drift from reality.
+
+        ``unchecked`` is for a caller that has to tell "not a file" from "could
+        not be checked". Given a list, an entry whose ``stat`` fails for a
+        reason other than absence is appended to it as ``(path, error class
+        name)`` and left out of the result, whatever the interpreter: without
+        the list such an entry raises on Python 3.12 and 3.13 and is skipped on
+        3.14 (#4438, #4472).
         """
         path = resolve_path(path)
         if path_scope == "configured" and not self._is_within_memory_dirs(path):
+            return []
+        if unchecked is not None:
+            kind = _stat_kind(path, unchecked)
+            if kind == "file":
+                return [] if self.is_excluded(path) else [path]
+            if kind == "dir":
+                return self._discover_files(
+                    path, recursive, index_roots=index_roots, unchecked=unchecked
+                )
             return []
         if path.is_file():
             # The indexer refuses an excluded file whatever the scope, so a
@@ -4922,7 +4940,12 @@ class IndexEngine:
         return any(part.endswith(suffix) for suffix in cls._EXCLUDED_SUFFIXES)
 
     def _discover_files(
-        self, directory: Path, recursive: bool, *, index_roots: IndexRoots | None = None
+        self,
+        directory: Path,
+        recursive: bool,
+        *,
+        index_roots: IndexRoots | None = None,
+        unchecked: list[tuple[Path, str]] | None = None,
     ) -> list[Path]:
         supported = self.active_extensions()
         user_spec = self._get_user_exclude_spec()
@@ -4951,19 +4974,38 @@ class IndexEngine:
                 fp, memory_dirs, user_spec, worktree_cache=worktree_cache, walk_root=directory
             )
 
+        def wanted(fp: Path) -> bool:
+            if fp.suffix.lower() not in supported:
+                return False
+            rel = fp.relative_to(directory)
+            if any(self._is_excluded_part(part) for part in rel.parts):
+                return False
+            return not is_excluded(fp, rel)
+
         files: list[Path] = []
-        if recursive:
+        if recursive and unchecked is not None:
+            # Only an entry the walk would otherwise take is worth naming, so
+            # the filters run first and the ``stat`` last.
+            walk = directory.rglob("*")
+            while True:
+                try:
+                    fp = next(walk)
+                except StopIteration:
+                    break
+                except OSError as exc:
+                    # Python 3.12's ``rglob`` probes the directories it walks
+                    # and lets a denied one raise. What it had not reached yet
+                    # is unknown, and the caller is told so.
+                    unchecked.append((directory, type(exc).__name__))
+                    break
+                if wanted(fp) and _stat_kind(fp, unchecked) == "file":
+                    files.append(fp)
+        elif recursive:
             for fp in directory.rglob("*"):
                 if not fp.is_file():
                     continue
-                if fp.suffix.lower() not in supported:
-                    continue
-                rel = fp.relative_to(directory)
-                if any(self._is_excluded_part(part) for part in rel.parts):
-                    continue
-                if is_excluded(fp, rel):
-                    continue
-                files.append(fp)
+                if wanted(fp):
+                    files.append(fp)
         else:
             # Non-recursive walk intentionally lists every entry matching a
             # supported extension without filtering via ``is_file()``, matching
@@ -4976,6 +5018,26 @@ class IndexEngine:
                     continue
                 files.append(fp)
         return sorted(files)
+
+
+def _stat_kind(path: Path, unchecked: list[tuple[Path, str]]) -> Literal["file", "dir", "other"]:
+    """What ``path`` is, following links; an entry that cannot be checked goes to *unchecked*.
+
+    ``other`` covers what ``Path.is_file()`` and ``Path.is_dir()`` both answer
+    ``False`` for on Python 3.12 and 3.13: an absent entry, a dangling link, a
+    loop, a path the OS cannot encode.
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except ValueError:
+        return "other"
+    except OSError as exc:
+        if not stat_error_means_absent(exc):
+            unchecked.append((path, type(exc).__name__))
+        return "other"
+    if stat_module.S_ISREG(mode):
+        return "file"
+    return "dir" if stat_module.S_ISDIR(mode) else "other"
 
 
 # ---------------------------------------------------------------------------

@@ -41,6 +41,19 @@ _IGNORED_STAT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errn
 _IGNORED_STAT_WINERRORS = frozenset({21, 123, WINERROR_CANT_RESOLVE_FILENAME})
 
 
+def stat_error_means_absent(exc: OSError) -> bool:
+    """Whether a failed ``stat`` says the entry is not there.
+
+    ``False`` means the entry could not be checked (``EACCES`` is the usual
+    case), which is not an absence: Python 3.12 and 3.13 raise it out of
+    ``Path.is_file()`` and ``Path.exists()``, and 3.14 answers ``False`` (#4438).
+    """
+    return (
+        exc.errno in _IGNORED_STAT_ERRNOS
+        or getattr(exc, "winerror", None) in _IGNORED_STAT_WINERRORS
+    )
+
+
 def _read_git_marker(path: Path) -> str | None:
     """The text of a one-line git metadata file, or ``None`` for anything else.
 
