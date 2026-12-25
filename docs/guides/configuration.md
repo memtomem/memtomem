@@ -133,7 +133,10 @@ APPEND semantics.
 The Web UI server re-reads `config.json` and `config.d/*.json` on every
 `GET /api/config` and at the top of every config-writing endpoint
 (`PATCH /api/config`, `POST /api/config/save`, `POST /api/memory-dirs/add`,
-`POST /api/memory-dirs/remove`). This means:
+`POST /api/memory-dirs/remove`). The two `memory-dirs` endpoints refuse
+before that while an
+[environment variable sets the list](#memory-directories-set-by-an-environment-variable).
+This means:
 
 - `mm config set ...` or a manual editor save while the server is running
   becomes visible on the next UI interaction (or when the tab regains
@@ -180,6 +183,19 @@ The Web UI server re-reads `config.json` and `config.d/*.json` on every
 Change detection is a cheap `os.stat` on `config.json` plus every
 fragment in `config.d/`, so GET latency is effectively unchanged. No
 filesystem watchdog is involved.
+
+### Memory directories set by an environment variable
+
+While `MEMTOMEM_INDEXING__MEMORY_DIRS`, or a `MEMTOMEM_INDEXING` JSON value with a
+`memory_dirs` key, sets the memory directories, the Web UI does not add or remove one.
+`POST /api/memory-dirs/add` and `POST /api/memory-dirs/remove` answer HTTP 409 and name the
+variable, also when the directory to add is already in the list. The list saved in
+`config.json` stays as it is, no directory is created and no chunks are deleted. Change the
+list in the variable, or unset the variable to use the saved list again, and restart `mm web`.
+In a `MEMTOMEM_INDEXING` value, remove only the `memory_dirs` key to keep its other settings.
+When both variables carry the list, clear both, and clear every upper- or lower-case spelling
+of a name. To index a directory the variable lists, use
+its **Index** or **Reindex** button, or `mm index <dir>`.
 
 ### Delta-only save semantics
 
@@ -897,6 +913,9 @@ Two rules are worth knowing before you set it:
   directory pointing into a protected one, or a path derived without
   being registered at all). Sibling directories that merely share a
   prefix (`~/vault` and `~/vault2`) are disjoint and both allowed.
+  Adding an overlapping directory in the Web UI is refused with HTTP 409.
+  That check uses the protected list in effect, so it misses an entry
+  that an environment variable currently hides.
 - **A configuration that asks for protection and fails to load is
   fatal.** An invalid `[indexing]` section is normally warned about and
   ignored, but ignoring one that set `read_only_memory_dirs` would leave
