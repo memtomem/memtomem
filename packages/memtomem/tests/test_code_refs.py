@@ -1200,8 +1200,10 @@ def projects_read(bm25_only_components, monkeypatch, tmp_path):
             asyncio.run(comp.index_engine.index_path(tier))
 
     def read(cwd: Path, *args: str) -> list[str]:
-        monkeypatch.chdir(cwd)
-        result = CliRunner().invoke(cli, ["memory", "verify", "--json", "--all", *args])
+        # Left again afterwards: Windows does not rename a directory a process is in.
+        with monkeypatch.context() as inside:
+            inside.chdir(cwd)
+            result = CliRunner().invoke(cli, ["memory", "verify", "--json", "--all", *args])
         assert result.exit_code == 0, result.output
         return sorted(Path(m["source"]).stem for m in json.loads(result.output)["memories"])
 
