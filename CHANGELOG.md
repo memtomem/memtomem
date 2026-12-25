@@ -39,9 +39,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   that and prints the directory's project, how it belongs to it, and whether the server uses the
   same one. On Antigravity and Cursor, `mem_project_bind` accepts a worktree beside the main
   checkout and binds the main checkout's project; restart the memtomem server after upgrading. A
-  skill from an earlier release stops at that new answer, where it read user memory before. All
-  worktrees now share one list of handoffs: resume asks before it acts on a record saved in
-  another checkout. A worktree with a registered tier of its own keeps its own project.
+  skill from an earlier release stops at that new answer, where it read user memory before. Worktrees
+  that share a project now share its handoffs: resume asks before it acts on a record saved in
+  another checkout. A worktree with a registered tier of its own keeps its own project, and
+  records already saved under `shared:<worktree-name>` stay there.
 
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
   and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more

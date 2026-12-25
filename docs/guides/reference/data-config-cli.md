@@ -411,7 +411,8 @@ server_project: same
 `relation` is `root`, `linked_worktree` (the top of a worktree of that project's repository),
 `inside` or `none`. `project_root` is `none` without a project and `unknown`, with a `reason`,
 when a worktree list cannot be read. `server_project` is `same`, `none`, or `different (<root>)`
-when this server's project-scoped calls use another project.
+when this server's project-scoped calls use another project, and `unknown`, with a `reason`,
+when the server cannot tell its own.
 
 When configuration drift is detected (most commonly an embedding
 dimension mismatch between the DB and the runtime config), `mem_status`

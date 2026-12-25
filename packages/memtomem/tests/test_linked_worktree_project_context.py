@@ -546,8 +546,9 @@ async def test_bind_does_not_call_anything_else_a_worktree(
     """A repository inside a worktree is another repository."""
     outside.config.indexing.project_memory_dirs = [tier]
     inner = make_repo(sibling, "vendor")
-    for path in (inner, sibling / "src"):
-        assert not any(line.startswith("Linked") for line in await bind(outside, path))
+    first = await bind(outside, inner)
+    assert first[0] == f"Bound project root: {main}" and "Linked" not in " ".join(first)
+    assert await bind(outside, sibling / "src") == [f"Project root already bound: {main}"]
 
 
 @pytest.mark.asyncio
@@ -630,6 +631,30 @@ async def test_status_tells_a_worktree_with_its_own_tier_from_the_servers_projec
     # A binding decides which project the server uses, not its directory.
     outside.bound_project_root = sibling
     assert (await section(outside, sibling))["server_project"] == "same"
+
+
+@pytest.mark.asyncio
+async def test_status_does_not_say_same_where_a_project_read_is_refused(
+    outside: AppContext, main: Path, tier: Path
+) -> None:
+    outside.config.indexing.project_memory_dirs = [tier]
+    outside.client_cwd = main / "deleted"
+    found = await section(outside, main)
+    assert found["relation"] == "root"
+    assert found["server_project"] == "unknown" and found["reason"]
+
+
+@pytest.mark.asyncio
+async def test_an_unregistered_worktree_is_not_given_a_command_to_run_there(
+    outside: AppContext, tier: Path, base: Path
+) -> None:
+    outside.config.indexing.project_memory_dirs = [tier]
+    other = make_repo(base, "other")
+    top = add_worktree(other, base / "trees" / "o", "o")
+    out = (await bind(outside, top))[0]
+    assert out.startswith("Error: no registered project tier covers")
+    assert "main checkout" in out and "cd " not in out
+    assert f"cd {other} && mm mem init" in (await bind(outside, other))[0]
 
 
 @pytest.mark.asyncio

@@ -33,7 +33,11 @@ from memtomem.embedding.identity import (
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
 from memtomem.decision_record import project_slug
-from memtomem.errors import ProjectWorktreesUnreadable, TransactionOwnedError
+from memtomem.errors import (
+    ProjectContextUnresolved,
+    ProjectWorktreesUnreadable,
+    TransactionOwnedError,
+)
 from memtomem.generation import ComponentGeneration
 from memtomem.runtime.components import prune_settled_generations
 from memtomem.runtime.project_context import project_of_directory, resolve_directory_argument
@@ -1433,8 +1437,8 @@ async def format_status_report(app: AppContext) -> str:
 @mcp.tool()
 @tool_handler
 async def mem_status(
-    project_dir: str | None = None,
     ctx: CtxType = None,
+    project_dir: str | None = None,
 ) -> str:
     """Show indexing statistics and current configuration summary.
 
@@ -1466,7 +1470,8 @@ def _directory_project_block(app: AppContext, directory: Path) -> str:
     Paths are absolute here, not shortened as in the report: the workflows
     compare them. ``server_project`` compares with the project this server's
     project-scoped calls use, which a binding or another working directory can
-    make a different one.
+    make a different one. It is judged as strictly as a project-scoped read
+    judges it, so ``same`` is never said where that read would be refused.
     """
     from memtomem.runtime.project_context import _resolve_project_context_root
 
@@ -1481,7 +1486,10 @@ def _directory_project_block(app: AppContext, directory: Path) -> str:
     slug = project_slug(found.root.name)
     if slug is not None:
         lines.append(f"project_slug: {slug}")
-    server_root = _resolve_project_context_root(app)
+    try:
+        server_root = _resolve_project_context_root(app, scope="project_local")
+    except ProjectContextUnresolved as unresolved:
+        return "\n".join([*lines, "server_project: unknown", f"reason: {unresolved}"])
     if server_root is None:
         lines.append("server_project: none")
     elif server_root == found.root:

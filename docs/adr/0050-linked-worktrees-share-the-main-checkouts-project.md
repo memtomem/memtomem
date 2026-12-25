@@ -133,7 +133,7 @@ A check in the workflow alone was rejected. `<root>/.git` equal to
 `git rev-parse --git-common-dir` accepts the main checkout for a worktree that
 has its own registered tier, when the server runs in the main checkout.
 
-All worktrees of a project share one list of handoffs. A record names the
+The worktrees that share a project share one list of handoffs. A record names the
 checkout it was saved in, and resume asks before acting on another one's.
 
 ## Consequences
@@ -146,9 +146,11 @@ checkout it was saved in, and resume asks before acting on another one's.
 - A confirmed `project_shared` write from a worktree lands in the main
   checkout's working tree, on whatever branch is checked out there. That is
   what a worktree inside the main checkout already did.
-- The lookup runs only when containment finds nothing: one directory listing
+- Choosing the project reads worktree lists only when containment finds nothing: one directory listing
   per registered main checkout and one bounded read per listed worktree, with
-  one more read for a worktree that contains the path. Nothing is cached.
+  one more read for a worktree that contains the path. D6 and D7 also read
+  the chosen project's own list, to tell a worktree's top from another
+  directory inside the project. Nothing is cached.
 
 ## Not decided here
 

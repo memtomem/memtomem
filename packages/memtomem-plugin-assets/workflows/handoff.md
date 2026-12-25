@@ -45,21 +45,23 @@ stop and report `insufficient_input: runtime`.
 <!-- /scope -->
 2. Call `mem_status` once, with one argument: `project_dir` set to the live Git root. Verify that
    the report describes the intended database, then read its last section, `Project for
-   directory`. Continue only when `project_dir` there is the live Git root, `relation` is `root`
-   or `linked_worktree`, and `server_project` is `same`. `project_root` is then the
-   **project root** below: the live Git root itself, or the main checkout that a linked worktree
-   shares its memory with. Otherwise stop and report the section unchanged. When there is no such
-   section, or the call refuses the argument, the memtomem server is older than this workflow:
-   stop and say that it has to be updated and restarted.
-   Also verify that the project root's `.memtomem/memories.local` tier is registered. If
-   `project_root` is `none` or that tier is not registered, stop and give:
+   directory`, and take the first case that applies:
+   - No such section, or the call refuses the argument: the memtomem server is older than this
+     workflow. Stop and say that it has to be updated and restarted.
+   - `project_root` is `none`: this repository has no registered project. Stop and give the
+     command `mm mem init --scope project_local`, to be run in the repository's main checkout,
+     never in a linked worktree, where it would register a separate project.
+   - `project_dir` is the live Git root, `relation` is `root` or `linked_worktree`, and
+     `server_project` is `same`: continue. `project_root` is the **project root** below. It is
+     the live Git root itself, or the main checkout that a linked worktree shares its memory with.
+   - Anything else: stop and report the section unchanged.
+
+   Then verify that the project root's own `.memtomem/memories.local` tier is registered. If it
+   is not registered, stop and give:
 
    ```text
-   cd <main-checkout> && mm mem init --scope project_local
+   cd <project-root> && mm mem init --scope project_local
    ```
-
-   `<main-checkout>` is the repository's main checkout, never a linked worktree: a tier
-   registered there is a separate project.
 3. Derive `project-slug` from the project root's directory name, not the live Git root's. Preserve
    case; replace each run of characters outside `[A-Za-z0-9._-]` with `-` and trim leading `-`
    characters. If the result is empty, `.` or `..`, ask for a valid slug instead of guessing.
@@ -74,8 +76,8 @@ they cannot, do not save: a fabricated checkpoint is worse than none — stop an
 `insufficient_input: work context`. Resume has no such requirement.
 
 1. Save from the checkout that holds the work: `project_root`, `git_head` and `worktree_state`
-   describe the checkout this runs in, and all worktrees of a repository share one list of
-   handoffs. When the work is in another worktree and this session cannot run there, name that
+   describe the checkout this runs in, and worktrees that share a project share its handoffs.
+   When the work is in another worktree and this session cannot run there, name that
    worktree's path in `completed`, because those fields do not describe it.
    Read `git rev-parse HEAD` and `git status --porcelain=v1 --branch`. Summarize the work from
    the live repository and the current conversation. Do not include credentials, patch bodies,

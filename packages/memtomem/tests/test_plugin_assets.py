@@ -1716,10 +1716,14 @@ def test_project_workflows_take_the_project_from_the_server_in_every_delivery(
         flat = " ".join(text.split())
         ordered = (
             "once, with one argument: `project_dir` set to the live Git root",
-            "Continue only when `project_dir` there is the live Git root, `relation` is `root` or "
-            "`linked_worktree`, and `server_project` is `same`",
-            "Otherwise stop and report the section unchanged",
-            "`<main-checkout>` is the repository's main checkout, never a linked worktree",
+            # Before the catch-all, or the command is never given.
+            "`project_root` is `none`: this repository has no registered project",
+            "to be run in the repository's main checkout, never in a linked worktree",
+            "`project_dir` is the live Git root, `relation` is `root` or `linked_worktree`, and "
+            "`server_project` is `same`: continue",
+            "Anything else: stop and report the section unchanged",
+            # A worktree with only a shared tier is its own project: its root, not the main one.
+            "cd <project-root> && mm mem init --scope project_local",
             "Derive `project-slug` from the project root's directory name, not the live Git root's",
         )
         at = [flat.find(clause) for clause in ordered]
@@ -1734,7 +1738,8 @@ def test_handoff_resume_asks_before_acting_on_another_checkouts_record() -> None
         assert gate < flat.index("6. Compare with the remote"), host
         for clause in (
             "skip the rest of this step and steps 6 and 7",
-            "before any next action; in a non-interactive run, end there",
+            "Then ask whether to continue here, or in that checkout, before any next action; in a "
+            "non-interactive run, end there",
             "When they match, re-read `git rev-parse HEAD`",
         ):
             assert clause in flat[gate:], (host, clause)

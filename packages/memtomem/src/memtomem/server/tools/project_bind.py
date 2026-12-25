@@ -134,12 +134,15 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
             f"{root or resolved} instead."
         )
     if root is None:
-        return (
-            f"Error: no registered project tier covers {resolved}. Register one with: "
-            f"cd {resolved} && mm mem init --scope project_local (in a linked git worktree, "
-            "run it in the repository's main checkout instead; a tier registered in the "
-            "worktree is a separate project)"
-        )
+        problem = f"Error: no registered project tier covers {resolved}. "
+        if (resolved / ".git").is_file():
+            # A linked worktree, or a submodule. No command with a directory: run in
+            # a worktree, it would register a project of the worktree's own.
+            return problem + (
+                "Register one with mm mem init --scope project_local, run in the repository's "
+                "main checkout, not in a linked git worktree."
+            )
+        return problem + (f"Register one with: cd {resolved} && mm mem init --scope project_local")
     try:
         # ``None`` for "cannot tell" would let the bind through, and nothing
         # looks at the server's directory again. Only the worktree lookup is
