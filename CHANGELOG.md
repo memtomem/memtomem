@@ -129,7 +129,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   3.12 and 3.13. On Python 3.14 the report was printed and a live file in such a directory was
   reported as `stale_source` and as a `missing_target` link, and `--fix` offered to remove its
   pointer line. Such paths are now listed under a new `unchecked_path` warning with the error's
-  class, are left out of every other check, and keep their pointer lines. The rest of the
+  class, are not reported as missing, stale or broken, and keep their pointer lines. The rest of the
   directory and the other directories are reported as before. A missing file, a dangling link and
   a symlink loop are reported as they were.
 

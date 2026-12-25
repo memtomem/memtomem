@@ -88,8 +88,9 @@ Checks (per configured ``memory_dir``):
 * **unchecked_path** — paths the OS refused a ``stat`` of (no search
   permission on a directory above them, mostly): a file of the dir, a stored
   source, a link target, or the dir itself. A refusal is not an absence, so
-  such a path is in none of the other checks and ``--fix`` leaves its pointer
-  (#4438). Advisory.
+  such a path is not reported as gone, stale or broken, and ``--fix`` leaves
+  its pointer (#4438). Such a pointer is no evidence of a listing either: the
+  file it may name can still be an ``index_orphan``. Advisory.
 * **convention_violation** — an index/meta file (``MEMORY.md`` / ``README.md``
   for a ``claude-memory`` dir) indexed as searchable content despite the
   provider convention.
@@ -1988,9 +1989,13 @@ def _analyze_dir(
     )
     for entry, error in walk_unchecked:
         if entry != resolved_dir:
-            # By full path, as a stored source is named, so a file that is both
-            # shows once.
-            unchecked[str(entry)] = error
+            # Named by the root that owns the entry where it sits, without
+            # resolving it: where it leads is what could not be read. An entry
+            # whose owner cannot be told stays here. By full path, as a stored
+            # source is named, so a file that is both shows once.
+            owning = resolve_owning_memory_dir(entry, memory_dirs, resolved=True)
+            if owning is None or norm_path(owning) == dir_key:
+                unchecked[str(entry)] = error
         elif not unlisted:
             unlisted = True
             unchecked[f"{resolved_dir} (the walk stopped early, so files in it are not seen)"] = (
@@ -2345,7 +2350,7 @@ def _analyze_dir(
                 summary=(
                     f"{len(unchecked)} path(s) could not be checked — the operating system "
                     "refused the look, which says nothing about whether they exist, so they "
-                    "are left out of every other check here (restore read and search "
+                    "are not reported as missing, stale or broken (restore read and search "
                     "permission on the path and its parent directories, then run this again)"
                 ),
                 items=[f"{label} [{error}]" for label, error in sorted(unchecked.items())],
