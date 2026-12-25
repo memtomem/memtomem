@@ -335,9 +335,7 @@ class CodeVerifier:
         return None if main is None else main / (below or "")
 
     def _main_top(self) -> Path | None:
-        common = self._git("rev-parse", "--path-format=absolute", "--git-common-dir")
-        if common is None:
-            return None
+        common = self._must("rev-parse", "--path-format=absolute", "--git-common-dir")
         git_dir = Path(common.removesuffix("\n"))
         if git_dir.name != ".git" or git_dir.parent.resolve() == self._real_top:
             return None

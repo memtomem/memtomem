@@ -317,6 +317,20 @@ def test_paths_are_relative_to_the_project_from_every_directory(tmp_path, place,
             assert (cwd, result.citations[0].current_path) == (cwd, expected)
 
 
+def test_an_unknown_main_worktree_is_an_error_not_the_top(repo, monkeypatch):
+    repo.write("app/keep.txt", "x\n")
+    repo.commit(day(0.5))
+    repo.git("worktree", "add", "-q", "--detach", "app/linked")
+    real = CodeVerifier._git
+    monkeypatch.setattr(
+        CodeVerifier,
+        "_git",
+        lambda self, *args: None if "--git-common-dir" in args else real(self, *args),
+    )
+    with pytest.raises(GitCheckError):
+        CodeVerifier(repo.root / "app/linked", project_root=repo.root / "app")
+
+
 def test_paths_are_relative_to_the_top_without_a_project(tmp_path):
     r = Repo(tmp_path / "mono")
     r.write("src/x.py", body("top"))
