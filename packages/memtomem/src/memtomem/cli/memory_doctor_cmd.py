@@ -907,19 +907,27 @@ def _classify_link(target: str, *, root: Path, source_dir: Path) -> tuple[LinkCl
         return "anchor", None
     raw = Path(path_part).expanduser()
     base = raw if raw.is_absolute() else (source_dir / raw)
+    # A refusal is looked for on the target as written, which the OS follows
+    # itself: the non-strict resolution below drops a component it cannot
+    # read, so behind a denied directory ``resolved`` can name a path that was
+    # never the target. It only ever adds ``unchecked_target``. Every other
+    # answer is the one the resolved path gives, as before: ``gone/../ok.md``
+    # is ``ok.md`` to ``resolve()`` and nothing at all to the OS.
+    written, written_error = _probe(base)
     try:
         resolved = base.resolve()
         root_resolved = root.resolve()
     except (OSError, RuntimeError):
+        if written == "unchecked":
+            return "unchecked_target", written_error
         return "missing_target", None
     try:
         resolved.relative_to(root_resolved)
     except ValueError:
         return "outside_root", None
-    # Asked of the target as written, which the OS follows itself. The
-    # non-strict resolution above drops a component it cannot read, so behind a
-    # denied directory ``resolved`` can name a path that was never the target.
-    state, error = _probe(base)
+    if written == "unchecked":
+        return "unchecked_target", written_error
+    state, error = _probe(resolved)
     if state == "unchecked":
         return "unchecked_target", error
     return ("missing_target" if state == "absent" else "ok"), None
@@ -1952,8 +1960,8 @@ def _analyze_dir(
     unchecked: dict[str, str] = {}
     dir_state, dir_error = _probe(resolved_dir)
     exists = dir_state == "dir"
-    unlisted = False
-    if dir_state == "unchecked":
+    unlisted = dir_state == "unchecked"
+    if unlisted:
         unchecked[f"{resolved_dir} (the directory itself)"] = dir_error or "OSError"
     elif exists:
         # A directory can be searched and not listed (mode 0111): what it holds
@@ -1983,7 +1991,7 @@ def _analyze_dir(
             # By full path, as a stored source is named, so a file that is both
             # shows once.
             unchecked[str(entry)] = error
-        elif dir_state != "unchecked" and not unlisted:
+        elif not unlisted:
             unlisted = True
             unchecked[f"{resolved_dir} (the walk stopped early, so files in it are not seen)"] = (
                 error
@@ -2328,7 +2336,7 @@ def _analyze_dir(
             unchecked=unchecked,
         )
 
-    report.unreadable = dir_state == "unchecked" or unlisted
+    report.unreadable = unlisted
     if unchecked:
         report.findings.append(
             Finding(
@@ -2426,15 +2434,14 @@ def _analyze_index_file(
         cls, error = _classify_link(entry.target, root=root, source_dir=root)
         if cls in ("missing_target", "outside_root"):
             broken.append(f"L{entry.line_no} [{cls}] {entry.target}")
-        elif cls in ("ok", "unchecked_target"):
-            # An unchecked target counts as listed: the pointer is there, and
-            # calling its file an orphan as well would be a second guess.
+        elif cls == "ok":
             resolved = (root / entry.target.split("#", 1)[0]).resolve()
             listed_norm.add(norm_path(resolved))  # type: ignore[operator]
-            if cls == "unchecked_target":
-                unchecked[f"{index_file_name} L{entry.line_no} → {entry.target}"] = (
-                    error or "OSError"
-                )
+        elif cls == "unchecked_target":
+            # Not counted as listed: which file the pointer names is the thing
+            # that could not be read, and a guess could hide another file's
+            # ``index_orphan``.
+            unchecked[f"{index_file_name} L{entry.line_no} → {entry.target}"] = error or "OSError"
     # A line that meant a pointer the parser could not resolve has no entry to
     # speak for it, so it is reported from the source text. It is reported
     # whether or not a readable pointer shares the line: an unread ``[B](b.md``

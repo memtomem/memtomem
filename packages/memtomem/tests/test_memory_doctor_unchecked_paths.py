@@ -330,22 +330,27 @@ def test_fix_has_nothing_to_do_when_the_only_problem_is_an_unchecked_target(env,
     before = (mem_dir / "MEMORY.md").read_bytes()
     deny(mem_dir / "sub", how)
 
+    preview = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--json"])
     result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--apply"])
 
+    assert (json.loads(preview.stdout)["status"], preview.exit_code) == ("clean", 0)
     assert result.exit_code == 0, result.output
     assert (mem_dir / "MEMORY.md").read_bytes() == before
 
 
 @_real_denial
 @pytest.mark.requires_symlinks
-def test_a_target_behind_a_denied_directory_is_not_resolved_to_another_path(env, deny):
+@pytest.mark.parametrize("decoy", [None, "loop", "file"])
+def test_a_target_behind_a_denied_directory_is_not_resolved_to_another_path(env, deny, decoy):
     """Non-strict resolution drops the denied part and lands on a path that is not there.
 
     ``alias.md -> locked/jump/../../live.md`` with ``locked/jump -> ../actual/a/b``
     is ``actual/live.md``, which exists. With ``locked`` denied, ``resolve()``
-    answers ``<root>/live.md``, which does not.
+    answers ``<root>/live.md``, which does not. A *decoy* puts something at that
+    wrong path: a loop there makes Python 3.12's ``resolve()`` raise, and a file
+    there must not pass for the target.
     """
-    _config, mem_dir, _other = env
+    config, mem_dir, _other = env
     (mem_dir / "actual" / "a" / "b").mkdir(parents=True)
     (mem_dir / "actual" / "live.md").write_text("x", encoding="utf-8")
     (mem_dir / "locked").mkdir()
@@ -354,13 +359,94 @@ def test_a_target_behind_a_denied_directory_is_not_resolved_to_another_path(env,
     index = mem_dir / "MEMORY.md"
     index.write_text("- [Alias](alias.md) — a\n- [Dead](gone.md) — d\n", encoding="utf-8")
     assert mod.classify_link("alias.md", root=mem_dir, source_dir=mem_dir) == "ok"
+    if decoy == "loop":
+        (mem_dir / "live.md").symlink_to("live.md")
+    elif decoy == "file":
+        (mem_dir / "live.md").write_text("# decoy\n\nbody\n", encoding="utf-8")
     deny(mem_dir / "locked", "chmod")
 
     assert mod.classify_link("alias.md", root=mem_dir, source_dir=mem_dir) == "unchecked_target"
+    report = _reports(config, mem_dir)[str(mem_dir.resolve())]
+    by = _findings_by_check(report)
+    assert by["broken_link"].items == ["L2 [missing_target] gone.md"]
+    assert "MEMORY.md L1 → alias.md [PermissionError]" in _unchecked(report)
+    # Orphans are listed by name: ``actual/live.md`` always, and the decoy file
+    # as a second one, which no pointer names.
+    assert by["index_orphan"].items.count("live.md") == (2 if decoy == "file" else 1)
+    preview = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--json"])
+    (entry,) = json.loads(preview.stdout)["files"]
+    assert [line["line"] for line in entry["removed"]] == [2]
     result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--apply"])
 
     assert result.exit_code == 0, result.output
     assert index.read_text(encoding="utf-8") == "- [Alias](alias.md) — a\n"
+
+
+def test_a_parent_step_through_a_missing_or_file_component_keeps_its_answer(tmp_path):
+    """``resolve()`` folds ``..`` over what is not a directory; the OS does not. The fold stands."""
+    root = tmp_path / "memory"
+    root.mkdir()
+    (root / "ok.md").write_text("x", encoding="utf-8")
+
+    classes = {
+        name: mod.classify_link(name, root=root, source_dir=root)
+        for name in ("gone/../ok.md", "ok.md/../ok.md", "gone/../gone.md")
+    }
+
+    assert classes == {
+        "gone/../ok.md": "ok",
+        "ok.md/../ok.md": "ok",
+        "gone/../gone.md": "missing_target",
+    }
+
+
+@pytest.mark.parametrize("how", _HOW)
+def test_a_denial_that_only_the_resolved_path_meets_is_still_a_denial(env, deny, how):
+    """The OS stops at the missing ``gone``; ``resolve()`` folds it away and reaches ``sub``."""
+    _config, mem_dir, _other = env
+    deny(mem_dir / "sub", how)
+
+    cls = mod.classify_link("gone/../sub/in.md", root=mem_dir, source_dir=mem_dir)
+
+    assert cls == "unchecked_target"
+
+
+@pytest.mark.requires_symlinks
+def test_a_single_path_is_asked_as_the_caller_spelled_it(env, deny, monkeypatch):
+    """Resolving first would ask about whatever the denied part resolved to."""
+    config, mem_dir, _other = env
+    engine = mod._build_discovery_engine(config)
+    supplied = mem_dir / "sub" / "in.md"
+    deny(mem_dir / "sub", "patched")
+
+    unchecked: list[tuple[Path, str]] = []
+    from memtomem.indexing import engine as engine_module
+
+    monkeypatch.setattr(engine_module, "resolve_path", lambda _p: mem_dir.resolve() / "ok.md")
+    assert engine.discover_indexable_files(supplied, unchecked=unchecked) == []
+    assert unchecked == [(supplied, "PermissionError")]
+
+
+@pytest.mark.parametrize("how", _HOW)
+async def test_a_denied_root_is_not_said_to_hold_files_outside_the_indexable_set(
+    env, deny, monkeypatch, how
+):
+    """The dir was never walked, so "outside the set" cannot be said of a stored source."""
+    config, mem_dir, _other = env
+    await _index_rows(config, mem_dir / "ok.md")
+    if how == "chmod":
+        deny(mem_dir.parent, how)
+    else:
+        real = mod._probe
+        root = mem_dir.resolve()
+        monkeypatch.setattr(
+            mod, "_probe", lambda p: ("unchecked", "PermissionError") if p == root else real(p)
+        )
+
+    report = _reports(config, mem_dir)[str(mem_dir.resolve())]
+
+    assert report.unreadable
+    assert "db_extra" not in _findings_by_check(report)
 
 
 # ── The engine walk ─────────────────────────────────────────────────
@@ -407,26 +493,3 @@ def test_the_walk_names_an_entry_it_could_not_check(env, deny, tmp_path, how):
 
     assert files == [root / "ok.md", root / "sub" / "in.md"]
     assert unchecked == [(root / "lnk.md", "PermissionError")]
-    single: list[tuple[Path, str]] = []
-    assert engine.discover_indexable_files(mem_dir / "lnk.md", unchecked=single) == []
-
-
-async def test_a_listed_file_whose_pointer_cannot_be_checked_is_not_also_an_orphan(
-    env, monkeypatch
-):
-    """The file was seen by the walk and denied by the time its pointer was read."""
-    config, mem_dir, _other = env
-    real = mod._classify_link
-
-    def classify(target, **kwargs):
-        if target == "sub/in.md":
-            return "unchecked_target", "PermissionError"
-        return real(target, **kwargs)
-
-    monkeypatch.setattr(mod, "_classify_link", classify)
-
-    report = _reports(config, mem_dir)[str(mem_dir.resolve())]
-
-    by = _findings_by_check(report)
-    assert "index_orphan" not in by
-    assert by["unchecked_path"].items == ["MEMORY.md L2 → sub/in.md [PermissionError]"]

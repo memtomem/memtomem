@@ -1285,10 +1285,18 @@ class IndexEngine:
         the list such an entry raises on Python 3.12 and 3.13 and is skipped on
         3.14 (#4438, #4472).
         """
+        supplied = path
         path = resolve_path(path)
         if path_scope == "configured" and not self._is_within_memory_dirs(path):
             return []
         if unchecked is not None:
+            # The spelling the caller gave is asked first: resolving drops a
+            # component it cannot read, and what is left may be another path.
+            seen = len(unchecked)
+            if supplied != path:
+                _stat_kind(supplied, unchecked)
+            if len(unchecked) > seen:
+                return []
             kind = _stat_kind(path, unchecked)
             if kind == "file":
                 return [] if self.is_excluded(path) else [path]
