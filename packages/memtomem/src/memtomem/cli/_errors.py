@@ -187,8 +187,8 @@ def _hint_for(e: Exception) -> str | None:
         return None
     if isinstance(e, EmbeddingDimensionMismatchError):
         return (
-            "stored and configured embedding settings disagree — `mm status` shows "
-            "the mismatch; `mm embedding-reset --mode apply-current` repairs it."
+            "stored and configured embedding settings disagree — `mm embedding-reset` "
+            "shows the mismatch and how to repair it."
         )
     if isinstance(e, SchemaMigrationBlockedError):
         # Ahead of its base class: nothing newer wrote this database — this

@@ -9,7 +9,7 @@ import importlib.util
 from importlib.metadata import PackageNotFoundError, version as distribution_version
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,6 +23,9 @@ from memtomem._instance_registry import (
     store_digest_for as _store_digest_for,
 )
 from memtomem.embedding.identity import (
+    bind_embedding_identity,
+    embedder_identity,
+    embedding_mismatch_config_fix,
     embedding_reset_cost,
     embedding_reset_counts,
     store_has_nothing_to_reset,
@@ -38,7 +41,6 @@ from memtomem.server.background import track_task
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.server.helpers import (
-    _embedding_mismatch_config_fix,
     _set_config_key,
     mcp_saved_fields,
 )
@@ -182,7 +184,7 @@ async def mem_stats(
     if mismatch is not None:
         stored = mismatch["stored"]
         cfg = mismatch["configured"]
-        config_fix = _embedding_mismatch_config_fix(mismatch)
+        config_fix = embedding_mismatch_config_fix(mismatch)
         fix = (
             f"To repair, {config_fix}."
             if config_fix
@@ -686,7 +688,7 @@ async def collect_status_report(app: AppContext) -> dict:
                 "chunks": chunks,
                 "vectors": vectors,
                 "detail": detail,
-                "fix": _embedding_mismatch_config_fix(mismatch)
+                "fix": embedding_mismatch_config_fix(mismatch)
                 or "uv run mm embedding-reset --mode apply-current",
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
@@ -1985,6 +1987,15 @@ async def _revert_to_stored_locked(
     storage._chunk_budget_config = indexing.model_copy(deep=True)
     try:
         new_embedder = create_embedder(embedding)
+        # The storage above adopts the stored policy as recorded, which can be
+        # spelled differently from the one the config yields (a backfilled
+        # row). The embedder must carry the adopted one, or its own searches
+        # would be refused (#4439).
+        new_identity = embedder_identity(new_embedder)
+        if new_identity is not None:
+            bind_embedding_identity(
+                new_embedder, replace(new_identity, policy_fingerprint=stored_policy or "")
+            )
         if config.rerank.enabled:
             new_reranker = create_reranker(config.rerank)
         new_pipeline = create_search_pipeline(
@@ -2241,7 +2252,8 @@ async def mem_embedding_reset(
         return "\n".join(lines)
 
     if mode == "apply_current":
-        from memtomem.config import embedding_policy_fingerprint, embedding_reset_refusal
+        from memtomem.config import embedding_reset_refusal
+        from memtomem.embedding.identity import EmbeddingIdentity
         from memtomem.errors import ConfigError
 
         # This server keeps the config it loaded at startup, so a fixed file
@@ -2253,13 +2265,16 @@ async def mem_embedding_reset(
             raise ConfigError(refusal)
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
+        applied = EmbeddingIdentity.from_config(config.embedding)
         await app.storage.reset_embedding_meta(
-            dimension=config.embedding.dimension,
-            provider=config.embedding.provider,
-            model=config.embedding.model,
-            policy_fingerprint=embedding_policy_fingerprint(config.embedding),
+            dimension=applied.dimension,
+            provider=applied.provider,
+            model=applied.model,
+            policy_fingerprint=applied.policy_fingerprint,
             max_sequence_tokens=config.embedding.max_sequence_tokens,
         )
+        # The live embedder may carry a policy an earlier revert adopted.
+        bind_embedding_identity(app.embedder, applied)
         # The mismatch is cleared, so the background loops a degraded startup
         # skipped can run again (#2181). Called unconditionally: on a context
         # that already recovered this no-ops, and it is also the retry path

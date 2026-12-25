@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from memtomem.embedding.identity import embedder_identity
 from memtomem.embedding.probe import embed_document_probe
 
 if TYPE_CHECKING:
@@ -119,6 +120,7 @@ async def find_neighbours(
         embedding,
         top_k=top_k,
         project_context_root=project_context_root,
+        probe_identity=embedder_identity(embedder),
     )
 
     neighbours: list[NeighbourEvidence] = []
