@@ -1284,6 +1284,75 @@ would be skipped, so new content would never become searchable and old text woul
 stay searchable. Remove the matching pattern, or register a nested worktree as
 its own memory dir, to write there.
 
+### Project memory from a git worktree
+
+The section above is about what gets indexed. Which project a memory call
+belongs to is a separate question. For a linked worktree the answer is:
+
+| Where the worktree is | Its project |
+|---|---|
+| inside a registered project directory, such as its own main checkout (`<repo>/.claude/worktrees/x`) | that directory's, because it contains the worktree; the deepest one when several do |
+| inside no registered project directory (`~/trees/x`), main checkout registered with `mm mem init` | the main checkout's |
+| anywhere, with a tier registered in the worktree itself | its own |
+
+Containment is judged first: the main checkout answers only for a worktree
+that no registered project directory contains.
+
+So run `mm mem init` once, in the main checkout. An agent working in a
+worktree of that repository then reads and writes the same `project_local`
+memory, unless the worktree has a tier of its own or sits inside another
+registered project directory, as the table says. Running `mm mem init` inside
+a worktree gives that worktree a project of its own.
+
+`mem_status` shows which case applies. `Project root:` names the project. When
+it was reached through the second row of the table, the report also has a
+`Linked worktree:` line under it and `mm status --json` gives
+`"project_context_source": "linked_worktree"`.
+
+What it rests on: git records each linked worktree in the main checkout's
+`.git/worktrees/`, and memtomem reads that record. A directory counts when the
+registered repository lists it and its own `.git` file points back, which is
+what makes it a worktree for git too. Not covered: a project registered above
+its repository or in a subdirectory of it, a bare repository, a main checkout
+whose `.git` is a symlink, and a worktree that was moved without
+`git worktree repair`.
+
+Limits to know:
+
+- **From a worktree that resolves to the main checkout, `project_shared`
+  writes land in the main checkout.** They are still refused without
+  `confirm_project_shared`, and a confirmed one is written to the main
+  checkout's working tree, on the branch checked out there, not to the
+  worktree's branch. A worktree in the first or third row of the table writes
+  to the project named there.
+- **An unreadable `.git/worktrees` refuses project-tier reads and binds.** If a
+  registered repository's worktree list exists and memtomem cannot read it, a
+  read with a project-tier `scope` from outside every registered project
+  directory is refused with a message saying so, because the
+  directory may be one of that repository's worktrees. `mem_project_bind` on a
+  server running in such a directory is refused for the same reason, since a
+  binding lasts until the server restarts. Other calls there
+  behave as they do outside any project: a default read covers the user tier,
+  and a `project_local` write is refused for want of a project.
+- **A worktree that two registered projects both list belongs to neither.**
+  That takes two registered directories that reach one git directory, as a
+  repository bind-mounted at a second path and registered under both does.
+  It applies where the second row of the table would: a worktree inside a
+  registered project directory still belongs to that directory, and a
+  worktree nested in the contested one, listed by one project only, belongs
+  to that project. From the contested worktree a read with a project-tier
+  `scope` and
+  `mem_project_bind` are refused with a message saying so, and other calls
+  behave as they do outside any project. Keep one of the two in
+  `indexing.project_memory_dirs`.
+- **`mem_project_bind` does not follow worktrees.** On a host that starts the
+  server outside the project (the Antigravity and Cursor plugins), a worktree
+  in the second row of the table, which no registered project directory
+  contains and which has no tier of its own, still has no project tier.
+- **The project workflows do not use this yet.** `brief`, `harvest` and
+  `handoff` still take the project's name from the worktree's directory
+  (#3948).
+
 ### Provider memory folders (opt-in via `mm init`)
 
 memtomem can index AI tool memory folders alongside `~/.memtomem/memories`,

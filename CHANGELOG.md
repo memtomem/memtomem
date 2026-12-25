@@ -66,6 +66,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **A git worktree outside its main checkout shares the main checkout's project memory
+  (#3948).** A linked worktree placed beside a repository, as tools that run one agent per
+  worktree place them, had no project: `mem_add(scope="project_local")` was refused there and a
+  read with a project-tier `scope` covered every project. When no registered project directory
+  contains the working directory, memtomem now reads the worktree records in the `.git` of each
+  registered main checkout, and a directory that repository lists, whose own `.git` file points
+  back, resolves to that checkout's project. `mem_status` prints a `Linked worktree:` line there
+  and `mm status --json` reports `"project_context_source": "linked_worktree"`. What resolved
+  before resolves the same way, including a worktree with a tier of its own. Four things to
+  know:
+  - A confirmed `project_shared` write from such a worktree is written to the main checkout's
+    working tree, as it already was from a worktree inside the main checkout.
+  - If a registered repository's `.git/worktrees` exists and cannot be read, a read with a
+    project-tier `scope` from outside every registered project directory is refused, where it
+    used to read every project, and so is `mem_project_bind` on a server running there. Other
+    calls there behave as they do outside any project.
+  - If two registered project directories reach the same git directory, as a repository
+    bind-mounted at a second path and registered under both does, a worktree both list, which
+    no registered project directory contains, resolves to neither. A read with a project-tier
+    `scope` and `mem_project_bind` are refused there with a message saying so, and other calls
+    behave as they do outside any project.
+  - `mem_project_bind` still names its target by path containment, so the Antigravity and
+    Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
+    still take the project's name from the worktree's directory.
+  See [Project memory from a git worktree](docs/guides/configuration.md#project-memory-from-a-git-worktree)
+  and ADR-0050.
+
 - **Keyword search on a large store is faster for long queries (#3331).** The keyword index of a
   new store now has a prefix index for prefixes of one to three characters. Every plain query
   word is matched as a prefix, and without that index SQLite merged the entries of all words
