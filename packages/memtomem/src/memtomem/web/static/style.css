@@ -5342,7 +5342,15 @@ button.ctx-runtime-chip--greyed:focus-visible {
 }
 
 @media (max-width: 520px) {
-  .header-info-bar { display: none; }
+  /* The logo row has no room for the indexing label, so the label gets a row of
+     its own. With nothing to show the row has no height. */
+  .app-sidebar {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "logo cmd actions" "info info info" "nav nav nav";
+  }
+  .header-info-bar { padding: 0 var(--space-4); }
+  .header-info-bar .stat-pill:not(.indexing-pill) { display: none; }
+  .header-info-bar .indexing-pill { padding-bottom: var(--space-1); }
   .home-layout { padding: var(--space-4) var(--space-4) var(--space-8); }
   .home-search-wrap button { padding-inline: var(--space-4); }
   .home-stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }

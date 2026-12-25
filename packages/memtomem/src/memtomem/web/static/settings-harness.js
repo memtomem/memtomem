@@ -52,9 +52,14 @@ function _initTabHelp() {
 function toggleHelp() {
   STATE.helpVisible = !STATE.helpVisible;
   document.body.classList.toggle('help-hidden', !STATE.helpVisible);
-  localStorage.setItem(_HELP_VISIBLE_KEY, String(STATE.helpVisible));
   const toggleBtn = qs('help-toggle');
   if (toggleBtn) toggleBtn.setAttribute('aria-pressed', String(STATE.helpVisible));
+  // Full or blocked storage loses the choice on reload, not the toggle itself.
+  try {
+    localStorage.setItem(_HELP_VISIBLE_KEY, String(STATE.helpVisible));
+  } catch (err) {
+    console.warn('[help] choice not saved', err);
+  }
   // When re-showing, restore non-dismissed bars
   if (STATE.helpVisible) {
     const dismissed = _getHelpDismissed();

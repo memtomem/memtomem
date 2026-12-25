@@ -432,6 +432,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `GET /api/search` reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
   `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
 
+- **The Web UI shows that indexing is running on phones too (#4459).** At 520px and narrower the
+  label was hidden, so a run could not be seen after leaving the Index tab. It now has a row of its
+  own under the logo while indexing runs. The help button also shows the right state when the
+  browser cannot save the choice.
+
 ### Security
 
 - Recorded one OSV exception, until 2027-01-20, for pillow 13.0.0
