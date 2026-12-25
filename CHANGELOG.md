@@ -161,6 +161,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm memory doctor` goes on when it is refused a look at a path, and no longer calls such a
+  file deleted (#4438).** A path whose `stat` the operating system refuses, usually for lack of
+  search permission on a directory above it, ended the whole report with a traceback on Python
+  3.12 and 3.13. On Python 3.14 the report was printed and a live file in such a directory was
+  reported as `stale_source` and as a `missing_target` link, and `--fix` offered to remove its
+  pointer line. Such paths are now listed under a new `unchecked_path` warning with the error's
+  class, are not reported as missing, stale or broken, and keep their pointer lines. The rest of the
+  directory and the other directories are reported as before. A missing file, a dangling link and
+  a symlink loop are reported as they were. A memory directory whose own path is refused is shown
+  as `unreadable` and is not analysed. `--fix` reports an error for one that has an index file such
+  as `MEMORY.md`: a path that could not be read can resolve to another directory, and that
+  directory's index file was being edited.
+
 - **The refusal of a forced re-index on a file in several namespaces no longer advises a run
   without `--force` (#4442).** After `mm embedding-reset --mode apply-current` that run restored no
   vectors and pointed back to `mm index --force`, which was refused again. The error now names
