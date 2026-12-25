@@ -1063,10 +1063,11 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
 def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
     """Refuse *writable* roots that overlap protection a variable currently replaces.
 
-    The saved ``read_only_memory_dirs`` apply again once the variable is unset,
-    and the configuration then does not load (#4479). Only that field is set
-    aside: a saved ``project_memory_dirs`` conflict that its own variable hides
-    has nothing to do with this edit. A ``MEMTOMEM_INDEXING`` value keeps its other
+    The saved ``read_only_memory_dirs`` apply again once the variable is unset.
+    The next load then fails, or ignores the ``indexing`` section of
+    ``config.json`` when only ``config.d`` protects the directory (#4479). Only
+    that field is set aside: a saved ``project_memory_dirs`` conflict that its
+    own variable hides has nothing to do with this edit. A ``MEMTOMEM_INDEXING`` value keeps its other
     fields, so unsetting all of it can still load differently. When both
     variables carry the list, both are set aside: what applies with only one of
     them unset is not checked.
@@ -1101,7 +1102,8 @@ def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
                     detail=(
                         f"{root} overlaps {entry}, which the saved read_only_memory_dirs "
                         f"protects once {names} no longer replaces that list. Saving both "
-                        "would keep the configuration from loading then."
+                        "can keep memtomem from starting then, or make it ignore the indexing "
+                        "section of config.json."
                     ),
                 )
 

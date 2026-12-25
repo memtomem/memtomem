@@ -2288,11 +2288,8 @@ def environment_without_indexing_fields(
             continue
         if lowered == section:
             section_name = None
-            try:
-                payload = _json.loads(value)
-            except (ValueError, RecursionError):
-                payload = None
-            if isinstance(payload, dict):
+            payload = _decode_section_payload(name, environ)
+            if payload is not None:
                 kept = {key: item for key, item in payload.items() if key.lower() not in fields}
                 if len(kept) != len(payload):
                     section_name = name
