@@ -15167,6 +15167,31 @@ class TestRetainedModelSettingsValidation:
             [],
         )
 
+    def test_section_variable_is_judged_with_its_other_fields_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A documented limit: refused, though it loads with the variable and with it unset.
+
+        The variable's ``target_chunk_tokens`` is what lets the fragment through
+        once the project roots are the fragment's again.
+        """
+        from memtomem.config_signature import _build_config
+
+        vault = [str(tmp_path / "vault")]
+        prior = {"indexing": {"read_only_memory_dirs": vault}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        self._add_fragments(config_path, {"project_memory_dirs": vault, "max_chunk_tokens": 256})
+        payload = {"project_memory_dirs": [], "target_chunk_tokens": 128}
+        monkeypatch.setenv("MEMTOMEM_INDEXING", json.dumps(payload))
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "index roots set by MEMTOMEM_INDEXING)")
+        _build_config(quiet=True, strict_overrides=True)
+        monkeypatch.delenv("MEMTOMEM_INDEXING")
+        _build_config(quiet=True, strict_overrides=True)
+
     def test_section_variable_keeps_its_other_fields_for_the_check(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

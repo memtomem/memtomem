@@ -212,7 +212,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   without `indexing.memory_dirs`, `indexing.project_memory_dirs` and
   `indexing.read_only_memory_dirs` in the environment, and its refusal names the variables it set
   aside. An overlap that appears only after some of several such variables are unset can still be
-  missed.
+  missed, and a `MEMTOMEM_INDEXING` value is checked with only those three lists removed.
 
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid

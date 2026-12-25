@@ -3943,7 +3943,10 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
     is loaded a second time as it would be without those lists in the
     environment, and refused if that load is. ``memory_dirs`` is also compared
     with the read-only roots in effect. Not seen: an overlap that appears only
-    when some of several such variables are unset.
+    when some of several such variables are unset. A ``MEMTOMEM_INDEXING`` value
+    is judged with its root lists removed and its other fields kept; where one
+    of those fields decides whether a fragment is used, unsetting the whole
+    variable can load differently from what was judged.
     """
     from memtomem.config import (
         IndexingConfig,
