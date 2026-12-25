@@ -434,6 +434,39 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
     }
 
 
+# A store this large or larger is told when its keyword index has no prefix
+# index. The saving grew with the store and showed no crossover in six
+# sub-samples of one 48,519-chunk store: with 100 questions (median 14 words)
+# the keyword statements of 10,000 chunks went from 119 to 51 ms at the median,
+# and those of 1,000 chunks from 15 to 7 ms (#4428).
+_PREFIX_INDEX_NOTICE_MIN_CHUNKS = 10_000
+
+
+async def _prefix_index_warning(storage: object, total_chunks: int) -> dict | None:
+    """The notice for a large store whose keyword index has no prefix index (#4428).
+
+    *total_chunks* is every chunk row of the store. The ``fix`` names the
+    guide and no command: its steps check the store and the tokenizer before
+    the rebuild, which this report cannot do for another process.
+    """
+    if total_chunks < _PREFIX_INDEX_NOTICE_MIN_CHUNKS:
+        return None
+    probe = getattr(storage, "keyword_index_is_legacy", None)
+    if probe is None or not await probe():
+        return None
+    return {
+        "kind": "keyword_index_no_prefix_index",
+        "chunks": total_chunks,
+        "detail": "This store's keyword index has no prefix index. Search still works, "
+        "but keyword matching can be slower, especially for long queries.",
+        "fix": "rebuild the keyword index once, following the steps in the guide: "
+        "before rebuilding, check the store and the intended tokenizer, and afterwards "
+        "the tokenizer the rebuild reports. The rebuild holds the store's write lock "
+        "while it runs",
+        "doc": "docs/guides/configuration.md#prefix-index-of-the-keyword-table",
+    }
+
+
 def _shared_daemon_runtime(app: AppContext) -> dict[str, object]:
     """``{"shared_daemon": {...}}`` inside a shared daemon (#3381), else ``{}``.
 
@@ -691,6 +724,17 @@ async def collect_status_report(app: AppContext) -> dict:
     tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
+    else:
+        # Not beside a tokenizer warning: both of those remedies end in a
+        # rebuild of the keyword index, and every rebuild creates the table
+        # with the prefix index. A store still without it shows this in the
+        # next report. An advisory, so a failed read reports nothing.
+        try:
+            prefix_warning = await _prefix_index_warning(app.storage, stats["total_chunks"])
+            if prefix_warning is not None:
+                warnings.append(prefix_warning)
+        except Exception:
+            logger.debug("keyword index probe failed", exc_info=True)
     # #1619: an explicitly enabled MMR silently does nothing without dense
     # retrieval (no vectors to diversify over) — surface the mismatch where
     # BM25-only operators will see it. MMR defaults to disabled, so this

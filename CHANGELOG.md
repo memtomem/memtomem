@@ -32,6 +32,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
+  and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more
+  that still has the keyword table from before the prefix index, and point to the rebuild steps
+  in [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
+  It is not shown beside a `tokenizer_fallback` or `tokenizer_switch_pending` warning, whose
+  remedies rebuild the index anyway.
+
 - **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
   there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
   of your newest memories and compare each with the commit the memory was written against. A
