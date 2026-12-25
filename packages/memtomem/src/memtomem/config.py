@@ -26,7 +26,11 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
-from memtomem._file_access import inaccessible_path_message, stat_if_present
+from memtomem._file_access import (
+    expand_setting_path,
+    inaccessible_path_message,
+    stat_if_present,
+)
 from memtomem.chunking.code_languages import (
     DEFAULT_SUPPORTED_EXTENSIONS,
     NEVER_INDEX_EXTENSIONS,
@@ -702,6 +706,9 @@ class IndexingConfig(ConfigModel):
 
         if not self.read_only_memory_dirs:
             return self
+        for field in ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs"):
+            for d in getattr(self, field):
+                expand_setting_path(f"indexing.{field} entry", d)
         writable = [(d, norm_dir_prefix(d)) for d in (*self.memory_dirs, *self.project_memory_dirs)]
         for ro in self.read_only_memory_dirs:
             ro_prefix = norm_dir_prefix(ro)
