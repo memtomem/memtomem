@@ -39,6 +39,7 @@ from memtomem.constants import (
     validate_writable_namespace,
 )
 from memtomem._runtime_paths import scrub_text
+from memtomem.secret_masking import refuse_masked
 
 # Process-wide dedupe set for drop+warn messages on reserved internal extensions.
 _WARNED_DROPPED_EXTENSIONS: set[frozenset[str]] = set()
@@ -1800,9 +1801,9 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "session_trace.jsonl_enabled": {"type": bool},
     "session_trace.jsonl_path": {"type": str},
     "session_trace.langfuse_enabled": {"type": bool},
-    "session_trace.langfuse_public_key": {"type": str},
-    "session_trace.langfuse_secret_key": {"type": str},
-    "session_trace.langfuse_host": {"type": str},
+    "session_trace.langfuse_public_key": {"type": str, "write_validator": refuse_masked},
+    "session_trace.langfuse_secret_key": {"type": str, "write_validator": refuse_masked},
+    "session_trace.langfuse_host": {"type": str, "write_validator": refuse_masked},
     "session_trace.sampling_rate": {"type": float, "min": 0.0, "max": 1.0},
     "session_trace.payload_mode": {"type": str, "allowed": {"metadata", "redacted", "full"}},
     "session_trace.max_payload_chars": {"type": int, "min": 1},

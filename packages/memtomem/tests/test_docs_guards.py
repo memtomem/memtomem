@@ -4688,3 +4688,45 @@ class TestCodexQuickstartCoexistenceAndServerIdentity:
             f"`{expected_launch}`",
         ):
             assert marker in flat, f"{path.name} step 4 lost {marker!r}"
+
+
+class TestPrefixIndexNoticeDocs:
+    """What the guides say about ``keyword_index_no_prefix_index`` (#4428)."""
+
+    def test_the_notice_points_at_a_heading_that_exists(self) -> None:
+        import asyncio
+
+        from memtomem.server.tools import status_config
+
+        storage = types.SimpleNamespace(keyword_index_is_legacy=lambda: _async_true())
+        warning = asyncio.run(
+            status_config._prefix_index_warning(
+                storage, status_config._PREFIX_INDEX_NOTICE_MIN_CHUNKS
+            )
+        )
+        assert warning is not None
+        path, anchor = warning["doc"].split("#")
+        assert path == "docs/guides/configuration.md"
+        heading = "### Prefix index of the keyword table"
+        assert anchor == heading.removeprefix("### ").lower().replace(" ", "-")
+        assert f"\n{heading}\n" in _read(_CONFIGURATION_GUIDE)
+
+    def test_the_guides_give_the_threshold_the_code_uses(self) -> None:
+        from memtomem.server.tools.status_config import _PREFIX_INDEX_NOTICE_MIN_CHUNKS
+
+        written = f"{_PREFIX_INDEX_NOTICE_MIN_CHUNKS:,} chunks or more"
+        section = _read(_CONFIGURATION_GUIDE).split("### Prefix index of the keyword table\n", 1)[1]
+        section = " ".join(section.split("\n## ", 1)[0].split())
+        assert (
+            f"reports `keyword_index_no_prefix_index` for such a store once it holds {written}"
+            in section
+        )
+        reference = _read(_GUIDES / "reference" / "data-config-cli.md")
+        assert f"`keyword_index_no_prefix_index` (a store of {written}" in reference
+        assert f"`keyword_index_no_prefix_index` for a store of {written}" in " ".join(
+            _read(_REPO_ROOT / "CHANGELOG.md").split()
+        )
+
+
+async def _async_true() -> bool:
+    return True

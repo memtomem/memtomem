@@ -401,9 +401,9 @@ uptime probes and dashboards can pattern-match on the keys:
 
 | Key | Description |
 |-----|-------------|
-| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`) and `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to). Consumers must tolerate unknown kinds. |
+| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`), `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to) and `keyword_index_no_prefix_index` (a store of 10,000 chunks or more whose keyword index has no [prefix index](../configuration.md#prefix-index-of-the-keyword-table)). Consumers must tolerate unknown kinds. |
 | `stored` / `configured` | Present for embedding-mismatch entries; echoes the DB vs runtime provider/model/dimension. |
-| `chunks` | Present for embedding-mismatch entries; chunk rows in the store. |
+| `chunks` | Present for embedding-mismatch and `keyword_index_no_prefix_index` entries; chunk rows in the store. |
 | `configured` / `active` | On tokenizer entries: `search.tokenizer`, and the backend's effective tokenizer when the report was collected — the tokenizer it is set to, except `unicode61` once a `kiwipiepy` backend has fallen back in that process. |
 | `live` | On `tokenizer_switch_pending` only: the tokenizer the backend is set to; the warning is emitted when it differs from `configured`. |
 | `vectors` | Present for embedding-mismatch entries; raw `chunks_vec` rows the reset drops, orphans included (`0` when the table is absent, `null` when the count is unavailable). |

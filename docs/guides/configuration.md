@@ -557,6 +557,14 @@ because its content is unknown; fix or remove it. A missing `config.json` does n
 Saving a setting refuses too while `config.json` cannot be used, or while one of its sections is not
 an object, and leaves the file as it is. See [Saving over a broken file](#saving-over-a-broken-file).
 
+A process that was already running when another process changed the store's embedding settings
+finds out in one of two ways. A search that is checked against the store says so in its own
+notice. A refused vector write is recorded: from then on the process's status, indexing and
+banner messages say the stored settings changed while it was running. Do not reset from that
+process: a reset applies the settings it is running with and deletes the vectors built since. Run
+`uv run mm embedding-reset` in a shell to see the stored settings next to the configuration, make
+them agree, and restart that process.
+
 To resolve it, pick **one** of:
 
 - **Re-index from scratch (destructive, recommended when you really are
@@ -730,7 +738,14 @@ keyword index was about 2.8 times larger with it on a 72,000-chunk store.
 
 A store created earlier keeps the table it has, and searches exactly as before, until its keyword
 index is rebuilt. SQLite cannot add the option to an existing table, so a rebuild creates the
-table again and fills it from the stored chunks. To rebuild:
+table again and fills it from the stored chunks.
+
+Status (`mem_status` or `mm status`) reports `keyword_index_no_prefix_index` for such a store
+once it holds 10,000 chunks or more, counting every chunk in the store. A smaller store gains
+less from the rebuild and is not told. The notice is not shown while the same report has a
+`tokenizer_fallback` or `tokenizer_switch_pending` warning.
+
+To rebuild:
 
 1. Use a memtomem release that creates the prefix index, and that opens this store: the same
    config, environment and working directory as the server you normally use, and the `korean`

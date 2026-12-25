@@ -32,6 +32,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
+  and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more
+  that still has the keyword table from before the prefix index, and point to the rebuild steps
+  in [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
+  It is not shown beside a `tokenizer_fallback` or `tokenizer_switch_pending` warning, whose
+  remedies rebuild the index anyway.
+
 - **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
   there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
   of your newest memories and compare each with the commit the memory was written against. A
@@ -287,6 +294,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `{"md": false, "py": true}` both extensions were turned on. As with any other wrong value, that
   file's `[indexing]` section is now ignored with a warning, or, when it also sets
   `read_only_memory_dirs`, the config does not load, so that the protection is not lost unnoticed.
+- **Settings that hold a URL are shown without the credentials in it (#4378).** A user name,
+  password, query or secret path in `embedding.base_url`, `llm.base_url`, `webhook.url`,
+  `webhook.proxy` or `session_trace.langfuse_host` was printed wherever the setting was: by
+  `mm config`, the `mm init` summary, `mem_config` or the Web API. Such a URL is now shown as
+  `https://***@host/v1?***`. A path other than a usual API path such as `/v1` is shown as `/***`,
+  and so is the path of a webhook, unless it is only `/`. A value that is not a plain URL is shown
+  as `***`, except that an API endpoint written as `localhost:11434` or `127.0.0.1:11434` stays
+  readable. `session_trace.langfuse_public_key` is masked too. `config.json` is unchanged, but a
+  script that reads one of these from `mm config show --json` or `mem_config` gets the masked form.
+  The three `session_trace.langfuse_*` text settings refuse a new value that contains `***`, so a
+  masked one cannot be saved over the real one.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback
@@ -487,6 +505,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm embedding-reset`, which would delete the new vectors. The web page shows no notice yet:
   `GET /api/search` reports the state as `retrieval_stats.dense_suppressed_mismatch`, and
   `GET /api/chunks/{id}/similar` answers 409 when it would have to embed the chunk.
+
+- **The Web UI shows that indexing is running on phones too (#4459).** At 520px and narrower the
+  label was hidden, so a run could not be seen after leaving the Index tab. It now has a row of its
+  own under the logo while indexing runs. The help button also shows the right state when the
+  browser cannot save the choice.
+
+- **After a refused vector write, a process that predates the store's embedding model no longer
+  advises a reset (#4444).** When another process resets the store to a new model, a process that
+  was already running has its next vector write refused. After that refusal its messages
+  recommended a reset, which deletes the new model's vectors;
+  `mem_embedding_reset(mode="apply_current")`, run in that process, also stamps the store back to
+  the old model. They now say to
+  check its configuration against the stored settings and restart it: the "indexing blocked"
+  refusal of the MCP tools, the note under `mem_add` and `mem_search`, the `mem_stats` line, the `mem_status` warning's `fix`,
+  `mem_embedding_reset(mode="status")`, `mem_watchdog`, the search notice, the similar-chunks
+  error and the write refusal itself. The Web UI banner says the same and hides its Reset button,
+  and `GET /api/embedding-status` reports `changed_while_open`. The same holds when a mismatch that
+  was there at startup is followed by another change. A mismatch that is still the one found at
+  startup keeps its advice. The reset itself is not refused from such a process (#4465).
 
 ### Security
 

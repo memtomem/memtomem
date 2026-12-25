@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import struct
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -25,10 +26,11 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 import memtomem.web.app as web_app
-from helpers import isolate_config_paths, set_home
+from helpers import isolate_config_paths, make_chunk, set_home
 from memtomem.config import StorageConfig
 from memtomem.embedding.factory import create_embedder as real_create_embedder
 from memtomem.embedding.identity import EmbeddingIdentity
+from memtomem.errors import EmbeddingPolicyChangedError
 from memtomem.storage.sqlite_backend import SqliteBackend
 from memtomem.web import hot_reload
 from memtomem.web.app import create_app
@@ -446,6 +448,7 @@ async def test_a_real_provider_without_a_model_is_refused(site, provider: str) -
         assert status["model_mismatch"] is True
         # The banner names this instead of offering the reset refused below (#4354).
         assert status["missing_setting"] == "embedding.model"
+        assert status["changed_while_open"] is False
 
         resp = await server.client.post("/api/embedding-reset")
         assert (resp.status_code, _stamp(server), _vectors(server)) == (
@@ -458,3 +461,26 @@ async def test_a_real_provider_without_a_model_is_refused(site, provider: str) -
         assert "embedding.model" in detail
         assert provider in detail
         assert "restart `mm web`" in detail
+
+
+async def test_a_stamp_that_changed_under_the_server_is_reported(site) -> None:
+    """The banner reads it to name a restart and to offer no reset (#4444)."""
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert (status["has_mismatch"], status.get("changed_while_open")) == (False, False)
+
+        # Another process restamps the store; this server finds out on its next write.
+        with sqlite3.connect(site.db) as db:
+            db.execute("UPDATE _memtomem_meta SET value='model-b' WHERE key='embedding_model'")
+        with pytest.raises(EmbeddingPolicyChangedError):
+            await server.storage.upsert_chunks(
+                [make_chunk("late", embedding=_vector("model-a", DIM), source="late.md")]
+            )
+
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["has_mismatch"] is True
+        assert status["changed_while_open"] is True
+        assert status["missing_setting"] is None
+        assert (status["stored"]["model"], status["configured"]["model"]) == ("model-b", "model-a")
