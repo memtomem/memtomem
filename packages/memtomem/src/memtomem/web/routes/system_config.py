@@ -22,6 +22,7 @@ from memtomem.config import (
     assign_section_fields,
     build_comparand,
     coerce_and_validate,
+    env_bindings_for,
     memory_dir_kind,
     persistence_suffix,
     rejected_section_error,
@@ -41,8 +42,14 @@ from memtomem.embedding.identity import (
 from memtomem.embedding.runtime import publish_onnx_batch_size
 from memtomem.errors import RetryableError, TransactionOwnedError
 from memtomem.search.reranker.factory import create_reranker, load_reranker
+from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
-from memtomem.storage.sqlite_helpers import fold_path_form, norm_path, resolve_path
+from memtomem.storage.sqlite_helpers import (
+    fold_path_form,
+    norm_path,
+    resolve_path,
+    resolves_under_any_root,
+)
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
     get_config,
@@ -257,12 +264,12 @@ def _build_config_response(
             provider=cfg.embedding.provider,
             model=cfg.embedding.model,
             dimension=cfg.embedding.dimension,
-            base_url=cfg.embedding.base_url,
+            base_url=mask_secrets(cfg.embedding.base_url, "embedding.base_url"),
             batch_size=cfg.embedding.batch_size,
             onnx_batch_size=cfg.embedding.onnx_batch_size,
             max_sequence_tokens=cfg.embedding.max_sequence_tokens,
             onnx_cpu_mem_arena=cfg.embedding.onnx_cpu_mem_arena,
-            api_key="***" if cfg.embedding.api_key else "",
+            api_key=mask_secrets(cfg.embedding.api_key, "embedding.api_key"),
             threads=cfg.embedding.threads,
             onnx_variant=_cfg_value(cfg.embedding, EmbeddingConfig, "onnx_variant"),
             onnx_artifact_path=_cfg_value(cfg.embedding, EmbeddingConfig, "onnx_artifact_path"),
@@ -709,11 +716,9 @@ async def _apply_patch_attempt(
             pending_rerank_config = candidate_rerank if candidate_rerank.enabled else None
 
             for key, old_val, coerced in pending_changes:
-                old_show = str(old_val)
-                new_show = str(coerced)
-                if "api_key" in key or "secret_key" in key:
-                    old_show = "***" if old_val else ""
-                    new_show = "***" if coerced else ""
+                full_key = f"{section_name}.{key}"
+                old_show = str(mask_secrets(old_val, full_key))
+                new_show = str(mask_secrets(coerced, full_key))
                 applied.append(
                     ConfigPatchChange(
                         field=f"{section_name}.{key}",
@@ -779,11 +784,8 @@ async def _apply_patch_attempt(
             if full_key == "indexing.supported_extensions":
                 extensions_changed = True
 
-            old_show = str(old_val)
-            new_show = str(coerced)
-            if "api_key" in key or "secret_key" in key:
-                old_show = "***" if old_val else ""
-                new_show = "***" if coerced else ""
+            old_show = str(mask_secrets(old_val, full_key))
+            new_show = str(mask_secrets(coerced, full_key))
 
             applied.append(
                 ConfigPatchChange(
@@ -1008,6 +1010,49 @@ def validate_memory_dir_path(dir_path: str) -> Path:
     return resolved
 
 
+def _refuse_if_env_sets_memory_dirs() -> None:
+    """Refuse to edit ``memory_dirs`` while the environment supplies the list.
+
+    The list in use is then the variable's. Saving an edit of it would replace the
+    user's own list in ``config.json``, and the next start would read the variable
+    again (#4451). Names the variables, never their values.
+    """
+    bindings = env_bindings_for("indexing", "memory_dirs")
+    if not bindings:
+        return
+    names = " and ".join(
+        f'{b.name} (its "memory_dirs" key)' if b.whole_section else b.name for b in bindings
+    )
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            f"The environment sets the memory directories through {names}. That overrides "
+            "config.json, so the list cannot be edited here. Change the list in the "
+            "environment, or remove it from everything named here, in every upper- or "
+            "lower-case spelling, to use the one in config.json. Then restart mm web."
+        ),
+    )
+
+
+def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
+    """Refuse a new writable root that overlaps a ``read_only_memory_dirs`` entry.
+
+    ``IndexingConfig.check_read_only_roots_disjoint`` refuses the two lists
+    together on the next load, which can keep memtomem from starting (#4451).
+    That check compares spellings. This one also knows an existing directory
+    under another case, since the caller creates the directory next.
+    """
+    for entry in protected:
+        if resolves_under_any_root(resolved, [entry]) or resolves_under_any_root(entry, [resolved]):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{resolved} overlaps {entry}, which read_only_memory_dirs protects. "
+                    "A directory cannot be both a memory directory and read-only."
+                ),
+            )
+
+
 @router.post(
     "/memory-dirs/add",
     dependencies=[Depends(require_configured), Depends(_require_localhost)],
@@ -1036,6 +1081,11 @@ async def add_memory_dir(
             (audit-logged inside the engine). No effect when
             ``auto_index=false``. Does **not** override the
             ``project_shared`` hard-refusal (ADR-0011 §5).
+
+    Answers 409 and changes nothing while an environment variable sets the
+    list, also for a directory that is already listed. A directory that
+    overlaps a ``read_only_memory_dirs`` entry is refused with 409 too: it is
+    not created, registered or indexed (#4451).
     """
     sys_mod = _sys()
     hr = getattr(sys_mod, "_hot_reload", _hot_reload)
@@ -1049,9 +1099,8 @@ async def add_memory_dir(
     if not dir_path:
         raise HTTPException(status_code=400, detail="path is required")
 
+    _refuse_if_env_sets_memory_dirs()
     resolved = validate_memory_dir_path(dir_path)
-    if not resolved.is_dir():
-        resolved.mkdir(parents=True, exist_ok=True)
 
     try:
         async with _asyncio.timeout(60):
@@ -1061,6 +1110,12 @@ async def add_memory_dir(
                 )
                 _check_reload_block(request)
                 config = request.app.state.config
+
+                # After the reload, so protection saved meanwhile counts, and
+                # before ``mkdir``, so nothing is created inside a protected root.
+                _refuse_protected_overlap(resolved, config.indexing.read_only_memory_dirs)
+                if not resolved.is_dir():
+                    resolved.mkdir(parents=True, exist_ok=True)
 
                 current = [Path(p).expanduser().resolve() for p in config.indexing.memory_dirs]
                 # ``kind`` is preserved on the response for downstream
@@ -1250,6 +1305,9 @@ async def remove_memory_dir(
     pick. The route answers 409 and changes nothing. A client that sends an
     alias spelling, such as a symlinked prefix, gets the same 409 and has to
     send the resolved path (#2539).
+
+    While an environment variable sets the list, the route answers 409 and
+    changes nothing (#4451).
     """
     sys_mod = _sys()
     hr = getattr(sys_mod, "_hot_reload", _hot_reload)
@@ -1258,6 +1316,7 @@ async def remove_memory_dir(
     if not dir_path:
         raise HTTPException(status_code=400, detail="path is required")
     delete_chunks = bool(body.get("delete_chunks", False))
+    _refuse_if_env_sets_memory_dirs()
 
     saved_as_removed: Path | None = None
     try:
@@ -1689,6 +1748,7 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
         missing_setting=missing_identity_setting(
             mismatch["configured"].get("provider"), mismatch["configured"].get("model")
         ),
+        changed_while_open=bool(mismatch.get("changed_while_open")),
         coverage=coverage_out,
         vector_count=vector_count,
     )

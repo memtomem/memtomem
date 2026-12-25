@@ -91,6 +91,7 @@ async def _verify(
 ) -> int:
     from memtomem.cli import _bootstrap
     from memtomem.cli.memory_doctor_cmd import _load_config_read_only
+    from memtomem.errors import ProjectWorktreesUnreadable
     from memtomem.models import InvalidScopeFilterError, NamespaceFilter, ScopeFilter
     from memtomem.runtime.project_context import (
         _reaches_project_tier,
@@ -114,16 +115,27 @@ async def _verify(
     cwd = Path.cwd()
     project_dirs = config.indexing.project_memory_dirs
     try:
-        context = _resolve_project_context_from_dirs(
-            project_dirs, anchor=cwd, scope=effective_scope
-        )
-        if context is None:
-            # A linked worktree lies outside the project it belongs to.
-            main = CodeVerifier(cwd).main_worktree_dir()
-            if main is not None:
-                context = _resolve_project_context_from_dirs(
-                    project_dirs, anchor=main, scope=effective_scope
-                )
+        try:
+            context = _resolve_project_context_from_dirs(
+                project_dirs, anchor=cwd, scope=effective_scope, strict_worktrees=True
+            )
+        except ProjectWorktreesUnreadable:
+            # Whose worktree this is cannot be told (ADR-0050 D3, D5), and git's
+            # answer below would pick one anyway. A project scope is refused as
+            # it is everywhere; without one the run has no project.
+            if _reaches_project_tier(effective_scope):
+                raise
+            context = None
+        else:
+            if context is None:
+                # A project in a subdirectory of its repository is out of the
+                # lookup's reach from a linked worktree (ADR-0050 D4). Git names
+                # the main worktree, and containment is judged there.
+                main = CodeVerifier(cwd).main_worktree_dir()
+                if main is not None:
+                    context = _resolve_project_context_from_dirs(
+                        project_dirs, anchor=main, scope=effective_scope, link_worktrees=False
+                    )
     except GitCheckError as e:
         raise click.ClickException(f"nothing was checked: {e}") from None
     if context is None and _reaches_project_tier(effective_scope):

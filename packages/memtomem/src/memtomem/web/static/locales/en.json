@@ -44,6 +44,7 @@
   "banner.emb_mismatch_model": "model: DB {db} ≠ config {config}",
   "banner.emb_mismatch_policy": "max sequence tokens: DB {db} ≠ config {config}",
   "banner.emb_missing_setting": "To fix it, set {setting} in your configuration, then restart `mm web`.",
+  "banner.emb_changed_while_open": "The stored embedding settings changed while `mm web` was running. Check your configuration against them, then restart `mm web`; resetting from here could delete existing vectors.",
   "home.quick_search_placeholder": "Quick search memories...",
   "home.search_btn": "Search",
   "home.setup.title": "Finish setting up memtomem",
