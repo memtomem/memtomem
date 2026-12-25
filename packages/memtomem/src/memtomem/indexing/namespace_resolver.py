@@ -21,9 +21,9 @@ class NamespaceMixedUnderForceError(Exception):
     without ``force`` is not one: it leaves unchanged chunks without the
     vectors an embedding reset removed.
 
-    The message carries no path and no filename. Bulk error strings are echoed
-    verbatim through the web complete event and API responses, which redact
-    host paths, and the bulk paths prefix the basename themselves.
+    The message carries no path and no filename. The web complete event and
+    API responses forward bulk error strings verbatim, so a host path must not
+    be in one, and the bulk paths prefix the basename themselves.
     """
 
     retryable = False

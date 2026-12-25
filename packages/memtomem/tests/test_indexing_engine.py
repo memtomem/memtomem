@@ -2283,13 +2283,13 @@ class TestBulkNamespacePrepass:
         # The old first remedy, a re-run without --force, restores no vectors
         # after an embedding reset; TestMixedNamespaceRefusalRemedies checks
         # what each sentence claims.
-        assert refusal.endswith(
-            "chunks span several namespaces (aaa, bbb) and a forced re-index would "
+        assert refusal == (
+            "mixed.md: chunks span several namespaces (aaa, bbb) and a forced re-index would "
             "put every current chunk in one namespace, so this file was skipped. "
             "To do that on purpose, run `mm index --force --namespace <name> <file>`, "
             "or `mm index --reassign-namespaces <file>` to use the namespace the "
-            "current rules give. With embeddings enabled, either command also "
-            "re-embeds the file. A forced re-index that keeps the namespaces apart "
+            "current rules give. With embeddings enabled, a successful run of "
+            "either command also re-embeds the file. A forced re-index that keeps the namespaces apart "
             "needs a separate file for each. A plain `mm index <file>` does not "
             "restore missing vectors for chunks it reports as unchanged."
         )
@@ -2654,6 +2654,7 @@ class TestMixedNamespaceRefusalRemedies:
         stats = await components.index_engine.index_path(memory_dir)
 
         assert not stats.errors
+        assert (stats.indexed_chunks, stats.skipped_chunks) == (0, 2)
         assert stats.chunks_missing_vectors == 2
         assert await self._rows(components, fp) == rows
         assert await components.storage.get_embeddings_for_chunks(list(rows)) == {}
@@ -2672,6 +2673,7 @@ class TestMixedNamespaceRefusalRemedies:
         chunks = await components.storage.list_chunks_by_source(fp)
         assert {str(c.id) for c in chunks} == set(rows)
         assert any("beta" in c.metadata.tags for c in chunks)
+        assert (stats.indexed_chunks, stats.skipped_chunks) == (0, 2)
         assert stats.chunks_missing_vectors == 2
         assert await components.storage.get_embeddings_for_chunks(list(rows)) == {}
         embedder.embed_texts.assert_not_awaited()
@@ -2685,6 +2687,7 @@ class TestMixedNamespaceRefusalRemedies:
 
         assert not stats.errors
         after = await self._rows(components, fp)
+        assert set(after) == set(rows)
         assert sorted(after.values()) == ["chosen", "chosen"]
         assert set(await components.storage.get_embeddings_for_chunks(list(after))) == set(after)
 
@@ -2697,6 +2700,7 @@ class TestMixedNamespaceRefusalRemedies:
 
         assert not stats.errors
         after = await self._rows(components, fp)
+        assert set(after) == set(rows)
         assert sorted(after.values()) == ["ruled", "ruled"]
         assert set(await components.storage.get_embeddings_for_chunks(list(after))) == set(after)
 

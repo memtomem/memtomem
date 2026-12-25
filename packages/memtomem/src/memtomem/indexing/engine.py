@@ -3610,8 +3610,7 @@ class IndexEngine:
         if ns_decision.reason == "mixed_force_refused":
             # Reached only when a namespace-bearing upsert would follow. The
             # absolute path goes to the log and stays out of the raised message:
-            # bulk error strings are echoed verbatim through the web complete
-            # event, which redacts host paths.
+            # the web complete event forwards bulk error strings verbatim.
             logger.error(
                 "Refusing forced re-index of %s: chunks span namespaces %s",
                 file_path,
@@ -3630,10 +3629,11 @@ class IndexEngine:
                 "skipped. To do that on purpose, run "
                 "`mm index --force --namespace <name> <file>`, or "
                 "`mm index --reassign-namespaces <file>` to use the namespace the "
-                "current rules give. With embeddings enabled, either command also "
-                "re-embeds the file. A forced re-index that keeps the namespaces "
-                "apart needs a separate file for each. A plain `mm index <file>` "
-                "does not restore missing vectors for chunks it reports as unchanged."
+                "current rules give. With embeddings enabled, a successful run of "
+                "either command also re-embeds the file. A forced re-index that "
+                "keeps the namespaces apart needs a separate file for each. A plain "
+                "`mm index <file>` does not restore missing vectors for chunks it "
+                "reports as unchanged."
             )
 
         # Always run hash-aware diff: ``compute_diff`` reuses existing chunk
