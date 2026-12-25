@@ -552,6 +552,14 @@ because its content is unknown; fix or remove it. A missing `config.json` does n
 Saving a setting refuses too while `config.json` cannot be used, or while one of its sections is not
 an object, and leaves the file as it is. See [Saving over a broken file](#saving-over-a-broken-file).
 
+A process that was already running when another process changed the store's embedding settings
+finds out in one of two ways. A search that is checked against the store says so in its own
+notice. A refused vector write is recorded: from then on the process's status, indexing and
+banner messages say the stored settings changed while it was running. Do not reset from that
+process: a reset applies the settings it is running with and deletes the vectors built since. Run
+`uv run mm embedding-reset` in a shell to see the stored settings next to the configuration, make
+them agree, and restart that process.
+
 To resolve it, pick **one** of:
 
 - **Re-index from scratch (destructive, recommended when you really are

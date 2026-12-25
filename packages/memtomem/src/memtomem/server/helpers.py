@@ -158,8 +158,11 @@ def _dim_mismatch_hint(app: object) -> str | None:
         embedding_mismatch_config_fix(mismatch)
         or "`uv run mm embedding-reset --mode apply-current`"
     )
+    # A stamp that changed under this process need not differ in width, and
+    # the fix that follows asks the reader to compare every setting.
+    kind = "settings" if mismatch.get("changed_while_open") else "dimension"
     return (
-        f"Note: embedding dimension mismatch — DB stored "
+        f"Note: embedding {kind} mismatch — DB stored "
         f"{stored['provider']}/{stored['model']} ({stored['dimension']}d), "
         f"config uses {configured['provider']}/{configured['model']} "
         f"({configured['dimension']}d). Semantic search falls back to BM25 "

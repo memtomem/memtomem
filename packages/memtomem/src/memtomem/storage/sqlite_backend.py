@@ -25,6 +25,7 @@ import sqlite_vec
 
 from memtomem._store_identity import is_file_uri_target
 from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
     EmbeddingIdentity,
     embedding_identity_complete,
     model_mismatch_for_stamp,
@@ -404,6 +405,11 @@ class SqliteBackend(
         # report a row that was written as unknown, never a missing row as
         # recorded.
         self._stored_policy_recorded = True
+        # The stamp rows this backend last read at open or wrote itself, and
+        # whether a refused write then found others (#4444). See
+        # ``_stamp_left_baseline``.
+        self._stamp_baseline: dict[str, str] = {}
+        self._mismatch_changed_while_open = False
         self._meta: MetaManager | None = None
         self._holds: SourceHoldOps | None = None
         self._ns: NamespaceOps | None = None
@@ -564,6 +570,8 @@ class SqliteBackend(
                 get_db_after_wait=lambda: self._get_db_after_wait(wait=WRITER_WAIT_S),
             )
 
+            # A second ``initialize()`` on one instance reports this open only.
+            self.clear_embedding_mismatch()
             if self._adopt_unpopulated_embedding_stamp:
                 self._adopt_unpopulated_embedding_stamp_if_eligible()
             self._dimension, self._dim_mismatch, self._model_mismatch = create_tables(
@@ -576,6 +584,8 @@ class SqliteBackend(
                 embedding_max_sequence_tokens=self._embedding_max_sequence_tokens,
                 strict_dim_check=self._strict_dim_check,
             )
+            # After the open's own stamping, and before anything yields.
+            self._stamp_baseline = self._identity_rows(self._read_stamp_rows(self._db))
             stored_provider = self._meta.get_meta("embedding_provider")
             stored_model = self._meta.get_meta("embedding_model")
             if stored_provider is not None or stored_model is not None:
@@ -647,6 +657,26 @@ class SqliteBackend(
             ).fetchall()
         )
 
+    @staticmethod
+    def _identity_rows(rows: Mapping[str, str]) -> dict[str, str]:
+        """The rows that say which vectors a store holds; the token cap is only reported."""
+        return {key: value for key, value in rows.items() if key != "embedding_max_sequence_tokens"}
+
+    def _stamp_left_baseline(self, rows: Mapping[str, str]) -> bool:
+        """Whether *rows* are not the stamp this backend last read at open or wrote itself.
+
+        What separates a mismatch that was there when this process opened the
+        store from one that appeared under it. The first is the operator's to
+        resolve from here, by a reset if they choose. After the second this
+        process holds settings the store has moved away from, and a reset from
+        it would drop the vectors built since (#4444). Sticky once a refused
+        write has seen it, until the record is cleared: a stamp that returns to
+        the baseline has still been somewhere else.
+        """
+        return self._mismatch_changed_while_open or (
+            self._identity_rows(rows) != self._stamp_baseline
+        )
+
     def _stale_probe_error(
         self, db: sqlite3.Connection, probe: EmbeddingIdentity
     ) -> StaleQueryEmbeddingError | None:
@@ -694,7 +724,11 @@ class SqliteBackend(
                 "model": probe.model,
                 "policy_fingerprint": probe.policy_fingerprint,
             },
-            "changed_while_open": self.embedding_mismatch is None,
+            # With nothing recorded this backend believed the store was its
+            # own until this read (#4439); with a record, the rows decide.
+            "changed_while_open": (
+                self.embedding_mismatch is None or self._stamp_left_baseline(rows)
+            ),
         }
         return error
 
@@ -785,6 +819,7 @@ class SqliteBackend(
         if dim_mismatch is None and model_mismatch is None and policy_mismatch is None:
             return
 
+        self._mismatch_changed_while_open = self._stamp_left_baseline(rows)
         if dim_mismatch is not None:
             self._dim_mismatch = dim_mismatch
         if model_mismatch is not None:
@@ -792,9 +827,16 @@ class SqliteBackend(
         if policy_mismatch is not None:
             self._policy_mismatch = policy_mismatch
 
-        raise EmbeddingPolicyChangedError.vetted(
+        not_written = (
             "The stored embedding identity or policy differs from the one this process "
-            "embeds with, so its vectors were not written. Run 'mm embedding-reset' (CLI) "
+            "embeds with, so its vectors were not written."
+        )
+        if self._mismatch_changed_while_open:
+            raise EmbeddingPolicyChangedError.vetted(
+                f"{not_written} To fix it, {STALE_PROCESS_FIX}."
+            )
+        raise EmbeddingPolicyChangedError.vetted(
+            f"{not_written} Run 'mm embedding-reset' (CLI) "
             "or mem_embedding_reset (MCP) to see the stored and configured settings "
             "and the recovery options."
         )
@@ -1644,6 +1686,9 @@ class SqliteBackend(
             "dimension_mismatch": self._dim_mismatch is not None,
             "model_mismatch": self._model_mismatch is not None,
             "policy_mismatch": self._policy_mismatch is not None,
+            # The stamp is not the one this backend opened or wrote: advice
+            # built from this record names a restart, never a reset (#4444).
+            "changed_while_open": self._mismatch_changed_while_open,
             "stored": {
                 "dimension": stored_dim,
                 "provider": stored_prov,
@@ -1671,6 +1716,7 @@ class SqliteBackend(
         self._model_mismatch = None
         self._policy_mismatch = None
         self._stored_identity = None
+        self._mismatch_changed_while_open = False
 
     def _adopt_unpopulated_embedding_stamp_if_eligible(self) -> bool:
         """Stamp the configured embedding identity over an empty dim=0 store.
@@ -1855,7 +1901,12 @@ class SqliteBackend(
                 self._has_vec_table = True
             else:
                 self._has_vec_table = False
+            # Read under the write lock, as this transaction leaves the rows: a
+            # read after the commit could be another process's stamp, which a
+            # later refusal would then take for this backend's own (#4444).
+            baseline = self._identity_rows(self._read_stamp_rows(db))
             db.commit()
+            self._stamp_baseline = baseline
         except BaseException:
             (
                 self._dimension,
@@ -3844,7 +3895,10 @@ class SqliteBackend(
                 self._embedding_policy_fingerprint = adopt_policy
                 if max_sequence_tokens is not None:
                     self._embedding_max_sequence_tokens = max_sequence_tokens
+            # Under the write lock, for the reason given in reset_embedding_meta.
+            baseline = self._identity_rows(self._read_stamp_rows(db))
             db.commit()
+            self._stamp_baseline = baseline
             return True
         except BaseException:
             self._embedding_policy_fingerprint, self._embedding_max_sequence_tokens = prior_state

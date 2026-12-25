@@ -1912,16 +1912,27 @@ class SearchPipeline:
                 # runtime, when a vector write finds the stored policy moved
                 # (#2620), and nothing invalidates this cache then. An entry
                 # is served only while dense suppression is what it was when
-                # the entry was stored (same expression as Stage 1).
+                # the entry was stored (same expression as Stage 1), and while
+                # the mismatch is still of the kind its notice was written for:
+                # one that appeared under this process gets a restart notice,
+                # and an entry from before that carries the reset one (#4444).
+                mismatch_now = getattr(self._storage, "embedding_mismatch", None)
                 suppressed_now = (
                     self._config.enable_dense
                     and dense_weight > 0
-                    and isinstance(getattr(self._storage, "embedding_mismatch", None), dict)
+                    and isinstance(mismatch_now, dict)
                 )
+                changed_now = (
+                    suppressed_now
+                    and isinstance(mismatch_now, dict)
+                    and bool(mismatch_now.get("changed_while_open"))
+                )
+                changed_then = bool((cached_stats.mismatch_detail or {}).get("changed_while_open"))
                 if (
                     ver == self._cache_version
                     and time.time() - ts < ttl_snapshot
                     and cached_stats.dense_suppressed_mismatch == suppressed_now
+                    and changed_then == changed_now
                 ):
                     # Cache entries are internal snapshots. SearchResult embeds
                     # mutable Chunk/metadata objects, so handing the stored list

@@ -23,6 +23,7 @@ from memtomem._instance_registry import (
     store_digest_for as _store_digest_for,
 )
 from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
     bind_embedding_identity,
     embedder_identity,
     embedding_mismatch_config_fix,
@@ -2268,6 +2269,11 @@ async def mem_embedding_reset(
                 lines.append("\nNo mismatch — DB and config are in sync.")
         else:
             lines.append("\nWarning: Mismatch detected!")
+            if mismatch.get("changed_while_open"):
+                # Neither option below: both act from the settings this server
+                # started with, which the store has moved away from (#4444).
+                lines.append(f"  To fix it, {STALE_PROCESS_FIX}.")
+                return "\n".join(lines)
             if not blocked:
                 chunks, vectors = await embedding_reset_counts(app.storage)
                 if store_has_nothing_to_reset(chunks, vectors):
