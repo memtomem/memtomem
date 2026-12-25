@@ -1123,8 +1123,10 @@ mark {
 .index-layout { display: flex; flex-direction: column; gap: 20px; padding: var(--space-3) 0 20px; overflow-y: auto; }
 /* min-height keeps the panel container stable across mode switches; floor
    chosen so the folder panel's empty-on-first-visit area stays modest while
-   compose still looks anchored. A plain card: shadows are for overlays. */
-.index-panels { margin: 0 20px; min-height: 320px; }
+   compose still looks anchored. A plain card: shadows are for overlays.
+   It keeps its content's height and the layout scrolls: shrunk to a short
+   window, the card would end above its own Add button. */
+.index-panels { flex-shrink: 0; margin: 0 20px; min-height: 320px; }
 .index-panel { max-width: 840px; margin-inline: auto; }
 .index-panel > .btn-primary { min-height: 44px; min-width: 120px; }
 .index-panel input[type="text"] { width: 100%; box-sizing: border-box; }
@@ -1418,6 +1420,8 @@ button:disabled { cursor: not-allowed; }
   display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap;
   padding: 0 2px; margin-bottom: 10px;
   font-size: var(--text-xs); color: var(--muted); font-variant-numeric: tabular-nums;
+  /* The line names the top tags, and a long one must break inside the card. */
+  overflow-wrap: anywhere;
 }
 .tags-stats-label { font-weight: 600; color: var(--text); }
 .tags-stats-sep { opacity: 0.4; }

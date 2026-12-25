@@ -20,7 +20,8 @@ pytestmark = pytest.mark.browser
 
 MEMORY_DIR = "/notes"
 TRANSPARENT = "rgba(0, 0, 0, 0)"
-LONG_TAG = "a-tag-name-that-is-far-too-long-to-fit-on-one-line-of-a-narrow-phone-screen-9000"
+# No hyphen or space: only ``overflow-wrap: anywhere`` can break it.
+LONG_TAG = "a_tag_name_that_is_far_too_long_to_fit_on_one_line_of_a_narrow_phone_screen_9000"
 SYSTEM_TAG = "from-claude-code"
 LONG_FILE = "a-very-long-file-name-that-does-not-fit-on-a-narrow-phone-screen-at-all.md"
 
@@ -591,6 +592,28 @@ def test_index_panel_is_a_plain_card(page: Page, mm_web_url: str) -> None:
                    return [cs.borderTopLeftRadius, cs.boxShadow]; }"""
     )
     assert seen == [_token(page, "--radius", "border-top-left-radius"), "none"]
+
+
+@pytest.mark.parametrize("height", [800, 600])
+def test_index_card_holds_its_form_in_a_short_window(
+    page: Page, mm_web_url: str, height: int
+) -> None:
+    """The card is as tall as its form, and the tab scrolls to the end of it."""
+    _boot(page, mm_web_url, height=height)
+    _open(page, "index")
+    seen = page.evaluate(
+        """() => {
+          const layout = document.querySelector('.index-layout');
+          const card = document.querySelector('.index-panels');
+          const add = document.querySelector('#add-btn');
+          layout.scrollTop = layout.scrollHeight;
+          const bottom = el => el.getBoundingClientRect().bottom;
+          return {spills: card.scrollHeight - card.clientHeight,
+                  inCard: bottom(add) <= bottom(card),
+                  reached: bottom(card) <= bottom(layout)};
+        }"""
+    )
+    assert seen == {"spills": 0, "inCard": True, "reached": True}
 
 
 @pytest.mark.parametrize(
