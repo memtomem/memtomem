@@ -69,7 +69,7 @@ class _Stub:
         self.storage_closed = True
         self.stats = {}
         # (top_k, identity, scores); a score of None stands for the store's own.
-        self.calls = [(50, "e5", [None])]
+        self.calls = [(50, "e5", [None, 0.0])]
 
     @staticmethod
     def score(text: str, topics) -> float:
@@ -91,6 +91,10 @@ class _Stub:
             async def index_path(self, root, recursive):
                 store.root = root
                 store.files = sorted(p.relative_to(root).as_posix() for p in root.rglob("*.md"))
+                store.same_text = all(
+                    (root / name).read_bytes() == (CORPUS / name).read_bytes()
+                    for name in store.files
+                )
                 n = len(store.files)
                 return SimpleNamespace(
                     total_files=n,
@@ -115,7 +119,7 @@ class _Stub:
                         scores=[own if score is None else score for score in scores],
                     )
                 fused = [SimpleNamespace(score=0.03)]
-                stats = {"dense_candidates": 1, "score_scale": "rrf"} | stub.stats
+                stats = {"dense_candidates": 2, "score_scale": "rrf"} | stub.stats
                 return fused, RetrievalStats(**stats)
 
         components = SimpleNamespace(
@@ -182,6 +186,7 @@ def test_every_query_is_measured_on_its_own_stores(evaluation, stub):
     assert Counter(len(store.files) for store in stub.stores) == {24: 2, 20: 12}
     for store in stub.stores:
         assert len({name.split("/")[0] for name in store.files}) == 1
+        assert store.same_text
 
 
 def test_the_search_and_its_config_are_the_reported_stack(evaluation, stub):
@@ -210,7 +215,7 @@ def test_a_model_without_the_e5_profile_is_refused(evaluation, stub, monkeypatch
     assert stub.stores == []
 
 
-LEG = (50, "e5", [0.7])
+LEG = (50, "e5", [0.7, 0.6])
 HEADING_PROBE = (3, "e5", [0.9])
 
 
@@ -223,11 +228,11 @@ def test_the_score_is_read_from_the_dense_leg(evaluation, stub, calls):
 @pytest.mark.parametrize(
     ("calls", "candidates", "message"),
     [
-        ([], 1, "saw 0"),
+        ([], 2, "saw 0"),
         ([HEADING_PROBE], 1, "saw 0"),
-        ([(50, None, [0.7])], 1, "saw 0"),
-        ([LEG, LEG], 1, "saw 2"),
-        ([LEG], 2, "the pipeline counted 2"),
+        ([(50, None, [0.7, 0.6])], 2, "saw 0"),
+        ([LEG, LEG], 2, "saw 2"),
+        ([LEG], 3, "the pipeline counted 3"),
         ([(50, "e5", [])], 0, "returned 0 rows"),
     ],
 )
@@ -298,19 +303,19 @@ def test_summary_and_json_hold_the_measured_rows(evaluation, capsys, tmp_path):
     measured = rows(
         "en",
         [("a", 0.60004), ("b", 0.7), ("c", 0.8)],
-        [("f1", 0.60001), ("f2", 0.7)],
+        [("f1", 0.60001), ("f2", 0.60004), ("f3", 0.7)],
         [("c", 0.0, 0.7), ("a", 0.0, 0.60001), ("b", 0.0, 0.7), ("c", 0.5, 0.9)],
     ) + rows(
         "ko",
         [("a", 0.3), ("b", 0.4)],
-        [("f1", 0.1), ("f2", 0.2), ("f3", 0.3)],
+        [("f1", 0.1), ("f2", 0.2)],
         [("b", 0.0, 0.2), ("a", 0.5, 0.3), ("b", 0.5, 0.35)],
     )
     evaluation.print_summary(measured[::-1])
     printed = [line for line in capsys.readouterr().out.splitlines() if line.startswith("| ")]
     assert [line for line in printed if line[2:4] in ("EN", "KO")] == [
-        "| EN | 3 | 2 | 2 | 1 | 0.750 |",
-        "| KO | 2 | 3 | 1 | 1 | 0.917 |",
+        "| EN | 3 | 3 | 2 | 2 | 0.778 |",
+        "| KO | 2 | 2 | 0 | 0 | 1.000 |",
         "| EN | none | 3 | 2 | 1 | 0 | 2 | 0.667 |",
         "| EN | grade 0.5 | 1 | 0 | 0 | 1 | 1 | 0.000 |",
         "| KO | none | 1 | 1 | 0 | 0 | 0 | 1.000 |",

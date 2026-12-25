@@ -27,8 +27,8 @@ E5 snapshot `614241f622f53c4eeff9890bdc4f31cfecc418b3`. Two runs gave the same
 
 Each store holds one language of the
 [synthetic corpus](../../packages/memtomem/tests/fixtures/corpus_v2/README.md).
-Every search is a hybrid search over `unicode61` with `top_k=5`, 50 candidates
-per leg and reranking off. The score is the first one that the pipeline's own
+Every search is a hybrid search over `unicode61` with `top_k=5`, at most 50
+candidates per leg and reranking off. The score is the first one that the pipeline's own
 dense call returned, `1 / (1 + L2 distance)`, before fusion.
 
 - **Answerable**: the 30 direct, paraphrase and underspecified queries per
