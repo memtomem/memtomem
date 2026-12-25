@@ -363,6 +363,28 @@ def test_segment_selection_survives_forced_colors_without_moving_an_item(
     assert ring == ["solid", _token(page, "HighlightText", "color")], ring
 
 
+@pytest.mark.parametrize("width", [320, 520])
+def test_timeline_view_items_fill_their_full_width_track(
+    page: Page, mm_web_url: str, width: int
+) -> None:
+    """At 520px and below the track spans the tab, and no part of it is left empty."""
+    _boot(page, mm_web_url, width=width)
+    _open(page, "timeline")
+    seen = page.evaluate(
+        """() => {
+          const box = el => el.getBoundingClientRect();
+          const track = box(document.querySelector('.tl-view-toggle'));
+          const items = [...document.querySelectorAll('.tl-view-btn')].map(box);
+          return {spans: track.width >= innerWidth - 48,
+                  before: items[0].left - track.left,
+                  between: items[1].left - items[0].right,
+                  after: track.right - items[1].right};
+        }"""
+    )
+    assert seen["spans"], seen
+    assert all(0 <= seen[gap] <= 6 for gap in ("before", "between", "after")), seen
+
+
 @pytest.mark.parametrize(
     ("width", "height"), [(520, 44), (521, 44), (760, 44), (761, 28), (1280, 28)]
 )

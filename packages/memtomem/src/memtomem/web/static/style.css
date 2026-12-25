@@ -5453,6 +5453,8 @@ button.ctx-runtime-chip--greyed:focus-visible {
   .tags-view-toggle .btn-ghost, .tags-sort-seg .tags-sort-btn { flex: 1 1 auto; min-width: 44px; }
   .timeline-controls { display: grid; grid-template-columns: 1fr; }
   .timeline-controls > * { width: 100%; }
+  /* The view track is as wide as the tab here, so its two items share it. */
+  .tl-view-toggle .tl-view-btn { flex: 1 1 auto; }
   .scratch-add-row { display: grid; grid-template-columns: 1fr; }
   .scratch-add-row > * { width: 100% !important; max-width: none; }
   .harness-header { align-items: stretch; flex-wrap: wrap; }
