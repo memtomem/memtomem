@@ -143,8 +143,10 @@ class StaleQueryEmbeddingError(StorageError):
     The store's embedding identity is not the one the query vector was made
     under, usually because another process reset the store to a new model while
     this one kept running (#4439). ``mismatch`` has the shape of
-    ``SqliteBackend.embedding_mismatch``, plus ``changed_while_open``: True
-    when this backend had recorded no mismatch before.
+    ``SqliteBackend.embedding_mismatch``. Its ``changed_while_open`` is True
+    when this backend had recorded no mismatch, when the stamp is not the one
+    it last read at open or wrote itself, or when a refused write found it so
+    earlier: that answer stays until the record is cleared (#4444).
     """
 
     mismatch: dict[str, Any]

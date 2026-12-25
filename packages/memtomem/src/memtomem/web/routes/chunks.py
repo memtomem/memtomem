@@ -109,6 +109,10 @@ router = APIRouter(prefix="/chunks", tags=["chunks"])
 
 
 def _similar_mismatch_detail(mismatch: dict) -> str:
+    if mismatch.get("changed_while_open"):
+        # The text a stale probe gets: a refused write has recorded the same
+        # condition before this request reached the store (#4444).
+        return _SIMILAR_STALE_DETAIL
     config_fix = embedding_mismatch_config_fix(mismatch)
     if config_fix:
         fix = f"To fix it, {config_fix}."

@@ -1689,6 +1689,7 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
         missing_setting=missing_identity_setting(
             mismatch["configured"].get("provider"), mismatch["configured"].get("model")
         ),
+        changed_while_open=bool(mismatch.get("changed_while_open")),
         coverage=coverage_out,
         vector_count=vector_count,
     )
