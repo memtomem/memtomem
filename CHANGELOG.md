@@ -157,6 +157,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
+  (#4445).** The model loads on first use, so files replaced after the start could be loaded under
+  the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
+  model had loaded, `mem_embedding_reset(mode="apply_current")` recorded the new files while the
+  server kept embedding with the old ones. It now refuses, deletes nothing and says to restart.
+
 - **The refusal of a forced re-index on a file in several namespaces no longer advises a run
   without `--force` (#4442).** After `mm embedding-reset --mode apply-current` that run restored no
   vectors and pointed back to `mm index --force`, which was refused again. The error now names
