@@ -2616,6 +2616,8 @@ class _ConfigFileSnapshot:
     data: Any = None
     error: OSError | ValueError | None = None
     exists: bool = True
+    # Content a save is about to write. A warning would say that the file holds it.
+    proposed: bool = False
 
     def unusable_reason(self) -> str | None:
         """Why no section can be read from this file, or ``None`` when one can.
@@ -2668,6 +2670,10 @@ def _read_config_file(
 
 class UnusableConfigFileError(ValueError):
     """config.json exists but a save cannot keep what it holds (#4339)."""
+
+
+class UnsavedDependencyError(UnusableConfigFileError):
+    """A load would not accept an edited section of the merged file (#4431)."""
 
 
 def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
@@ -3081,7 +3087,7 @@ def _apply_override_snapshot(
     _debug = _log.debug if report else _ignore_config_message
 
     def _warn(msg: str, *args: object) -> None:
-        if report:
+        if report and not snapshot.proposed:
             # Keys, values and validator messages come from the file, so the
             # record is display text. Format first so %r keeps its existing
             # representation semantics, as the config.d loader does.
@@ -4503,19 +4509,35 @@ def save_config_overrides(
     that differ are written; fields that match the comparand are dropped
     from the output (and any matching existing entry is pruned).
 
-    An existing entry for a field the environment sets is pruned only when
-    *changed* names the field (#4415). A load skips such an entry, so *config*
-    matches the comparand whatever the file holds. The kept entry is not
-    checked against the values being saved, and can conflict with them once
-    the variable is unset.
+    *changed* names the ``section.field`` values the caller edited, and only
+    those are written or pruned (#4431). *config* can hold runtime values of
+    other fields that nobody asked to save. The exception is ``memory_dirs``:
+    an entry equal to the comparand is pruned by any save, because the
+    ``auto_discover`` migration writes the default there. It stays while the
+    environment sets the field, or while ``indexing`` or ``embedding`` is
+    rejected.
 
-    An existing entry is also kept while a ``config.d`` file, or its section in
-    one, is rejected as a whole, because the comparand then lacks what the
-    fragment would set (#4386). A single skipped field does not count. The entry
-    is pruned as before when *changed* names the field, when *config* holds
-    another value than the file gives, and for ``memory_dirs``, which the
-    ``auto_discover`` migration writes too. The kept entry can conflict with the
-    fragment once that is fixed.
+    The edit was validated beside the values in *config*, which can differ from
+    what the file, the fragments and the environment give. The merged file is
+    therefore loaded once, and :class:`UnsavedDependencyError` is raised,
+    with nothing written, when an edited section would not be accepted, also
+    if the file was not accepted before the edit. ``embedding`` and
+    ``indexing`` are checked together, because the profile sets the chunk
+    budget. A fault in a section that is not edited does not refuse the save
+    (#4363). The limits of a single value, such as a maximum, are not checked
+    here: the caller must have applied them.
+
+    Without *changed* every field is compared, and one that differs is written.
+    An existing entry that matches is still not pruned when the environment
+    sets its field (#4415), because a load skips it and *config* matches the
+    comparand whatever the file holds. Nor is it pruned while a ``config.d``
+    file, or its section in one, is rejected as a whole and *config* holds the
+    value the file gives (#4386), because the comparand lacks what the fragment
+    would set. A single skipped field does not count, and ``memory_dirs`` is
+    not covered.
+
+    A kept entry is not checked against a value the environment hides or a
+    fragment that is ignored, and can conflict with it later.
 
     This closes three silent-persistence patterns in one mechanism:
 
@@ -4533,11 +4555,9 @@ def save_config_overrides(
     cannot be merged into (#4339).
 
     A section that failed validation is kept as the file has it, because
-    *config* holds fallback values for it (#4363). *changed* names the
-    ``section.field`` values the caller edited; a value equal to the default
-    does not show otherwise that it was set. An edit in such a section raises,
-    unless *repair* is true and the file's section is valid with the edit
-    applied. Only a caller that exits after the save may pass *repair*: the
+    *config* holds fallback values for it (#4363). An edit in such a section
+    raises, unless *repair* is true and the file's section is valid with the
+    edit applied. Only a caller that exits after the save may pass *repair*: the
     section's other values are not in *config*, so a later save from the same
     process could write the fallback values over them.
 
@@ -4596,6 +4616,7 @@ def save_config_overrides(
         rejected = rejected_sections(config, saved)
         requested = None if changed is None else set(changed)
         merged_sections: set[str] = set()
+        edited_sections: set[str] = set()
         comparand = _build_config(
             include_overrides=False,
             quiet=True,
@@ -4628,6 +4649,27 @@ def save_config_overrides(
             )
 
             section_data: dict[str, object] = existing.get(section_name, {})
+            if requested is not None:
+                extra = _EXTRA_MUTATION_FIELDS.get(section_name, set())
+                named = {key for key in keys if f"{section_name}.{key}" in requested}
+                # The auto_discover migration writes the default directories. Remove
+                # them when that is what the file holds now.
+                leftover = {
+                    key
+                    for key in (keys & extra & section_data.keys()) - named
+                    if section_name not in rejected
+                    and not (section_name == "indexing" and "embedding" in rejected)
+                    and env_var_owning(section_name, key) is None
+                    and getattr(getattr(saved, section_name), key) == getattr(comp_section, key)
+                }
+                for key in leftover:
+                    del section_data[key]
+                if not named:
+                    if leftover and not section_data:
+                        del existing[section_name]
+                    continue
+                keys = named
+                edited_sections.add(section_name)
 
             # Generated indexing defaults follow the embedding profile. While
             # that is not in use they cannot show that a value is redundant.
@@ -4637,20 +4679,16 @@ def save_config_overrides(
                 unedited = (
                     comp_section if section_name in rejected else getattr(saved, section_name)
                 )
-                edited = {
-                    key
-                    for key in keys
-                    if (
-                        getattr(live_section, key, None) != getattr(unedited, key, None)
-                        if requested is None
-                        else f"{section_name}.{key}" in requested
-                    )
-                }
-                if not edited:
+                if requested is None:
+                    keys = {
+                        key
+                        for key in keys
+                        if getattr(live_section, key, None) != getattr(unedited, key, None)
+                    }
+                if not keys:
                     continue
                 if section_name in rejected and (not repair or requested is None):
                     raise rejected_section_error(section_name)
-                keys = edited
                 merged_sections.add(section_name)
 
             for key in keys:
@@ -4659,13 +4697,12 @@ def save_config_overrides(
                 if live_val is None or live_val == comp_val:
                     # A load skips the file's value for a field the environment
                     # sets, so this match does not make that value redundant.
-                    named = requested is not None and f"{section_name}.{key}" in requested
-                    if not named and env_var_owning(section_name, key) is not None:
+                    if requested is None and env_var_owning(section_name, key) is not None:
                         continue
                     # Nor does it while config.d content for the section is ignored.
                     # A live value the file does not give is an edit, not a kept entry.
                     if (
-                        not named
+                        requested is None
                         and not unapplied.isdisjoint({None, section_name})
                         and key not in _EXTRA_MUTATION_FIELDS.get(section_name, set())
                         and live_val == getattr(getattr(saved, section_name), key, None)
@@ -4687,28 +4724,36 @@ def save_config_overrides(
 
         # The edit was valid beside the live values; the file's can conflict with it.
         # Checked as the JSON a load will read.
-        for section_name in merged_sections:
-            invalid: str | None
+        checked = merged_sections | edited_sections
+        if checked:
+            found: dict[str | None, str]
             try:
                 merged = _build_config(
                     migrate=False,
                     quiet=True,
-                    validate_profile=section_name in {"embedding", "indexing"},
+                    validate_profile=not checked.isdisjoint({"embedding", "indexing"}),
                     _override_snapshot=_ConfigFileSnapshot(
-                        path, data=json.loads(json.dumps(existing, default=_json_default))
+                        path,
+                        data=json.loads(json.dumps(existing, default=_json_default)),
+                        proposed=True,
                     ),
                     _fragment_snapshots=fragments,
                 )
             except ValidationError as exc:
-                invalid = validation_error_message(exc)
+                found = {None: validation_error_message(exc)}
             except (ConfigError, ValueError) as exc:
-                invalid = str(exc)
+                found = {None: str(exc)}
             else:
-                invalid = rejected_sections(merged).get(section_name)
-            if invalid is not None:
-                raise rejected_section_error(
-                    section_name,
-                    "is not valid with this change" + (f": {invalid}" if repair else ""),
+                found = {k: v for k, v in rejected_sections(merged).items() if k in checked}
+            for section, invalid in found.items():
+                reason = f": {invalid}" if repair else ""
+                if merged_sections and (section is None or section in merged_sections):
+                    raise rejected_section_error(
+                        section or max(merged_sections), f"is not valid with this change{reason}"
+                    )
+                raise UnsavedDependencyError(
+                    f"The edit was not saved because a restart would not accept {path.name} "
+                    f"with it{reason}. `mm config show` lists the values that are set now"
                 )
 
         _atomic_write_json(path, existing)

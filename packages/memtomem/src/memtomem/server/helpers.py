@@ -204,12 +204,11 @@ _MCP_REFUSED_SECTIONS: frozenset[str] = frozenset({"session_trace"})
 def mcp_saved_fields() -> dict[str, set[str]]:
     """The ``MUTABLE_FIELDS`` table an MCP ``persist=True`` save writes.
 
-    ``save_config_overrides`` writes every field it is given from the live
-    config, and the server's copy can be older than the file: a section the
-    user changed with ``mm config set`` after the server started would be
-    written back to its startup value by the next unrelated MCP save. Leaving
-    the refused sections out of the table leaves their settings as the file
-    has them; a path under HOME is still respelled ``~/...``, as on every save.
+    ``save_config_overrides`` writes only the fields that a save names, and
+    only if they are in this table. Leaving the refused sections out keeps an
+    MCP save from writing them even if it names one. Two changes outside the
+    table remain, as on every save: a path under HOME is respelled ``~/...``,
+    and a redundant ``indexing.memory_dirs`` can be removed.
     """
     from memtomem.config import MUTABLE_FIELDS
 

@@ -700,7 +700,8 @@ mm context diff                        # check sync status
 mm context rescan --scope project_shared  # read-only privacy scan of canonical artifacts in one explicit tier
 mm context status                      # installed wiki assets + their drift state (read-only)
 mm context status --all-projects       # aggregated drift across enrolled on-disk projects (read-only; same data as GET /api/context/status-all)
-mm context sync                        # push context.md → agent files (project_shared default)
+mm context sync                        # push context.md → agent files (project_shared default); no artifact kind
+mm context sync --include=skills       # push skills only; CLAUDE.md / AGENTS.md etc. are left as they are
 mm context sync --scope user           # fan out from ~/.memtomem/... → ~/.{claude,gemini,codex,kimi}/... (Codex: skills → ~/.agents/skills, commands → ~/.codex/prompts)
 mm context sync --include=skills --scope user --force-unsafe   # bypass Gate A on a reviewed false positive (user/project_local only; project_shared hard-refuses)
 mm context sync --include=skills --scope project_local   # NO_FANOUT skip (no runtime per ADR §3)
