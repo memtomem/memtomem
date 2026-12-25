@@ -738,3 +738,30 @@ def test_help_button_follows_the_hints_when_the_choice_cannot_be_saved(
     page.keyboard.press("h")
     assert page.evaluate(state) == [False, "true"]
     assert errors == []
+
+
+def test_a_dismissed_hint_stays_away_when_that_cannot_be_saved(page, mm_web_url: str) -> None:
+    _boot(page, mm_web_url)
+    page.click('.tab-btn[data-tab="search"]')
+    page.evaluate(
+        """() => { Storage.prototype.setItem = () => {
+            throw new DOMException('full', 'QuotaExceededError'); }; }"""
+    )
+    hint = page.locator("#help-search")
+    assert hint.is_visible()
+    hint.locator("button").click()
+    assert not hint.is_visible()
+    page.click("#help-toggle")
+    page.click("#help-toggle")
+    assert not hint.is_visible()
+
+
+def test_the_page_starts_when_storage_cannot_be_read(page, mm_web_url: str) -> None:
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.add_init_script(
+        "Storage.prototype.getItem = () => { throw new DOMException('no', 'SecurityError'); };"
+    )
+    _boot(page, mm_web_url)
+    page.wait_for_selector("html[data-booted='true']", state="attached", timeout=5000)
+    assert errors == []

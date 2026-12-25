@@ -18,7 +18,7 @@ function _getHelpDismissed() {
 
 function _initTabHelp() {
   // Restore global visibility
-  const vis = localStorage.getItem(_HELP_VISIBLE_KEY);
+  const vis = _lsGet(_HELP_VISIBLE_KEY);
   STATE.helpVisible = vis !== 'false';  // default true on first visit
   if (!STATE.helpVisible) document.body.classList.add('help-hidden');
 
@@ -59,14 +59,6 @@ function toggleHelp() {
     localStorage.setItem(_HELP_VISIBLE_KEY, String(STATE.helpVisible));
   } catch (err) {
     console.warn('[help] choice not saved', err);
-  }
-  // When re-showing, restore non-dismissed bars
-  if (STATE.helpVisible) {
-    const dismissed = _getHelpDismissed();
-    _HELP_TABS.forEach(tab => {
-      const bar = qs('help-' + tab);
-      if (bar && !dismissed[tab]) show(bar);
-    });
   }
 }
 

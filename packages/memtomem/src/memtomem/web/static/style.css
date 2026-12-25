@@ -5349,7 +5349,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
     grid-template-areas: "logo cmd actions" "info info info" "nav nav nav";
   }
   .header-info-bar { padding: 0 var(--space-4); }
-  .header-info-bar .stat-pill:not(.indexing-pill) { display: none; }
   .header-info-bar .indexing-pill { padding-bottom: var(--space-1); }
   .home-layout { padding: var(--space-4) var(--space-4) var(--space-8); }
   .home-search-wrap button { padding-inline: var(--space-4); }
