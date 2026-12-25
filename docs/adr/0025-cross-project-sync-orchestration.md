@@ -161,6 +161,13 @@ without project memory is normal at batch scope). `--strict` /
 `--on-drop` / `--label` thread through per project; a label missing in
 one project fails that row only.
 
+> **Superseded for `--include` (2026-12-25, #4489).** `mm context sync
+> --include <kinds>` pushes only the kinds named and skips the project-memory
+> leg, per project and in a batch alike; a run without `--include` is still
+> the project-memory leg only. The missing-`context.md` note is printed only
+> on a run without `--include`. The flag still does not change what one
+> project's sync means.
+
 ## Consequences
 
 - ADR-0021 §"Relationship to ADR-0009" item 1 gets an in-place
