@@ -204,6 +204,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   from a variable or `config.d`. The embedding settings are still not checked when a variable
   chooses the model.
 
+- **`mm init` sees an overlap that a variable hides behind a `config.d` directory (#4430).** With
+  a read-only root or a project root set in `config.d`, and a variable such as
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS=[]` replacing that list, init saved a memory directory
+  or a read-only root that overlapped it. Once the variable was unset, the server ignored the saved
+  `indexing` section or refused to start. Init now also checks the configuration as it would load
+  without `indexing.memory_dirs`, `indexing.project_memory_dirs` and
+  `indexing.read_only_memory_dirs` in the environment, and its refusal names the variables it set
+  aside. An overlap that appears only after some of several such variables are unset can still be
+  missed.
+
 - **`mm init` recovers from a `config.json` it cannot use (#4364).** A file that is not UTF-8, or
   whose top level is not an object, ended the wizard in a traceback. It is now treated like invalid
   JSON: the file is backed up, the reason is shown, and the settings start from empty. A section

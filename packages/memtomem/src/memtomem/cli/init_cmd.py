@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
@@ -3882,6 +3882,46 @@ def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
     }
 
 
+_ROOT_LIST_FIELDS = ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs")
+
+
+def _environment_without_root_lists(environ: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
+    """*environ* with no variable setting an index root list, and the names of those that did.
+
+    A ``MEMTOMEM_INDEXING`` value loses only the three lists: its other fields
+    can decide whether a file's ``indexing`` section is usable at all. Of
+    several case spellings of that name the last is the one read, so only it
+    can be named.
+    """
+    section = "memtomem_indexing"
+    field_names = {f"{section}__{field}" for field in _ROOT_LIST_FIELDS}
+    bare: dict[str, str] = {}
+    names: list[str] = []
+    section_name: str | None = None
+    for name, value in environ.items():
+        lowered = name.lower()
+        if lowered in field_names:
+            names.append(name)
+            continue
+        if lowered == section:
+            section_name = None
+            try:
+                payload = json.loads(value)
+            except (ValueError, RecursionError):
+                payload = None
+            if isinstance(payload, dict):
+                kept = {
+                    key: item
+                    for key, item in payload.items()
+                    if key.lower() not in _ROOT_LIST_FIELDS
+                }
+                if len(kept) != len(payload):
+                    section_name = name
+                    value = json.dumps(kept)
+        bare[name] = value
+    return bare, names + ([section_name] if section_name else [])
+
+
 def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> None:
     """Raise when a server could not use the config this run is about to save.
 
@@ -3899,13 +3939,17 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
     ignored with it.
 
     A variable cannot excuse a read-only root that overlaps a writable one
-    (#4371). The roots in the file are compared with each other, and
-    ``memory_dirs`` with the read-only roots in effect. Not seen: any other
-    overlap that involves a root from ``config.d`` and that a variable hides.
+    (#4371, #4430). When a variable sets one of the root lists, the candidate
+    is loaded a second time as it would be without those lists in the
+    environment, and refused if that load is. ``memory_dirs`` is also compared
+    with the read-only roots in effect. Not seen: an overlap that appears only
+    when some of several such variables are unset.
     """
     from memtomem.config import (
         IndexingConfig,
         _ConfigFileSnapshot,
+        _config_d_path,
+        _read_config_fragments,
         env_var_owning,
         rejected_sections,
     )
@@ -3918,26 +3962,44 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
         sections[section] = {**(kept if isinstance(kept, dict) else {}), **init_data[section]}
 
     indexing = sections["indexing"]
-    root_fields = ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs")
-    IndexingConfig(**{key: indexing[key] for key in root_fields if key in indexing})
 
     env_identity = any(
         env_var_owning("embedding", key) for key in ("provider", "model", "dimension")
     )
-    cfg = _build_config(
-        quiet=True,
-        strict_overrides=not env_identity,
-        validate_profile=not env_identity,
-        _override_snapshot=_ConfigFileSnapshot(config_path, data=sections),
-    )
-    if not env_identity:
-        _validate_runtime_embedding_and_budget(cfg)
-    elif "indexing" in (rejected := rejected_sections(cfg)):
-        raise ConfigError(f"Invalid config section [indexing]: {rejected['indexing']}")
+    # One read of config.d for both loads.
+    fragments = tuple(_read_config_fragments(_config_d_path()))
+
+    def load(environ: Mapping[str, str] | None) -> Mem2MemConfig:
+        cfg = _build_config(
+            quiet=True,
+            strict_overrides=not env_identity,
+            validate_profile=not env_identity,
+            _override_snapshot=_ConfigFileSnapshot(config_path, data=sections),
+            _fragment_snapshots=fragments,
+            _environ=environ,
+        )
+        if not env_identity:
+            _validate_runtime_embedding_and_budget(cfg)
+        elif "indexing" in (rejected := rejected_sections(cfg)):
+            raise ConfigError(f"Invalid config section [indexing]: {rejected['indexing']}")
+        return cfg
+
+    cfg = load(None)
     IndexingConfig(
         memory_dirs=indexing["memory_dirs"],
         read_only_memory_dirs=cfg.indexing.read_only_memory_dirs,
     )
+    bare, root_variables = _environment_without_root_lists(os.environ)
+    if not root_variables:
+        return
+    try:
+        load(bare)
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        # The config loads as the environment is now, so say what was set aside.
+        raise ConfigError(
+            f"{_config_error_text(exc)} "
+            f"(loaded without the index roots set by {', '.join(root_variables)})"
+        ) from exc
 
 
 def _config_error_text(exc: BaseException) -> str:

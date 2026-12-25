@@ -24,7 +24,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
 from memtomem._file_access import inaccessible_path_message, stat_if_present
 from memtomem.chunking.code_languages import (
@@ -1490,6 +1490,30 @@ class Mem2MemConfig(BaseSettings):
         """
         return ExplicitMem2MemConfig(**data)
 
+    @classmethod
+    def from_environment(cls, environ: Mapping[str, str]) -> "Mem2MemConfig":
+        """``Mem2MemConfig()`` as it would be built with *environ* as the environment.
+
+        For a caller that asks how a config would load under other variables
+        than the process has. ``os.environ`` is not changed. As with
+        :meth:`without_environment`, this covers the ``MEMTOMEM_*`` settings
+        only, and the instance is an ``ExplicitMem2MemConfig``.
+        """
+        return ExplicitMem2MemConfig(**_MappingEnvSource(cls, environ)())
+
+
+class _MappingEnvSource(EnvSettingsSource):
+    """The environment settings source, reading a given mapping."""
+
+    def __init__(self, settings_cls: type[BaseSettings], environ: Mapping[str, str]) -> None:
+        self._environ = environ
+        super().__init__(settings_cls)
+
+    def _load_env_vars(self) -> Mapping[str, str | None]:
+        # Names are matched in lower case, and a later spelling replaces an
+        # earlier one, as for the process environment.
+        return {name.lower(): value for name, value in self._environ.items()}
+
 
 class ExplicitMem2MemConfig(Mem2MemConfig):
     """:meth:`Mem2MemConfig.without_environment`'s concrete type.
@@ -2076,7 +2100,7 @@ class EnvBinding:
     whole_section: bool
 
 
-def _decode_section_payload(name: str) -> dict | None:
+def _decode_section_payload(name: str, environ: Mapping[str, str] | None = None) -> dict | None:
     """The JSON object a whole-section env var carries, or ``None``.
 
     ``None`` covers every reading under which the variable supplies no field:
@@ -2091,7 +2115,7 @@ def _decode_section_payload(name: str) -> dict | None:
     """
     import json as _json
 
-    raw = os.environ.get(name)
+    raw = (os.environ if environ is None else environ).get(name)
     if raw is None:
         return None
     try:
@@ -2126,7 +2150,9 @@ def _payload_outranks_delimiter(payload: dict, field_name: str) -> bool:
     return spellings[-1] != field_name
 
 
-def env_binding_owning(section_name: str, field_name: str) -> EnvBinding | None:
+def env_binding_owning(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> EnvBinding | None:
     """The env binding that actually *wins* this key, or ``None``.
 
     This is the single source of truth for "does the environment own this
@@ -2180,12 +2206,17 @@ def env_binding_owning(section_name: str, field_name: str) -> EnvBinding | None:
     entirely, so picking the last name that happens to carry the field would
     name a variable pydantic never read and hold ``config.json`` back for
     nothing.
+
+    *environ* stands in for ``os.environ``, for a load that is given its
+    environment (:meth:`Mem2MemConfig.from_environment`).
     """
-    bindings = env_bindings_for(section_name, field_name)
+    bindings = env_bindings_for(section_name, field_name, environ=environ)
     return bindings[0] if bindings else None
 
 
-def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ...]:
+def env_bindings_for(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> tuple[EnvBinding, ...]:
     """Every *shape* the environment binds this field through, the winner first.
 
     At most two entries, one per shape. A second entry means removing the
@@ -2204,14 +2235,14 @@ def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ..
     section_wanted = f"memtomem_{section_name}".lower()
     field_var: str | None = None
     section_var: str | None = None
-    for name in os.environ:
+    for name in os.environ if environ is None else environ:
         lowered = name.lower()
         if lowered == field_wanted:
             field_var = name
         elif lowered == section_wanted:
             section_var = name
 
-    payload = _decode_section_payload(section_var) if section_var is not None else None
+    payload = _decode_section_payload(section_var, environ) if section_var is not None else None
     section_carries = payload is not None and any(
         isinstance(key, str) and key.lower() == field_name.lower() for key in payload
     )
@@ -2230,7 +2261,9 @@ def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ..
     return (delimiter, section)
 
 
-def env_var_owning(section_name: str, field_name: str) -> str | None:
+def env_var_owning(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> str | None:
     """The name of the env var that wins this key, or ``None``.
 
     Thin reading of :func:`env_binding_owning` for the callers that only need
@@ -2238,7 +2271,7 @@ def env_var_owning(section_name: str, field_name: str) -> str | None:
     all". Surfaces that *advise* the user go through ``env_binding_owning``
     instead, because the advice depends on which shape supplies the value.
     """
-    binding = env_binding_owning(section_name, field_name)
+    binding = env_binding_owning(section_name, field_name, environ=environ)
     return binding.name if binding is not None else None
 
 
@@ -2960,6 +2993,7 @@ def load_config_overrides(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     _snapshot: _ConfigFileSnapshot | None = None,
+    _environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply persisted overrides from ~/.memtomem/config.json (if exists).
 
@@ -2994,7 +3028,13 @@ def load_config_overrides(
     ``indexing_profile_context`` optionally supplies a later selected profile
     as an additional indexing-validation fallback. ``_snapshot`` is the
     canonical builder's captured input; omitted, this loader reads its file.
+    ``_environ`` is the environment *config* was built from when that is not
+    the process's. It cannot be combined with ``migrate``: the migration
+    writes ``config.json``, and a list that only a stand-in environment leaves
+    to the file is not one to save.
     """
+    if _environ is not None and migrate:
+        raise ValueError("a load with a given environment cannot migrate config.json")
     _reset_load_diagnostics(config, "config.json")
     snapshot = (
         _snapshot
@@ -3004,7 +3044,11 @@ def load_config_overrides(
     if require_access:
         snapshot.require_access()
     applied = _apply_override_snapshot(
-        config, snapshot, strict=strict, indexing_profile_context=indexing_profile_context
+        config,
+        snapshot,
+        strict=strict,
+        indexing_profile_context=indexing_profile_context,
+        environ=_environ,
     )
     if applied and migrate:
         _migrate_auto_discover_once(config)
@@ -3017,6 +3061,7 @@ def _apply_override_snapshot(
     strict: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     report: bool = True,
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Apply captured sections; projection uses the same rules without reporting."""
     import logging
@@ -3084,7 +3129,7 @@ def _apply_override_snapshot(
             # such as ``model_fields_set``, and assigning one can raise or
             # break the section's field tracking (#3842).
             if key in type(section_obj).model_fields:
-                env_var = env_var_owning(section_name, key)
+                env_var = env_var_owning(section_name, key, environ=environ)
                 if env_var is not None:
                     _debug(
                         "Skipping %s.%s from %s: %s is set in environment (env wins)",
@@ -3277,6 +3322,7 @@ def load_config_d(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     _snapshots: Iterable[_ConfigFileSnapshot] | None = None,
+    _environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply fragments from ``~/.memtomem/config.d/*.json`` (if dir exists).
 
@@ -3316,7 +3362,8 @@ def load_config_d(
     ``indexing_profile_context`` supplies the canonical builder's final
     profile as an additional indexing-validation fallback. ``_snapshots``
     shares that build's reads. Without either, direct callers retain their
-    current-profile validation and read only config.d.
+    current-profile validation and read only config.d. ``_environ`` is the
+    environment *config* was built from when that is not the process's.
     """
     _reset_load_diagnostics(config, "config.d")
     snapshots = (
@@ -3331,6 +3378,7 @@ def load_config_d(
         strict=strict,
         require_access=require_access,
         indexing_profile_context=indexing_profile_context,
+        environ=_environ,
     )
 
 
@@ -3343,6 +3391,7 @@ def _apply_config_fragments(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     report: bool = True,
+    environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply captured fragments, preserving section transactions and diagnostics."""
     import logging
@@ -3426,7 +3475,7 @@ def _apply_config_fragments(
                         fragment_path=path,
                     )
                     continue
-                env_var = env_var_owning(section_name, key)
+                env_var = env_var_owning(section_name, key, environ=environ)
                 if env_var is not None:
                     _debug(
                         "Skipping %s.%s from %s: %s is set (env wins)",

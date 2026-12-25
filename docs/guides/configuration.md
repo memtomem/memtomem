@@ -407,9 +407,11 @@ refused.
 
 A memory directory that overlaps an `indexing.read_only_memory_dirs` entry is
 refused in the same way, also when an environment variable currently replaces
-one of the lists. `mm init` can miss an overlap that a variable hides when a
-directory set in `config.d` is part of it, or when it appears only after some of
-several variables are unset.
+one of the lists: `mm init` checks the configuration a second time as it would
+load without `indexing.memory_dirs`, `indexing.project_memory_dirs` and
+`indexing.read_only_memory_dirs` in the environment, and names the variables it
+set aside when that check is the one that fails. It can miss an overlap that
+appears only after some of several such variables are unset.
 
 If the web UI is running, restart it after `--fresh` so its
 in-memory cache doesn't re-pin the dropped values on the next save.

@@ -15079,6 +15079,109 @@ class TestRetainedModelSettingsValidation:
         saved = json.loads(config_path.read_text(encoding="utf-8"))
         assert saved["indexing"]["read_only_memory_dirs"] == vault
 
+    # Each clears the read-only list; the section variable also sets another field.
+    _CLEARING_ENV = [
+        ("MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS", "[]"),
+        ("memtomem_indexing__read_only_memory_dirs", "[]"),
+        ("MEMTOMEM_INDEXING", '{"read_only_memory_dirs": [], "max_chunk_tokens": 512}'),
+        ("MEMTOMEM_INDEXING", '{"READ_ONLY_MEMORY_DIRS": []}'),
+    ]
+    _CLEARING_IDS = ["field", "field-lowercase", "section", "section-uppercase-key"]
+
+    @pytest.mark.parametrize(("key", "value"), _CLEARING_ENV, ids=_CLEARING_IDS)
+    def test_variable_does_not_hide_a_read_only_root_in_config_d(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+    ) -> None:
+        """(#4430) Without the variable the saved section would be ignored."""
+        home, config_path = self._setup_home(monkeypatch, tmp_path, {})
+        before = config_path.read_bytes()
+        # Not the home directory: that holds the default root, and the fragment
+        # would be refused for it before the chosen directory is looked at.
+        chosen = (home / "memories").as_posix()
+        self._add_fragments(config_path, {"read_only_memory_dirs": [chosen]})
+        monkeypatch.setenv(key, value)
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+        # Windows upper-cases the names of variables.
+        assert f"index roots set by {key})".upper() in result.output.upper()
+
+    def test_variable_does_not_hide_a_project_root_in_config_d(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(#4430) Without the variable the file would fail to load."""
+        vault = [str(tmp_path / "vault")]
+        prior = {"indexing": {"read_only_memory_dirs": vault}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        self._add_fragments(config_path, {"project_memory_dirs": vault})
+        monkeypatch.setenv("MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS", "[]")
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+        assert "index roots set by MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS)" in result.output
+
+    def test_variable_does_not_hide_a_writable_root_in_config_d(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(#4430) The fragments conflict with each other once ``memory_dirs`` is theirs again."""
+        vault = [str(tmp_path / "vault")]
+        home, config_path = self._setup_home(monkeypatch, tmp_path, {})
+        before = config_path.read_bytes()
+        self._add_fragments(config_path, {"memory_dirs": vault}, {"read_only_memory_dirs": vault})
+        self._set_env(monkeypatch, home, "MEMTOMEM_INDEXING__MEMORY_DIRS", '["{other}"]')
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+        assert "index roots set by MEMTOMEM_INDEXING__MEMORY_DIRS)" in result.output
+
+    def test_only_variables_that_set_a_root_list_are_set_aside(self) -> None:
+        """Of two spellings of the section variable the later is the one read."""
+        from memtomem.cli.init_cmd import _environment_without_root_lists
+
+        environ = {
+            "PATH": "/bin",
+            "memtomem_indexing": '{"memory_dirs": ["/shadowed"]}',
+            "MEMTOMEM_INDEXING": '{"max_chunk_tokens": 512}',
+            "MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS": "[]",
+            "MEMTOMEM_INDEXING__MAX_CHUNK_TOKENS": "256",
+        }
+        bare, names = _environment_without_root_lists(environ)
+        assert names == ["MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS"]
+        assert bare == {
+            "PATH": "/bin",
+            "memtomem_indexing": "{}",
+            "MEMTOMEM_INDEXING": '{"max_chunk_tokens": 512}',
+            "MEMTOMEM_INDEXING__MAX_CHUNK_TOKENS": "256",
+        }
+
+        environ["MEMTOMEM_INDEXING"] = '{"Read_Only_Memory_Dirs": [], "max_chunk_tokens": 512}'
+        bare, names = _environment_without_root_lists(environ)
+        assert names == ["MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS", "MEMTOMEM_INDEXING"]
+        assert bare["MEMTOMEM_INDEXING"] == '{"max_chunk_tokens": 512}'
+        assert _environment_without_root_lists({"MEMTOMEM_INDEXING": "[1]"}) == (
+            {"MEMTOMEM_INDEXING": "[1]"},
+            [],
+        )
+
+    def test_section_variable_keeps_its_other_fields_for_the_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the root lists are judged without the variable: its range still repairs the file."""
+        prior = {"indexing": {"min_chunk_tokens": 256, "max_chunk_tokens": 128}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        payload = {"read_only_memory_dirs": [], "max_chunk_tokens": 512}
+        monkeypatch.setenv("MEMTOMEM_INDEXING", json.dumps(payload))
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["indexing"]["max_chunk_tokens"] == 128
+
     @pytest.mark.parametrize("kind", ["tokenizer", "artifact"])
     def test_relative_path_is_left_to_the_server(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
