@@ -65,7 +65,10 @@ def test_config_show(home: Path, options: list[str]) -> None:
 
 @pytest.mark.parametrize("name", ["langfuse_host", "langfuse_public_key", "langfuse_secret_key"])
 def test_config_set_and_unset(home: Path, name: str) -> None:
-    """The old value, the new one, and the one an unset removes."""
+    """``set`` shows the old and the new value; ``unset`` names only the key here.
+
+    The secret key was masked before; it is here so that it stays so.
+    """
     key = f"session_trace.{name}"
     replaced = _mm("config", "set", key, _url("v1") if name == "langfuse_host" else "secretmark2")
     removed = _mm("config", "unset", key)
@@ -127,6 +130,10 @@ def test_init(home: Path, options: list[str]) -> None:
     assert not shown(output)
     if not options:
         assert f"webhook.url = {WEBHOOK}" in output
+    # ``--fresh`` keeps these settings without a word, so there the file is what counts.
+    saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+    assert saved["webhook"] == CONFIG["webhook"]
+    assert saved["llm"]["base_url"] == CONFIG["llm"]["base_url"]
 
 
 def test_init_masks_a_setting_whose_name_has_the_wrong_case(home: Path) -> None:
@@ -183,6 +190,7 @@ async def test_web(home: Path) -> None:
         # What the page shows cannot replace what the file holds.
         path = home / ".memtomem" / "config.json"
         before = path.read_bytes()
+        running = app.state.config.session_trace.model_dump()
         for name, masked in (
             ("langfuse_host", ENDPOINT),
             ("langfuse_public_key", "***"),
@@ -194,6 +202,7 @@ async def test_web(home: Path) -> None:
             assert not response.json()["applied"], response.text
             assert "hidden part" in str(response.json()["rejected"]), response.text
             assert path.read_bytes() == before
+            assert app.state.config.session_trace.model_dump() == running
         response = await client.patch("/api/config?persist=true", json={"mmr": {"enabled": True}})
         assert response.json()["applied"], response.text
     saved = json.loads(path.read_text(encoding="utf-8"))
