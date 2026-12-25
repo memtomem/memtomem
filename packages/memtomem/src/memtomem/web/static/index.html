@@ -6,7 +6,7 @@
   <title>memtomem</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/favicon.svg" />
-  <link rel="stylesheet" href="/style.css?v=175" />
+  <link rel="stylesheet" href="/style.css?v=176" />
   <link rel="stylesheet" href="/vendor/prism-tomorrow.min.css?v=1" />
 </head>
 <body>
@@ -688,7 +688,6 @@
 
         <!-- Context Gateway: Overview -->
         <div class="settings-section active" id="settings-ctx-overview">
-          <p class="settings-section-desc" data-i18n="settings.ctx.overview_desc">Pick a section in the sidebar to pull what you already have, or create something new — then push it out to Claude Code, Codex, and your other detected runtimes.</p>
           <div class="tab-help-bar" id="help-ctx-overview" role="status" hidden>
             <span class="tab-help-bar-text" data-i18n="settings.ctx.primer">Edit skills, commands, and subagents in the Store (.memtomem/). Use Push to copy them to Runtimes such as Claude Code, Codex, and Kimi. Use Pull to bring a runtime’s copy back into the Store. Each operation copies changes in one direction.</span>
             <button class="tab-help-bar-dismiss" data-help-tab="ctx-overview" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
@@ -713,6 +712,7 @@
                       data-i18n-aria-label="settings.ctx.sync_all_aria">Push All</button>
             </div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.overview_desc">Pick a section in the sidebar to pull what you already have, or create something new — then push it out to Claude Code, Codex, and your other detected runtimes.</p>
           <!-- Sync All per-phase progress + result summary (ADR-0021 §C).
                Sibling of #ctx-overview-content so the post-sync overview
                reload doesn't wipe the summary. Populated by context-gateway.js
@@ -727,7 +727,6 @@
              global inventory + a READ-ONLY pull-direction drift summary; Pull is
              a leaf action into the shared #ctx-pull-modal. -->
         <div class="settings-section" id="settings-ctx-global">
-          <p class="settings-section-desc" data-i18n="settings.ctx.global_desc">Your user-tier Store (~/.memtomem) — the skills, subagents, and commands shared across every project. Detection is automatic; Pull to bring a tool's copy back into the Store.</p>
           <div class="ctx-header">
             <div class="ctx-header-title">
               <h2 data-i18n="settings.ctx.global_title">Global library</h2>
@@ -738,12 +737,12 @@
                     data-i18n-title="settings.ctx.refresh_tooltip"
                     data-i18n-aria-label="settings.ctx.refresh_aria">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.global_desc">Your user-tier Store (~/.memtomem) — the skills, subagents, and commands shared across every project. Detection is automatic; Pull to bring a tool's copy back into the Store.</p>
           <div id="ctx-global-content"></div>
         </div>
 
         <!-- Context Gateway: Projects (Portal) -->
         <div class="settings-section" id="settings-ctx-projects">
-          <p class="settings-section-desc" data-i18n="settings.ctx.portal_desc">Browse, switch, rename, and unregister the projects memtomem tracks. Health shows which roots are missing or not yet initialized.</p>
           <div class="ctx-header">
             <h2 data-i18n="settings.ctx.portal_title">Projects</h2>
             <div>
@@ -757,13 +756,13 @@
                       data-i18n-aria-label="settings.ctx.portal_add_project_aria">Add Project</button>
             </div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.portal_desc">Browse, switch, rename, and unregister the projects memtomem tracks. Health shows which roots are missing or not yet initialized.</p>
           <div id="ctx-portal-heading-chips" class="ctx-portal-heading-chips"></div>
           <div id="ctx-projects-list"></div>
         </div>
 
         <!-- Context Gateway: Skills -->
         <div class="settings-section" id="settings-ctx-skills">
-          <p class="settings-section-desc" data-i18n="settings.ctx.skills_desc">Reusable workflows stored in .memtomem/skills/ and pushed to each runtime's skills folder (.claude/skills/ etc.).</p>
           <div class="ctx-header">
             <h2 data-i18n="settings.ctx.skills_title">Skills</h2>
             <!-- rank 21: artifact-section toolbars render from one source
@@ -775,6 +774,7 @@
                  write-block sweep, and i18n applyDOM are unchanged. -->
             <div class="ctx-toolbar" data-type="skills"></div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.skills_desc">Reusable workflows stored in .memtomem/skills/ and pushed to each runtime's skills folder (.claude/skills/ etc.).</p>
           <div id="ctx-skills-status"></div>
           <div id="ctx-skills-list"></div>
           <div id="ctx-skills-detail" hidden></div>
@@ -782,11 +782,11 @@
 
         <!-- Context Gateway: Commands -->
         <div class="settings-section" id="settings-ctx-commands">
-          <p class="settings-section-desc" data-i18n="settings.ctx.commands_desc">Project slash commands stored in .memtomem/commands/ and pushed to each runtime's commands folder (.claude/commands/ etc.).</p>
           <div class="ctx-header">
             <h2 data-i18n="settings.ctx.commands_title">Commands</h2>
             <div class="ctx-toolbar" data-type="commands"></div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.commands_desc">Project slash commands stored in .memtomem/commands/ and pushed to each runtime's commands folder (.claude/commands/ etc.).</p>
           <div id="ctx-commands-status"></div>
           <div id="ctx-commands-list"></div>
           <div id="ctx-commands-detail" hidden></div>
@@ -794,11 +794,11 @@
 
         <!-- Context Gateway: Agents -->
         <div class="settings-section" id="settings-ctx-agents">
-          <p class="settings-section-desc" data-i18n="settings.ctx.agents_desc">Specialized subagents stored in .memtomem/agents/ and pushed to each runtime's agents folder (.claude/agents/ etc.).</p>
           <div class="ctx-header">
             <h2 data-i18n="settings.ctx.agents_title">Subagents</h2>
             <div class="ctx-toolbar" data-type="agents"></div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.agents_desc">Specialized subagents stored in .memtomem/agents/ and pushed to each runtime's agents folder (.claude/agents/ etc.).</p>
           <div id="ctx-agents-status"></div>
           <div id="ctx-agents-list"></div>
           <div id="ctx-agents-detail" hidden></div>
@@ -806,11 +806,11 @@
 
         <!-- Context Gateway: MCP Servers -->
         <div class="settings-section" id="settings-ctx-mcp-servers">
-          <p class="settings-section-desc" data-i18n="settings.ctx.mcp_servers_desc">MCP server definitions stored in .memtomem/mcp-servers/ and pushed to the project's .mcp.json. Project-scoped only — a single store, with no user-level copy.</p>
           <div class="ctx-header">
             <h2><span data-i18n="settings.ctx.mcp_servers_title">MCP Servers</span> <span class="help-tip" data-help-i18n="glossary.mcp" tabindex="0" role="img" aria-label="MCP (Model Context Protocol) is the open standard memtomem uses to expose memory tools to AI assistants.">i</span></h2>
             <div class="ctx-toolbar" data-type="mcp-servers"></div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.mcp_servers_desc">MCP server definitions stored in .memtomem/mcp-servers/ and pushed to the project's .mcp.json. Project-scoped only — a single store, with no user-level copy.</p>
           <div id="ctx-mcp-servers-status"></div>
           <div id="ctx-mcp-servers-list"></div>
           <div id="ctx-mcp-servers-detail" hidden></div>
@@ -820,7 +820,6 @@
              GLOBAL ~/.memtomem-wiki repo. No ctx-toolbar / project-tier bar:
              this surface is host-global, not project-scoped. -->
         <div class="settings-section" id="settings-ctx-wiki">
-          <p class="settings-section-desc" data-i18n="settings.ctx.wiki_desc">Browse skills, subagents, and commands in the global wiki (~/.memtomem-wiki). The wiki is a separate Git repository from your ~/.memtomem store and configuration. Select Install to copy a snapshot into the current project's .memtomem/ store.</p>
           <div class="ctx-header">
             <div class="ctx-header-title">
               <h2 data-i18n="settings.ctx.wiki_title">Wiki</h2>
@@ -833,6 +832,7 @@
               <button type="button" id="wiki-refresh-btn" class="btn-ghost btn-sm" data-i18n="common.refresh">Refresh</button>
             </div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.wiki_desc">Browse skills, subagents, and commands in the global wiki (~/.memtomem-wiki). The wiki is a separate Git repository from your ~/.memtomem store and configuration. Select Install to copy a snapshot into the current project's .memtomem/ store.</p>
           <div id="wiki-status"></div>
           <div id="wiki-list"></div>
           <div id="wiki-detail" hidden></div>
@@ -840,7 +840,6 @@
 
         <!-- Hooks Sync section -->
         <div class="settings-section" id="settings-hooks-sync">
-          <p class="settings-section-desc" data-i18n="settings.hooks.desc">Lifecycle hooks run a command on events like a tool call or session end, stored in .memtomem/settings.json and applied to the active runtime only.</p>
           <div class="hooks-sync-header">
             <h2 data-i18n="settings.hooks.title">Hooks</h2>
             <button id="hooks-sync-btn" class="btn-primary"
@@ -848,6 +847,7 @@
                     data-i18n-title="settings.hooks.sync_now_tooltip"
                     data-i18n-aria-label="settings.hooks.sync_now_aria">Sync Now</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.hooks.desc">Lifecycle hooks run a command on events like a tool call or session end, stored in .memtomem/settings.json and applied to the active runtime only.</p>
           <div id="hooks-sync-status"></div>
           <!-- ADR-0010 §3 read-only signal: memtomem-managed hooks duplicated
                across tiers (filled from the GET /api/settings-sync payload's
@@ -1162,13 +1162,13 @@
 
         <!-- Namespaces section -->
         <div class="settings-section" id="settings-namespaces">
+          <div class="ns-header">
+            <h2 data-i18n="settings.ns.title">Namespaces</h2>
+            <button id="ns-refresh-btn" class="btn-ghost" data-i18n="settings.ns.refresh">Refresh</button>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.ns.desc">Organize memories by namespace and review chunk counts per group.</p>
           <div class="ns-layout">
             <div id="ns-config-info" class="config-hint" hidden></div>
-            <div class="ns-header">
-              <h2 data-i18n="settings.ns.title">Namespaces</h2>
-              <button id="ns-refresh-btn" class="btn-ghost" data-i18n="settings.ns.refresh">Refresh</button>
-            </div>
             <!-- Collapsed-by-default reference for the provider namespace labels
                  a user sees in the list below. The labels are literal code, so the
                  <dt><code> cells carry no data-i18n; only the <dd> descriptions are
@@ -1206,6 +1206,9 @@
 
         <!-- Dedup section -->
         <div class="settings-section" id="settings-dedup">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.nav.dedup">Deduplicate</h2>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.dedup.desc">Find near-duplicate chunks by similarity threshold and merge or skip them.</p>
           <p class="settings-preflight-note" data-i18n="settings.dedup.preflight">Scan previews candidates only. Merge buttons appear on reviewed pairs and delete only the duplicate chunk you choose.</p>
           <div class="dedup-controls">
@@ -1238,6 +1241,9 @@
 
         <!-- Decay section -->
         <div class="settings-section" id="settings-decay">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.nav.decay">Age-out</h2>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.decay.desc">Expire chunks older than a cutoff date, optionally filtered by source path.</p>
           <p class="settings-preflight-note" data-i18n="settings.decay.preflight">Run Scan first. Expire stays disabled until the current filters have a reviewed candidate count.</p>
           <div id="decay-config-status" class="config-status" hidden></div>
@@ -1269,6 +1275,9 @@
 
         <!-- Reset section -->
         <div class="settings-section" id="settings-reset">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.nav.reset">Reset Database</h2>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.reset.desc">Permanently delete all memory data and reinitialize the database. Embedding config is kept.</p>
           <div class="reset-panel">
             <div class="reset-warning">
@@ -1290,11 +1299,11 @@
 
         <!-- Harness: Sessions -->
         <div class="settings-section" id="settings-harness-sessions">
-          <p class="settings-section-desc" data-i18n="settings.sessions.desc">Browse episodic session history and per-session event timelines.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.sessions.title">Episodic Sessions</h2>
             <button id="sessions-refresh-btn" class="btn-ghost" data-i18n="settings.sessions.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.sessions.desc">Browse episodic session history and per-session event timelines.</p>
           <div id="sessions-list" class="harness-list">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1309,11 +1318,11 @@
 
         <!-- Harness: Search Runs (Quality Lab #1801) -->
         <div class="settings-section" id="settings-harness-search-runs">
-          <p class="settings-section-desc" data-i18n="settings.search_runs.desc">Inspect observed search runs and attach relevance judgments for the Quality Lab.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.search_runs.title">Search Runs</h2>
             <button id="search-runs-refresh-btn" class="btn-ghost" data-i18n="settings.search_runs.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.search_runs.desc">Inspect observed search runs and attach relevance judgments for the Quality Lab.</p>
           <div id="search-runs-list" class="harness-list">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1328,12 +1337,12 @@
 
         <!-- Harness: Quality Lab (#1802 PR-5) -->
         <div class="settings-section" id="settings-harness-quality">
-          <p class="settings-section-desc" data-i18n="settings.quality.desc">Durable evaluation cases promoted from labeled search runs; replay them into a deterministic retrieval-quality report.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.quality.title">Quality Lab</h2>
             <button id="quality-refresh-btn" class="btn-ghost" data-i18n="settings.quality.refresh">Refresh</button>
             <button id="quality-replay-btn" class="btn-ghost" data-i18n="settings.quality.replay">Run replay</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.quality.desc">Durable evaluation cases promoted from labeled search runs; replay them into a deterministic retrieval-quality report.</p>
           <div id="quality-cases-list" class="harness-list">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1348,11 +1357,11 @@
 
         <!-- Harness: Working Memory -->
         <div class="settings-section" id="settings-harness-scratch">
-          <p class="settings-section-desc" data-i18n="settings.scratch.desc">Ephemeral key-value scratch pad with optional TTL, promotable to long-term memory.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.scratch.title">Working Memory</h2>
             <button id="scratch-refresh-btn" class="btn-ghost" data-i18n="settings.scratch.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.scratch.desc">Ephemeral key-value scratch pad with optional TTL, promotable to long-term memory.</p>
           <div class="scratch-add-row">
             <input id="scratch-key" type="text" data-i18n-placeholder="settings.scratch.key_placeholder" placeholder="Key" class="w-120" />
             <input id="scratch-value" type="text" data-i18n-placeholder="settings.scratch.value_placeholder" placeholder="Value" />
@@ -1367,11 +1376,11 @@
 
         <!-- Harness: Procedures -->
         <div class="settings-section" id="settings-harness-procedures">
-          <p class="settings-section-desc" data-i18n="settings.procedures.desc">Saved procedures (recipes) available for recall.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.procedures.title">Procedures</h2>
             <button id="procedures-refresh-btn" class="btn-ghost" data-i18n="settings.procedures.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.procedures.desc">Saved procedures (recipes) available for recall.</p>
           <div id="procedures-list" class="harness-list">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1379,11 +1388,11 @@
 
         <!-- Harness: Health -->
         <div class="settings-section" id="settings-harness-health">
-          <p class="settings-section-desc" data-i18n="settings.health.desc">Memory health report — coverage, dead chunks, session stats. Includes watchdog run.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.health.title">Memory Health</h2>
             <button id="health-refresh-btn" class="btn-ghost" data-i18n="settings.health.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.health.desc">Memory health report — coverage, dead chunks, session stats. Includes watchdog run.</p>
           <div id="health-report" class="harness-health">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1405,11 +1414,11 @@
 
         <!-- Redaction stats section (ADR-0006 Axis E.1 audit surface) -->
         <div class="settings-section" id="settings-redaction">
-          <p class="settings-section-desc" data-i18n="settings.redaction.desc">Process-lifetime counts from the secret-redaction gate — how many writes were passed, blocked, or bypassed (Index without privacy gate), per surface. Resets on restart.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.redaction.title">Redaction Stats</h2>
             <button id="redaction-stats-refresh-btn" class="btn-ghost" data-i18n="settings.redaction.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.redaction.desc">Process-lifetime counts from the secret-redaction gate — how many writes were passed, blocked, or bypassed (Index without privacy gate), per surface. Resets on restart.</p>
           <div id="redaction-stats-report" class="harness-health">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1417,10 +1426,13 @@
 
         <!-- Export/Import section -->
         <div class="settings-section" id="settings-export">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.nav.export_import">Export / Import</h2>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.export.desc">Export filtered chunks to a JSON bundle or import a bundle to re-index.</p>
           <div class="export-layout">
             <div class="export-card card">
-              <h2 data-i18n="settings.export.title">Export</h2>
+              <h3 data-i18n="settings.export.title">Export</h3>
               <p class="export-hint" data-i18n="settings.export.preflight">Preview the filters before downloading so the bundle size is explicit.</p>
               <div class="export-filters">
                 <label class="field-label" for="exp-source" data-i18n="settings.export.source_label">Source Filter</label>
@@ -1445,7 +1457,7 @@
               <div id="exp-msg" class="status-msg" hidden></div>
             </div>
             <div class="export-card card">
-              <h2 data-i18n="settings.import.title">Import</h2>
+              <h3 data-i18n="settings.import.title">Import</h3>
               <p class="export-hint" data-i18n="settings.import.hint">Upload a memtomem_export.json bundle to re-index its chunks.</p>
               <label class="field-label" data-i18n="settings.import.file_label">Bundle File (.json)</label>
               <div class="custom-file-input">
