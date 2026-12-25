@@ -363,7 +363,7 @@ async def test_a_reset_that_respells_the_provider_leaves_search_working(site, mo
     """The reset accepts another case of the provider's name; so must the searches after it."""
     from memtomem.embedding import factory
 
-    monkeypatch.setattr(factory, "_build_embedder", _FakeEmbedder)
+    monkeypatch.setattr(factory, "_build_embedder", lambda config, _artifact: _FakeEmbedder(config))
     monkeypatch.setattr("memtomem.runtime.components.create_embedder", factory.create_embedder)
     site.configure(OLLAMA_A)
     async with site.serve() as server:

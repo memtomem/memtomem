@@ -700,3 +700,73 @@ def test_url_httpx_rejects_is_not_remote():
 def test_host_is_the_ascii_form_httpx_sends(configured, host):
     [ep] = _endpoints(EmbeddingConfig(provider="openai", base_url=configured))
     assert (ep.host, ep.remote) == (host, True)
+
+
+# ``mark`` stands for a credential that a mistake in the URL puts where httpx looks for the
+# host. Lower case, because the host is shown in lower case.
+_MISWRITTEN = [
+    "https://mark:1234/ss@host.example/v1",
+    "https://mark:1234?ss@host.example/v1",
+    "https://mark:1234#ss@host.example/v1",
+    "https://mark:1234/ss@host.example/../v1",
+    "https://host.example\\mark",
+    "https://host.example mark",
+    "https://host.example,mark/v1",
+    "https://host.example;mark/v1",
+    "https://host.example%2Fmark/v1",
+    "https://[fe80::1%25eth0,mark]/v1",
+]
+
+
+@pytest.mark.parametrize("url", _MISWRITTEN)
+@pytest.mark.parametrize(
+    ("component", "provider"),
+    [
+        ("embedding", "openai"),
+        ("embedding", "ollama"),
+        ("llm", "openai"),
+        ("llm", "ollama"),
+        ("llm", "anthropic"),
+    ],
+)
+def test_a_miswritten_url_shows_no_part_of_itself(component, provider, url):
+    if component == "embedding":
+        [ep] = _endpoints(EmbeddingConfig(provider=provider, base_url=url))
+    else:
+        [ep] = _endpoints(llm=LLMConfig(enabled=True, provider=provider, base_url=url))
+    assert (ep.host, ep.remote) == ("an unreadable URL", True)
+    assert ep.describe().endswith(" to an unreadable URL")
+
+
+def test_a_miswritten_loopback_url_stays_local():
+    url = "http://localhost:1234/mark@host.example/v1"
+    [ep] = _endpoints(EmbeddingConfig(provider="openai", base_url=url))
+    assert (ep.host, ep.remote) == ("an unreadable URL", False)
+
+
+@pytest.mark.parametrize(
+    ("provider", "host", "remote"),
+    [("openai", "an unreadable URL", True), ("ollama", "", False)],
+)
+def test_a_path_that_dropping_v1_turns_into_a_host_is_not_shown(provider, host, remote):
+    """Only the OpenAI resolver rebuilds the URL; the client refuses it either way."""
+    [ep] = _endpoints(EmbeddingConfig(provider=provider, base_url="https:////mark/v1"))
+    assert (ep.host, ep.remote) == (host, remote)
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://my_host:8080/v1", "my_host:8080"),
+        ("https://host.example./v1", "host.example."),
+        ("https://[fe80::1%25eth0]:8080/v1", "[fe80::1%25eth0]:8080"),
+        ("https://[fe80::1%eth0]/v1", "[fe80::1%eth0]"),
+        ("https://user:p%40ss%2F@host.example/v1", "host.example"),
+        ("https://a@corp.example:pw@host.example/v1", "host.example"),
+        ("https://DOMAIN\\user:pw@host.example/v1", "host.example"),
+        ("https://gw.example/u/%40me/v1?key=a%40b", "gw.example"),
+    ],
+)
+def test_an_unusual_url_that_is_written_plainly_shows_its_host(url, host):
+    [ep] = _endpoints(EmbeddingConfig(provider="openai", base_url=url))
+    assert (ep.host, ep.remote) == (host, True)
