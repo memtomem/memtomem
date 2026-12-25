@@ -93,7 +93,11 @@ mm context sync --include=skills --scope project_shared
 ```
 
 Success means the final `diff` no longer reports missing or out-of-sync
-runtime copies. The Wiki is not a Store tier and never pushes directly to
+skill copies. `sync --include=skills` pushes skills only, so `diff` can still
+list `CLAUDE.md` or another instruction file as out of sync with `context.md`.
+A `mm context sync` without `--include` regenerates those files from
+`context.md` and replaces what they hold, so first copy into `context.md`,
+under one of its `##` headings, anything you edited in them directly. The Wiki is not a Store tier and never pushes directly to
 runtimes; `context install` is the explicit Wiki → project Store step.
 
 ## The model — Store, Runtimes, Push, Pull
@@ -291,11 +295,18 @@ That's it — the skill is now in the runtimes configured for this Store.
 mm context detect --include=skills      # see which runtime skill dirs are detected here
 mm context init --include=skills        # seed the Store + context.md (project_shared by default)
 mm context diff --include=skills        # preview what's in/out of sync
-mm context sync --include=skills        # send the stored skills out to the runtimes
+mm context sync --include=skills        # send the stored skills out to the runtimes (skills only)
 ```
 
 `mm context diff` is the read-only CLI view of the status badges; `mm context
-sync` applies the changes. Pushing skills, agents, or commands writes directly —
+sync` applies the changes for the kinds it is given. With `--include`, `sync`
+pushes only the named kinds and leaves `CLAUDE.md`, `AGENTS.md` and the other
+instruction files as they are, while `diff` goes on comparing them with
+`context.md`. Run `mm context sync` without `--include` to regenerate the
+instruction files from `context.md`. That run replaces their content: text
+that is in an instruction file but not in `context.md` is lost, so copy it into
+`context.md` first, under one of its `##` headings (text above the first
+heading is not pushed). Pushing skills, agents, or commands writes directly —
 unlike the Web UI, which shows a confirmation for every Push, the CLI does not
 prompt. (The one exception is a `settings` push that writes files outside the
 project, which prompts unless you pass `--yes`.)
@@ -373,14 +384,20 @@ mm context detect      # list detected runtime config files
 mm context init        # seed the Store and write .memtomem/context.md
 mm context generate    # write runtime files from the Store (per --agent / --include)
 mm context diff        # show in-sync / out-of-sync state
-mm context sync        # send the Store out to every detected runtime
+mm context sync        # regenerate the detected instruction files from context.md
 ```
 
 Useful flags (see [the CLI reference](reference/data-config-cli.md#cli-reference) for the full
 list):
 
-- `--include=<kind>` — narrow to `skills`, `agents`, `commands`, or `settings`.
-  `mm context sync` *also* accepts `--include=mcp-servers` (push-only, opt-in).
+- `--include=<kind>` — name `skills`, `agents`, `commands`, or `settings`.
+  `mm context sync` pushes only the kinds named and does not touch the
+  instruction files; without `--include` it regenerates the instruction files
+  from `context.md` and pushes no artifact kind. `generate` and `diff` are
+  different: with `--include` they still write or compare the instruction
+  files as well as the named kinds.
+  `mm context sync` *also* accepts `--include=mcp-servers` (push-only, opt-in),
+  and refuses an `--include` that names no kind.
 - `--scope user|project_shared|project_local` — pick the tier (see the table
   above). `project_local` never reaches a runtime.
 - `--all-projects` — batch a Project (shared) push over every eligible project
