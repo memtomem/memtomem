@@ -97,7 +97,9 @@ def _resolve_project_context_from_dirs(
     :class:`~memtomem.errors.ProjectWorktreesUnreadable`, for the reason an
     unresolvable cwd raises; otherwise the answer is ``None``, which also
     keeps a project-tier write from being placed in a project the path may
-    not belong to.
+    not belong to. Two registered roots confirmed for the same worktree leave
+    it unknown too, and are answered the same way, with ``ambiguous`` set on
+    the exception.
 
     ``strict_worktrees`` asks for that refusal without a project-tier filter
     and changes nothing else: the cwd or ``anchor`` still resolves the way it
@@ -147,12 +149,18 @@ def _resolve_project_context_from_dirs(
             best_root = project_root
     if best_root is None and link_worktrees and project_roots:
         from memtomem.errors import ProjectWorktreesUnreadable
-        from memtomem.indexing.dir_stats import WorktreeListUnreadable, linked_worktree_main_root
+        from memtomem.indexing.dir_stats import (
+            WorktreeListUnreadable,
+            WorktreeOwnerAmbiguous,
+            linked_worktree_main_root,
+        )
 
         try:
             best_root = linked_worktree_main_root(
                 cwd, project_roots, strict=names_project_tier or strict_worktrees
             )
+        except WorktreeOwnerAmbiguous:
+            raise ProjectWorktreesUnreadable(ambiguous=True) from None
         except WorktreeListUnreadable:
             raise ProjectWorktreesUnreadable() from None
     return best_root

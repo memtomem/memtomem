@@ -549,7 +549,11 @@ def test_a_directory_git_treats_as_the_worktree_is_the_worktree(
 def test_a_root_whose_git_directory_is_a_symlink_lists_nothing(
     base: Path, main: Path, tier: Path, sibling: Path
 ) -> None:
-    """Git follows it. Followed here, two roots would own one worktree, the first listed winning."""
+    """Git follows it. Followed here, two roots would be confirmed for one worktree.
+
+    Neither would then answer (see "Two roots, one worktree" below). Not
+    followed, the main checkout keeps its worktree.
+    """
     project = base / "project"
     project.mkdir()
     (project / ".git").symlink_to(main / ".git", target_is_directory=True)
@@ -1061,6 +1065,101 @@ def test_a_record_naming_a_directory_that_cannot_be_examined_on_any_platform(
     assert _resolve_project_context_from_dirs([tier], anchor=target / "src") is None
     with pytest.raises(ProjectWorktreesUnreadable):
         _resolve_project_context_from_dirs([tier], anchor=target / "src", scope="project_local")
+
+
+# ---------------------------------------------------------------------------
+# Two roots, one worktree
+# ---------------------------------------------------------------------------
+#
+# Links are refused where the list is read. What these pin is the answer when
+# two roots are confirmed anyway, as a bind mount of a git directory would do.
+
+
+@pytest.fixture
+def shared_admin(base: Path, main: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The tier of a second root that reaches ``main``'s git directory.
+
+    A symlink stands in for the mount, with the check that refuses links
+    switched off.
+    """
+    project = base / "project"
+    project.mkdir()
+    (project / ".git").symlink_to(main / ".git", target_is_directory=True)
+    monkeypatch.setattr(dir_stats, "_is_own_directory", lambda _path: True)
+    return register(project)
+
+
+@POSIX_SYMLINKS
+@pytest.mark.parametrize("order", ["main first", "alias first"])
+def test_two_roots_confirmed_for_one_worktree_answer_for_neither(
+    base: Path, main: Path, tier: Path, sibling: Path, shared_admin: Path, order: str
+) -> None:
+    dirs = [tier, shared_admin] if order == "main first" else [shared_admin, tier]
+
+    assert resolve(dirs, sibling) is None
+    with pytest.raises(ProjectWorktreesUnreadable) as refused:
+        resolve(dirs, sibling / "src", scope="project_local")
+    assert refused.value.ambiguous
+    assert "Two registered projects list the same git worktree" in str(refused.value)
+    assert str(base) not in str(refused.value)
+
+    # One root alone is the owner, and a path a root contains is not looked up.
+    assert resolve([tier], sibling, scope="project_local") == main
+    assert resolve(dirs, main, scope="project_local") == main
+
+
+@POSIX_SYMLINKS
+def test_a_deeper_worktree_with_one_owner_wins_over_a_contested_one(
+    base: Path, main: Path, tier: Path, sibling: Path, shared_admin: Path
+) -> None:
+    other = make_repo(base, "other")
+    inner = add_worktree(other, sibling / "inner", "inner")
+    dirs = [tier, shared_admin, register(other)]
+
+    for order in (dirs, dirs[::-1]):
+        assert resolve(order, inner, scope="project_local") == other
+        assert resolve(order, inner) == other
+
+
+@POSIX_SYMLINKS
+def test_a_contested_worktree_below_a_confirmed_one_answers_for_neither(
+    base: Path, main: Path, tier: Path, shared_admin: Path
+) -> None:
+    """Not the shallower worktree that was confirmed: the path may not be its project's."""
+    other = make_repo(base, "other")
+    outer = add_worktree(other, base / "trees" / "outer", "outer")
+    inner = add_worktree(main, outer / "inner", "inner")
+    dirs = [register(other), tier, shared_admin]
+
+    for order in (dirs, dirs[::-1]):
+        assert resolve(order, inner) is None
+        with pytest.raises(ProjectWorktreesUnreadable) as refused:
+            resolve(order, inner, scope="project_local")
+        assert refused.value.ambiguous
+        assert resolve(order, outer, scope="project_local") == other
+
+
+@POSIX_SYMLINKS
+@pytest.mark.asyncio
+async def test_bind_is_refused_when_two_projects_list_the_server_s_worktree(
+    bm25_only_components,
+    base: Path,
+    main: Path,
+    tier: Path,
+    sibling: Path,
+    shared_admin,
+    monkeypatch,
+) -> None:
+    other = make_repo(base, "other")
+    dirs = [tier, shared_admin, register(other)]
+    app = _server_in(sibling, bm25_only_components, dirs, monkeypatch)
+
+    out = await mem_project_bind(project_root=str(other), ctx=StubCtx(app))
+
+    assert out.startswith("Error: two registered projects list the same git worktree"), out
+    assert "indexing.project_memory_dirs" in out
+    assert str(main) not in out
+    assert app.bound_project_root is None
 
 
 # ---------------------------------------------------------------------------

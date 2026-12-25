@@ -280,6 +280,19 @@ PROJECT_WORKTREES_UNREADABLE_MESSAGE = (
 )
 
 
+# Two registered roots that reach one git directory, by a bind mount for one.
+PROJECT_WORKTREE_OWNER_AMBIGUOUS_REMEDY = (
+    "Keep one of those projects in indexing.project_memory_dirs and try again."
+)
+
+PROJECT_WORKTREE_OWNER_AMBIGUOUS_MESSAGE = (
+    "Two registered projects list the same git worktree, so which of them the working "
+    "directory belongs to is unknown and a project-tier scope cannot be limited to it. Leave "
+    'the project tiers out of scope (omit it, or pass "user"). '
+    + PROJECT_WORKTREE_OWNER_AMBIGUOUS_REMEDY
+)
+
+
 class ProjectWorktreesUnreadable(ProjectContextUnresolved):
     """A read names a project tier, and a registered repository's worktrees cannot be read (#3948).
 
@@ -291,10 +304,21 @@ class ProjectWorktreesUnreadable(ProjectContextUnresolved):
     :class:`ProjectContextUnresolved` reports this with its own message; the
     remedy differs, the kind of refusal does not. The message names no path,
     since the repository may be another project's.
+
+    ``ambiguous`` is the other way the owner is unknown: everything could be
+    read, and two registered projects are confirmed for the same worktree.
+    One class, because every caller treats the two alike; the flag picks the
+    message, whose remedy differs.
     """
 
-    def __init__(self) -> None:
-        RuntimeError.__init__(self, PROJECT_WORKTREES_UNREADABLE_MESSAGE)
+    def __init__(self, *, ambiguous: bool = False) -> None:
+        self.ambiguous = ambiguous
+        RuntimeError.__init__(
+            self,
+            PROJECT_WORKTREE_OWNER_AMBIGUOUS_MESSAGE
+            if ambiguous
+            else PROJECT_WORKTREES_UNREADABLE_MESSAGE,
+        )
 
 
 class FeedbackConflictError(ValueError):

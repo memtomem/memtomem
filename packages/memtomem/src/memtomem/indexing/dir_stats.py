@@ -274,6 +274,14 @@ class WorktreeListUnreadable(Exception):
     """A registered repository's record of its worktrees is there and could not be read."""
 
 
+class WorktreeOwnerAmbiguous(WorktreeListUnreadable):
+    """Two registered roots are confirmed for the deepest worktree holding the path.
+
+    A subclass, because the caller is in the same position: the path may
+    belong to a project, and which one is not known.
+    """
+
+
 def _is_no_marker(path: Path) -> bool:
     """Whether ``path``, which :func:`_read_git_marker_bytes` gave nothing for, holds no marker.
 
@@ -349,7 +357,12 @@ def linked_worktree_main_root(
     follows those; this does not, because two registered roots that reach one
     administration directory would both be confirmed for the same worktree,
     and which of them answered would depend on the order they are listed in.
-    Read from each root's own directories, a worktree has one owner.
+    Read from each root's own directories, a worktree has one owner as far as
+    links go. Any other way two roots reach one administration directory, a
+    bind mount for one, is caught by what it does: when two roots are confirmed
+    for the deepest worktree holding ``path``, neither answers. With ``strict``
+    that raises :class:`WorktreeOwnerAmbiguous`; without, the answer is
+    ``None``.
 
     A list, a record or a worktree's ``.git`` file that is there and cannot be
     read is a different case from one that is absent: ``path`` may or may not
@@ -374,6 +387,8 @@ def linked_worktree_main_root(
     # holding ``path`` whose ``.git`` file could not be read.
     unplaced = False
     unreadable_depth = -1
+    # A second root confirmed for the deepest worktree found so far.
+    contested = False
     seen: set[Path] = set()
     for root in main_roots:
         if root in seen:
@@ -429,9 +444,16 @@ def linked_worktree_main_root(
             elif confirmed and depth > best_depth:
                 best_root = root
                 best_depth = depth
+                contested = False
+            elif confirmed and depth == best_depth and root != best_root:
+                contested = True
     if unplaced or unreadable_depth > best_depth:
         if strict:
             raise WorktreeListUnreadable
+        return None
+    if contested:
+        if strict:
+            raise WorktreeOwnerAmbiguous
         return None
     return best_root
 

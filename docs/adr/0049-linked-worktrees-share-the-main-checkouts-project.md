@@ -46,7 +46,15 @@ On the registered side the rule is narrower than git's. `R/.git`,
 right; a symlink or a junction there lists nothing, although git follows it.
 Two registered roots that reach one administration directory would both be
 confirmed for the same worktree, and the order of registration would pick the
-project. Read from each root's own directories, a worktree has one owner.
+project. Read from each root's own directories, a worktree has one owner as
+far as links go.
+
+Links are not the only way to one administration directory; a bind mount is
+another, and it cannot be told from a directory. So the result is checked
+too: when two registered roots are confirmed for the deepest worktree holding
+the directory, neither answers. It is treated as D5 treats what cannot be
+read, with a message of its own: a project-tier read is refused, and other
+calls get no project. The order of registration never picks the project.
 
 ### D4. Only a main checkout that is itself registered lists worktrees
 

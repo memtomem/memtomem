@@ -1284,10 +1284,12 @@ whose `.git` is a symlink, and a worktree that was moved without
 
 Limits to know:
 
-- **`project_shared` writes land in the main checkout.** They are still
-  refused without `confirm_project_shared`, and a confirmed one is written to
-  the main checkout's working tree, on the branch checked out there, not to
-  the worktree's branch.
+- **From a worktree that resolves to the main checkout, `project_shared`
+  writes land in the main checkout.** They are still refused without
+  `confirm_project_shared`, and a confirmed one is written to the main
+  checkout's working tree, on the branch checked out there, not to the
+  worktree's branch. A worktree in the first or third row of the table writes
+  to the project named there.
 - **An unreadable `.git/worktrees` refuses project-tier reads and binds.** If a
   registered repository's worktree list exists and memtomem cannot read it, a
   read with a project-tier `scope` from outside every registered project
@@ -1299,7 +1301,8 @@ Limits to know:
   and a `project_local` write is refused for want of a project.
 - **`mem_project_bind` does not follow worktrees.** On a host that starts the
   server outside the project (the Antigravity and Cursor plugins), a worktree
-  outside the main checkout still has no project tier.
+  in the second row of the table, which no registered project directory
+  contains and which has no tier of its own, still has no project tier.
 - **The project workflows do not use this yet.** `brief`, `harvest` and
   `handoff` still take the project's name from the worktree's directory
   (#3948).

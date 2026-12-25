@@ -41,7 +41,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from memtomem.errors import PROJECT_WORKTREES_UNREADABLE_REMEDY, ProjectWorktreesUnreadable
+from memtomem.errors import (
+    PROJECT_WORKTREE_OWNER_AMBIGUOUS_REMEDY,
+    PROJECT_WORKTREES_UNREADABLE_REMEDY,
+    ProjectWorktreesUnreadable,
+)
 from memtomem.runtime.project_context import _resolve_project_context_from_dirs
 from memtomem.server import mcp
 from memtomem.server.client_paths import client_cwd_of
@@ -117,7 +121,13 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
             anchor=client_cwd_of(app),
             strict_worktrees=True,
         )
-    except ProjectWorktreesUnreadable:
+    except ProjectWorktreesUnreadable as unknown:
+        if unknown.ambiguous:
+            return (
+                "Error: two registered projects list the same git worktree, so which of them "
+                f"this server's working directory belongs to is unknown, and {root} was not "
+                "bound. " + PROJECT_WORKTREE_OWNER_AMBIGUOUS_REMEDY
+            )
         return (
             "Error: a registered project's list of git worktrees could not be read, so this "
             "server's working directory may be one of that project's worktrees, and "
