@@ -4,7 +4,8 @@ A *data root* (`--data`) holds one directory per repository. Nothing in it is ev
 agent under test except through the workspace and the arm that the runner builds from it.
 
 ```
-<data>/<repo>/repo.json        {"name", "url", "license", "python", "setup": [shell...], "test_cmd", "era": "recent"|"old"}
+<data>/<repo>/repo.json        {"name", "url", "license", "python", "setup": [shell...], "env": {name: value, "{ws}" = workspace, "{home}" = the run's scratch HOME}, "agent_note" (optional; same line for every arm),
+                               "era": "recent"|"old"}
 <data>/<repo>/corpus.jsonl     one past record per line, oldest first
 <data>/<repo>/tasks/<id>.json  what the agent may be told
 <data>/<repo>/answers/<id>/    answer.json + fix.patch + tests.patch   (grader only)

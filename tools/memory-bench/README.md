@@ -1,0 +1,71 @@
+# Memory benchmark (manual)
+
+Does a coding agent finish more real work when it has a memory tool? Each run rebuilds a public
+repository at a past commit, gives a headless Claude Code one task that the project really fixed
+next, and grades the result with the tests that came with that fix.
+
+This is **not a CI check**. Every run calls a real model. `tools/agent-eval/` checks that an agent
+uses memtomem's tools correctly; this checks whether having them changes the outcome.
+
+## Run
+
+Needs `git`, `uv` and a signed-in `claude`; on Linux also `bubblewrap`. Standard library only.
+
+```bash
+# no model: the real fix must pass every task and an empty patch must fail it
+python3 tools/memory-bench/bench.py run --data <data> --out runs/check --arms fix,noop
+
+# the comparison; finished runs are kept, so the same command resumes
+python3 tools/memory-bench/bench.py run --data <data> --out runs/a \
+  --arms none,claude-md,auto-memory,memtomem --trials 3 --budget 20
+python3 tools/memory-bench/report.py runs/a
+```
+
+`--budget` stops new runs before the total could pass it; `--run-budget` caps one run. The data
+layout and the task rules are in `FORMAT.md`; `mine.py` builds the data from a GitHub repository.
+
+## Arms
+
+| arm | what the agent gets besides the repository |
+|---|---|
+| `none` | nothing; the repository's own agent files are removed |
+| `claude-md` | the repository's own `CLAUDE.md` / `AGENTS.md`, as committed |
+| `notes-folder` | the records as Markdown files, and one system-prompt line saying where |
+| `auto-memory` | the records as Claude Code auto memory (one topic file each, newest-first index) |
+| `memtomem`, `memtomem-bm25` | the records in memtomem, through its Claude Code plugin and server |
+| `memtomem-foreign` | control: memtomem holding another project's records |
+| `oracle` | upper bound: only the deciding records, placed in the prompt |
+
+Every memory arm also keeps the repository's own agent files. The *records* are the project's pull
+requests, issues and maintainer comments that were public before the task's cutoff. Every tool
+gets the same ones through its own import path. The task's own issue and pull request are left out.
+
+## What keeps it honest
+
+- The workspace holds the base commit and its ancestors only. The git history stays, because a
+  real agent has it; a decision that a commit message already records helps every arm.
+- The agent's shell has no network, and cannot read HOME, the task data or other runs. Web tools
+  are off. The user's own settings, memory and connectors are not loaded.
+- Hidden tests are added after the agent has finished, in a separate copy, and run without network.
+- An arm whose server did not connect is an error and is run again. It never counts as a failure.
+- Runs are shuffled within each trial round, so a slow hour does not fall on one arm.
+
+## Decision rule, fixed before the first measurement
+
+- **Primary:** `memtomem` minus `none`, pass rate on `decision` tasks of the held-out repositories.
+  The target is +5 points or more, with a 95% interval that excludes zero.
+- **Guard:** on `plain` tasks the interval of the same difference must not lie below zero.
+- **Also reported, whatever they show:** `memtomem` minus `claude-md` (the stricter comparison),
+  every other arm, tokens, time, cost, and recent and old repositories separately.
+- Changes to memtomem are chosen on the tuning repository only. The held-out repositories are run
+  once, with the final version. A second run is published as a second run.
+- Tasks are never dropped because of an arm's result, only when `fix` fails or `noop` passes.
+- Intervals resample tasks, not runs, because trials of one task are not independent.
+
+## Known limits
+
+- The memory is made of project records, not of an agent's own past sessions.
+- A `decision` task is underspecified on purpose for an arm without memory. `oracle` shows how much
+  of the missing part the records can supply.
+- memtomem's server runs outside the agent's sandbox, as MCP servers do.
+- Wall time depends on the load of the machine. Compare arms within one batch only.

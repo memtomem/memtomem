@@ -73,6 +73,9 @@ class Arm:
     def prepare(self, ctx: Context) -> Setup:
         return Setup()
 
+    def cleanup(self, ctx: Context) -> None:
+        """Stop what ``prepare`` started. Called after the agent, and again if anything raised."""
+
 
 class RepoInstructions(Arm):
     """The repository's own CLAUDE.md / AGENTS.md as committed at the base commit."""
@@ -140,12 +143,18 @@ class Memtomem(RepoInstructions):
     source = "records"
     dense = True
 
+    def __init__(self, checkout: Path = REPO, label: str = "") -> None:
+        self.checkout = checkout
+        if label:
+            self.name = f"{self.name}@{label}"
+
     def python(self, ctx: Context) -> Path:
-        venv = ctx.cache / "tools" / "memtomem"
+        tag = hashlib.sha256(str(self.checkout).encode()).hexdigest()[:8]
+        venv = ctx.cache / "tools" / f"memtomem-{tag}"
         python = venv / "bin" / "python"
         if not (venv / ".ready").exists():
             subprocess.run(["uv", "venv", "-q", "--clear", "-p", "3.12", str(venv)], check=True)
-            target = f"{REPO / 'packages' / 'memtomem'}[onnx]"
+            target = f"{self.checkout / 'packages' / 'memtomem'}[onnx]"
             cmd = ["uv", "pip", "install", "-q", "--python", str(python), "-e", target]
             subprocess.run(cmd, check=True)
             (venv / ".ready").touch()
@@ -242,7 +251,7 @@ class Memtomem(RepoInstructions):
         self.copy_store(store, home)
 
         plugin = ctx.state / "memtomem"
-        shutil.copytree(REPO / "packages" / "memtomem-claude-plugin", plugin)
+        shutil.copytree(self.checkout / "packages" / "memtomem-claude-plugin", plugin)
         code = "from memtomem._server_entry import main; main([])"
         server = {"command": str(python), "args": ["-P", "-c", code], "env": self.env(home)}
         # --strict-mcp-config keeps the user's own connectors out, and drops plugin servers with
@@ -284,3 +293,17 @@ ARMS: dict[str, Arm] = {
         MemtomemForeign(),
     )
 }
+
+
+def add_variant(spec: str) -> None:
+    """``label=<checkout>``: memtomem from another checkout, as arms ``memtomem@label`` etc.
+
+    Stores are shared with the plain arms, so a variant that changes indexing needs its own cache.
+    """
+    label, _, path = spec.partition("=")
+    checkout = Path(path).resolve()
+    if not label or not (checkout / "packages" / "memtomem" / "pyproject.toml").exists():
+        raise SystemExit(f"--variant wants label=<memtomem checkout>, got {spec!r}")
+    for kind in (Memtomem, MemtomemBm25):
+        arm = kind(checkout, label)
+        ARMS[arm.name] = arm

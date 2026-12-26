@@ -26,7 +26,11 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from arms import AGENT_FILES, ARMS, Context, Setup
+from arm_claude_mem import ClaudeMem
+from arm_mempalace import MemPalace
+from arms import AGENT_FILES, ARMS, Context, Setup, add_variant
+
+ARMS |= {arm.name: arm for arm in (ClaudeMem(), MemPalace())}
 
 BUILTIN_TOOLS = "Bash,Read,Edit,Write,ToolSearch,Skill"
 TIMEOUT_S = 1200
@@ -55,13 +59,17 @@ def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_jsonl(path: Path) -> list[dict]:
+    # Not splitlines(): it also breaks on U+2028, which a JSON string may hold raw.
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()]
+
+
 class Repo:
     def __init__(self, data: Path, name: str) -> None:
         self.dir = data / name
         self.name = name
         self.meta = load_json(self.dir / "repo.json")
-        lines = (self.dir / "corpus.jsonl").read_text(encoding="utf-8").splitlines()
-        self.corpus = [json.loads(line) for line in lines if line.strip()]
+        self.corpus = load_jsonl(self.dir / "corpus.jsonl")
         self.tasks = [load_json(p) for p in sorted((self.dir / "tasks").glob("*.json"))]
         self.lock = threading.RLock()  # venv() checks out a workspace, which needs mirror()
 
@@ -100,6 +108,7 @@ class Repo:
                 newest = max(self.tasks, key=lambda t: t["cutoff"])
                 source = path / "src"
                 self.checkout(newest["base_sha"], source, agent_files=True)
+                env["UV_PROJECT_ENVIRONMENT"] = str(path)
                 env |= {"VIRTUAL_ENV": str(path), "PATH": f"{path}/bin:{os.environ['PATH']}"}
                 for command in self.meta["setup"]:
                     subprocess.run(command, shell=True, check=True, cwd=source, env=env)
@@ -117,7 +126,7 @@ class Repo:
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         for key, value in self.meta.get("env", {}).items():
-            env[key] = value.replace("{ws}", str(workspace))
+            env[key] = value.replace("{ws}", str(workspace)).replace("{home}", str(home))
         return env
 
     def checkout(self, sha: str, target: Path, *, agent_files: bool) -> str:
@@ -181,8 +190,8 @@ def run_agent(repo: Repo, task: dict, setup: Setup, ws: Path, state: Path, opt) 
     cmd += ["--strict-mcp-config", "--mcp-config", str(mcp), "--tools", BUILTIN_TOOLS]
     cmd += ["--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose"]
     cmd += ["--no-session-persistence", "--max-budget-usd", str(opt.run_budget)]
-    if setup.system_append:
-        cmd += ["--append-system-prompt", setup.system_append]
+    if note := "\n".join(x for x in (repo.meta.get("agent_note"), setup.system_append) if x):
+        cmd += ["--append-system-prompt", note]
     for plugin in setup.plugin_dirs:
         cmd += ["--plugin-dir", str(plugin)]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "MEMTOMEM"))}
@@ -194,6 +203,7 @@ def run_agent(repo: Repo, task: dict, setup: Setup, ws: Path, state: Path, opt) 
     env["TMPDIR"] = env["CLAUDE_CODE_TMPDIR"] = str(scratch)
     env["GIT_CONFIG_GLOBAL"] = env["GIT_CONFIG_SYSTEM"] = "/dev/null"
     env["XDG_CONFIG_HOME"] = str(scratch)
+    env["MCP_TIMEOUT"] = "180000"  # a loaded machine starts servers slowly
     # macOS /usr/bin/git is a shim that writes a cache the sandbox forbids; use the real one.
     clt = "/Library/Developer/CommandLineTools/usr/bin"
     env["PATH"] = f"{tests['VIRTUAL_ENV']}/bin:{clt}:{os.environ['PATH']}"
@@ -209,20 +219,58 @@ def run_agent(repo: Repo, task: dict, setup: Setup, ws: Path, state: Path, opt) 
             stderr=err,
             start_new_session=True,
         )
+        family: dict[int, str] = {}
+        timed_out = False
         try:
-            proc.wait(timeout=opt.timeout)
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            timed_out = True
+            while proc.poll() is None:
+                family |= descendants(proc.pid)
+                if time.monotonic() - started > opt.timeout:
+                    timed_out = True
+                    break
+                time.sleep(1)
         finally:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            proc.wait()
+            stop(proc, family)
     result = read_trace(trace)
     result |= {"wall_s": round(time.monotonic() - started, 1), "timed_out": timed_out}
     return result
+
+
+def processes() -> dict[int, tuple[int, str]]:
+    """pid -> (parent pid, start time)."""
+    listing = subprocess.run(
+        ["ps", "-Ao", "pid=,ppid=,lstart="], capture_output=True, text=True, check=True
+    )
+    rows = (line.split(None, 2) for line in listing.stdout.splitlines())
+    return {int(row[0]): (int(row[1]), row[2].strip()) for row in rows if len(row) == 3}
+
+
+def descendants(root: int) -> dict[int, str]:
+    table = processes()
+    found, frontier = {}, {root}
+    while frontier:
+        frontier = {pid for pid, (parent, _) in table.items() if parent in frontier} - set(found)
+        found |= {pid: table[pid][1] for pid in frontier}
+    return found
+
+
+def stop(proc: subprocess.Popen, family: dict[int, str]) -> None:
+    """Kill the agent and everything it started, including a test run it left behind.
+
+    The shell tool's children sit in process groups of their own. The start time is compared so
+    that a reused pid is never killed.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+    table = processes()
+    for pid, begun in family.items():
+        if pid in table and table[pid][1] == begun:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
 
 
 def read_trace(path: Path) -> dict:
@@ -231,7 +279,7 @@ def read_trace(path: Path) -> dict:
     final: dict = {}
     servers: list = []
     tokens = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
         try:
             event = json.loads(line)
         except ValueError:
@@ -302,30 +350,47 @@ def grade(repo: Repo, task: dict, patch: str, box: Path) -> dict:
     wanted = [*answer["fail_to_pass"], *answer["pass_to_pass"]]
     home = box / "grade-home"
     home.mkdir()
-    report = home / "junit.xml"
+    env = repo.test_env(ws, home)
+    log = box / "tests.log"
+
+    def pytest(targets: list[str]) -> dict[str, str] | str:
+        """Status by node id, or why there is none."""
+        report = home / "junit.xml"
+        report.unlink(missing_ok=True)
+        cmd = [str(Path(env["VIRTUAL_ENV"]) / "bin" / "python"), "-m", "pytest", "-q"]
+        cmd += ["-p", "no:cacheprovider", "-o", "junit_family=xunit1", f"--junitxml={report}"]
+        cmd += [*repo.meta.get("pytest_args", []), *targets]
+        try:
+            done = subprocess.run(
+                confined(cmd, [ws, home]),
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=TEST_TIMEOUT_S,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return "tests timed out"
+        with log.open("a", encoding="utf-8") as out:
+            out.write(done.stdout[-60000:] + done.stderr[-5000:])
+        if not report.exists():
+            return f"no test report: {done.stdout[-400:]}{done.stderr[-400:]}"
+        return read_junit(report)
+
     # Whole files are run and the named tests looked up: a node id that no longer exists
     # must count as a failure, not stop the session.
-    files = sorted({node.split("::")[0] for node in wanted})
-    cmd = ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit1"]
-    cmd += [f"--junitxml={report}", *repo.meta.get("pytest_args", []), *files]
-    env = repo.test_env(ws, home)
-    cmd[0] = str(Path(env["VIRTUAL_ENV"]) / "bin" / "python")
-    try:
-        done = subprocess.run(
-            confined(cmd, [ws, home]),
-            cwd=ws,
-            env=env,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=TEST_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired:
-        return {"passed": False, "why": "tests timed out"}
-    (box / "tests.log").write_text(done.stdout[-60000:] + done.stderr[-5000:])
-    if not report.exists():
-        return {"passed": False, "why": f"no test report: {done.stdout[-400:]}{done.stderr[-400:]}"}
-    status = read_junit(report)
+    status = pytest(sorted({node.split("::")[0] for node in wanted}))
+    if isinstance(status, str):
+        return {"passed": False, "why": status}
+    # A loaded machine fails tests that wait on a clock. Every arm gets the same two retries.
+    retried = 0
+    while retried < 2 and (again := [n for n in wanted if status.get(n) == "failed"]):
+        second = pytest(again)
+        retried += 1
+        if isinstance(second, dict):
+            status |= {n: s for n, s in second.items() if s == "passed" and n in again}
     f2p = {n: status.get(n, "missing") for n in answer["fail_to_pass"]}
     p2p = {n: status.get(n, "missing") for n in answer["pass_to_pass"]}
     broken = [n for n, s in p2p.items() if s != "passed"]
@@ -334,6 +399,7 @@ def grade(repo: Repo, task: dict, patch: str, box: Path) -> dict:
         "passed": not broken and not failed,
         "f2p_total": len(f2p),
         "f2p_passed": len(f2p) - len(failed),
+        "retries": retried,
         "failed": failed[:20],
         "broken": broken[:20],
     }
@@ -376,6 +442,7 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
     ws = box / repo.name
     record = {"repo": repo.name, "era": repo.meta.get("era"), "task": task["id"]}
     record |= {"class": task["class"], "arm": arm_name, "trial": trial, "model": opt.model}
+    cleanup = lambda: None  # noqa: E731
     try:
         if arm_name in ("fix", "noop"):  # harness checks; no model is called
             repo.checkout(task["base_sha"], ws, agent_files=True)
@@ -400,10 +467,12 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
             )
             with STORE_LOCK:
                 began = time.monotonic()
+                cleanup = lambda: arm.cleanup(ctx)  # noqa: E731
                 setup = arm.prepare(ctx)
                 record["memory"] = setup.info
                 record["prepare_s"] = round(time.monotonic() - began, 1)
             record |= run_agent(repo, task, setup, ws, state, opt)
+            cleanup()
             git("add", "-A", cwd=ws)
             patch = git("diff", "--cached", "--binary", start, cwd=ws)
             shutil.copy2(state / "trace.jsonl", out / "trace.jsonl")
@@ -425,6 +494,7 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
         record["error"] = f"{type(exc).__name__}: {exc}"
         (out / "error.json").write_text(json.dumps(record, indent=1))
     finally:
+        cleanup()
         if not opt.keep:
             shutil.rmtree(box, ignore_errors=True)
     return record
@@ -440,14 +510,15 @@ def cmd_run(opt) -> int:
     repos = {name: Repo(opt.data, name) for name in names}
     if not repos:
         raise SystemExit(f"no repositories under {opt.data}")
+    for spec in opt.variant:
+        add_variant(spec)
     arms = opt.arms.split(",")
     unknown = [a for a in arms if a not in ARMS and a not in ("fix", "noop")]
     if unknown:
         raise SystemExit(f"unknown arm {unknown}; known: {sorted(ARMS)} + fix, noop")
     foreign = []
     if opt.foreign:
-        lines = opt.foreign.read_text(encoding="utf-8").splitlines()
-        foreign = [json.loads(line) for line in lines]
+        foreign = load_jsonl(opt.foreign)
     if "memtomem-foreign" in arms and not foreign:
         raise SystemExit("--foreign <corpus.jsonl> is needed for memtomem-foreign")
     jobs = [
@@ -515,6 +586,7 @@ def main() -> int:
     run.add_argument("--run-budget", type=float, default=1.0, help="cost cap of one run")
     run.add_argument("--timeout", type=int, default=TIMEOUT_S)
     run.add_argument("--foreign", type=Path, help="corpus.jsonl of an unrelated repository")
+    run.add_argument("--variant", action="append", default=[], help="label=<memtomem checkout>")
     run.add_argument("--claude", default="claude")
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--keep", action="store_true", help="keep workspaces for debugging")
