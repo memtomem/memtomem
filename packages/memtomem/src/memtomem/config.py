@@ -1463,6 +1463,7 @@ class Mem2MemConfig(BaseSettings):
     # that loses it rebuilds a config from a dump (``quality/profiles.py``);
     # nothing reads diagnostics off that transient stack.
     _load_diagnostics: list[ConfigLoadDiagnostic] = PrivateAttr(default_factory=list)
+    _override_sets_memory_dirs: bool = PrivateAttr(default=False)
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
@@ -2562,6 +2563,8 @@ def _reset_load_diagnostics(config: object, layer: Literal["config.json", "confi
     ``load_config_overrides`` on any given object (verified across all call
     sites), so neither ordering loses a live entry.
     """
+    if layer == "config.json" and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
     diagnostics = getattr(config, "_load_diagnostics", None)
     if diagnostics is None:
         return
@@ -3093,6 +3096,8 @@ def _apply_override_snapshot(
             # representation semantics, as the config.d loader does.
             _log.warning("%s", scrub_text(msg % args))
 
+    if report and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
     path = snapshot.path
     if not snapshot.exists:
         return False
@@ -3250,6 +3255,12 @@ def _apply_override_snapshot(
                 )
             else:
                 setattr(config, section_name, validated_section)
+                if (
+                    section_name == "indexing"
+                    and "memory_dirs" in applied_keys
+                    and isinstance(config, Mem2MemConfig)
+                ):
+                    config._override_sets_memory_dirs = True
                 for w in caught:
                     # The captured message may describe an auto-migration (e.g.
                     # "migrating rerank.top_k to min_pool"), but this validation
@@ -4101,6 +4112,14 @@ def _canonical_provider_dirs() -> list[Path]:
     return [d for cat in PROVIDER_DIR_CATEGORIES for d in grouped[cat]]
 
 
+def _has_ignored_fragment_for_indexing(config: object) -> bool:
+    """Whether a ``config.d`` fragment's ``indexing`` values (or whole file) were ignored."""
+    return any(
+        entry.layer == "config.d" and entry.section in (None, "indexing")
+        for entry in getattr(config, "load_diagnostics", ())
+    )
+
+
 def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     """One-shot migration from legacy ``indexing.auto_discover`` to explicit
     ``memory_dirs`` entries.
@@ -4144,6 +4163,15 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     new_dirs = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
 
     config.indexing.memory_dirs.extend(new_dirs)
+    if not getattr(
+        config, "_override_sets_memory_dirs", False
+    ) and _has_ignored_fragment_for_indexing(config):
+        # A config.d fragment's indexing section (or whole file) was ignored and
+        # config.json did not supply memory_dirs. Keep discovered directories in
+        # memory for this load, but leave auto_discover set and skip writing
+        # config.json so the default list does not shadow the fragment once it
+        # is fixed (#4436).
+        return
     config.indexing.auto_discover = False
 
     # Persist the full post-migration memory_dirs list (factory default + any
