@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from memtomem.config import rejected_sections
 from memtomem.config_signature import _build_config
 from memtomem.models import IndexingStats
+from memtomem.storage import sqlite_helpers
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.app import create_app
 
@@ -304,6 +305,25 @@ async def test_an_overlap_under_another_case_is_refused(site, client, candidate)
     site.start()
 
     await _assert_overlap_refused(site, client, site.home / candidate)
+
+
+async def test_an_overlap_with_an_unresolvable_protected_directory_is_refused(
+    site, client, monkeypatch
+) -> None:
+    """The next load compares its spelling then, and refuses the two lists (#4524)."""
+    vault = (site.home / "area" / "vault").resolve()
+    site.save(read_only_memory_dirs=[str(vault)])
+    site.start()
+    real = sqlite_helpers.resolve_path
+
+    def resolve(path: Path) -> Path:
+        if path == vault:
+            raise OSError("cannot resolve")
+        return real(path)
+
+    monkeypatch.setattr(sqlite_helpers, "resolve_path", resolve)
+
+    await _assert_overlap_refused(site, client, site.home / "area")
 
 
 async def test_protection_saved_after_the_start_is_seen(site, client) -> None:

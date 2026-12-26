@@ -212,6 +212,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
   entry is refused too, because a configuration with both can keep memtomem from starting.
 
+- **The `auto_discover` migration leaves out protected directories (#4524).** The first start with a
+  `config.json` that did not set `indexing.auto_discover` added every provider directory it found to
+  `memory_dirs`, also one that `read_only_memory_dirs` protects. memtomem then did not start, or
+  ignored the `indexing` section of `config.json`. Such a directory is now left out and the others
+  are added. Saved entries that
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaces count too.
+  While they cannot be read, or overlap a memory directory in use, the migration waits and logs a
+  warning. A `config.json` that an earlier start already changed is not repaired: remove the
+  protected directory from its `memory_dirs`.
+
 - **The Web UI sees a protected directory that an environment variable hides (#4479).** While
   `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaced the saved
   `read_only_memory_dirs`, adding a memory directory could save an overlap with a saved entry. Once
