@@ -2915,7 +2915,7 @@ body.show-retrieval-debug .score-detail-row[data-tooltip-debug]:hover::after {
 @media (forced-colors: active) {
   .hooks-rule-row.active::before { background: Highlight; forced-color-adjust: none; }
 }
-.hooks-rule-row--synced { padding: 6px var(--space-3); border-radius: var(--radius-sm); }
+:is(.hooks-rule-row--synced, .hooks-rule-row--configured) { padding: 6px var(--space-3); border-radius: var(--radius-sm); }
 .hooks-section-header {
   display: flex;
   align-items: center;
@@ -3921,8 +3921,10 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 
 /* The smallest text in Settings and Connections is 11px. These classes are
    shared with tabs that keep their own sizes, so the floor is set here. */
-.settings-content :is(.btn-xs, .muted-sm, .help-tip, .tab-help-bar-dismiss),
+.settings-content :is(.btn-xs, .muted-sm, .help-tip, .tab-help-bar-dismiss, .empty-state-hint, .diff-view, .tier-fanout-annotation),
 .settings-content .help-tip::after { font-size: var(--text-xs); }
+/* A closed bubble must not take room, or the pane can scroll sideways. */
+.settings-content .help-tip:not(:hover, :focus-visible)::after { display: none; }
 
 /* ── Global Help Toggle ── */
 body.help-hidden .tab-help-bar,
@@ -4081,8 +4083,8 @@ body.help-hidden .help-tip { display: none !important; }
   font-size: var(--text-sm);
   color: var(--muted);
 }
-.ctx-project-switcher span,
-.ctx-tier-switcher span {
+.ctx-project-switcher > span:first-child,
+.ctx-tier-switcher > span:first-child {
   font-weight: 600;
   color: var(--text);
   white-space: nowrap;
@@ -5326,11 +5328,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
      stay stuck over the content. */
   .config-browser,
   .ctx-control-bar { position: static; }
-  /* Help opens from the start of its line: centred on its icon it left the
-     pane, and even closed it could make the pane scroll sideways. */
-  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) { position: relative; }
-  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) .help-tip { position: static; }
-  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) .help-tip::after { left: 0; transform: none; }
   .help-tip[tabindex] {
     display: inline-flex;
     align-items: center;

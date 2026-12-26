@@ -105,6 +105,16 @@ GLOBAL = {
 }
 
 
+# A rule waiting to be added, one in step, and the two the target file holds.
+HOOKS = {
+    **_MIXED_GET,
+    "target_hooks": {
+        "configured": [_MIXED_GET["hooks"][state][0] for state in ("synced", "pending")],  # type: ignore[index]
+        "target_only": [],
+    },
+}
+
+
 def _start(page: Page, url: str, **options: object) -> None:
     _boot(page, url, **options)  # type: ignore[arg-type]
     for pattern, payload in {
@@ -113,7 +123,7 @@ def _start(page: Page, url: str, **options: object) -> None:
         "**/api/context/skills**": SKILLS,
         "**/api/context/overview**": OVERVIEW,
         "**/api/context/status-global**": GLOBAL,
-        "**/api/settings-sync**": _MIXED_GET,
+        "**/api/settings-sync**": HOOKS,
     }.items():
         page.route(pattern, lambda route, _request, body=payload: route.fulfill(json=body))
     _stub_wiki(page)
@@ -129,9 +139,13 @@ def _show(page: Page, section: str) -> None:
         "ctx-skills": ".ctx-card",
         "hooks-sync": ".hooks-rule-row",
         "ctx-wiki": ".wiki-item",
+        # Nothing is stored here, so the settled list is its empty state.
+        **dict.fromkeys(("ctx-commands", "ctx-agents", "ctx-mcp-servers"), ".empty-state-hint"),
     }.get(section)
     if filled:
         expect(page.locator(f"#settings-{section} {filled}").first).to_be_visible()
+    if section in {"ctx-skills", "ctx-commands", "ctx-agents", "ctx-mcp-servers"}:
+        expect(page.locator("#ctx-control-bar .ctx-tier-switcher")).to_be_visible()
 
 
 # ── Lists ───────────────────────────────────────────────────────────────────
@@ -173,12 +187,15 @@ SELECTED = [
     ("ctx-projects", ".ctx-portal-row", None),
     ("ctx-skills", ".ctx-card", ".ctx-card"),
     ("hooks-sync", ".hooks-rule-row", ".hooks-rule-row--synced"),
+    ("hooks-sync", ".hooks-rule-row", ".hooks-rule-row--configured"),
     ("ctx-wiki", ".wiki-item", ".wiki-item"),
 ]
 
 
 @pytest.mark.parametrize("forced", [False, True])
-@pytest.mark.parametrize(("section", "row", "pick"), SELECTED, ids=[row[0] for row in SELECTED])
+@pytest.mark.parametrize(
+    ("section", "row", "pick"), SELECTED, ids=[row[2] or row[0] for row in SELECTED]
+)
 def test_selected_row_has_a_neutral_tint_and_a_bar(
     page: Page, mm_web_url: str, section: str, row: str, pick: str | None, forced: bool
 ) -> None:
@@ -194,12 +211,17 @@ def test_selected_row_has_a_neutral_tint_and_a_bar(
           const cs = getComputedStyle(el), bar = getComputedStyle(el, '::before');
           return {on: /(^|[ -])active( |$)/.test(el.className), background: cs.backgroundColor,
                   bar: bar.content !== 'none', width: bar.width, ink: bar.backgroundColor,
-                  tall: parseFloat(bar.height) > 8}; })""",
+                  tall: parseFloat(bar.height) > 8, clear: parseFloat(cs.paddingLeft) > 4}; })""",
         f"#settings-{section} {row}",
     )
     chosen = [row for row in rows if row["on"]]
     assert len(chosen) == 1 and len(rows) > 1
-    assert chosen[0]["bar"] and chosen[0]["tall"] and chosen[0]["width"] == "2px"
+    assert (
+        chosen[0]["bar"]
+        and chosen[0]["tall"]
+        and chosen[0]["clear"]
+        and chosen[0]["width"] == "2px"
+    )
     assert chosen[0]["ink"] == _token(page, "Highlight" if forced else "--accent")
     if not forced:
         assert chosen[0]["background"] == _token(page, "--fill")
@@ -603,27 +625,61 @@ def test_project_choice_gives_way_to_its_label(page: Page, mm_web_url: str) -> N
     assert seen == {width: {"inside": True, "usable": True, "whole": True} for width in seen}
 
 
+@pytest.mark.parametrize("lang", ["en", "ko"])
 @pytest.mark.parametrize("section", CONNECTIONS)
-def test_help_opens_inside_the_pane_and_widens_nothing(
-    page: Page, mm_web_url: str, section: str
+def test_closed_help_never_widens_the_pane(
+    page: Page, mm_web_url: str, section: str, lang: str
 ) -> None:
-    """A closed bubble still takes room. Wider letters stand in for a wider font."""
-    _start(page, mm_web_url)
+    """Without runtimes the icon of that line moves right. Wide letters stand in for a wide font."""
+    _start(page, mm_web_url, lang=lang)
+    if section == "ctx-overview":
+        body = {**OVERVIEW, "detected_runtimes": []}
+        page.route("**/api/context/overview**", lambda route: route.fulfill(json=body))
     _show(page, section)
-    page.add_style_tag(content="#tab-context-gateway * { letter-spacing: 1.5px; }")
     seen = {}
-    for width in (760, 521, 390, 320):
-        page.set_viewport_size({"width": width, "height": 800})
-        seen[width] = page.evaluate(
-            """pane => { const box = document.querySelector(pane), edge = box.getBoundingClientRect();
-              const tips = [...box.querySelectorAll('.help-tip')].filter(el => el.checkVisibility());
-              const off = tips.filter(tip => { const pop = getComputedStyle(tip, '::after');
-                let from = tip; while (getComputedStyle(from).position === 'static') from = from.parentElement;
-                const m = new DOMMatrix(pop.transform === 'none' ? undefined : pop.transform);
-                const left = from.getBoundingClientRect().left + parseFloat(pop.left) + m.e;
-                return left < edge.left || left + parseFloat(pop.width) > edge.right; });
-              return {off: off.map(tip => tip.parentElement.className),
-                      spill: box.scrollWidth - box.clientWidth}; }""",
-            PANE,
-        )
-    assert seen == {width: {"off": [], "spill": 0} for width in seen}
+    for spacing in ("0px", "1.5px"):
+        page.add_style_tag(content=f"#tab-context-gateway * {{ letter-spacing: {spacing}; }}")
+        for width in (1280, 901, 761, 760, 700, 560, 521, 390, 320):
+            page.set_viewport_size({"width": width, "height": 800})
+            seen[spacing, width] = page.evaluate(
+                "pane => { const box = document.querySelector(pane);"
+                " return box.scrollWidth - box.clientWidth; }",
+                PANE,
+            )
+    assert {at: spill for at, spill in seen.items() if spill} == {}
+
+
+def test_help_opens_on_hover_and_on_keyboard_focus(page: Page, mm_web_url: str) -> None:
+    _start(page, mm_web_url)
+    _show(page, "ctx-skills")
+    tip = page.locator("#ctx-control-bar .help-tip")
+    read = "el => { const pop = getComputedStyle(el, '::after'); return [pop.display, pop.visibility]; }"
+    assert tip.evaluate(read) == ["none", "hidden"]
+    tip.hover()
+    assert tip.evaluate(read) == ["block", "visible"]
+    page.mouse.move(2, 798)
+    page.locator("#ctx-control-bar .ctx-project-select").focus()
+    page.keyboard.press("Tab")
+    expect(tip).to_be_focused()
+    assert tip.evaluate(read) == ["block", "visible"]
+
+
+def test_mcp_note_in_the_control_bar_is_quiet_and_wraps(page: Page, mm_web_url: str) -> None:
+    _start(page, mm_web_url)
+    _show(page, "ctx-mcp-servers")
+    note = page.locator("#ctx-control-bar .ctx-mcp-scope-note")
+    seen = note.evaluate("el => [getComputedStyle(el).color, getComputedStyle(el).whiteSpace]")
+    assert seen == [_token(page, "--muted"), "normal"]
+
+
+def test_shared_hints_and_diffs_keep_the_text_floor(page: Page, mm_web_url: str) -> None:
+    _start(page, mm_web_url)
+    _show(page, "ctx-skills")
+    sizes = page.evaluate(
+        """pane => Object.fromEntries(['empty-state-hint', 'diff-view', 'tier-fanout-annotation'].map(name => {
+          const el = document.createElement('div'); el.className = name;
+          document.querySelector(pane).append(el);
+          return [name, parseFloat(getComputedStyle(el).fontSize)]; }))""",
+        PANE,
+    )
+    assert {name: size for name, size in sizes.items() if size < 10.99} == {}

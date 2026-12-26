@@ -573,7 +573,7 @@ async function loadCtxDetail(type, name, opts = {}) {
     if (data.files && data.files.length) {
       html += `<div style="margin-top:8px"><strong>${t('settings.ctx.auxiliary_files')}</strong>`;
       for (const f of data.files) {
-        html += `<div class="text-muted" style="font-size:0.78rem">${escapeHtml(f.path)} (${f.size} bytes)</div>`;
+        html += `<div class="text-muted" style="font-size:var(--text-xs)">${escapeHtml(f.path)} (${f.size} bytes)</div>`;
       }
       html += '</div>';
     }
