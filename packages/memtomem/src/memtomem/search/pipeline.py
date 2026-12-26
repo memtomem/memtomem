@@ -139,6 +139,12 @@ class _DeadlineKwargs(TypedDict, total=False):
     deadline: float
 
 
+class _SoleLegKwargs(TypedDict, total=False):
+    """``sole_leg`` for the organic BM25 call, present only when no dense search runs."""
+
+    sole_leg: bool
+
+
 class _MetadataKwargs(TypedDict, total=False):
     """``**``-spread into a leg's search call: absent, not ``None``, when the caller
     supplied no metadata filter. Typed so ``**`` cannot be read as filling the
@@ -2149,6 +2155,11 @@ class SearchPipeline:
             dense_error: str | None = None
             dense_error_code: str | None = None
             bm25_task: asyncio.Task[list[SearchResult]] | None = None
+            # ``use_dense`` is also True for a store without vectors, whose
+            # dense search returns nothing. Passed only when it holds, so a
+            # hybrid search makes exactly the call it made before.
+            dense_runs = use_dense and getattr(self._storage, "dense_enabled", True) is not False
+            sole_leg_kwargs: _SoleLegKwargs = {} if dense_runs else {"sole_leg": True}
             try:
                 if use_bm25:
                     bm25_task = asyncio.create_task(
@@ -2159,6 +2170,7 @@ class SearchPipeline:
                             scope_filter=scope_filter,
                             project_context_root=project_context_root,
                             source_filter=source_filter,
+                            **sole_leg_kwargs,
                             **metadata_kwargs,
                             **deadline_kwargs,
                         )

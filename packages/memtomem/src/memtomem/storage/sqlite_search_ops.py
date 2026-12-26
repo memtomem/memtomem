@@ -234,9 +234,17 @@ class SearchOpsMixin:
         source_filter: str | None = None,
         *,
         probe_namespace: bool = False,
+        sole_leg: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """``deadline`` bounds only the wait for a read connection (``_lease_read_db``).
+
+        ``sole_leg`` says that no dense search runs beside this one, so nothing
+        else can bring in a chunk this one leaves out. A question
+        (``fts_tokenizer.is_question``) then skips the all-words pass: one
+        chunk that holds all of its words by chance would be returned alone,
+        without the others that each hold part of the answer. With a dense
+        leg the extra rows cost more than they add, so it is off there.
 
         ``probe_namespace`` first asks whether the namespace *namespace_filter*
         names holds any row this caller can see, and returns ``[]`` without
@@ -329,7 +337,12 @@ class SearchOpsMixin:
             tokenizer = self._fts_tokenizer
             and_body = _fts.tokenize_for_fts(query, for_query=True, tokenizer=tokenizer)
             or_body = _fts.tokenize_for_fts(query, for_query=True, use_or=True, tokenizer=tokenizer)
-            bodies = [and_body] if or_body == and_body else [and_body, or_body]
+            if or_body == and_body:
+                bodies = [and_body]
+            elif sole_leg and _fts.is_question(query):
+                bodies = [or_body]
+            else:
+                bodies = [and_body, or_body]
             # A backend built with ``bm25_path_fallback=False`` never reaches
             # the path column. Its rows' file names are the owner's
             # bookkeeping, not names a user types, but one can still spell a

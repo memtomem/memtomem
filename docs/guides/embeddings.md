@@ -17,6 +17,8 @@ By default, memtomem uses keyword search without an embedding model or server. T
 
 BM25 first looks for chunks that match every term in your query. If it finds any, it excludes partial matches. You might miss an older decision if the newer note uses different wording. Try fewer terms that appear in both notes, or enable embeddings to search by meaning.
 
+A question is handled differently when keyword search runs alone, because its answer is often spread over several notes. BM25 then looks for chunks that match any of its words and ranks them, so notes that each hold part of the answer are returned together. A query counts as a question when it ends in a question mark or contains an English word such as `what`, `how`, `did` or `my`, and does not quote a phrase. When semantic search runs too, questions are matched like any other query.
+
 Choose the model for a new store with `mm init`. To change the model of a store that already holds memories, follow [Switching Models on an Existing Index](#switching-models-on-an-existing-index). Either way, set the provider, model, and dimension together — choose a row from the table below.
 
 ## Supported Models

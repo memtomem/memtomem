@@ -106,6 +106,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **A question finds the notes that each hold part of its answer when keyword search runs alone.**
+  Keyword search returned only the chunks that held every word of a query when there was one, so a
+  chunk with all the words by chance hid the others. When no semantic search runs beside it, a
+  query that ends in a question mark or holds an English word such as `what`, `did` or `my` now
+  matches any of its words. On 172 questions from public conversations that need several pieces
+  of evidence, the first 10 results held 60.0% of the evidence instead of 56.7%. Keyword queries,
+  queries that quote a phrase and hybrid searches match as before.
+
 - **A git worktree outside its main checkout shares the main checkout's project memory
   (#3948).** A linked worktree placed beside a repository, as tools that run one agent per
   worktree place them, had no project: `mem_add(scope="project_local")` was refused there and a

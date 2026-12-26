@@ -332,6 +332,7 @@ class StorageBackend(Protocol):
         source_filter: str | None = None,
         *,
         probe_namespace: bool = False,
+        sole_leg: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]: ...
     async def dense_search(

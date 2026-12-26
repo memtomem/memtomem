@@ -43,6 +43,14 @@ _HAN_KANA_RUN_RE = re.compile(f"[{_HAN_KANA}]+")
 _MAX_HAN_KANA_TERMS = 256
 _HANGUL_RE = re.compile("[\u1100-\u11ff\u3131-\u318e\uac00-\ud7a3]")
 
+# Words that mark an English query as a question or a sentence about someone.
+# Prepositions and articles alone do not: ``retry with backoff`` is keywords.
+_QUESTION_MARKERS = frozenset(
+    "what which who whom whose when where why how do does did is are was were can could should "
+    "would have has had i me my we us our you your".split()
+)
+_EDGE_PUNCTUATION_RE = re.compile(r"^[^\w]+|[^\w]+$")
+
 TOKENIZERS = ("unicode61", "kiwipiepy")
 
 # The loaded analyser, shared by every backend that tokenizes with kiwipiepy:
@@ -258,3 +266,23 @@ def _format_query_token(word: str) -> str:
         # same prefix match its lowercase spelling gets.
         return f'"{word}"*'
     return word + "*"
+
+
+def is_question(query: str) -> bool:
+    """Whether *query* reads as a question or a sentence rather than keywords.
+
+    True when it ends in a question mark, in any language, or holds an English
+    word only such a query has. A query that quotes a phrase asks for that
+    phrase, so it is not one. ``US`` and ``IT`` are acronyms, not words.
+    """
+    if '"' in query:
+        return False
+    if query.rstrip().endswith(("?", "\uff1f")):
+        return True
+    for word in query.split():
+        bare = _EDGE_PUNCTUATION_RE.sub("", word)
+        if len(bare) > 1 and bare.isupper():
+            continue
+        if bare.lower().replace("\u2019", "'").split("'", 1)[0] in _QUESTION_MARKERS:
+            return True
+    return False
