@@ -48,8 +48,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   words inside Japanese and Chinese text (see Fixed), but only in chunks indexed from this release
   on. Upgrade every process that opens the store, then rebuild its keyword index as
   [the configuration guide](docs/guides/configuration.md#japanese-and-chinese-text-in-the-keyword-index)
-  describes. Until then, chunks indexed earlier are found as before. Stores set to `kiwipiepy`,
-  and stores with only Korean or English notes, need nothing.
+  describes. Until then, chunks indexed earlier match a query only as typed, and one that matches
+  part of a query can give way to a newly indexed chunk that matches all of it. Stores set to
+  `kiwipiepy`, and stores with only Korean or English notes, need nothing.
 
 ### Added
 

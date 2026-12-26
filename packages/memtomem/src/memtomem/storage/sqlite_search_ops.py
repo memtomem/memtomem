@@ -335,24 +335,39 @@ class SearchOpsMixin:
             # the query once per expression, which for a morphological backend
             # is the expensive half of the call.
             tokenizer = self._fts_tokenizer
-            and_body = _fts.tokenize_for_fts(query, for_query=True, tokenizer=tokenizer)
-            or_body = _fts.tokenize_for_fts(query, for_query=True, use_or=True, tokenizer=tokenizer)
-            if or_body == and_body:
-                bodies = [and_body]
-            elif sole_leg and _fts.is_question(query):
-                bodies = [or_body]
-            else:
-                bodies = [and_body, or_body]
+
+            def _ladder(**kwargs: bool) -> list[str]:
+                and_body, or_body = (
+                    _fts.tokenize_for_fts(
+                        query,
+                        for_query=True,
+                        use_or=use_or,
+                        tokenizer=tokenizer,
+                        **kwargs,
+                    )
+                    for use_or in (False, True)
+                )
+                if or_body == and_body:
+                    return [and_body]
+                if sole_leg and _fts.is_question(query):
+                    return [or_body]
+                return [and_body, or_body]
+
+            bodies = _ladder()
+            # File names are stored as written, so the path column gets the
+            # query as typed: a pair of ``設定方法`` would return ``方法.md``.
+            # Only a query that splits differs; the others reuse the analysis.
+            path_bodies = bodies
+            if self._bm25_path_fallback and _fts.splits_han_kana(query, tokenizer=tokenizer):
+                path_bodies = _ladder(split_han_kana=False)
             # A backend built with ``bm25_path_fallback=False`` never reaches
             # the path column. Its rows' file names are the owner's
             # bookkeeping, not names a user types, but one can still spell a
             # word (langchain-memtomem's key ``V`` encodes to ``sky``), and the
             # fallback would return that row for it (#3205).
-            columns = (
-                (_FTS_CONTENT_COLUMN, _FTS_SOURCE_COLUMN)
-                if self._bm25_path_fallback
-                else (_FTS_CONTENT_COLUMN,)
-            )
+            phases = [(_FTS_CONTENT_COLUMN, bodies)]
+            if self._bm25_path_fallback:
+                phases.append((_FTS_SOURCE_COLUMN, path_bodies))
 
             def _query(conn: sqlite3.Connection) -> list:
                 if probe_frag:
@@ -391,8 +406,8 @@ class SearchOpsMixin:
                        ORDER BY fts.rank, {tie_break}, c.id
                        LIMIT ?"""
                 rows: list = []
-                for column in columns:
-                    for body in bodies:
+                for column, column_bodies in phases:
+                    for body in column_bodies:
                         rows = conn.execute(
                             sql,
                             [_restrict_to_column(column, body)]

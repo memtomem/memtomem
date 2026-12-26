@@ -6,7 +6,12 @@ query found a run only from its first character.
 
 from __future__ import annotations
 
+import importlib.util
+import json
+import os
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -159,3 +164,93 @@ def test_every_listed_character_is_a_letter_to_unicode61():
 async def test_punctuation_around_a_run_is_not_a_syntax_error(store, query):
     await store.upsert_chunks([make_chunk("設定 foo AND カ")])
     assert await _found(store, query)
+
+
+async def test_a_file_name_is_matched_as_typed(store):
+    """The name column holds names as written, so pairs must not reach it."""
+    await store.upsert_chunks([make_chunk("unrelated", source="方法.md")])
+    assert await _found(store, "設定方法") == set()
+    assert await _found(store, "方法") == {"unrelated"}
+
+
+async def test_a_separator_inside_a_word_is_not_a_required_term(store):
+    """``_`` holds no word, so requiring it left only the row matched as typed."""
+    old, new = (make_chunk("設定_方法一覧", source=f"{name}.md") for name in ("old", "new"))
+    partial = make_chunk("設定だけ", source="partial.md")
+    await store.upsert_chunks([old, new, partial])
+    _write_unsplit(store, old)
+    results = await store.bm25_search("設定_方法一覧", top_k=10)
+    assert {r.chunk.id for r in results} == {old.id, new.id}
+
+
+@pytest.mark.parametrize("query", ["設定方法 *", "* 設定方法", "設定方法 _ の一覧", "設定方法 ！"])
+async def test_a_word_of_punctuation_is_not_a_required_term(store, query):
+    whole, part = "設定方法 の一覧", "設定だけ"
+    await store.upsert_chunks([make_chunk(whole, source="a.md"), make_chunk(part, source="b.md")])
+    assert await _found(store, query) == {whole}
+
+
+@pytest.mark.parametrize("query", ["이순신(李舜臣)", "이순신 李舜臣 장군", "예산案 검토"])
+@pytest.mark.parametrize("use_or", [False, True])
+def test_a_korean_query_quoting_han_is_unchanged(query, use_or):
+    assert tokenize_for_fts(query, for_query=True, use_or=use_or) == tokenize_for_fts(
+        query, for_query=True, use_or=use_or, split_han_kana=False
+    )
+
+
+async def test_a_korean_query_quoting_han_finds_what_it_found(store):
+    await store.upsert_chunks([make_chunk("이순신 장군의 기록")])
+    assert await _found(store, "이순신(李舜臣)") == set()
+
+
+async def test_a_new_row_with_every_word_can_replace_an_old_partial_match(store):
+    """The limit ``docs/guides/configuration.md`` states for a store not yet rebuilt."""
+    old = make_chunk("東京都の人口", source="old.md")
+    await store.upsert_chunks([old])
+    _write_unsplit(store, old)
+    assert await _found(store, "東京都 時刻") == {old.content}
+    await store.upsert_chunks([make_chunk("新東京都の話 時刻", source="new.md")])
+    assert await _found(store, "東京都 時刻") == {"新東京都の話 時刻"}
+
+
+def test_the_transition_review_tool_finds_split_rows(tmp_path):
+    """It builds its own MATCH, so it has to know how runs are written."""
+    tool = Path(__file__).parents[3] / "tools/cpu-embedding/transition_review.py"
+    spec = importlib.util.spec_from_file_location("transition_review", tool)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    queries = [f"질의{i}" for i in range(40)] + [f"query{i}" for i in range(39)] + ["Redis設定"]
+    queries += [f"질의 mixed{i}" for i in range(20)]
+    with closing(sqlite3.connect(tmp_path / "original.db")) as db:
+        db.execute("CREATE TABLE query_history(query_text)")
+        db.executemany("INSERT INTO query_history VALUES (?)", [(q,) for q in queries])
+        db.execute("CREATE TABLE chunks(id, source_file, start_line, end_line)")
+        db.execute("INSERT INTO chunks VALUES ('c1', 'a.md', 1, 1)")
+        db.execute("CREATE VIRTUAL TABLE chunks_fts USING fts5(content, source_file)")
+        db.execute(
+            "INSERT INTO chunks_fts(rowid, content) VALUES (1, ?)", (tokenize_for_fts(MIXED),)
+        )
+        db.commit()
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"sources": [{"source": "a.md", "copy": "copy/a.md"}]})
+    )
+    (tmp_path / "preflight.json").write_text(
+        json.dumps({"sources": [{"source": "a.md", "status": "ready"}]})
+    )
+    umask = os.umask(0o077)
+    try:
+        module.prepare(tmp_path)
+    finally:
+        os.umask(umask)
+    rows = json.loads((tmp_path / "queries.json").read_text())["queries"]
+    found = {row["text"]: [c["chunk_id"] for c in row["candidates"]] for row in rows}
+    assert found["Redis設定"] == ["c1"]
+
+
+async def test_a_listed_character_python_does_not_know_is_still_a_word(store):
+    """SQLite counts it as a letter whatever this Python's Unicode version says."""
+    text = "\U0002a6e0\U0002a6e1"
+    assert not text.isalnum()
+    await store.upsert_chunks([make_chunk(text)])
+    assert await _found(store, text) == {text}

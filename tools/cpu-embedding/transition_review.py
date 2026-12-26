@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import sqlite3
 
+from memtomem.storage.fts_tokenizer import splits_han_kana, tokenize_for_fts
+
 
 def language(text):
     ko, en = bool(re.search("[가-힣]", text)), bool(re.search("[A-Za-z]", text))
@@ -51,6 +53,11 @@ def prepare(root):
             for text in selected:
                 terms = list(dict.fromkeys(re.findall(r"[\w]+", text)))[:24]
                 match = " OR ".join('"' + term + '"' for term in terms)
+                if splits_han_kana(text, tokenizer="unicode61"):
+                    # Rows hold Han and kana as character pairs, older ones as written.
+                    match += " OR " + tokenize_for_fts(
+                        " ".join(terms), for_query=True, use_or=True, tokenizer="unicode61"
+                    )
                 rows = (
                     db.execute(
                         "SELECT c.id,c.source_file,c.start_line,c.end_line FROM chunks_fts JOIN chunks c ON c.rowid=chunks_fts.rowid WHERE chunks_fts MATCH ? ORDER BY rank LIMIT 50",

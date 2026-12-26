@@ -164,10 +164,23 @@ def tokenize_for_fts(
         return " ".join(tokens)
 
     # unicode61: near pass-through for insertion, prefix-wildcard for query
-    split = split_han_kana and tokenizer == "unicode61"
+    split = split_han_kana and splits_han_kana(text, tokenizer=tokenizer)
     if for_query:
         return _apply_prefix_wildcard(text, use_or=use_or, split_han_kana=split)
     return _index_han_kana(text) if split else text
+
+
+def splits_han_kana(text: str, *, tokenizer: str) -> bool:
+    """Whether the Han and kana runs of *text*, a chunk or a query, become pairs.
+
+    Text with at least as much Hangul as Han and kana does not: Korean
+    separates words with spaces, and splitting the Han it quotes would change
+    which chunks its other words find, and their scores.
+    """
+    if tokenizer != "unicode61":
+        return False
+    han_kana = sum(len(run) for run in _HAN_KANA_RUN_RE.findall(text))
+    return han_kana > len(_HANGUL_RE.findall(text))
 
 
 def _character_pairs(run: str) -> list[str]:
@@ -185,14 +198,7 @@ def _index_han_kana(text: str) -> str:
     or more findable, and set the run apart from Latin next to it
     (``Redis設定``). The last character is written once more alone, so that
     every character starts a term and a one-character query finds it.
-
-    Text with at least as much Hangul as Han and kana is returned as it is:
-    Korean separates words with spaces, and splitting the Han it quotes would
-    change the scores of its other words.
     """
-    han_kana = sum(len(run) for run in _HAN_KANA_RUN_RE.findall(text))
-    if not han_kana or len(_HANGUL_RE.findall(text)) >= han_kana:
-        return text
 
     def split(match: re.Match[str]) -> str:
         run = match[0]
@@ -204,23 +210,28 @@ def _index_han_kana(text: str) -> str:
     return _HAN_KANA_RUN_RE.sub(split, text)
 
 
+def _is_searchable(piece: str) -> bool:
+    """Whether ``unicode61`` finds a word in *piece*; ``_`` and ``*`` hold none.
+
+    FTS5 skips such a piece between plain words, but as an operand of a
+    written ``AND`` it matches nothing.
+    """
+    return any(char.isalnum() for char in piece) or bool(_HAN_KANA_RUN_RE.search(piece))
+
+
 def _han_kana_query_terms(word: str) -> list[str]:
     """The distinct FTS5 terms matching *word* in rows written by ``_index_han_kana``."""
     terms: list[str] = []
-
-    def add_rest(rest: str) -> None:
-        if re.search(r"\w", rest):
-            terms.append(_format_query_token(rest))
-
-    end = 0
-    for run in _HAN_KANA_RUN_RE.finditer(word):
-        add_rest(word[end : run.start()])
-        pairs = _character_pairs(run[0])
+    for piece in re.split(f"([{_HAN_KANA}]+)", word):
+        if not _is_searchable(piece):
+            continue
+        if not _HAN_KANA_RUN_RE.match(piece):
+            terms.append(_format_query_token(piece))
+            continue
+        pairs = _character_pairs(piece)
         # One or two characters keep the prefix match every plain word gets;
         # it also reaches a longer run in a row that was not split.
-        terms.extend([f"{run[0]}*"] if len(pairs) == 1 else pairs)
-        end = run.end()
-    add_rest(word[end:])
+        terms.extend([f"{piece}*"] if len(pairs) == 1 else pairs)
     return list(dict.fromkeys(terms))
 
 
@@ -237,7 +248,10 @@ def _apply_prefix_wildcard(text: str, *, use_or: bool = False, split_han_kana: b
     parts: list[str] = []
     grouped = False
     budget = _MAX_HAN_KANA_TERMS if split_han_kana else 0
-    for word in text.split():
+    words = text.split()
+    if split_han_kana:
+        words = [word for word in words if _is_searchable(word)]
+    for word in words:
         typed = _format_query_token(word)
         terms = [typed]
         if budget and _HAN_KANA_RUN_RE.search(word):
