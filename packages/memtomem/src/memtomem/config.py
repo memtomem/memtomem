@@ -2448,16 +2448,35 @@ def _rejected_sections(config: object, section: str) -> list[str]:
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
         if entry.section in (None, section):
-            name = Path(entry.path).name
-            label = f"config.d/{name}" if entry.layer == "config.d" else name
             prefix = "" if entry.section is None else f"[{section}] in "
-            lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
+            lines.append(scrub_text(f"{prefix}{_config_file_label(entry)}: {entry.error}"))
     return lines
+
+
+def _config_file_label(entry: ConfigLoadDiagnostic) -> str:
+    """The file's name without its directory."""
+    name = Path(entry.path).name
+    return f"config.d/{name}" if entry.layer == "config.d" else name
 
 
 def rejected_embedding_sections(config: object) -> list[str]:
     """One line per file whose embedding settings could not be used."""
     return _rejected_sections(config, "embedding")
+
+
+def rejected_embedding_files(config: object) -> list[str]:
+    """The files :func:`rejected_embedding_sections` lists, by name only.
+
+    For advice that travels further than the diagnostics do: a reason can quote
+    the rejected value, and ``mm config show`` gives it (#4458).
+    """
+    return list(
+        dict.fromkeys(
+            scrub_text(_config_file_label(entry))
+            for entry in getattr(config, "load_diagnostics", ())
+            if entry.section in (None, "embedding")
+        )
+    )
 
 
 def incomplete_embedding_identity_reason(config: object) -> str | None:
@@ -2555,7 +2574,8 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
         return (
             "Embedding reset refused; no vectors were deleted. Part of the config could not be "
             f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
-            f"Fix each file named here, then {after_fix}."
+            "Fix each file named here. If that restores the stored settings, restart any "
+            f"running server and do not reset. Otherwise {after_fix}."
         )
     incomplete = incomplete_embedding_identity_reason(config)
     if incomplete is not None:

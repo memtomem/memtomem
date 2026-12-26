@@ -180,6 +180,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Advice about an embedding mismatch agrees with what the reset refuses (#4458).** While a
+  config file cannot be used, the indexing errors, `mem_status`, `mem_watchdog` and the banner in
+  `mm web` name that file instead of `mm embedding-reset --mode apply-current`. The refused reset
+  now says not to repeat it when the repaired file restores the stored settings; following the old
+  text deleted valid vectors. The banner in `mm web` judges the configuration as it is after a
+  reload, says when a restart is needed, and no longer opens the confirmation for a reset that
+  would be refused. `mem_watchdog` offers `revert_to_stored` only when the store records which
+  model it was built with, and says that the reset deletes all vectors.
+
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
   the earlier artifact's identity; the load now fails with an error that says to restart the process. After the

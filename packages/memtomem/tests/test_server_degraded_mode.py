@@ -21,6 +21,7 @@ import asyncio
 import logging
 import sqlite3
 import time
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Sequence
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1105,7 +1106,8 @@ async def test_embedding_status_renders_an_unrecorded_policy(tmp_path, monkeypat
     comp = await create_components(config)
     try:
         assert comp.storage.embedding_mismatch["stored"]["policy_fingerprint"] is None
-        status = await get_embedding_status(storage=comp.storage)
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(config=config)))
+        status = await get_embedding_status(request, storage=comp.storage)
         assert status.has_mismatch is True
         assert status.stored.policy_fingerprint == ""
         assert status.stored.max_sequence_tokens is None
@@ -2643,5 +2645,58 @@ async def test_mem_embedding_reset_refuses_real_provider_without_model(
             assert text is not None
             assert "set embedding.model in your configuration" in text
             assert "apply_current" not in text and "apply-current" not in text
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.parametrize("stored_model", ["", "model-a"], ids=["unknown", "known"])
+@pytest.mark.parametrize("configured_model", ["", "model-b"], ids=["no-model", "model"])
+async def test_the_watchdog_offers_a_revert_only_to_a_known_model(
+    monkeypatch, stored_model: str, configured_model: str
+) -> None:
+    """The revert refuses a stored identity with no model (#4458)."""
+    from memtomem.server.tools import watchdog
+
+    mismatch = {
+        "stored": {"provider": "ollama", "model": stored_model, "dimension": 8},
+        "configured": {"provider": "ollama", "model": configured_model, "dimension": 16},
+    }
+    app = SimpleNamespace(
+        health_watchdog=None,
+        config=SimpleNamespace(health_watchdog=SimpleNamespace(enabled=True)),
+        storage=SimpleNamespace(embedding_mismatch=mismatch),
+    )
+
+    async def initialized(_ctx):
+        return app
+
+    monkeypatch.setattr(watchdog, "_get_app_initialized", initialized)
+    text = await watchdog.mem_watchdog(command="status")
+    assert ("revert_to_stored" in text) is bool(stored_model)
+    assert ("apply_current" in text) is bool(configured_model)
+    assert ("set embedding.model" in text) is not bool(configured_model)
+    # Wherever the reset is offered, so is its cost.
+    assert ("deletes all vectors" in text) is ("apply_current" in text)
+
+
+async def test_the_degraded_reopen_keeps_the_rejected_file(tmp_path, monkeypatch) -> None:
+    """The store is opened a second time there, by another constructor call (#4458)."""
+    from memtomem.embedding.identity import embedding_mismatch_config_fix
+
+    config = _degraded_config(tmp_path, monkeypatch)
+    config._load_diagnostics.append(
+        _cfg.ConfigLoadDiagnostic(
+            section="embedding",
+            path=str(tmp_path / "config.d" / "20.json"),
+            error="not a JSON object",
+            layer="config.d",
+        )
+    )
+    comp = await create_components(config)
+    try:
+        assert comp.embedding_broken is not None
+        fix = embedding_mismatch_config_fix(comp.storage.embedding_mismatch)
+        assert fix is not None and "config.d/20.json" in fix
+        assert str(tmp_path) not in fix
     finally:
         await close_components(comp)

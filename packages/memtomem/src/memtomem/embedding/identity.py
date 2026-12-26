@@ -94,11 +94,18 @@ def embedding_mismatch_config_fix(mismatch: Mapping[str, Any]) -> str | None:
     """What to do instead of a reset, or ``None`` when a reset is the remedy.
 
     For a storage backend's ``embedding_mismatch``: :data:`STALE_PROCESS_FIX`
-    when the stamp changed while this process was running, else
-    :func:`identity_config_fix` for the configured identity.
+    when the stamp changed while this process was running, else the config files
+    that could not be used, because a reset is refused until they are fixed
+    (#4458), else :func:`identity_config_fix` for the configured identity.
     """
     if mismatch.get("changed_while_open"):
         return STALE_PROCESS_FIX
+    rejected = mismatch.get("rejected_config")
+    if rejected:
+        return (
+            f"fix each config file that could not be used ({', '.join(rejected)}; "
+            "`mm config show` gives the reason), then restart any running MCP server and `mm web`"
+        )
     configured = mismatch["configured"]
     return identity_config_fix(configured.get("provider"), configured.get("model"))
 

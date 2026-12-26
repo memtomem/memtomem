@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from memtomem.config import Mem2MemConfig, embedding_policy_fingerprint
+from memtomem.config import (
+    Mem2MemConfig,
+    embedding_policy_fingerprint,
+    rejected_embedding_files,
+)
 from memtomem.storage.sqlite_backend import SqliteBackend
 
 
@@ -32,6 +36,7 @@ def create_storage(
         embedding_max_sequence_tokens=config.embedding.max_sequence_tokens,
         fts_tokenizer=config.search.tokenizer,
         bm25_path_fallback=bm25_path_fallback,
+        rejected_embedding_config=rejected_embedding_files(config),
         # Ordinary builds only; recovery and probe opens construct their own
         # backend so they observe a dim=0 stamp instead of adopting it (#2416).
         adopt_unpopulated_embedding_stamp=not preserve_embedding_policy,
