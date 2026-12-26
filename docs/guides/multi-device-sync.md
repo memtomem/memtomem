@@ -168,11 +168,11 @@ instead of syncing that file.
 - **You don't want a hosted memtomem server** and you don't want a
   cloud-mount client managing your `*.db` file.
 
-If you need *team* sharing instead, this is the wrong page. Sharing a private
-repo across users leaks namespace identity, agent IDs, and historical
-absolute paths embedded in the markdown. For team sync, use a cloud-mounted
-folder with the same `mem_index` workflow — the SQLite caveat below still
-applies.
+If you need *team* sharing instead, use
+[Share project memory through git](team-shared-memory.md): the team's memories
+live in the project's own repository, one file each. Keep the repository on
+this page to yourself. Sharing your personal memories with other people also
+shares namespace names, agent IDs, and any absolute paths written in them.
 
 For *single-machine backup*, use `mem_export` / `mem_import`
 ([Reference](reference/data-config-cli.md#6-data--mem_export-mem_import)). The bundle format
@@ -397,7 +397,9 @@ fine; memtomem itself has no role here).
 
 For daily-log style content where multi-device same-day edits are likely,
 use per-day filenames so most concurrent writes never overlap. Convention,
-not enforcement.
+not enforcement. (A project repository can enforce more: with
+[entry files](team-shared-memory.md) each `project_shared` write is a file of
+its own. That setting does not apply to the personal memories on this page.)
 
 ## Auto-memory (Claude Code)
 
