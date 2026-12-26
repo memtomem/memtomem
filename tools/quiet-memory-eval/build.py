@@ -1,7 +1,8 @@
 """Build the quiet-memory evaluation sets from public GitHub history. See README.md.
 
     build.py pool      --work DIR                        candidate repositories (network)
-    build.py mine      --work DIR --set tune|final       fetch, clone and label candidates in rule order
+    build.py next      --work DIR --old DIR --used SET_DIR...   candidates for final set 2
+    build.py mine      --work DIR --set tune|final|final2   fetch, clone and label in rule order
     build.py assemble  --work DIR --set S --out D --labels L
     build.py repo      OWNER/NAME --work DIR --out D --labels L [--head SHA] [--asof ISO]
     build.py questions --work DIR --tune DIR --final DIR
@@ -26,6 +27,7 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+from typing import NamedTuple
 
 ASOF = "2026-12-27T00:00:00Z"
 SINCE = "2023-12-27"
@@ -54,8 +56,27 @@ CITING_CJK = '("引入" OR "导致" OR "混入" OR "デグレ" OR "회귀" OR "�
 CJK_WORDS = ["问题", "です", "있습니다"]
 
 MAX_LANDINGS = 2500  # default-branch landings kept per repository
-MIN_TASKS, MAX_TASKS = 8, 30
-STOP_REPOS, STOP_TASKS, MAX_TRIED, MAX_CJK = 14, 240, 60, 3
+MAX_CJK = 3
+
+
+class Rule(NamedTuple):
+    """When a repository is accepted, how many of its tasks are kept, and when a set is full."""
+
+    min_tasks: int
+    max_tasks: int
+    repos: int
+    tasks: int
+    max_tried: int
+
+
+RULES = {
+    "tune": Rule(8, 30, 14, 240, 60),
+    "final": Rule(8, 30, 14, 240, 60),
+    # More repositories with fewer tasks each: the interval depends on repositories, not tasks.
+    "final2": Rule(5, 15, 25, 300, 120),
+}
+# Owners that took part in earlier runs without being in a set.
+OTHER_OWNERS = {"memtomem", "thedotmack", "oven-sh"}
 MAX_HUNKS = 60
 MAX_FILE_LINES, MAX_COMMIT_LINES, MAX_LINE = 400, 4000, 500
 MAX_NEEDED_COMMITS = 5
@@ -186,6 +207,29 @@ def pool(work: Path) -> None:
     for s in ("tune", "final"):
         langs = [r["language"] for r in kept if r["set"] == s]
         log(s, len(langs), {x: langs.count(x) for x in sorted(set(langs))})
+
+
+def next_pool(old: Path, work: Path, used: list[Path]) -> None:
+    """The same pool without any owner already used, all of it for final set 2."""
+    owners = {p.parent.name.split("__")[0].lower() for d in used for p in d.glob("*/events.jsonl")}
+    owners |= OTHER_OWNERS
+    kept = []
+    for r in json.loads((old / "pool.json").read_text()):
+        if r["repo"].split("/")[0].lower() in owners:
+            continue
+        r["set"] = "final2"
+        kept.append(r)
+        key = r["repo"].replace("/", "__")  # reuse what GitHub already answered
+        if (old / "raw" / key).exists():
+            shutil.copytree(old / "raw" / key, work / "raw" / key, dirs_exist_ok=True)
+    (work / "pool.json").write_text(json.dumps(kept, indent=1, ensure_ascii=False))
+    log(
+        "final2",
+        sum(r["linked"] >= 40 for r in kept),
+        "candidates,",
+        len(owners),
+        "owners excluded",
+    )
 
 
 def rule_order(work: Path, which: str) -> list[dict]:
@@ -652,7 +696,9 @@ def build_repo(meta: dict, work: Path, asof: str = ASOF, head: str | None = None
             })  # fmt: skip
         tasks.sort(key=lambda t: sha(t["id"]))
         info["tasks_found"] = len(tasks)
-        tasks = sorted(tasks[:MAX_TASKS], key=lambda t: (t["start"], t["id"]))
+        tasks = sorted(
+            tasks[: RULES[meta.get("set", "tune")].max_tasks], key=lambda t: (t["start"], t["id"])
+        )
 
         queue = list(tasks)
         n = 0
@@ -688,6 +734,7 @@ def build_repo(meta: dict, work: Path, asof: str = ASOF, head: str | None = None
 def accepted(work: Path, which: str) -> tuple[list[dict], bool]:
     """Apply the rule to what is mined so far: (accepted repositories, whether to stop)."""
     out: list[dict] = []
+    rule = RULES[which]
     for tried, meta in enumerate(rule_order(work, which), 1):
         if meta["language"] == "CJK" and sum(r["language"] == "CJK" for r in out) >= MAX_CJK:
             continue
@@ -695,10 +742,10 @@ def accepted(work: Path, which: str) -> tuple[list[dict], bool]:
         if not p.exists():
             return out, False
         info = json.loads(p.read_text())
-        if info["tasks"] >= MIN_TASKS:
+        if info["tasks"] >= rule.min_tasks:
             out.append(info)
-        enough = len(out) >= STOP_REPOS and sum(r["tasks"] for r in out) >= STOP_TASKS
-        if enough or tried >= MAX_TRIED:
+        enough = len(out) >= rule.repos and sum(r["tasks"] for r in out) >= rule.tasks
+        if enough or tried >= rule.max_tried:
             return out, True
     return out, True
 
@@ -750,6 +797,7 @@ SE_GENERAL = ["cooking", "travel", "gardening", "money", "diy", "fitness", "hist
 SE_CODING = {"stackoverflow": 12, "ja.stackoverflow": 3, "ru.stackoverflow": 3,
              "es.stackoverflow": 2, "pt.stackoverflow": 2}  # fmt: skip
 WILDCHAT = {"Korean": 40, "Chinese": 4, "Japanese": 4, "English": 3, "German": 2, "French": 2}
+WC_CACHE = {"WildChat-1M": "wc", "WildChat-4.8M": "wc48"}
 TYDI = {"korean": 2, "japanese": 1}
 CODE_WORD = re.compile(
     r"python|java|javascript|typescript|\bsql\b|\bc\+\+|\bc#|html|(?<![a-z])(?:css|api|git|cpu)(?![a-z])|linux|"
@@ -796,8 +844,13 @@ def plain(markup: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", html.unescape(re.sub(r"<[^>]+>", "", text))).strip()
 
 
-def questions(work: Path, tune: Path, final: Path) -> None:
-    """Fetch real questions, split them by hash, drop any that name an evaluated repository."""
+def questions(work: Path, outs: dict[str, Path], used: list[Path]) -> None:
+    """Fetch real questions, split them by hash, drop any that name an evaluated repository.
+
+    With `used`, start on the pages after those the earlier sets came from, and drop any question
+    those sets hold.
+    """
+    later = bool(used)
     cache = work / "questions"
     cache.mkdir(exist_ok=True)
     rows: list[dict] = []
@@ -810,7 +863,7 @@ def questions(work: Path, tune: Path, final: Path) -> None:
 
     for site, pages in {**{s: 1 for s in SE_GENERAL}, **SE_CODING}.items():
         kind = "coding" if site in SE_CODING else "general"
-        for page in range(pages):
+        for page in range(pages * later, pages * (1 + later)):
             # A fixed day per page, so that one week's news does not dominate.
             to = ts(ASOF) - 86400 * (30 + 61 * page)
             url = f"https://api.stackexchange.com/2.3/questions?site={site}&pagesize=100"
@@ -819,49 +872,59 @@ def questions(work: Path, tune: Path, final: Path) -> None:
                 add(kind, f"se:{site}", x["link"], x.get("content_license", "CC BY-SA 4.0"),
                     html.unescape(x["title"]) + "\n\n" + plain(x["body"]))  # fmt: skip
     hf = "https://datasets-server.huggingface.co/filter?length=100&"
-    for lang, pages in WILDCHAT.items():
-        for page in range(pages):
-            where = urllib.parse.urlencode({
-                "dataset": "allenai/WildChat-1M", "config": "default", "split": "train",
-                "where": f"\"language\"='{lang}' AND \"toxic\"=false AND \"redacted\"=false",
-                "offset": page * 100})  # fmt: skip
-            for x in http_json(hf + where, cache / f"wc-{lang}-{page}.json")["rows"]:
-                r = x["row"]
-                text = r["conversation"][0]["content"]
-                kind = "coding" if CODE_ASK.search(text) else "general"
-                if kind == "general" and CODE_WORD.search(text):
-                    continue
-                if len(text) <= 1500:
-                    add(kind, f"wildchat:{lang}", "hf:allenai/WildChat-1M#"
-                        + r["conversation_hash"], "ODC-BY 1.0", text)  # fmt: skip
+    chats = [
+        ("WildChat-1M", lang, page) for lang, pages in WILDCHAT.items()
+        for page in range(pages * later, pages * (1 + later))
+    ]  # fmt: skip
+    if later:  # WildChat-1M has no Korean rows left; `asked` below drops what the two share
+        chats += [("WildChat-4.8M", "Korean", page) for page in range(29)]
+    for data, lang, page in chats:
+        where = urllib.parse.urlencode({
+            "dataset": f"allenai/{data}", "config": "default", "split": "train",
+            "where": f"\"language\"='{lang}' AND \"toxic\"=false AND \"redacted\"=false",
+            "offset": page * 100})  # fmt: skip
+        for x in http_json(hf + where, cache / f"{WC_CACHE[data]}-{lang}-{page}.json")["rows"]:
+            r = x["row"]
+            text = r["conversation"][0]["content"]
+            kind = "coding" if CODE_ASK.search(text) else "general"
+            if kind == "general" and CODE_WORD.search(text):
+                continue
+            if len(text) <= 1500:
+                add(kind, f"wildchat:{lang}", f"hf:allenai/{data}#"
+                    + r["conversation_hash"], "ODC-BY 1.0", text)  # fmt: skip
     for lang, pages in TYDI.items():
-        for page in range(pages):
+        for page in range(pages * later, pages * (1 + later)):
             where = urllib.parse.urlencode({
                 "dataset": "google-research-datasets/tydiqa", "config": "secondary_task",
-                "split": "validation", "where": f"\"id\" LIKE '{lang}%'",
+                "split": "train" if later else "validation", "where": f"\"id\" LIKE '{lang}%'",
                 "offset": page * 100})  # fmt: skip
             for x in http_json(hf + where, cache / f"tydi-{lang}-{page}.json")["rows"]:
                 add("general", f"tydi:{lang}", "hf:google-research-datasets/tydiqa#"
                     + x["row"]["id"], "Apache-2.0", x["row"]["question"])  # fmt: skip
 
     names = set()
-    for which in ("tune", "final"):
+    for which in outs:
         for info in accepted(work, which)[0]:
             for part in [info["repo"].replace("/", " ").split()[1], info["repo"].split("/")[0]]:
                 names.add(part.lower())
                 names |= {p for p in re.split(r"[-_.]", part.lower()) if len(p) >= 5}
     if not names:
-        raise SystemExit("mine both sets first: their names are what questions are checked against")
+        raise SystemExit("mine the sets first: their names are what questions are checked against")
     pattern = "|".join(re.escape(n).replace(r"\-", "[-_ ]?") for n in sorted(names, key=len)[::-1])
     named = re.compile(rf"(?<![A-Za-z0-9])(?:{pattern})(?![A-Za-z0-9])", re.I)
     dropped = [r for r in rows if named.search(r["prompt"])]
     rows = [r for r in rows if not named.search(r["prompt"])]
     log("questions", len(rows), "dropped for naming a repository", len(dropped))
 
+    asked = {json.loads(x)["prompt"] for d in used for x in open(d / "unrelated.jsonl")}
+    seen_chats = {json.loads(x)["source"].split("#")[-1] for d in used
+                  for x in open(d / "unrelated.jsonl")}  # fmt: skip
+    rows = [r for r in rows
+            if r["prompt"] not in asked and r["source"].split("#")[-1] not in seen_chats]  # fmt: skip
     unique = list({" ".join(r["prompt"].lower().split()): r for r in rows}.values())
     unique.sort(key=lambda r: sha("quiet-memory:" + r["source"]))
-    for i, out in enumerate((tune, final)):
-        half = [r for r in unique if int(sha(r["source"]), 16) % 2 == i]
+    for i, (name, out) in enumerate(outs.items()):
+        half = [r for r in unique if int(sha(r["source"]), 16) % len(outs) == i]
         kept = []
         for kind in ("general", "coding"):
             groups: dict[str, list[dict]] = {}
@@ -881,18 +944,18 @@ def questions(work: Path, tune: Path, final: Path) -> None:
                 row = {"id": sha(r["source"] + r["prompt"])[:12], **r}
                 del row["group"]
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        log(("tune", "final")[i], {k: sum(r["kind"] == k for r in kept)
+        log(name, {k: sum(r["kind"] == k for r in kept)
                                    for k in ("general", "coding")})  # fmt: skip
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("pool", "mine", "assemble", "repo", "questions"):
+    for name in ("pool", "next", "mine", "assemble", "repo", "questions"):
         p = sub.add_parser(name)
         p.add_argument("--work", type=Path, required=True)
         if name in ("mine", "assemble"):
-            p.add_argument("--set", choices=["tune", "final"], required=True)
+            p.add_argument("--set", choices=list(RULES), required=True)
         if name in ("assemble", "repo"):
             p.add_argument("--out", type=Path, required=True)
             p.add_argument("--labels", type=Path, required=True)
@@ -902,9 +965,16 @@ def main() -> None:
             p.add_argument("repo")
             p.add_argument("--head")
             p.add_argument("--asof", default=ASOF)
+        if name == "next":
+            p.add_argument("--old", type=Path, required=True, help="the work directory of `pool`")
         if name == "questions":
-            p.add_argument("--tune", type=Path, required=True)
-            p.add_argument("--final", type=Path, required=True)
+            p.add_argument("--tune", type=Path)
+            p.add_argument("--final", type=Path)
+            p.add_argument("--final2", type=Path)
+        if name in ("next", "questions"):
+            p.add_argument(
+                "--used", type=Path, nargs="*", default=[], help="earlier set directories"
+            )
     sub.add_parser("hash").add_argument("dirs", type=Path, nargs="+")
     a = ap.parse_args()
     if a.cmd == "hash":
@@ -914,6 +984,8 @@ def main() -> None:
     a.work.mkdir(parents=True, exist_ok=True)
     if a.cmd == "pool":
         pool(a.work)
+    elif a.cmd == "next":
+        next_pool(a.old, a.work, a.used)
     elif a.cmd == "mine":
         mine(a.work, a.set, a.jobs)
     elif a.cmd == "assemble":
@@ -926,7 +998,8 @@ def main() -> None:
             shutil.copy(a.work / "mined" / key / f, d / key / f)
         print(json.dumps(info, indent=1, ensure_ascii=False))
     elif a.cmd == "questions":
-        questions(a.work, a.tune, a.final)
+        outs = {n: getattr(a, n) for n in RULES if getattr(a, n)}
+        questions(a.work, outs, a.used)
 
 
 if __name__ == "__main__":
