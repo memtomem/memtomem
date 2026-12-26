@@ -25,6 +25,7 @@ import ipaddress
 import logging
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -200,7 +201,7 @@ def rerank_base_url(provider: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-# Shown for a URL in which a credential may be where the host is read.
+# Shown for a URL that cannot be read, or in which a credential may be where the host is read.
 UNREADABLE = "an unreadable URL"
 
 _BEFORE_AUTHORITY = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?//", re.IGNORECASE)
@@ -312,6 +313,27 @@ def classify_url(
     )
 
 
+def _classify_configured(
+    component: Component, provider: str, base_url: str, resolve: Callable[[str, str], str]
+) -> InferenceEndpoint:
+    """Classify a configured *base_url*, also one that cannot be read.
+
+    Such a URL is listed as :data:`UNREADABLE` and remote: nothing shows it is local.
+    """
+    try:
+        return classify_url(component, provider, resolve(provider, base_url), configured=base_url)
+    except Exception:
+        # Not only ``httpx.InvalidURL``: httpx also lets ``UnicodeEncodeError`` and
+        # ``OverflowError`` out. One bad setting must not take the status report down.
+        return InferenceEndpoint(
+            component=component,
+            provider=provider,
+            host=UNREADABLE,
+            remote=True,
+            sends=SENDS[component],
+        )
+
+
 def describe_inference_endpoints(
     embedding: EmbeddingConfig,
     llm: LLMConfig,
@@ -327,24 +349,12 @@ def describe_inference_endpoints(
     emb_provider = embedding.provider.lower()
     if emb_provider not in _LOCAL_EMBEDDING_PROVIDERS:
         endpoints.append(
-            classify_url(
-                "embedding",
-                emb_provider,
-                embedding_base_url(emb_provider, embedding.base_url),
-                configured=embedding.base_url,
-            )
+            _classify_configured("embedding", emb_provider, embedding.base_url, embedding_base_url)
         )
 
     if llm.enabled:
         llm_provider = llm.provider.lower()
-        endpoints.append(
-            classify_url(
-                "llm",
-                llm_provider,
-                llm_base_url(llm_provider, llm.base_url),
-                configured=llm.base_url,
-            )
-        )
+        endpoints.append(_classify_configured("llm", llm_provider, llm.base_url, llm_base_url))
 
     if rerank.enabled:
         rr_provider = rerank.provider.lower()

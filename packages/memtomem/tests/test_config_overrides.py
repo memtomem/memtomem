@@ -1190,6 +1190,15 @@ def test_migration_waits_while_the_list_in_use_overlaps_hidden_protection(
     assert migration.codex not in indexing.memory_dirs
 
     monkeypatch.delenv(_PROTECTED_VAR)
+    indexing = build_fresh_config().indexing
+
+    # The fragment with the overlap is ignored now, and the migration waits for it (#4436).
+    assert migration.path.read_bytes() == content
+    assert indexing.auto_discover is True
+    assert migration.root / "vault" not in indexing.memory_dirs
+    assert {migration.plans, migration.codex} <= set(indexing.memory_dirs)
+
+    (migration.path.parent / "config.d" / "20.json").unlink()
     build_fresh_config()
     migration.assert_saved(migration.plans, migration.codex)
 
