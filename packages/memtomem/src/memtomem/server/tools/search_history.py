@@ -93,9 +93,9 @@ async def mem_search_feedback(
     app = await _get_app_initialized(ctx)
     # Recording a judgment is a write about that chunk, so the same boundary
     # applies as everywhere else a chunk id is named (ADR-0036). Snapshot
-    # membership is not a substitute: it proves the id was in *some* run's
-    # results, not that this caller may address it. The run-id axis itself is
-    # unscoped and out of ADR-0036's scope — see #2243.
+    # membership is not a substitute: the run is looked up by project, but its
+    # snapshot is a record of what was returned then, not of what this caller
+    # may address now.
     try:
         uid: UUID | None = UUID(chunk_id)
     except (ValueError, TypeError):

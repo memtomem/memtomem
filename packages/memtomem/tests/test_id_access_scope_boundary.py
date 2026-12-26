@@ -513,7 +513,7 @@ class TestSingleBoundaryPerCall:
 
     async def test_share_attributes_the_copy_with_the_sources_boundary(self, monkeypatch):
         """``_mem_add_core`` is faked: its own lookup is not the share's."""
-        from memtomem.server.tools import memory_crud, multi_agent
+        from memtomem.server.tools import _append_target, memory_crud, multi_agent
 
         source = _chunk("shared text", scope="project_shared", project_root=MINE)
         copy = _chunk("shared text")
@@ -533,6 +533,9 @@ class TestSingleBoundaryPerCall:
 
         monkeypatch.setattr(memory_crud, "_mem_add_core", fake_add_core)
         monkeypatch.setattr(multi_agent, "_get_app_initialized", AsyncMock(return_value=app))
+        # The copy is user scope, so any boundary would link it: check the value.
+        attribute = AsyncMock(side_effect=_append_target.resolve_chunk)
+        monkeypatch.setattr(_append_target, "resolve_chunk", attribute)
         resolutions = self._flip(monkeypatch)
 
         result = await multi_agent.mem_agent_share(
@@ -541,6 +544,7 @@ class TestSingleBoundaryPerCall:
 
         assert result.startswith("Shared to namespace"), result
         assert app.storage.add_chunk_link.await_args.kwargs["target_id"] == copy.id
+        attribute.assert_awaited_once_with(app, copy.id, boundary=MINE)
         assert resolutions == [None]
 
     async def test_share_boundary_error_copies_nothing_and_frees_the_key(
@@ -725,10 +729,9 @@ class TestSearchFeedback:
     async def test_feedback_on_a_foreign_chunk_is_refused(self, monkeypatch):
         """Snapshot membership is not a substitute for the boundary.
 
-        Storage only checks that the id was in *some* run's results, which
-        says the id was returned once — not that this caller may address it.
-        Run ids are themselves unscoped (#2243), so that check is reachable
-        with another context's run.
+        Storage looks the run up by project and checks that the id is in its
+        snapshot. That says the id was returned once, not that this caller may
+        address it now.
         """
         from memtomem.server.tools import search_history
 
