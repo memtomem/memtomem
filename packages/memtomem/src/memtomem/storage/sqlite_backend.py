@@ -1829,6 +1829,7 @@ class SqliteBackend(
         max_sequence_tokens: int | None = None,
         *,
         only_if: Callable[[sqlite3.Connection], bool] | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> bool:
         """Drop and recreate chunks_vec with *dimension*, updating all meta.
 
@@ -1852,6 +1853,8 @@ class SqliteBackend(
 
         *only_if* is asked under the write lock, before anything is dropped;
         when it says no, nothing is changed and the answer is ``False``.
+        *before_commit* runs last in the transaction; when it raises, the
+        store is rolled back.
         """
         assert self._meta is not None
         self._require_transaction_idle("reset_embedding_meta")
@@ -1895,7 +1898,7 @@ class SqliteBackend(
             )
             if provider:
                 self._embedding_provider = provider
-            if model:
+            if provider or model:
                 self._embedding_model = model
             if policy_fingerprint:
                 self._embedding_policy_fingerprint = policy_fingerprint
@@ -1913,6 +1916,8 @@ class SqliteBackend(
             # read after the commit could be another process's stamp, which a
             # later refusal would then take for this backend's own (#4444).
             baseline = self._identity_rows(self._read_stamp_rows(db))
+            if before_commit is not None:
+                before_commit()
             db.commit()
             self._stamp_baseline = baseline
         except BaseException:
@@ -1946,7 +1951,7 @@ class SqliteBackend(
         self,
         expected: Mapping[str, Any],
         *,
-        chunks_allowed: bool,
+        before_commit: Callable[[], None],
         dimension: int,
         provider: str,
         model: str,
@@ -1957,25 +1962,20 @@ class SqliteBackend(
 
         For a caller that changes the stamp without asking the user. The store
         must still carry the *expected* stamp (a :meth:`read_embedding_stamp_fresh`
-        result) and hold no vector row, orphans included; without
-        *chunks_allowed* it must hold no chunk either. All of it is read inside
+        result) and hold no vector row, orphans included. Both are read inside
         the transaction that restamps, so what another process committed since
         the caller looked is seen. Returns ``False``, with nothing changed,
-        when any of it does not hold.
+        when either does not hold. *before_commit* is where the caller saves
+        the settings that go with the stamp.
         """
-
-        def nothing_to_lose(db: sqlite3.Connection) -> bool:
-            if self._stamp_on_disk(db) != {**expected, "vectors": 0}:
-                return False
-            return chunks_allowed or db.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is None
-
         return await self.reset_embedding_meta(
             dimension,
             provider,
             model,
             policy_fingerprint,
             max_sequence_tokens,
-            only_if=nothing_to_lose,
+            only_if=lambda db: self._stamp_on_disk(db) == {**expected, "vectors": 0},
+            before_commit=before_commit,
         )
 
     async def reset_vec_dimension(self, new_dimension: int) -> None:

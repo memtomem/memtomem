@@ -1756,7 +1756,7 @@ def _fall_back_when_model_unavailable(state: dict) -> None:
     ``mm setup`` (or ``mm init`` with the same preset) turns the model on later
     through the ordinary switch.
 
-    A store that already holds chunks under a dense identity keeps the chosen
+    A store that already holds vectors keeps the chosen
     model: another identity would ask for a reset that deletes its vectors.
     """
     from memtomem.cli import _model_check
@@ -1781,7 +1781,7 @@ def _fall_back_when_model_unavailable(state: dict) -> None:
 
     click.secho(f"  The semantic search model {model} is not available: {reason}.", fg="yellow")
     try:
-        keep = _model_check.store_holds_dense_chunks(Path(state["db_path"]).expanduser())
+        keep = _model_check.store_holds_vectors(Path(state["db_path"]).expanduser())
     except (OSError, RuntimeError, ValueError):
         keep = True
     if keep:
@@ -2488,20 +2488,6 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         # recorded a policy, and only a reset can record one.
         policy_mismatch = stored_policy is not None and stored_policy != policy_fingerprint
         if mismatch is None and not policy_mismatch:
-            return
-
-        # The user chose a model and this run replaced it; an empty store
-        # stamped for that model would refuse every add until it is reset.
-        if state.get("_model_fallback") and await storage.restamp_vectorless_store(
-            await storage.read_embedding_stamp_fresh(),
-            chunks_allowed=False,
-            dimension=embedding.dimension,
-            provider=embedding.provider,
-            model=embedding.model,
-            policy_fingerprint=policy_fingerprint,
-            max_sequence_tokens=embedding.max_sequence_tokens,
-        ):
-            click.echo("  The empty store was set to keyword search.")
             return
 
         shown_stored = mismatch["stored"] if mismatch else stored
@@ -3316,7 +3302,7 @@ def _provider_seed_hint(provider: str) -> str | None:
     return None
 
 
-def _seed_with_progress(paths: list[Path]) -> bool:
+def _seed_with_progress(paths: list[Path]) -> bool | None:
     """Run :meth:`IndexEngine.index_path_stream` across ``paths`` with a
     single click progress bar. Used by both small-case and large-case
     branches of :func:`_maybe_seed_initial_index` so the progress surface
@@ -3344,6 +3330,8 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     error, IO) prints a yellow warning + manual-rerun hint and returns
     ``False``. The wizard already succeeded at writing config.json so a
     seed-only failure must not abort the overall flow.
+
+    ``None`` means the run finished and the files hold no text to search.
 
     Streaming + bar lifecycle live in :mod:`memtomem.cli._index_progress`
     (shared with ``mm index`` since #656); this function owns the
@@ -3446,6 +3434,9 @@ def _seed_with_progress(paths: list[Path]) -> bool:
             # above is the diagnosis; the upsert/embedder hints would point
             # the wrong way.
             return False
+        if not agg["errors"]:
+            click.echo(f"  None of the {agg['total_files']} file(s) found holds text to search.")
+            return None
         click.secho(
             f"  Seeded {agg['total_files']} file(s) but 0 chunks were indexed — "
             "check logs for upsert errors.",
@@ -3488,7 +3479,7 @@ def _offer_first_note(notes_dir: Path) -> bool:
     if note is None:
         click.secho("  The note could not be written there.", fg="yellow")
         return False
-    return _seed_with_progress([notes_dir])
+    return bool(_seed_with_progress([notes_dir]))
 
 
 def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
@@ -3590,7 +3581,10 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
         return False
     if not do_seed:
         return False
-    return _seed_with_progress(existing)
+    seeded = _seed_with_progress(existing)
+    if seeded is None:
+        return _offer_first_note(Path(state["memory_dir"]).expanduser())
+    return seeded
 
 
 def _maybe_offer_startup_backfill(state: dict) -> None:
@@ -3998,7 +3992,7 @@ def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
 _ROOT_LIST_FIELDS = ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs")
 
 
-def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> Mem2MemConfig:
+def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> None:
     """Raise when a server could not use the config this run is about to save.
 
     *existing* is the config being merged into, without the keys ``--fresh``
@@ -4071,7 +4065,7 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
     )
     bare, root_variables = environment_without_indexing_fields(os.environ, _ROOT_LIST_FIELDS)
     if not root_variables:
-        return cfg
+        return
     try:
         load(bare)
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
@@ -4080,7 +4074,6 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
             f"{_config_error_text(exc)} "
             f"(loaded without the index roots set by {', '.join(root_variables)})"
         ) from exc
-    return cfg
 
 
 def _config_error_text(exc: BaseException) -> str:
@@ -4434,7 +4427,11 @@ def _write_config_and_summary(
         _relativize_config_paths_in_place,
         refuse_nonfinite_numbers,
     )
+    from memtomem.cli._embedding_identity import save_embedding_identity
+    from memtomem.cli._setup_state import read_setup_state, update_setup_state
     from memtomem.errors import ConfigError
+
+    at_home = base_dir == Path.home()
 
     # Hold the sidecar lock across the whole read→merge→write below so a
     # concurrent config writer (Web UI PATCH, another `mm` invocation) can't
@@ -4643,7 +4640,23 @@ def _write_config_and_summary(
                     existing[section] = fields
 
             _relativize_config_paths_in_place(existing)
-            _atomic_write_json(config_path, existing)
+            fallback = state.get("_model_fallback")
+            pending = read_setup_state().get("pending_model")
+            if fallback and at_home:
+                # First: `mm setup` repairs an interrupted change from this record.
+                update_setup_state(pending_model=fallback)
+            if not fallback:
+                _atomic_write_json(config_path, existing)
+            elif not save_embedding_identity(config_path, existing):
+                if at_home:
+                    update_setup_state(pending_model=pending)
+                click.secho(
+                    "  Error: the store holds vectors of a semantic search model, so it was not "
+                    "changed to keyword search and no settings were saved. Run "
+                    f"'{_cli_command(state, 'init')}' again to keep that model.",
+                    fg="red",
+                )
+                raise SystemExit(1)
     except UnusableConfigFileError as exc:
         click.secho(f"  Error: {exc}.", fg="red")
         raise SystemExit(1) from None
@@ -4655,10 +4668,8 @@ def _write_config_and_summary(
         )
         raise SystemExit(1) from None
     click.echo(f"  Config: {scrub_text(str(config_path))}")
-    if base_dir == Path.home():
-        from memtomem.cli._setup_state import update_setup_state
-
-        update_setup_state(pending_model=state.get("_model_fallback"))
+    if at_home and not fallback:
+        update_setup_state(pending_model=None)
     # Only once the config is saved, and before anything below can end the run (#4023).
     _apply_deferred_wizard_writes(state)
     # Reconcile indexes before MCP registration or summary hooks can raise:
@@ -4763,7 +4774,6 @@ def _write_config_and_summary(
 
     # Summary
     click.echo()
-    fallback = state.get("_model_fallback")
     if fallback:
         click.secho("  Setup complete, with keyword search only.", fg="yellow", bold=True)
         click.echo(f"  Semantic search is off: {fallback['reason']}.")
@@ -5433,21 +5443,16 @@ def _override_from_flags(
         state["mcp_choice"] = _MCP_MODE_CHOICES.get(mcp_mode, 3)
 
 
-def save_embedding_identity(
-    provider: str, model: str, dimension: int, *, accepted: Callable[[EmbeddingConfig], bool]
-) -> bool:
-    """Save only the embedding identity to an existing ``config.json``.
+def switch_embedding(provider: str, model: str, dimension: int) -> bool:
+    """Change only the embedding identity, in an existing ``config.json`` and its store.
 
     A settings save keeps the identity the file names on purpose, so changing it
     takes init's own write: the candidate is loaded as the next start would load
     it, and nothing is written when that is refused. Raises ``ConfigError`` or
-    ``ValueError`` then, and leaves every other setting as it is.
-
-    *accepted* is asked last, for the store, with the settings as the next start
-    will load them: when it says no, the file stays as it was and the answer is
-    ``False``.
+    ``ValueError`` then. ``False`` when the store holds vectors of another model.
     """
-    from memtomem.config import IndexingConfig, _atomic_write_json, _config_write_lock
+    from memtomem.cli._embedding_identity import save_embedding_identity
+    from memtomem.config import IndexingConfig, _config_write_lock
 
     config_path = Path.home() / ".memtomem" / "config.json"
     with _config_write_lock(config_path):
@@ -5459,12 +5464,9 @@ def save_embedding_identity(
         roots = indexing.get("memory_dirs", [str(p) for p in IndexingConfig().memory_dirs])
         candidate: dict[str, dict] = {name: {} for name in _model_coupled_fields()}
         candidate |= {"embedding": identity, "indexing": {"memory_dirs": roots}}
-        cfg = _validate_init_candidate(config_path, existing, candidate)
+        _validate_init_candidate(config_path, existing, candidate)
         existing["embedding"] = {**section, **identity}
-        if not accepted(cfg.embedding):
-            return False
-        _atomic_write_json(config_path, existing)
-    return True
+        return save_embedding_identity(config_path, existing)
 
 
 def set_up_with_defaults(preset: str, memory_dir: str) -> dict:

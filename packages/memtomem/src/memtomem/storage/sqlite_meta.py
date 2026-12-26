@@ -140,7 +140,8 @@ class MetaManager:
         self.store_dimension(dimension)
         if provider:
             self.set_meta("embedding_provider", provider)
-        if model:
+        if provider or model:
+            # A provider names a whole identity, and keyword search has no model.
             self.set_meta("embedding_model", model)
         if policy_fingerprint:
             self.set_meta("embedding_policy_fingerprint", policy_fingerprint)

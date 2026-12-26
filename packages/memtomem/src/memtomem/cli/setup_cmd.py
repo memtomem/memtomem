@@ -29,7 +29,7 @@ from memtomem.cli._errors import raise_cli_error
 from memtomem.cli._setup_state import read_setup_state, update_setup_state
 
 if TYPE_CHECKING:
-    from memtomem.config import EmbeddingConfig, IndexingConfig
+    from memtomem.config import IndexingConfig
 
 SETUP_EPILOG = """\
 Examples:
@@ -239,15 +239,16 @@ def _seed_empty_store() -> None:
 def _finish_pending_model() -> None:
     """Turn on the model an earlier setup could not download, if it loads now.
 
-    The store was stamped as holding no vectors, so resetting it to the model
-    deletes nothing. That is checked on the store itself: with any other stamp
-    this stops and leaves the choice to ``mm embedding-reset``. Each step is
-    skipped when an interrupted run already did it, and the record goes last.
+    While it does not, keyword search is made sure of instead: a run stopped
+    between saving the settings and stamping the store leaves the two
+    different, and either choice here brings them together. Neither deletes a
+    vector. The record goes last, once every chunk is covered.
     """
     pending = read_setup_state().get("pending_model")
     if not isinstance(pending, dict):
         return
     from memtomem.cli.config_cmd import _fresh_effective_config
+    from memtomem.cli.init_cmd import switch_embedding
 
     model, dimension = str(pending.get("model")), int(pending.get("dimension") or 0)
     current = _fresh_effective_config().embedding
@@ -255,39 +256,26 @@ def _finish_pending_model() -> None:
         update_setup_state(pending_model=None)  # Another model was chosen since.
         return
     if importlib.util.find_spec("fastembed") is None:
-        click.secho(
-            "Semantic search: still off, the onnx extra is not installed. Install it with "
-            "`uv tool install --python 3.12 'memtomem[all]'`, then run `mm setup` again.",
-            fg="yellow",
-        )
-        return
-    if not _model_check.model_cached(model):
-        click.echo(f"Semantic search: downloading the model {model}.")
-    reason = _model_check.local_model_problem(model, dimension, download=True)
-    if reason is not None:
-        click.secho(f"Semantic search: still off, {reason}.", fg="yellow")
-        return
-    if current.provider.lower() in ("", "none"):
-        from memtomem.cli.init_cmd import save_embedding_identity
-
-        # The store first: settings that name a model the store refuses would
-        # stop every write.
-        switched = save_embedding_identity(
-            "onnx",
-            model,
-            dimension,
-            accepted=lambda embedding: asyncio.run(_stamp_vectorless_store(embedding)),
+        reason: str | None = (
+            "the onnx extra is not installed. Install it with "
+            "`uv tool install --python 3.12 'memtomem[all]'`, then run `mm setup` again"
         )
     else:
-        switched = asyncio.run(_stamp_vectorless_store(current))
-    if not switched:
+        if not _model_check.model_cached(model):
+            click.echo(f"Semantic search: downloading the model {model}.")
+        reason = _model_check.local_model_problem(model, dimension, download=True)
+    if reason is not None:
+        switch_embedding("none", "", 0)
+        click.secho(f"Semantic search: still off, {reason}.", fg="yellow")
+        return
+    if not switch_embedding("onnx", model, dimension):
         click.secho(
-            "Semantic search: still off. The store already records another model; "
+            "Semantic search: still off. The store holds vectors of another model; "
             "run `mm embedding-reset --mode status`.",
             fg="yellow",
         )
         return
-    agg = _index(asyncio.run(_indexed_roots()), force=True)
+    agg = _index(asyncio.run(_indexed_paths()), force=True)
     total, with_vectors = asyncio.run(_vector_coverage(model))
     if agg["errors"] or with_vectors < total:
         click.secho(
@@ -300,44 +288,6 @@ def _finish_pending_model() -> None:
     click.echo("Semantic search: on. Restart your agents so their servers use it.")
 
 
-async def _stamp_vectorless_store(embedding: EmbeddingConfig) -> bool:
-    """Record *embedding* on a store that is stamped as holding no vectors, and holds none."""
-    from memtomem.cli.config_cmd import _fresh_effective_config
-    from memtomem.config import embedding_policy_fingerprint
-    from memtomem.storage.sqlite_backend import SqliteBackend
-
-    cfg = _fresh_effective_config()
-    policy_fingerprint = embedding_policy_fingerprint(embedding)
-    storage = SqliteBackend(
-        cfg.storage,
-        dimension=embedding.dimension,
-        embedding_provider=embedding.provider,
-        embedding_model=embedding.model,
-        embedding_policy_fingerprint=policy_fingerprint,
-        embedding_max_sequence_tokens=embedding.max_sequence_tokens,
-        strict_dim_check=False,
-        fts_tokenizer=cfg.search.tokenizer,
-    )
-    await storage.initialize()
-    try:
-        if storage.embedding_mismatch is None:
-            return True
-        stored = await storage.read_embedding_stamp_fresh()
-        if stored["dimension"] != 0:
-            return False
-        return await storage.restamp_vectorless_store(
-            stored,
-            chunks_allowed=True,
-            dimension=embedding.dimension,
-            provider=embedding.provider,
-            model=embedding.model,
-            policy_fingerprint=policy_fingerprint,
-            max_sequence_tokens=embedding.max_sequence_tokens,
-        )
-    finally:
-        await storage.close()
-
-
 async def _vector_coverage(model: str) -> tuple[int, int]:
     """Chunks in the store, and those semantic search with *model* can find."""
     async with _open_components() as comp:
@@ -346,19 +296,20 @@ async def _vector_coverage(model: str) -> tuple[int, int]:
     return coverage["total"], coverage["with_dense"] if usable else 0
 
 
-async def _indexed_roots() -> list[Path]:
-    """The memory directories, and every other file the store holds chunks of."""
+async def _indexed_paths() -> list[Path]:
+    """The memory directories, and every stored file that walking them does not reach."""
+    from memtomem.storage.sqlite_helpers import norm_path
+
     async with _open_components() as comp:
         roots = [Path(p).expanduser() for p in comp.config.indexing.all_index_roots()]
         roots = [root for root in dict.fromkeys(roots) if root.exists()]
-        resolved = [root.resolve() for root in roots]
+        reached = {
+            Path(norm_path(file))
+            for root in roots
+            for file in comp.index_engine.discover_indexable_files(root, path_scope="explicit")
+        }
         sources = await comp.storage.get_all_source_files()
-    outside = sorted(
-        source
-        for source in sources
-        if source.is_file() and not any(source.is_relative_to(root) for root in resolved)
-    )
-    return [*roots, *outside]
+    return [*roots, *sorted(source for source in sources - reached if source.is_file())]
 
 
 # ── Agents ────────────────────────────────────────────────────────────

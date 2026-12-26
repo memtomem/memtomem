@@ -755,17 +755,16 @@ async def test_reset_counts_see_a_table_created_after_open(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize(
-    ("chunk", "vector", "chunks_allowed", "restamped"),
+    ("chunk", "vector", "restamped"),
     [
-        (False, False, False, True),
-        (True, False, True, True),
-        (True, False, False, False),
-        (True, True, True, False),
-        (False, True, False, False),
+        (False, False, True),
+        (True, False, True),
+        (True, True, False),
+        (False, True, False),
     ],
 )
 async def test_a_restamp_is_made_only_where_it_deletes_nothing(
-    tmp_path: Path, chunk: bool, vector: bool, chunks_allowed: bool, restamped: bool
+    tmp_path: Path, chunk: bool, vector: bool, restamped: bool
 ) -> None:
     storage = SqliteBackend(
         StorageConfig(sqlite_path=tmp_path / "m.db"),
@@ -784,10 +783,11 @@ async def test_a_restamp_is_made_only_where_it_deletes_nothing(
             db.commit()
         before = await storage.read_embedding_stamp_fresh()
         assert before["vectors"] == int(vector)
+        saved: list[bool] = []
 
         done = await storage.restamp_vectorless_store(
             expected,
-            chunks_allowed=chunks_allowed,
+            before_commit=lambda: saved.append(True),
             dimension=8,
             provider="onnx",
             model="new",
@@ -797,6 +797,7 @@ async def test_a_restamp_is_made_only_where_it_deletes_nothing(
 
         after = await storage.read_embedding_stamp_fresh()
         assert done is restamped
+        assert saved == [True] * restamped
         if restamped:
             assert (after["dimension"], after["model"]) == (8, "new")
         else:
@@ -818,7 +819,7 @@ async def test_a_restamp_refuses_a_stamp_another_process_wrote(tmp_path: Path) -
 
         assert not await storage.restamp_vectorless_store(
             expected,
-            chunks_allowed=True,
+            before_commit=lambda: pytest.fail("saved"),
             dimension=4,
             provider="onnx",
             model="new",
@@ -829,3 +830,34 @@ async def test_a_restamp_refuses_a_stamp_another_process_wrote(tmp_path: Path) -
     finally:
         await storage.close()
         await other.close()
+
+
+async def test_a_restamp_to_keyword_search_leaves_no_model_name(tmp_path: Path) -> None:
+    storage = SqliteBackend(
+        StorageConfig(sqlite_path=tmp_path / "m.db"),
+        dimension=4,
+        embedding_provider="onnx",
+        embedding_model="old",
+    )
+    await storage.initialize()
+    try:
+        assert await storage.restamp_vectorless_store(
+            await storage.read_embedding_stamp_fresh(),
+            before_commit=lambda: None,
+            dimension=0,
+            provider="none",
+            model="",
+            policy_fingerprint="p",
+            max_sequence_tokens=None,
+        )
+        assert await storage.read_embedding_stamp_fresh() == {
+            "dimension": 0,
+            "provider": "none",
+            "model": "",
+            "policy_fingerprint": "p",
+            "max_sequence_tokens": None,
+            "vectors": 0,
+        }
+        assert storage._embedding_model == ""
+    finally:
+        await storage.close()

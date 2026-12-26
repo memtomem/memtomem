@@ -10488,6 +10488,7 @@ class TestInitialSeedThreshold:
                     "skipped_chunks": 0,
                     "deleted_chunks": 0,
                     "duration_ms": 1.0,
+                    "errors": ["a.md: vector table is missing"],
                 }
 
         class _FakeComp:

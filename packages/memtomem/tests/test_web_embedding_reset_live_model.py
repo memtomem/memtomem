@@ -381,7 +381,7 @@ async def test_a_reset_that_respells_the_provider_leaves_search_working(site, mo
 
 
 async def test_a_bm25_only_server_is_not_refused_over_a_leftover_model_name(site) -> None:
-    """Resetting to ``none`` keeps the old model row, and startup copies it.
+    """A reset by an earlier release kept the old model row, and startup copies it.
 
     A reload then restores the configured empty name. Neither names anything
     that embeds, and a restart would copy the leftover again.
@@ -395,6 +395,8 @@ async def test_a_bm25_only_server_is_not_refused_over_a_leftover_model_name(site
     async with site.serve() as server:
         resp = await server.client.post("/api/embedding-reset")
         assert resp.status_code == 200, resp.text
+        server.storage._meta.set_meta("embedding_model", "model-a")
+        server.storage._get_db().commit()
 
     async with site.serve() as server:
         assert server.app.state.config.embedding.model == "model-a"

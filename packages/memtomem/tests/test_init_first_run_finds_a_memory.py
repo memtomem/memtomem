@@ -55,6 +55,19 @@ def test_defaults_index_the_notes_that_are_there(home: Path) -> None:
     assert not (memories / _first_note.FIRST_NOTE_NAME).exists()
 
 
+@pytest.mark.parametrize("text", ["", "\n\n"])
+def test_defaults_with_only_an_empty_note_find_a_first_note(home: Path, text: str) -> None:
+    memories = home / "memories"
+    memories.mkdir()
+    (memories / "a.md").write_text(text, encoding="utf-8")
+
+    result = _mm("init", "--mcp", "skip", input=MINIMAL_THEN_DEFAULTS + "\n")
+
+    assert result.exit_code == 0, result.output
+    assert "holds text to search" in result.output
+    assert _first_note.FIRST_NOTE_NAME in _mm("search", "memtomem installed").output
+
+
 def test_declining_writes_no_note(home: Path) -> None:
     result = _mm("init", "--mcp", "skip", input="1\n\n\nn\n")
 

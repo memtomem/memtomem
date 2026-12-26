@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
-import os
 import re
 from pathlib import Path
 
@@ -18,17 +17,16 @@ import click
 
 from memtomem._runtime_paths import scrub_text
 
-#: Settings that decide the model outside the wizard's choice. With one of them
-#: set, falling back in ``config.json`` would not change what runs.
-_MODEL_ENV = tuple(
-    f"MEMTOMEM_EMBEDDING{field}" for field in ("", "__PROVIDER", "__MODEL", "__ONNX_VARIANT")
-)
+#: Embedding settings that decide the model. With one of them set by the
+#: environment, falling back in ``config.json`` would not change what runs.
+_MODEL_FIELDS = ("provider", "model", "onnx_variant")
 _PROBE_TIMEOUT_S = 10.0
 
 
 def model_set_by_environment() -> bool:
-    names = {name.upper() for name in os.environ}
-    return any(name in names for name in _MODEL_ENV)
+    from memtomem.config import env_var_owning
+
+    return any(env_var_owning("embedding", field) is not None for field in _MODEL_FIELDS)
 
 
 def model_cached(model: str) -> bool:
@@ -140,8 +138,8 @@ def local_model_problem(model: str, dimension: int, *, download: bool) -> str | 
     return None
 
 
-def store_holds_dense_chunks(db_path: Path) -> bool:
-    """Whether *db_path* already holds chunks under a dense embedding stamp.
+def store_holds_vectors(db_path: Path) -> bool:
+    """Whether *db_path* already holds vectors of a semantic search model.
 
     Such a store keeps its config when the model is unavailable: naming another
     identity would ask for a reset that deletes its vectors. A store that cannot
@@ -162,6 +160,6 @@ def store_holds_dense_chunks(db_path: Path) -> bool:
             ).fetchone()
             if row is None or int(row[0]) == 0:
                 return False
-            return db.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
+            return db.execute("SELECT 1 FROM chunks_vec_rowids LIMIT 1").fetchone() is not None
     except (sqlite3.Error, ValueError):
         return True

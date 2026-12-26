@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,8 @@ from .test_init_embedding_switch_next_steps import (
     offline_embedder as offline_embedder,
 )
 from .test_init_fts_tokenizer_rebuild import _mm, home as home, onnx_extra as onnx_extra
+
+from .test_init_model_unavailable import Killed, _broken_save
 
 BLOCKED = "the model host answered HTTP 403"
 
@@ -122,6 +125,17 @@ def test_a_secret_only_folder_still_ends_with_a_memory(
     assert "a first note was written" in result.output
 
 
+def test_an_empty_note_still_ends_with_a_memory(home: Path) -> None:
+    memories = home / "memories"
+    memories.mkdir()
+    (memories / "a.md").write_text("", encoding="utf-8")
+
+    result = _setup()
+
+    assert result.exit_code == 0, result.output
+    assert "a first note was written" in result.output
+
+
 def test_a_search_that_finds_nothing_exits_nonzero(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -215,32 +229,47 @@ def test_a_model_that_is_still_blocked_changes_nothing(
 
 
 @pytest.mark.usefixtures("onnx_extra")
-def test_a_store_that_records_another_model_is_not_reset(
+def test_stored_files_a_folder_walk_skips_get_their_vectors_too(
     home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
 ) -> None:
-    """Only a store stamped as holding no vectors may be stamped anew."""
-    import asyncio
-
-    from memtomem.cli.config_cmd import _fresh_effective_config
-    from memtomem.storage.sqlite_backend import SqliteBackend
-
     _blocked_store(monkeypatch)
-
-    async def restamp() -> None:
-        storage = SqliteBackend(_fresh_effective_config().storage, dimension=0)
-        await storage.initialize()
-        await storage.reset_embedding_meta(dimension=768, provider="ollama", model="nomic")
-        await storage.close()
-
-    asyncio.run(restamp())
-    before = _files(home)
+    for name in ("q.sql", "guide.rst"):
+        file = home / "memories" / name
+        file.write_text("select kettle from whistles;\n", encoding="utf-8")
+        assert _mm("index", str(file)).exit_code == 0
 
     result = _mm("setup")
 
-    assert "already records another model" in result.output
-    assert _files(home) == before
-    mismatch, _coverage = _store_state()
-    assert mismatch is not None and mismatch["stored"]["model"] == "nomic"
+    assert "Semantic search: on." in result.output
+    assert _store_state()[1] == {"total": 3, "with_dense": 3}
+
+
+@pytest.mark.usefixtures("onnx_extra")
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_switch_whose_settings_were_not_saved_is_repaired_by_the_next_run(
+    home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None, killed: bool
+) -> None:
+    _blocked_store(monkeypatch)
+    before = _files(home)
+    error = Killed() if killed else OSError(errno.ENOSPC, "No space left on device")
+    with monkeypatch.context() as patch:
+        patch.setattr("memtomem.config._atomic_write_json", _broken_save(error, saved=killed))
+        if killed:
+            with pytest.raises(Killed):
+                _mm("setup")
+        else:
+            failed = _mm("setup")
+            assert failed.exit_code == 1 and "No space left on device" in failed.output
+            assert _files(home) == before
+    added = _mm("add", "orange heron sings")
+    assert added.exit_code == 0 if not killed else "embedding-reset" in added.output
+
+    result = _mm("setup")
+
+    assert "Semantic search: on." in result.output
+    mismatch, coverage = _store_state()
+    assert mismatch is None and coverage["with_dense"] == coverage["total"]
+    assert _mm("add", "green otter naps").exit_code == 0
 
 
 @pytest.mark.usefixtures("onnx_extra")
