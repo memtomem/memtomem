@@ -1935,9 +1935,14 @@ class Hook:
             _, project, git_dir = find_project(directory)
             commits = made_commits(git_dir, since) if git_dir and git_dir not in done else []
             done.add(git_dir)
+            store = self.store(project)
+            commits = [
+                (sha, replaced)
+                for sha, replaced in commits
+                if not os.path.exists(os.path.join(store.folder, f"commit-{sha[:16]}.md"))
+            ]
             if not commits:
                 continue
-            store = self.store(project)
             saved: List[Memory] = []
             store.publish_wait = COMMIT_LOCK_WAIT_S
             try:

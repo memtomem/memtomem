@@ -530,6 +530,19 @@ def test_only_commits_the_checkout_gained_as_commits_are_taken(box: Sandbox) -> 
     assert gained()[-1] == "fix: number 19" and len(gained()) == qm.MAX_COMMITS
 
 
+def test_a_commit_that_has_its_note_is_not_read_again(
+    saved: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(saved.home))
+    monkeypatch.setenv("USERPROFILE", str(saved.home))
+    monkeypatch.setattr(qm, "_git", lambda *_: pytest.fail("git was started"))
+    call = {"tool_name": "Bash", "tool_input": {"command": "git commit -q"}, "duration_ms": 9000}
+    log: list[str] = []
+    payload = {"session_id": "s1", "cwd": str(saved.repo), **call}
+    assert qm.handle("PostToolUse", payload, str(saved.data), log.append) == ""
+    assert log == []
+
+
 def test_commits_in_two_repositories_are_both_saved(box: Sandbox, tmp_path: Path) -> None:
     other = tmp_path / "other"
     other.mkdir()
