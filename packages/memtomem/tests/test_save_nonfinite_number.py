@@ -121,9 +121,11 @@ def test_writer_passes_on_another_serialization_error(path: Path) -> None:
                 raise ValueError("boom")
             return "x"
 
-    with pytest.raises(ValueError, match="^boom$"):
+    with pytest.raises(ValueError) as caught:
         _atomic_write_json(path, {"a": {"b": FailsOnce()}})
 
+    # Not ``match=``: it also reads the notes that ``json`` adds from Python 3.14.
+    assert caught.value.args == ("boom",)
     assert not path.exists()
 
 
