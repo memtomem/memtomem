@@ -257,7 +257,8 @@ def _menu(page: Page, tab: str) -> list[dict[str, object]]:
             const cs = getComputedStyle(el), bar = getComputedStyle(el, '::after');
             return {active: el.classList.contains('active'), background: cs.backgroundColor,
                     color: cs.color, shadow: cs.boxShadow, bar: bar.content !== 'none',
-                    barWidth: bar.width, barHeight: bar.height, barColor: bar.backgroundColor}; })""",
+                    barWidth: bar.width, barHeight: bar.height,
+                    barInk: parseFloat(bar.width) * parseFloat(bar.height), barColor: bar.backgroundColor}; })""",
         tab,
     )
 
@@ -279,6 +280,7 @@ def test_menu_marks_the_section_with_a_neutral_tint_and_a_bar(
     assert active[0]["background"] == _token(page, "--fill")
     assert active[0]["color"] == _token(page, "--text", "color")
     assert active[0]["shadow"] == "none"
+    assert active[0]["bar"] and active[0]["barInk"] > 20
     assert active[0]["barColor"] == _token(page, "--accent")
     # Beside the label in the column, under it in the row of a phone.
     assert active[0]["barWidth" if width > 520 else "barHeight"] == "2px"
@@ -299,7 +301,7 @@ def test_menu_selection_survives_forced_colors(
     _open(page, tab, section)
     rows = _menu(page, tab)
     assert [row["barColor"] for row in rows if row["active"]] == [_token(page, "Highlight")]
-    assert not any(row["bar"] for row in rows if not row["active"])
+    assert [row["bar"] and row["barInk"] > 20 for row in rows] == [row["active"] for row in rows]
 
 
 # ── The header row ──────────────────────────────────────────────────────────
@@ -425,25 +427,65 @@ def test_restored_config_section_is_in_sight_on_a_phone(page: Page, mm_web_url: 
     assert chip.get_attribute("data-section") == "storage"
     expect(chip).to_be_visible()
     box = chip.bounding_box()
-    assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390
+    pane = page.locator("#tab-settings .settings-content").bounding_box()
+    assert box and pane
+    assert pane["x"] <= box["x"] and box["x"] + box["width"] <= pane["x"] + pane["width"]
+    assert pane["y"] <= box["y"] and box["y"] + box["height"] <= min(
+        pane["y"] + pane["height"], 844
+    )
     assert page.locator("#tab-settings .settings-content").evaluate("el => el.scrollTop") == 0
 
 
+STUCK = """([pane, bar]) => { const box = document.querySelector(pane);
+  const el = document.querySelector(bar); box.scrollTop = 150;
+  const r = el.getBoundingClientRect(), edge = box.getBoundingClientRect(), cs = getComputedStyle(el);
+  const covers = [0.1, 0.5, 0.9].every(at => {
+    const hit = document.elementFromPoint(r.left + r.width * at, r.bottom - 3); return el.contains(hit); });
+  return {scrolled: box.scrollTop, offset: r.top - edge.top, opacity: cs.opacity, covers}; }"""
+
+
+@pytest.mark.parametrize("width", [390, 1000, 1280])
 def test_config_toolbar_sticks_and_covers_what_scrolls_under_it(
-    page: Page, mm_web_url: str
+    page: Page, mm_web_url: str, width: int
 ) -> None:
-    _boot(page, mm_web_url, height=500)
+    _boot(page, mm_web_url, width=width, height=500)
     _open(page, "settings", "config")
     page.locator('.config-section-chip[data-section="__all__"]').click()
-    seen = page.evaluate(
-        """() => { const pane = document.querySelector('#tab-settings .settings-content');
-          const bar = document.getElementById('config-browser');
-          pane.scrollTop = 400;
-          return {scrolled: pane.scrollTop,
-                  offset: bar.getBoundingClientRect().top - pane.getBoundingClientRect().top,
-                  background: getComputedStyle(bar).backgroundColor}; }"""
+    seen = page.evaluate(STUCK, ["#tab-settings .settings-content", "#config-browser"])
+    assert seen == {"scrolled": 150, "offset": 0, "opacity": "1", "covers": True}
+    background = page.locator("#config-browser").evaluate(
+        "el => getComputedStyle(el).backgroundColor"
     )
-    assert seen == {"scrolled": 400, "offset": 0, "background": _token(page, "--bg")}
+    assert background == _token(page, "--bg")
+
+
+@pytest.mark.parametrize("lang", ["en", "ko"])
+@pytest.mark.parametrize("width", [961, 1100, 1280])
+def test_config_guide_clears_the_stuck_toolbar(
+    page: Page, mm_web_url: str, width: int, lang: str
+) -> None:
+    _boot(page, mm_web_url, width=width, height=600, lang=lang)
+    _open(page, "settings", "config")
+    page.locator('.config-section-chip[data-section="__all__"]').click()
+    gap = page.evaluate(
+        """() => { document.querySelector('#tab-settings .settings-content').scrollTop = 300;
+          const box = id => document.getElementById(id).getBoundingClientRect();
+          return box('config-guide').top - box('config-browser').bottom; }"""
+    )
+    assert gap >= 0
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_connections_control_bar_sticks_to_the_top_of_the_pane(
+    page: Page, mm_web_url: str, width: int
+) -> None:
+    _boot(page, mm_web_url, width=width)
+    _open(page, "context-gateway", "ctx-skills")
+    # Short enough for the empty list to scroll.
+    page.set_viewport_size({"width": width, "height": 260})
+    seen = page.evaluate(STUCK, ["#tab-context-gateway .settings-content", "#ctx-control-bar"])
+    assert seen["scrolled"] > 40
+    assert seen["offset"] == 0
 
 
 # ── What fits, and how small text gets ──────────────────────────────────────
@@ -493,11 +535,20 @@ def test_threshold_tip_is_readable_and_widens_nothing(
           const m = new DOMMatrix(pop.transform === 'none' ? undefined : pop.transform);
           const left = r.left + parseFloat(pop.left) + m.e;
           const pane = document.querySelector('#tab-settings .settings-content');
-          return {shown: pop.visibility, left: left >= 0,
+          const top = r.top + parseFloat(pop.top);
+          return {shown: pop.visibility, opacity: pop.opacity,
+                  below: top >= 0 && top + parseFloat(pop.height) <= innerHeight, left: left >= 0,
                   right: left + parseFloat(pop.width) <= innerWidth,
                   spill: pane.scrollWidth - pane.clientWidth}; }"""
     )
-    assert seen == {"shown": "visible", "left": True, "right": True, "spill": 0}
+    assert seen == {
+        "shown": "visible",
+        "opacity": "1",
+        "below": True,
+        "left": True,
+        "right": True,
+        "spill": 0,
+    }
 
 
 @pytest.mark.parametrize("section", SETTINGS)
