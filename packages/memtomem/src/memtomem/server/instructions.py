@@ -41,16 +41,17 @@ memtomem — markdown-first long-term memory MCP server.
 # the end resolves everywhere. The routing rules it summarizes are a property
 # of the session binding, not of the calling form.
 _SINGLE_AGENT = """\
-Default usage (single-agent — the common case):
-- mem_add to record a note, mem_search to find one. That's it.
-- Notes go to the "default" namespace; agent_id and namespace=
-  can be ignored unless you're orchestrating multiple agents.
+Before you change code, mem_search the behaviour you will change: notes hold
+decisions, rejected approaches and rules the code does not show.
+
+Default usage:
+- mem_add to record a note, mem_search to find one.
+- agent_id and namespace= are only for multiple agents.
 
 Sessions decide where writes land. Starting one with an agent_id opts into
 an isolated "agent-runtime:<id>" write scope that a default mem_search does
-not read; starting one without agent_id binds no agent, and mem_add then
-routes exactly as it would with no session at all. If a note seems to have
-gone missing, read
+not read; one without agent_id binds no agent, and mem_add then routes
+as it would with no session at all. If a note seems missing, read
 mem_do(action="help", params={"category": "sessions"}).
 """
 
