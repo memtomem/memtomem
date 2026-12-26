@@ -602,10 +602,20 @@ def check_label(repo: Repo, label: dict, cand: dict, exclude: set[str], corpus: 
     modules = [p for p in label["test_files"] if p.endswith(".py") and p in at_fix]
     fix_tree = "\n".join(repo.git("show", f"{cand['fix_sha']}:{p}") for p in modules)
     prompt = label["prompt"]
-    if label["class"] == "decision" and not label.get("evidence"):
-        bad.append("decision without evidence")
+    if label["class"] in ("decision", "thread") and not label.get("evidence"):
+        bad.append(f"{label['class']} without evidence")
     if label["class"] == "plain" and label.get("evidence"):
         bad.append("plain with evidence")
+    if label["class"] == "thread":
+        issues = [corpus.get(f"issue-{n}") for n in cand["linked"]]
+        if any(i is not None and i["date"] >= cand["cutoff"] for i in issues):
+            bad.append("the issue text was changed after the cutoff")
+        if not any(
+            item["id"].startswith(f"issue-{n}-")
+            for item in label.get("evidence", [])
+            for n in cand["linked"]
+        ):
+            bad.append("no evidence from the task's own issue")
     for item in label.get("evidence", []):
         record = corpus.get(item["id"])
         if record is None:
@@ -637,7 +647,7 @@ def why_text(label: dict) -> str:
         parts.append(
             f'Record {item["id"]}: "{item["quote"]}" decides test line: {item["test_line"]}'
         )
-    if label["class"] == "decision":
+    if label["class"] in ("decision", "thread"):
         parts.append(f"In git history before the base commit: {label['in_git_history']}")
         parts.append(f"In the repo's docs or code at the base commit: {label['in_docs']}")
     return "\n".join(parts)
@@ -647,6 +657,7 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
     corpus = {r["id"]: r for r in read_jsonl(repo.dir / "corpus.jsonl")}
     cands = {c["pr"]: c for c in read_jsonl(repo.work / "candidates.jsonl")}
     valid = {v["pr"]: v for v in read_jsonl(repo.work / "validated.jsonl")}
+    opened = {p["number"]: p["createdAt"] for p in read_jsonl(repo.work / "prs.jsonl")}
     problems = 0
     built = []
     for label in read_jsonl(repo.dir / "labels.jsonl"):
@@ -655,7 +666,13 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
             print(f"PR {label['pr']}: not validated")
             problems += 1
             continue
+        tid = f"{repo.name}-{cand['issue'] or cand['pr']}"
+        if args.add and (repo.dir / "tasks" / f"{tid}.json").exists():
+            continue
         own = {cand["pr"], *cand["linked"], *label.get("also_exclude", [])}
+        if label["class"] == "thread":  # the issue's discussion is one of the records
+            cand = cand | {"cutoff": opened[cand["pr"]]}
+            own = {cand["pr"]}
         exclude = sorted(i for i, r in corpus.items() if r["number"] in own)
         dropped = set(label.get("drop_tests", []))  # test function names
         kept = {k: [n for n in val[k] if function_name(n) not in dropped] for k in GRADED}
@@ -672,7 +689,6 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
             print(f"PR {label['pr']}: {'; '.join(bad)}")
             problems += 1
             continue
-        tid = f"{repo.name}-{cand['issue'] or cand['pr']}"
         task = {"id": tid, "repo": repo.name, "base_sha": cand["base_sha"]}
         task |= {"cutoff": cand["cutoff"], "prompt": label["prompt"], "class": label["class"]}
         answer = {"id": tid, "fix_sha": cand["fix_sha"], "fix_date": cand["fix_date"]}
@@ -685,8 +701,9 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
     if len({t["id"] for _, t, _ in built}) != len(built):
         raise SystemExit("two labels share an issue, nothing written")
     for name in ("tasks", "answers"):
-        shutil.rmtree(repo.dir / name, ignore_errors=True)
-        (repo.dir / name).mkdir()
+        if not args.add:
+            shutil.rmtree(repo.dir / name, ignore_errors=True)
+        (repo.dir / name).mkdir(exist_ok=True)
     for cand, task, answer in built:
         out = repo.dir / "answers" / task["id"]
         out.mkdir()
@@ -701,8 +718,9 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
         target = repo.dir / "tasks" / f"{task['id']}.json"
         target.write_text(json.dumps(task, **dump) + "\n", "utf-8")
     write_repo_json(repo, args)
-    count = sum(t["class"] == "decision" for _, t, _ in built)
-    print(f"wrote {len(built)} tasks: {count} decision, {len(built) - count} plain")
+    classes = [t["class"] for _, t, _ in built]
+    counts = ", ".join(f"{classes.count(c)} {c}" for c in ("decision", "thread", "plain"))
+    print(f"wrote {len(built)} tasks: {counts}")
 
 
 def write_repo_json(repo: Repo, args: argparse.Namespace) -> None:
@@ -748,6 +766,8 @@ def main() -> None:
     parser.add_argument("--closed-prs", action="store_true", help=help_text)
     help_text = "candidates: also take PRs that are neither named a fix nor linked to an issue"
     parser.add_argument("--any-pr", action="store_true", help=help_text)
+    help_text = "export: only add tasks that do not exist yet; leave the others as they are"
+    parser.add_argument("--add", action="store_true", help=help_text)
     parser.add_argument("--min-lines", type=int, default=10)
     parser.add_argument("--max-lines", type=int, default=250)
     parser.add_argument("--python", default="3.12")
