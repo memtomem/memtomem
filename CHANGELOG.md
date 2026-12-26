@@ -171,6 +171,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
+  (#4445).** The model loads on first use, so files replaced after the start could be loaded under
+  the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
+  model had loaded, `mem_embedding_reset(mode="apply_current")` recorded the new files while the
+  server kept embedding with the old ones. It now refuses, deletes nothing and says to restart.
+
 - **`mm memory doctor` goes on when it is refused a look at a path, and no longer calls such a
   file deleted (#4438).** A path whose `stat` the operating system refuses, usually for lack of
   search permission on a directory above it, ended the whole report with a traceback on Python
@@ -196,6 +202,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   variable, also for a directory that is already listed; index such a directory with its Index or
   Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
   entry is refused too, because a configuration with both can keep memtomem from starting.
+
+- **The Web UI sees a protected directory that an environment variable hides (#4479).** While
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaced the saved
+  `read_only_memory_dirs`, adding a memory directory could save an overlap with a saved entry. Once
+  the variable was unset, memtomem did not start, or ignored the `indexing` section of
+  `config.json`. The add now answers HTTP 409 and names the variable. It is also refused when the
+  saved protected list cannot be read without the variable.
 
 - **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
   #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
