@@ -16,6 +16,7 @@ nor ``link_worktrees``.
 from __future__ import annotations
 
 import json
+import errno
 import os
 import shutil
 import subprocess
@@ -1565,38 +1566,6 @@ def test_unreadable_prefix_identity_on_deeper_worktree_never_falls_back(
             resolve(dirs, inner, scope="project_local")
 
 
-def test_unreadable_samefile_in_prefix_check_returns_none_and_does_not_fall_back(
-    base: Path, main: Path, tier: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """``_path_at_or_below`` propagates an ``OSError`` from ``samefile`` as unknown.
-
-    The names differ by more than letter case: Windows paths compare without it,
-    and the literal check would answer before ``samefile`` is asked.
-    """
-    outer = add_worktree(main, base / "trees" / "outer", "outer")
-    inner = outer / "inner"
-    inner.mkdir()
-    other = make_repo(base, "other")
-    other_tier = register(other)
-    deeper = add_worktree(other, base / "trees" / "elsewhere" / "inner", "inner")
-    orders = ([tier, other_tier], [other_tier, tier])
-    assert [resolve(dirs, inner) for dirs in orders] == [main, main]
-    real_samefile = os.path.samefile
-
-    def denied_on_deeper(a: Path, b: Path) -> bool:
-        if Path(b) == deeper:
-            raise PermissionError(13, "Permission denied", str(b))
-        return real_samefile(a, b)
-
-    monkeypatch.setattr(dir_stats.os.path, "samefile", denied_on_deeper)
-
-    assert dir_stats._path_at_or_below(inner, deeper) is None
-    for dirs in orders:
-        assert resolve(dirs, inner) is None
-        with pytest.raises(ProjectWorktreesUnreadable):
-            resolve(dirs, inner, scope="project_local")
-
-
 @pytest.mark.parametrize("same", [True, False, None])
 def test_worktree_top_under_another_spelling_is_judged_by_identity(
     main: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch, same: bool | None
@@ -1620,21 +1589,125 @@ def test_worktree_top_under_another_spelling_is_judged_by_identity(
     assert asked == [(recorded, sibling)]
 
 
-def test_zero_inode_mount_does_not_match_unrelated_directory_by_samefile(
+def _stat_as(monkeypatch: pytest.MonkeyPatch, answers: dict[Path, object]) -> None:
+    """Answer ``os.stat`` for these paths, and for the rest from the disk."""
+    real = os.stat
+
+    def fake(path, *args, **kwargs):
+        answer = answers.get(Path(path)) if isinstance(path, (str, os.PathLike)) else None
+        if isinstance(answer, OSError):
+            raise answer
+        return answer if answer is not None else real(path, *args, **kwargs)
+
+    monkeypatch.setattr(dir_stats.os, "stat", fake)
+
+
+# Equal without letter case, and still different to a Windows path, which would
+# otherwise answer before the disk is asked.
+SPELLED, RECORDED = "STRASSE", "straße"
+
+
+@pytest.mark.parametrize(
+    ("top", "expected"),
+    [
+        (SimpleNamespace(st_ino=7, st_dev=1), True),
+        (SimpleNamespace(st_ino=8, st_dev=1), False),
+        (SimpleNamespace(st_ino=7, st_dev=2), False),
+        (FileNotFoundError(errno.ENOENT, "gone"), False),
+        (OSError(errno.ELOOP, "loop"), False),
+        (PermissionError(errno.EACCES, "denied"), None),
+    ],
+    ids=["same", "other-inode", "other-device", "missing", "loop", "unreadable"],
+)
+def test_prefix_under_another_spelling_is_judged_by_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, top: object, expected: bool | None
+) -> None:
+    named = SimpleNamespace(st_ino=7, st_dev=1)
+    _stat_as(monkeypatch, {tmp_path / SPELLED: named, tmp_path / RECORDED: top})
+
+    assert dir_stats._path_at_or_below(tmp_path / SPELLED / "gone", tmp_path / RECORDED) is expected
+
+
+def test_zero_inode_does_not_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Some mounts report inode 0 for every directory."""
+    zero = SimpleNamespace(st_ino=0, st_dev=1)
+    _stat_as(monkeypatch, {tmp_path / SPELLED: zero, tmp_path / RECORDED: zero})
+
+    assert dir_stats._path_at_or_below(tmp_path / SPELLED, tmp_path / RECORDED) is False
+
+
+def test_an_unrelated_name_is_not_looked_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    top = tmp_path / "wt"
-    other = tmp_path / "other"
-    top.mkdir()
-    other.mkdir()
-    real_stat = os.stat
-    fake_stat = SimpleNamespace(st_ino=0, st_dev=1, st_mode=top.stat().st_mode)
+    """Another project's unreadable directory must not stop the lookup here."""
+    denied = PermissionError(errno.EACCES, "denied")
+    _stat_as(monkeypatch, {tmp_path / "here": denied, tmp_path / "there": denied})
 
-    monkeypatch.setattr(dir_stats.os.path, "samefile", lambda _a, _b: True)
-    monkeypatch.setattr(
-        dir_stats.os,
-        "stat",
-        lambda p, *a, **kw: fake_stat if Path(p) == top else real_stat(p, *a, **kw),
-    )
+    assert dir_stats._path_at_or_below(tmp_path / "here" / "src", tmp_path / "there") is False
 
-    assert dir_stats._path_at_or_below(other, top) is False
+
+@pytest.mark.requires_symlinks
+def test_a_path_below_a_symlink_loop_is_in_no_worktree(
+    base: Path, main: Path, sibling: Path
+) -> None:
+    loop = base / "loop"
+    loop.symlink_to(loop)
+
+    assert dir_stats.linked_worktree_owner(loop / "a" / "b", [main], strict=True) is None
+
+
+@pytest.mark.parametrize("registered", ["own", "enclosing"])
+def test_containment_under_another_case_comes_before_the_worktree_lookup(
+    base: Path, main: Path, tier: Path, registered: str
+) -> None:
+    """The worktree lookup named the main checkout for a directory of another project."""
+    _require_case_insensitive(base)
+    (base / "Trees").mkdir()
+    run("worktree", "add", "-q", str(base / "trees" / "one"), "-b", "one", cwd=main)
+    root = base / "trees" / "one" if registered == "own" else base / "trees"
+    other_tier = register(root)
+    wt = base / "Trees" / "one"
+
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        for scope in (None, "project_local"):
+            assert os.path.samefile(resolve(dirs, wt, scope=scope), root)
+        found = project_of_directory(dirs, wt)
+        assert os.path.samefile(found.root, root)
+        assert found.relation == ("root" if registered == "own" else "inside")
+
+
+def test_unknown_containment_does_not_fall_back(
+    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registered root that cannot be compared may be the project of the directory."""
+    own = register(sibling)
+    real = dir_stats._path_at_or_below
+
+    def unreadable_own(path: Path, top: Path) -> bool | None:
+        return None if top == sibling else real(path, top)
+
+    monkeypatch.setattr(dir_stats, "_path_at_or_below", unreadable_own)
+
+    for dirs in ([tier, own], [own, tier]):
+        assert resolve(dirs, sibling) is None
+        with pytest.raises(ProjectWorktreesUnreadable):
+            resolve(dirs, sibling, scope="project_local")
+        with pytest.raises(ProjectWorktreesUnreadable):
+            project_of_directory(dirs, sibling)
+
+
+@pytest.mark.asyncio
+async def test_status_in_a_root_registered_under_another_case_names_no_worktree(
+    bm25_only_components, base: Path, main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _require_case_insensitive(base)
+    comp, _mem_dir = bm25_only_components
+    register(main)
+    renamed = main.with_name(main.name.upper())
+    comp.config.indexing.project_memory_dirs = [renamed / ".memtomem" / "memories.local"]
+    monkeypatch.chdir(main)
+
+    data = await collect_status_report(AppContext.from_components(comp))
+
+    assert data["runtime"]["project_context_root"] == str(renamed)
+    assert data["runtime"]["project_context_source"] == "cwd"

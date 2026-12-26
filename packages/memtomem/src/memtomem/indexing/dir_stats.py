@@ -6,6 +6,7 @@ import asyncio
 import errno
 import os
 import stat as stat_module
+import unicodedata
 from collections.abc import Callable, Collection, Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -342,36 +343,44 @@ def _is_no_marker(path: Path) -> bool:
 def _same_directory(a: Path, b: Path) -> bool | None:
     """Whether ``a`` and ``b`` name the same directory on disk.
 
-    Returns ``None`` when the check could not complete (for example
-    ``PermissionError``), so callers do not mistake an unreadable path for a
-    mismatch. Rejects mounts that report ``st_ino == 0`` because every
-    directory there compares equal under ``os.path.samefile``.
+    ``None`` when that could not be checked (``EACCES`` is the usual case), so
+    callers do not take an unreadable path for a mismatch. A path that is not
+    there, or loops, is no match. Nor is inode 0, which some mounts report for
+    every directory.
     """
     try:
-        if not os.path.samefile(a, b):
-            return False
-        return os.stat(b).st_ino != 0
-    except (FileNotFoundError, NotADirectoryError, ValueError):
+        first, second = os.stat(a), os.stat(b)
+    except ValueError:
         return False
-    except OSError:
-        return None
+    except OSError as exc:
+        return False if stat_error_means_absent(exc) else None
+    return second.st_ino != 0 and os.path.samestat(first, second)
+
+
+def _without_case(path: Path) -> str:
+    folded = unicodedata.normalize("NFC", str(path)).casefold()
+    return unicodedata.normalize("NFC", folded)
 
 
 def _path_at_or_below(path: Path, top: Path) -> bool | None:
     """Whether resolved ``path`` lies at or below resolved ``top``.
 
-    A literal prefix match handles a non-existent tail under ``top``; when that
-    disagrees (for instance another letter case on a case-insensitive volume),
-    the prefix of ``path`` at ``top``'s depth is compared by filesystem
-    identity (#4490). Returns ``None`` when that identity check could not
-    complete, so callers never fall back to a shallower worktree.
+    A literal prefix match handles a non-existent tail under ``top``. Where only
+    the letter case or the Unicode form of the prefix differs, the disk says
+    whether it is the same directory (#4490). ``None`` when it could not be
+    asked, so callers never fall back to a shallower match. Any other
+    difference is a mismatch without a lookup: a directory elsewhere that
+    cannot be read says nothing about ``path``.
     """
     if path.is_relative_to(top):
         return True
     depth = len(top.parts)
     if len(path.parts) < depth:
         return False
-    return _same_directory(Path(*path.parts[:depth]), top)
+    prefix = Path(*path.parts[:depth])
+    if _without_case(prefix) != _without_case(top):
+        return False
+    return _same_directory(prefix, top)
 
 
 def _worktree_names_admin(top: Path, admin: Path) -> bool | None:

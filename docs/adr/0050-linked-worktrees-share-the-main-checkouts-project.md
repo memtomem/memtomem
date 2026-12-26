@@ -20,6 +20,12 @@ own (which keeps its own project and its own review-coverage set, ADR-0040),
 and a registered directory that happens to contain another repository's
 worktree.
 
+One case is added (#4490). A registered root whose spelling differs from the
+path in letter case or Unicode form only is compared on disk, as D2 does for a
+worktree. Otherwise D2 would answer for a directory that has a registered
+project of its own. When the disk cannot tell, the answer is unknown and D5
+applies.
+
 ### D2. A path no registered root contains may be a listed worktree
 
 Only when containment finds nothing: for each registered project root `R`
@@ -79,6 +85,8 @@ could not be read might change the answer:
 
 - the list, a record, or the directory a record names — the worktree cannot
   be placed, so it may be the one the caller is in;
+- whether a registered root or a worktree's top that differs from the path in
+  letter case or Unicode form only is the same directory;
 - the `.git` file of a worktree that holds the caller's directory and is
   deeper than the deepest worktree confirmed.
 

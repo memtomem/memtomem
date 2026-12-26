@@ -524,6 +524,7 @@ async def collect_status_report(app: AppContext) -> dict:
     )
 
     from memtomem.errors import ProjectDirUnavailable
+    from memtomem.indexing.dir_stats import _path_at_or_below
 
     # A looping registered directory makes the lookup refuse (#3987); the
     # report says so instead of failing, and claims no project context.
@@ -540,7 +541,7 @@ async def collect_status_report(app: AppContext) -> dict:
         project_root is not None
         and bound_root is None
         and cwd is not None
-        and not cwd.is_relative_to(project_root)
+        and _path_at_or_below(cwd, project_root) is False
     )
 
     stored = getattr(app.storage, "stored_embedding_info", None)
