@@ -12409,7 +12409,7 @@ class TestStepHeaderPosition:
         assert "8. Language" in out
         assert "9. Claude Code Hooks" in out
         assert "10. Connect to AI Editor" in out
-        assert "Select [1]: 3" in out
+        assert "Select [5]: 3" in out
         assert not (tmp_path / ".mcp.json").exists()
 
     def test_default_preset_flow_renumbers_from_picker(

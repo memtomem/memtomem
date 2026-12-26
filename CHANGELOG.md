@@ -99,6 +99,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **The default connection of `mm init` is the Claude Code plugin.** With `claude` on `PATH`,
+  Enter registered a server by hand, which `mm doctor --claude-mcp` then reported as a duplicate
+  risk beside the plugin the README installs. The wizard now offers the plugin as choice 5 and
+  selects it by default, and `--mcp plugin` does the same in scripts. If the plugin cannot be
+  installed, its own launch command is registered instead, which the check accepts. Choices 1 to 4
+  and `--mcp claude` work as before.
+
 - **Accepting the defaults of `mm init` now leaves something to find.** The wizard asked whether to
   index the notes it found with No as the default, and asked nothing on a machine without notes, so
   pressing Enter ended in an empty store. The prompt now defaults to Yes, for large folders too, with

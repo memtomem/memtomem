@@ -1677,8 +1677,16 @@ def _step_mcp(state: dict) -> None:
     click.echo("        it already bundles the server, and a manual entry would run a")
     click.echo("        second copy against the same store)")
     click.echo("    [4] Kimi Code (write ~/.kimi-code/mcp.json or $KIMI_CODE_HOME/mcp.json)")
-    default = 1 if claude_found else 3
-    state["mcp_choice"] = nav_prompt("  Select", type=click.IntRange(1, 4), default=default)
+    if claude_found:
+        click.echo("    [5] Claude Code plugin (recommended: the server and the memory workflows;")
+        click.echo("        installs memtomem@memtomem for your user account)")
+    else:
+        click.echo("    [5] Claude Code plugin (claude CLI not found on PATH)")
+    # The plugin, not [1]: `mm doctor --claude-mcp` reports a server registered by
+    # [1] as a duplicate risk, because the plugin the README installs would run a
+    # second one beside it.
+    default = 5 if claude_found else 3
+    state["mcp_choice"] = nav_prompt("  Select", type=click.IntRange(1, 5), default=default)
     click.echo()
 
 
@@ -1703,7 +1711,7 @@ def _emit_plugin_coexistence_note() -> None:
 
 
 def _preflight_mcp_choice(choice: int, *, registration: bool = False) -> bool:
-    if choice not in (1, 2):
+    if choice not in (1, 2, 5):
         return True
     from memtomem.cli._claude_mcp import preflight
 
@@ -4743,6 +4751,16 @@ def _write_config_and_summary(
         kimi_path = _write_kimi_mcp_json(server_cmd, server_args, mcp_env)
         wrote_registration = True
         click.echo(f"  Kimi Code MCP config: wrote {scrub_text(str(kimi_path))}")
+    elif mcp_choice == 5:
+        from memtomem.cli._agent_connect import connect_claude
+
+        click.echo("  Installing the Claude Code plugin...")
+        outcome = connect_claude()
+        if outcome.status == "failed":
+            click.secho(f"  Claude Code: not connected. {outcome.detail}", fg="yellow")
+        else:
+            note = f" ({outcome.detail})" if outcome.detail else ""
+            click.secho(f"  Claude Code: connected{note}", fg="green")
 
     # Summary
     click.echo()
@@ -5420,7 +5438,7 @@ def _override_from_flags(
 
 
 # ``--mcp`` value → the connect step's menu number (see ``_step_mcp``).
-_MCP_MODE_CHOICES: dict[str, int] = {"claude": 1, "json": 2, "skip": 3, "kimi": 4}
+_MCP_MODE_CHOICES: dict[str, int] = {"claude": 1, "json": 2, "skip": 3, "kimi": 4, "plugin": 5}
 
 
 _MODEL_DIMS: dict[str, int] = {
@@ -5501,10 +5519,11 @@ def _model_dimension(provider: str | None, model: str, fallback: int) -> int:
 @click.option(
     "--mcp",
     "mcp_mode",
-    type=click.Choice(["claude", "kimi", "json", "skip"]),
+    type=click.Choice(["claude", "plugin", "kimi", "json", "skip"]),
     default=None,
     help=(
-        "Connect an editor: claude (runs `claude mcp add`, user scope), "
+        "Connect an editor: plugin (installs the Claude Code plugin, user scope), "
+        "claude (runs `claude mcp add`, user scope), "
         "json (writes ./.mcp.json in the current directory), "
         "kimi (writes Kimi Code's mcp.json), or skip."
     ),
@@ -5650,8 +5669,8 @@ def init(
 
     # Explicit requests are checked before wizard steps can create memory
     # directories or settings. --mcp skip / kimi do not inspect Claude.
-    if mcp_mode in ("claude", "json"):
-        _preflight_mcp_choice(1 if mcp_mode == "claude" else 2)
+    if mcp_mode in ("claude", "json", "plugin"):
+        _preflight_mcp_choice(_MCP_MODE_CHOICES[mcp_mode])
     # Before any branch runs its steps, so `_step_mcp` does not ask a question whose
     # answer the flag would discard: the picker branch applies the preset-field flags
     # only after its steps, and the Advanced paths do not apply them at all (#3515).

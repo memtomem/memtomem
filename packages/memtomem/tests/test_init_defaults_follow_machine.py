@@ -125,7 +125,7 @@ def test_workspace_python_finds_the_windows_layout(tmp_path: Path) -> None:
     assert init_cmd._workspace_python({"_profile": _Profile("source", tmp_path)}) == py
 
 
-@pytest.mark.parametrize(("found", "expected"), [(True, 1), (False, 3)])
+@pytest.mark.parametrize(("found", "expected"), [(True, 5), (False, 3)])
 def test_enter_at_connect_step_follows_the_claude_cli(
     monkeypatch: pytest.MonkeyPatch, found: bool, expected: int
 ) -> None:
