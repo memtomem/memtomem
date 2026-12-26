@@ -48,13 +48,14 @@ def _load(path: Path = _MODULE) -> ModuleType:
 qm = _load()
 
 
-# The real dispatcher, with a recall deadline that a slow machine cannot reach. The deadline has
-# its own tests, which do not measure time.
+# The real dispatcher, with time limits that a slow machine cannot reach. Each limit has its own
+# test, in this process.
 _LAUNCH = f"""
 import runpy, sys
 sys.path.insert(0, {str(_PLUGIN / "bin")!r})
 import quiet_memory
 quiet_memory.RECALL_DEADLINE_S = 600.0
+quiet_memory.GIT_DEADLINE_S = quiet_memory.PUBLISH_WAIT_S = 60.0
 sys.argv = [{str(_DISPATCHER)!r}, sys.argv[1]]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """

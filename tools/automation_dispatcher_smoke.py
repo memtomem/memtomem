@@ -30,6 +30,7 @@ sys.path.insert(0, {bin!r})
 import quiet_memory
 
 quiet_memory.RECALL_DEADLINE_S = 600.0
+quiet_memory.GIT_DEADLINE_S = quiet_memory.PUBLISH_WAIT_S = 60.0
 sys.argv[0] = {dispatcher!r}
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
@@ -234,7 +235,7 @@ def _run_quiet_memory(quiet: Scenario) -> None:
         del quiet.env[name]
     quiet.env.update(HOME=str(home), USERPROFILE=str(home))
     quiet.env["CLAUDE_PLUGIN_OPTION_QUIET_MEMORY"] = "true"
-    # A slow runner must still find the note, so this launcher lifts the recall deadline.
+    # A slow runner must still find the note, so this launcher lifts the time limits.
     launcher = quiet.cwd.parent / "launch.py"
     launcher.write_text(
         _QUIET_LAUNCH.format(dispatcher=str(quiet.dispatcher), bin=str(quiet.dispatcher.parent)),
