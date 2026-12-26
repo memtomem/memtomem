@@ -4151,7 +4151,9 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     For existing installs with the legacy flag still True, this helper:
 
     1. Enumerates :func:`_canonical_provider_dirs` (narrowed scope).
-    2. Appends each one not already in ``memory_dirs``.
+    2. Appends each one not already in ``memory_dirs``, except those that
+       overlap a ``read_only_memory_dirs`` entry. With both saved, the next
+       load can fail or ignore this file's ``indexing`` section (#4524).
     3. Flips ``auto_discover`` to False in-memory.
     4. Persists the result to ``~/.memtomem/config.json`` (atomic write)
        so subsequent startups see the explicit entries and skip migration.
@@ -4160,6 +4162,10 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     is the only path that adds provider dirs there. The flag's deprecated
     True default still applies in-memory but never triggers without a
     config.json on disk to update — startup runtime no longer reads it.
+
+    Entries that an environment variable hides count as protected too: they
+    apply again once it is unset. The migration waits, flag and file unchanged,
+    while they cannot be read or overlap the list in use, which it would save.
     """
     if not config.indexing.auto_discover:
         return  # already migrated, or explicitly opted out
@@ -4176,8 +4182,43 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     if not config_path.exists():
         return  # fresh install — wizard handles provider dirs explicitly
 
+    import logging
+
+    from memtomem.config_signature import _build_config
+    from memtomem.errors import ConfigError
+    from memtomem.storage.sqlite_helpers import roots_overlap
+
+    _log = logging.getLogger(__name__)
+    bare, variables = environment_without_indexing_fields(os.environ, {_PROTECTION_FIELD})
+    names = " and ".join(variables)
+    hidden: list[Path] = []
+    try:
+        if variables:
+            hidden = _build_config(
+                quiet=True, strict_overrides=False, validate_profile=False, _environ=bare
+            ).indexing.read_only_memory_dirs
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        # Paths and validator messages come from the files.
+        _log.warning(
+            "%s",
+            scrub_text(
+                "Skipped the auto_discover migration: the saved read_only_memory_dirs "
+                f"cannot be read without {names}: {exc}"
+            ),
+        )
+        return
+    if any(roots_overlap(d, entry) for d in config.indexing.memory_dirs for entry in hidden):
+        _log.warning(
+            "Skipped the auto_discover migration: memory_dirs overlaps a saved "
+            "read_only_memory_dirs entry that %s replaces",
+            names,
+        )
+        return
+
     existing = {Path(d).expanduser().resolve() for d in config.indexing.memory_dirs}
-    new_dirs = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
+    found = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
+    protected = [*config.indexing.read_only_memory_dirs, *hidden]
+    new_dirs = [d for d in found if not any(roots_overlap(d, entry) for entry in protected)]
 
     config.indexing.memory_dirs.extend(new_dirs)
     config.indexing.auto_discover = False
@@ -4192,12 +4233,12 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     if not _persist_auto_discover_migration(config_path, config):
         return
 
-    import logging
-
-    logging.getLogger(__name__).info(
-        "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s). "
+    _log.info(
+        "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s), left out %d "
+        "that read_only_memory_dirs protects. "
         "See %s (auto_discover is deprecated and will be removed).",
         len(new_dirs),
+        len(found) - len(new_dirs),
         config_path,
     )
 

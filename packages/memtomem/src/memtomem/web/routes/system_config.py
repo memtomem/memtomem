@@ -51,7 +51,7 @@ from memtomem.storage.sqlite_helpers import (
     fold_path_form,
     norm_path,
     resolve_path,
-    resolves_under_any_root,
+    roots_overlap,
 )
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
@@ -1037,10 +1037,6 @@ def _refuse_if_env_sets_memory_dirs() -> None:
     )
 
 
-def _roots_overlap(one: Path, other: Path) -> bool:
-    return resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one])
-
-
 def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
     """Refuse a new writable root that overlaps a ``read_only_memory_dirs`` entry.
 
@@ -1050,7 +1046,7 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
     under another case, since the caller creates the directory next.
     """
     for entry in protected:
-        if _roots_overlap(resolved, entry):
+        if roots_overlap(resolved, entry):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1096,7 +1092,7 @@ def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
         ) from exc
     for root in writable:
         for entry in hidden:
-            if _roots_overlap(root, entry):
+            if roots_overlap(root, entry):
                 raise HTTPException(
                     status_code=409,
                     detail=(
