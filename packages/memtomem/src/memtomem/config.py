@@ -2567,6 +2567,7 @@ def _reset_load_diagnostics(config: object, layer: Literal["config.json", "confi
     """
     if layer == "config.json" and isinstance(config, Mem2MemConfig):
         config._override_sets_memory_dirs = False
+        config._deferred_memory_dirs = None
     diagnostics = getattr(config, "_load_diagnostics", None)
     if diagnostics is None:
         return
