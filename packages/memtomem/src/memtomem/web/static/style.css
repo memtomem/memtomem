@@ -5326,6 +5326,11 @@ button.ctx-runtime-chip--greyed:focus-visible {
      stay stuck over the content. */
   .config-browser,
   .ctx-control-bar { position: static; }
+  /* Help opens from the start of its line: centred on its icon it left the
+     pane, and even closed it could make the pane scroll sideways. */
+  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) { position: relative; }
+  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) .help-tip { position: static; }
+  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) .help-tip::after { left: 0; transform: none; }
   .help-tip[tabindex] {
     display: inline-flex;
     align-items: center;
@@ -5427,11 +5432,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
   .harness-header { align-items: stretch; flex-wrap: wrap; }
   .harness-table { min-width: 640px; }
   .ctx-control-bar { align-items: stretch; }
-  /* Help opens from the start of its line: centred on its icon it left the
-     screen, and even closed it could make the pane scroll sideways. */
-  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) { position: relative; }
-  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) .help-tip { position: static; }
-  :is(.ctx-header-title, .ctx-tier-switcher, .ctx-overview-runtimes) .help-tip::after { left: 0; transform: none; }
 }
 
 
