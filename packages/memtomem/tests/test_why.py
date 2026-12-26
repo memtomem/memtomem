@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -201,7 +202,7 @@ def test_a_damaged_or_unusable_index_does_not_stop_the_answer(project: Path) -> 
     state.mkdir(parents=True)
     (state / "index.db").write_bytes(b"not a database" * 100)
     assert ask(project, "parser walrus")
-    with sqlite3.connect(state / "index.db") as db:
+    with closing(sqlite3.connect(state / "index.db")) as db:
         assert db.execute("SELECT count(*) FROM commits").fetchone()[0] == 1
     (state / "index.db").unlink()
     (state / "index.db").mkdir()
