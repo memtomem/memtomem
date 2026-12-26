@@ -50,19 +50,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   only when it matches the current work.** The new option, **Quiet memory**, is off by default;
   installing or upgrading the plugin saves and shows nothing until you turn it on in the plugin's
   options or `/config`. With the option off, the plugin does start a short process for each `git`
-  command Claude runs, which exits without doing anything. When on, it saves short notes from
-  commits Claude makes and from responses that state a cause or a decision. Each note is a
-  Markdown file under `~/.memtomem/quiet-memory/<project>/`, which `mm search` does not see. While
-  it is on, the search on every prompt is replaced by a local lookup that adds nothing unless rare
-  words, names, files or code lines match, and never more than 500 characters. A line tells you
-  what was saved or shown and why. `/memtomem-automation:memories` lists the notes,
-  `/memtomem-automation:undo` takes back the last save, a session's or all of them, and
-  `/memtomem-automation:restore` reverses that. It uses no language model and no network. A
-  response or a commit whose message or file names seem to contain a password, key or token is not
-  saved. When only its changed lines do, the commit keeps its message and file names and nothing
-  from the lines of any file, and it is not saved if the message or a file name seems to repeat
-  what was found. Lock files, other generated files and changes beyond 60,000 characters are not
-  checked, and none of their lines is stored in any form.
+  command Claude runs, which exits without doing anything. When on, it saves short notes from the
+  messages of commits Claude makes. Each note is a Markdown file under
+  `~/.memtomem/quiet-memory/<project>/`, which `mm search` does not see. While it is on, the
+  search on every prompt is replaced by a local lookup that adds nothing unless rare words, names,
+  files or code lines match, and never more than 500 characters. A line tells you what was saved
+  or shown and why. `/memtomem-automation:memories` lists the notes, `/memtomem-automation:undo`
+  takes back the last save, a session's or all of them, and `/memtomem-automation:restore`
+  reverses that. It uses no language model and no network. A commit whose message or file names
+  seem to contain a password, key or token is not saved. When only its changed lines do, the
+  commit keeps its message and file names and nothing from the lines of any file, and it is not
+  saved if the message or a file name seems to repeat what was found. Lock files, other generated
+  files and changes beyond 60,000 characters are not checked, and none of their lines is stored in
+  any form.
 
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
   `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and

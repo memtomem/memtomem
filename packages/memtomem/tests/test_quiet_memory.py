@@ -132,9 +132,10 @@ class Sandbox:
         fields = {"duration_ms": 9000, "tool_name": "Bash", **fields}
         return self.hook("PostToolUse", session, tool_input={"command": command}, **fields)
 
-    def note(self, text: str, session: str = "s1", **fields: object) -> dict:
-        """End a response that states *text*, which saves it when it is a conclusion."""
-        return self.hook("Stop", session, last_assistant_message=text, **fields)
+    def note(self, name: str, session: str = "s1", cwd: Path | None = None) -> dict:
+        """Commit a fix about *name*, as a session does, which saves it."""
+        self.commit(f"{name}.py", f"{name} = True\n", f"fix: the cause was {name}", cwd=cwd)
+        return self.committed(session, cwd=str(cwd or self.repo))
 
     def ask(self, prompt: str = _ASK, session: str = "s2") -> str:
         out = self.hook("UserPromptSubmit", session, prompt=prompt)
@@ -405,14 +406,6 @@ def test_a_large_file_that_is_not_read_does_not_cut_the_next_one_open(box: Sandb
     assert "names" not in meta and "lines" not in meta
 
 
-def test_messages_with_a_secret_save_nothing(box: Sandbox) -> None:
-    token = _fake_token()
-    box.hook("Stop", last_assistant_message=f"The cause was `old_token`. It was {token}.")
-    assert box.files() == []
-    assert box.log().count("save skipped") == 1
-    assert token not in box.log()
-
-
 # -- capture ---------------------------------------------------------------------------------
 
 
@@ -614,35 +607,15 @@ def test_linked_worktree_shares_the_project_and_a_forged_one_does_not(
     assert qm.find_project(str(forged))[1] == os.path.realpath(forged)
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
+def test_a_response_never_becomes_a_note(box: Sandbox) -> None:
+    for text in (
         "The root cause was a stale lock in `take_lock`.",
         "We decided to keep `retry_limit` at 3 so that shutdown stays short.",
         "원인은 `take_lock`이 잠금을 풀지 않은 것이었습니다.",
-        "재시도 횟수는 `retry_limit`으로 제한하기로 했습니다.",
-    ],
-)
-def test_conclusions_are_saved(box: Sandbox, text: str) -> None:
-    box.hook("Stop", last_assistant_message=f"I ran the tests.\n\n{text}\n\nAll done.")
-    (path,) = box.files()
-    assert qm.parse_memory(path.read_text(encoding="utf-8"))[1] == text
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "I updated `take_lock` and the tests pass.",
-        "The root cause might be a stale lock in `take_lock`.",
-        "The root cause was a bad cable.",
-        "Was the root cause in `take_lock`? The cause was `take_lock`, right?",
-        "```\nThe root cause was `take_lock`.\n```",
-        "아마 원인은 `take_lock`인 것 같습니다.",
-    ],
-)
-def test_other_assistant_text_is_not_saved(box: Sandbox, text: str) -> None:
-    assert box.hook("Stop", last_assistant_message=text) == {}
+    ):
+        assert box.hook("Stop", last_assistant_message=text) == {}
     assert box.files() == []
+    assert not (box.data / "quiet").exists()
 
 
 def test_a_prompt_never_becomes_a_note(box: Sandbox) -> None:
@@ -1117,9 +1090,9 @@ def test_a_locked_index_does_not_hold_the_prompt(saved: Sandbox) -> None:
     try:
         (saved.files()[0].parent / "new.md").write_text("another note\n", encoding="utf-8")
         saved.ask()
-        out = saved.note("The cause was `push_gate`.")
+        out = saved.note("push_gate")
         # The file is the memory. The index catches up later.
-        assert "saved a decision" in out["systemMessage"]
+        assert "saved a fix" in out["systemMessage"]
     finally:
         db.execute("ROLLBACK")
         db.close()
@@ -1170,7 +1143,7 @@ def test_a_save_is_announced_even_when_the_index_cannot_be_opened(saved: Sandbox
     index.mkdir(parents=True)  # SQLite cannot open a folder
     assert saved.ask() == ""
     assert "quiet memory skipped UserPromptSubmit: OperationalError" in saved.log()
-    assert "saved a decision" in saved.note("The cause was `push_gate`.")["systemMessage"]
+    assert "saved a fix" in saved.note("push_gate")["systemMessage"]
 
 
 @pytest.mark.parametrize("event", ["UserPromptSubmit", "PostToolUse", "Stop", "SessionStart"])
@@ -1260,22 +1233,6 @@ def test_an_edit_in_another_project_shows_nothing(saved: Sandbox, tmp_path: Path
     assert _edit(saved, path, _CODE, "x\n", session="s4", cwd=str(linked)) != {}
 
 
-def test_a_turn_that_edited_another_project_saves_no_conclusion(
-    box: Sandbox, tmp_path: Path
-) -> None:
-    other = tmp_path / "other"
-    other.mkdir()
-    box.git("init", "-q", cwd=other)
-    text = "The root cause was a stale lock in `private_b_lock`."
-    _edit(box, str(other / "b.py"), "a", "b", session="s1")
-    assert box.note(text) == {}
-    assert box.files() == []
-    # The next turn starts afresh, and an edit in the session's own project changes nothing.
-    box.ask("ok, go on", session="s1")
-    _edit(box, "a.py", "a", "b", session="s1")
-    assert "saved a decision" in box.note(text)["systemMessage"]
-
-
 def test_a_folder_without_git_is_not_part_of_an_unrelated_project(
     box: Sandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1289,7 +1246,7 @@ def test_a_folder_without_git_is_not_part_of_an_unrelated_project(
 
 
 def test_a_prompt_with_a_secret_leaves_no_trace(saved: Sandbox) -> None:
-    saved.note("The cause was `push_gate`.", session="s2")
+    saved.note("push_gate", session="s2")
     saved.ask(_WEAK_ASK)
     folder = next((saved.data / "quiet/sessions/s2").glob("*/last-prompt")).parent
     before = sorted(path.name for path in folder.iterdir())
@@ -1317,7 +1274,8 @@ def test_a_self_made_worktree_record_does_not_open_a_project(
 def test_a_secret_that_appears_once_marks_are_removed_is_not_saved(
     box: Sandbox, label: str
 ) -> None:
-    box.note(f"The cause was {label}={_wide_token()} in take_lock.py.")
+    box.commit("a.py", _CODE, _SUBJECT, f"The cause was {label}={_wide_token()} in take_lock.py.")
+    assert box.committed() == {}
     assert box.files() == []
 
 
@@ -1342,12 +1300,14 @@ def test_undo_by_id_and_history_stay_in_one_project(saved: Sandbox, tmp_path: Pa
     other = tmp_path / "other"
     other.mkdir()
     saved.git("init", "-q", cwd=other)
-    for where in (saved.repo, other):
-        saved.note("The cause was frob_table before widget_map.", "s5", cwd=str(where))
-    ours, theirs = [p for p in saved.files() if p.name.startswith("note-")]
-    assert ours.name == theirs.name
+    # The same commit in two clones.
+    saved.note("frob_table", session="s5")
+    (ours,) = [p for p in saved.files() if "frob_table" in p.read_text(encoding="utf-8")]
+    theirs = ours.parent.parent / qm.project_name(os.path.realpath(other)) / ours.name
+    theirs.parent.mkdir()
+    shutil.copy(ours, theirs)
     # Shown in the other project, in a session that then moves here: a separate record.
-    ask = "is frob_table called before widget_map?"
+    ask = "why is frob_table.py so slow, is frob_table the cause?"
     assert saved.hook("UserPromptSubmit", "s6", prompt=ask, cwd=str(other)) != {}
     assert saved.run("list").count("never shown") == 2
     assert "frob_table" in saved.ask(ask, session="s6")
@@ -1365,17 +1325,11 @@ def test_a_memory_command_leaves_the_last_request_in_place(saved: Sandbox) -> No
     assert state.read_text(encoding="utf-8") == before
 
 
-def test_conclusions_that_differ_in_a_number_or_sign_are_both_kept(tmp_path: Path) -> None:
-    store = qm.open_store(tmp_path / "notes")
-    texts = [f"We decided to set `retry_limit` to {value}." for value in ("3", "5", "-5", "5 5")]
-    assert [qm.capture_conclusions(store, text)[0].text for text in texts] == texts
-    assert qm.capture_conclusions(store, texts[0]) == []
-
-
 def test_undo_last_takes_back_exactly_one_event(box: Sandbox) -> None:
-    box.note("The cause was `push_gate`.")
-    two = "The root cause was `take_lock`. The fix was to release `lock_file`."
-    box.hook("Stop", last_assistant_message=two)
+    box.note("push_gate")
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)
+    box.commit("b.py", _CODE, "fix: release the lock file on exit", _BODY)
+    box.committed(command="git commit -m x && git commit -m y")
     # The same second and session for all three, as in a quick exchange.
     for path in box.files():
         raw = path.read_text(encoding="utf-8")
@@ -1383,28 +1337,6 @@ def test_undo_last_takes_back_exactly_one_event(box: Sandbox) -> None:
     assert "Undone: 2 memories" in box.run("undo")
     (left,) = box.files()
     assert "push_gate" in left.read_text(encoding="utf-8")
-
-
-def test_two_commits_in_one_call_are_one_event(box: Sandbox) -> None:
-    box.commit("a.py", _CODE, _SUBJECT, _BODY)
-    box.commit("b.py", _CODE, "fix: release the lock file on exit", _BODY)
-    box.committed(command="git commit -m x && git commit -m y")
-    assert len(box.files()) == 2
-    assert "Undone: 2 memories" in box.run("undo")
-
-
-def test_claude_repeating_an_undone_note_does_not_save_it_again(box: Sandbox) -> None:
-    text = "The root cause was a stale lock in `take_lock`."
-    box.commit("a.py", _CODE, _SUBJECT, text)
-    box.committed()
-    box.hook("UserPromptSubmit", prompt="/memtomem-automation:undo")
-    assert "Undone: 1 memory" in box.run("undo")
-    assert box.hook("Stop", last_assistant_message=f"Undone.\n\n{text}") == {}
-    assert box.files() == []
-    # The next ordinary turn saves again.
-    box.hook("UserPromptSubmit", prompt="ok, go on")
-    box.hook("Stop", last_assistant_message="The root cause was `other_lock`.")
-    assert len(box.files()) == 1
 
 
 @pytest.mark.parametrize("role", ["COMMITTER", "AUTHOR"])
@@ -1585,7 +1517,7 @@ def test_a_note_never_answers_for_the_one_whose_row_it_took(
 def test_a_save_is_announced_when_the_session_record_cannot_be_written(box: Sandbox) -> None:
     (box.data / "quiet").mkdir()
     (box.data / "quiet/sessions").write_text("not a folder", encoding="utf-8")
-    assert "saved a decision" in box.note("The cause was `push_gate`.")["systemMessage"]
+    assert "saved a fix" in box.note("push_gate")["systemMessage"]
 
 
 def test_one_very_long_word_does_not_hold_the_prompt() -> None:
@@ -1636,16 +1568,16 @@ def test_list_says_where_a_memory_came_from_and_why_it_was_shown(saved: Sandbox)
 
 
 def test_undo_stops_a_memory_and_restore_brings_it_back(saved: Sandbox) -> None:
-    saved.note("The cause was `push_gate`.")
+    saved.note("push_gate")
     assert len(saved.files()) == 2
     assert "Undone: 1 memory" in saved.run("undo")
     (left,) = saved.files()
-    assert left.name.startswith("commit-")
+    assert _BODY in left.read_text(encoding="utf-8")
     assert "Undone: 1 memory" in saved.run("undo", "last")
     assert saved.files() == []
     assert saved.ask() == ""
-    # Saying it again does not bring back what was undone.
-    assert saved.note("The cause was `push_gate`.", session="s9") == {}
+    # Another commit right after it does not bring back what was undone.
+    assert saved.committed(session="s9") == {}
     assert saved.files() == []
     assert "Restored: 1 memory" in saved.run("restore")
     assert _BODY in saved.ask(session="s3")
@@ -1662,9 +1594,8 @@ def test_undo_takes_back_what_this_session_just_saved_elsewhere(
     other = tmp_path / "other"
     other.mkdir()
     saved.git("init", "-q", cwd=other)
-    saved.note("The cause was `push_gate`.", session="s9", cwd=str(other))
+    saved.note("push_gate", session="s9", cwd=other)
     # Another session's save in another project is not this session's to undo.
-    assert "commit-" in saved.files()[0].name + saved.files()[1].name
     saved.commit("b.py", _CODE, "fix: release the lock file on exit", _BODY, cwd=other)
     saved.committed(command=f'git -C "{other}" commit -m x')
     assert len(saved.files()) == 3
@@ -1727,9 +1658,24 @@ def test_undo_leaves_no_words_in_the_index_file(saved: Sandbox, folded: bool) ->
     assert words() == set()
 
 
+def test_the_last_undo_is_the_one_restored_across_a_full_second(
+    saved: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(saved.home))
+    monkeypatch.setenv("USERPROFILE", str(saved.home))
+    saved.note("push_gate")
+    times = iter([1_800_000_000_999_999_999, 1_800_000_001_000_000_001])
+    monkeypatch.setattr(qm.time, "time_ns", lambda: next(times))
+    first, second = saved.files()
+    for path in (first, second):
+        qm.move_to_trash([(str(path.parent), path.name)], "undo")
+    assert "Restored: 1 memory" in qm.command_restore(str(saved.data))
+    assert saved.files() == [second]
+
+
 def test_undo_a_session_a_note_or_everything(saved: Sandbox, tmp_path: Path) -> None:
-    saved.note("The cause was `push_gate`.", session="s5")
-    saved.note("The cause was `lint_gate`.", session="s5")
+    saved.note("push_gate", session="s5")
+    saved.note("lint_gate", session="s5")
     assert "Undone: 2 memories" in saved.run("undo", "session", session="s5")
     (left,) = saved.files()
     assert "Nothing to undo" in saved.run("undo", "note-unknown")
@@ -1739,7 +1685,7 @@ def test_undo_a_session_a_note_or_everything(saved: Sandbox, tmp_path: Path) -> 
     other = tmp_path / "other"
     other.mkdir()
     saved.git("init", "-q", cwd=other)
-    saved.note("The cause was `rebase_gate`.", session="s6", cwd=str(other))
+    saved.note("rebase_gate", session="s6", cwd=other)
     assert len(saved.files()) == 2
     assert "Undone: 2 memories" in saved.run("undo", "all")
     assert saved.files() == []

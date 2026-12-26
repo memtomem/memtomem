@@ -966,8 +966,8 @@ def source_label(meta: Dict[str, Any]) -> str:
     date = str(meta.get("created", ""))[:10]
     if meta.get("from") == "commit":
         source = "commit " + source[:9]
-    elif source:
-        source = "session " + source[:8]
+    else:  # written by hand
+        source = source[:20]
     return ", ".join(part for part in (_safe(source), _safe(date)) if part)
 
 
@@ -1145,55 +1145,6 @@ def _iso(value: Any) -> str:
         return value
     seconds = float(value) if value else time.time()
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
-
-
-_HEDGE = (
-    r"(?i)\b(?:might|maybe|perhaps|probably|possibly|could be|may be|not sure|likely|seems?"
-    r"|appears?|if (?:you|we)|would you|should (?:i|we)|let me)\b|아마|수도 있|것 같|추정|할까"
-)
-_CONCLUSION = (
-    r"(?i)\b(?:the )?(?:root |actual |real |underlying )?cause (?:was|is|turned out)\b"
-    r"|\b(?:was|were|is) caused by\b|\b(?:i|we) (?:decided|chose|settled|went with|opted)\b"
-    r"|\bthe fix (?:was|is) to\b|\bthe (?:bug|problem|failure|crash) (?:was|came from)\b"
-    r"|\b(?:i|we) (?:used|kept|picked) .{3,80} (?:instead of|rather than|because)\b"
-    r"|원인은|원인이었|때문이었|때문에 (?:실패|깨|멈|오류|죽)|하기로 (?:했|결정|정)|(?:로|으로) 결정했"
-    r"|대신 .{2,60}(?:썼|사용했|택했|선택했|바꿨)"
-)
-
-
-def capture_conclusions(
-    store: Store, text: str, session: str = "", event: str = ""
-) -> List[Memory]:
-    """Save the causes and decisions that an assistant message states, at most two."""
-    found = [
-        sentence
-        for sentence in _sentences(text[:20_000])
-        if 12 <= len(sentence) <= MAX_TEXT_CHARS
-        and not sentence.endswith("?")
-        and re.search(_CONCLUSION, sentence)
-        and not re.search(_HEDGE, sentence)
-        # Without a name or a file, nothing later could tell when the note matters.
-        and (_names_in(sentence) or _paths_in(sentence))
-    ][:2]
-    if found and has_secret(text):
-        store.log("save skipped: the message contains something that looks like a secret")
-        return []
-    saved = []
-    for sentence in found:
-        meta = {
-            "kind": "decision",
-            "from": "assistant",
-            "source": session,
-            "created": _iso(None),
-            "saved": _iso(None),
-            "session": session,
-            "event": event,
-            "files": _paths_in(sentence),
-        }
-        # Every word, number and sign counts for the id.
-        key = _digest(sentence.casefold().rstrip(" .!~。"), 8)
-        saved.append(store.save("note-" + key, meta, sentence))
-    return [memory for memory in saved if memory]
 
 
 # --------------------------------------------------------------------------------------------
@@ -1620,21 +1571,6 @@ class Session:
             session_id if re.match(r"[A-Za-z0-9_-]{1,64}$", session_id) else _digest(session_id, 8)
         )
         self.folder = os.path.join(data, "quiet", "sessions", safe, project)
-        self.turn = os.path.dirname(self.folder)
-
-    # Facts about the turn that keep Stop from saving: "command", it began with a memory command,
-    # and Claude then repeats the notes; "elsewhere", it edited a file of another project.
-
-    def marked(self, fact: str) -> bool:
-        return os.path.exists(os.path.join(self.turn, fact))
-
-    def mark(self, fact: str, on: bool) -> None:
-        if on:
-            os.makedirs(self.turn, mode=0o700, exist_ok=True)
-            with open(os.path.join(self.turn, fact), "w", encoding="utf-8"):
-                pass
-        elif self.marked(fact):
-            os.unlink(os.path.join(self.turn, fact))
 
     def seen(self) -> Set[str]:
         try:
@@ -1853,10 +1789,7 @@ def _saved_line(memories: List[Memory]) -> str:
         what = kinds.get(memories[0].kind, "a note")
     else:
         what = f"{len(memories)} notes"
-    origin = "from the commit" if memories[0].memory_id.startswith("commit-") else ""
-    return _safe(f"memtomem saved {what} {origin}: {shown} · undo: {UNDO_COMMAND}").replace(
-        " :", ":"
-    )
+    return _safe(f"memtomem saved {what} from the commit: {shown} · undo: {UNDO_COMMAND}")
 
 
 def _shown_line(shown: List[Surfaced]) -> str:
@@ -1930,17 +1863,12 @@ class Hook:
         if not isinstance(prompt, str) or not prompt.strip():
             return
         store = self.store(find_project(self.cwd)[1])
-        try:
-            self.session.mark("command", bool(re.search(_COMMAND, prompt[-400:])))
-            self.session.mark("elsewhere", False)
-        except OSError:
-            pass
         # Not typed by the user: agent reports and messages between sessions.
         if re.match(r"\s*<(?!pasted_content|ide_|system-reminder)[a-z]", prompt):
             return
         if not os.path.isdir(store.folder):
             return
-        command = self.session.marked("command")
+        command = re.search(_COMMAND, prompt[-400:])
         # A prompt with a secret leaves no trace: no lookup, no reason, no record. One too long to
         # check in time is treated the same.
         if len(prompt) > MAX_CODE_CHARS or _unsafe(prompt, prompt):
@@ -1966,7 +1894,6 @@ class Hook:
         path = os.path.join(self.cwd, os.path.expanduser(tool_input["file_path"]))
         root, project, _ = find_project(os.path.dirname(path))
         if project != find_project(self.cwd)[1]:
-            self.session.mark("elsewhere", True)
             return  # another project's notes do not belong in this conversation
         before = ""
         response = self.payload.get("tool_response")
@@ -2039,19 +1966,6 @@ class Hook:
         except Busy:
             self.log("an amended commit's old note was left: another session was saving")
 
-    def stop(self) -> None:
-        message = self.payload.get("last_assistant_message")
-        if self.payload.get("stop_hook_active") or not isinstance(message, str):
-            return
-        store = self.store(find_project(self.cwd)[1])
-        try:
-            if not (self.session.marked("command") or self.session.marked("elsewhere")):
-                self._saved(capture_conclusions(store, message, self.session_id, self.event))
-                if store.gave_up:
-                    self.log("a conclusion was not saved: another session was saving")
-        finally:
-            store.close()
-
     def start(self) -> None:
         store = self.store(find_project(self.cwd)[1])
         if os.path.isdir(store.folder):
@@ -2064,8 +1978,6 @@ class Hook:
             self.edited()
         elif event == "PostToolUse":
             self.shell()
-        elif event == "Stop":
-            self.stop()
         elif event == "SessionStart":
             self.start()
 
@@ -2148,7 +2060,8 @@ def move_to_trash(
     files: List[Tuple[str, str]], label: str, wait: float = COMMAND_WAIT_S
 ) -> Tuple[str, int]:
     """Move memories into one new trash batch. Returns the batch and how many moved."""
-    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f"-{time.time_ns() % 10**9:09d}"
+    seconds, rest = divmod(time.time_ns(), 10**9)  # read once: the names sort by it
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(seconds)) + f"-{rest:09d}"
     batch = os.path.join(trash_root(), f"{stamp}-{label}")
     moved = 0
     for folder in dict.fromkeys(folder for folder, _ in files):
@@ -2308,8 +2221,6 @@ def main(argv: List[str]) -> int:
     action = words.pop(0) if words else "list"
     # Always exit 0: a failing command would hide its own message from the user.
     try:
-        if data and options["--session"]:
-            Session(data, options["--session"], "").mark("command", True)
         if action == "list":
             print(command_list(data, project, "--all" in words or "all" in words))
         elif action == "undo":

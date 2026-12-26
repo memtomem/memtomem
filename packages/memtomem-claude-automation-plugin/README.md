@@ -48,8 +48,8 @@ when automatic context injection or file indexing is not desired.
 
 ## Quiet memory (off by default)
 
-Quiet memory saves decisions and fixes while you code, and shows Claude one only
-when it matches the current work. Installing or upgrading the plugin does not
+Quiet memory saves decisions and fixes from the messages of the commits Claude makes,
+and shows Claude one only when it matches the current work. Installing or upgrading the plugin does not
 turn it on.
 
 Turn it on once: set **Quiet memory** when Claude Code asks for the plugin's
@@ -62,16 +62,14 @@ While it is on, the search on every prompt stops and this happens instead:
 | When | What is saved |
 | :- | :- |
 | Claude runs `git commit` | One or two sentences of the commit message, unless it is routine (a merge, a version bump, a very short title), with the commit's files, the names it touched and hashes of the lines it added |
-| A response ends | At most two sentences that state a cause or a decision and name a file or an identifier |
 
 Every commit the checkout gained while Claude's command ran is taken, at most the last
-eight, when both the author and the committer are the user the repository is configured
-for. Another session of yours that commits in the same checkout at that moment is
-included. Commits that a merge, rebase, cherry-pick or pull made are not, and neither
-are commits made in the background or by a command that then failed. After a turn that edited a file outside the
-session's project, no cause or decision is saved from the response. Other decisions
-are missed too. No note is made from what you type: a rule that Claude should always
-follow belongs in `CLAUDE.md`.
+eight, when both the author and the committer are the user the repository is
+configured for. Another session of yours that commits in the same checkout at that
+moment is included. Commits that a merge, rebase, cherry-pick or pull made are not,
+and neither are commits made in the background or by a command that then failed.
+Decisions that no commit message states are missed. No note is made from what you type
+or Claude answers: a rule that Claude should always follow belongs in `CLAUDE.md`.
 
 A note is shown when your prompt shares enough rare words, names or file names with it.
 A prompt made mostly of words that none of the project's notes know needs more. After an
@@ -110,20 +108,19 @@ It works without `mm`. When the pinned `mm` is installed, the files Claude edits
 still indexed, without making Claude wait. If the last edit reaches the queue after
 the response has ended, the next response indexes it.
 
-A message that seems to hold a password, key or token is not saved. A commit is not
-saved when its message or a file name does. When only its changed lines do, no name and
-no hash is stored from any file of that commit, only its message and file names. If a
-name, a word with a digit or a hyphenated word from the matching line or the line after
-it also stands in the message or a file name, or if it is unclear which line matched,
-the commit is not saved at all. This check runs before anything is written. It does not
-cover lock files and other generated files (`package-lock.json`, `npm-shrinkwrap.json`,
-`go.sum`, `*.lock`, `*-lock.yaml`, `*-lock.yml`, `*.min.js`, `*.min.css`, `*.svg`,
-`*.snap`, `*.map`, `*.ipynb`), or changes beyond the first 60,000 characters. When a
-diff is too long to be read whole, the file where the reading stops gives nothing.
-Nothing from the listed files is stored, not even their names. From the rest only file
-names are stored, and they are checked. The check knows common formats, not every
-secret, and a plain word used as a password is not recognised when the message repeats
-it.
+A commit is not saved when its message or a file name seems to hold a password, key or
+token. When only its changed lines do, no name and no hash is stored from any file of
+that commit, only its message and file names. If a name, a word with a digit or a
+hyphenated word from the matching line or the line after it also stands in the message
+or a file name, or if it is unclear which line matched, the commit is not saved at
+all. This check runs before anything is written. It does not cover lock files and
+other generated files (`package-lock.json`, `npm-shrinkwrap.json`, `go.sum`, `*.lock`,
+`*-lock.yaml`, `*-lock.yml`, `*.min.js`, `*.min.css`, `*.svg`, `*.snap`, `*.map`,
+`*.ipynb`), or changes beyond the first 60,000 characters. When a diff is too long to
+be read whole, the file where the reading stops gives nothing. Nothing from the listed
+files is stored, not even their names. From the rest only file names are stored, and
+they are checked. The check knows common formats, not every secret, and a plain word
+used as a password is not recognised when the message repeats it.
 
 Uninstalling the plugin deletes its index and the session records. The
 notes themselves stay.

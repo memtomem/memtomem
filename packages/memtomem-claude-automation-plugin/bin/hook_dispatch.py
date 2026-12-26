@@ -269,13 +269,14 @@ def _quiet_on() -> bool:
 
 def _quiet(event: str, payload: dict[str, Any]) -> None:
     """Run quiet memory for *event*, then index edits without making the hook wait for ``mm``."""
-    import quiet_memory
+    if event != "Stop":  # which has nothing to save or show
+        import quiet_memory
 
-    output = quiet_memory.handle(event, payload, str(_data_dir()), _log)
-    if output:
-        # Bytes, so a Windows console encoding cannot refuse the text.
-        sys.stdout.buffer.write(output.encode("utf-8") + b"\n")
-        sys.stdout.flush()
+        output = quiet_memory.handle(event, payload, str(_data_dir()), _log)
+        if output:
+            # Bytes, so a Windows console encoding cannot refuse the text.
+            sys.stdout.buffer.write(output.encode("utf-8") + b"\n")
+            sys.stdout.flush()
 
     if event == "SessionStart":
         _session_start()

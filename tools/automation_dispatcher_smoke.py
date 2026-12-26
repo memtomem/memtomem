@@ -264,10 +264,9 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     assert "saved a fix from the commit" in saved["systemMessage"], saved
     assert "hookSpecificOutput" not in saved, saved
     done = {"last_assistant_message": "The root cause was a stale lock in `take_lock`.", **here}
-    saved = json.loads(quiet.event("Stop", session_id="a", **done))
-    assert "saved a decision" in saved["systemMessage"], saved
+    assert quiet.event("Stop", session_id="a", **done) == ""
     files = sorted((home / ".memtomem" / "quiet-memory").glob("*/*.md"))
-    assert len(files) == 2, files
+    assert len(files) == 1, files
     assert _wait_for_calls(quiet, 1) == [["index", "--flush"]]  # and never the notes
 
     ask = {"prompt": "parse_header in http_header.py returns the wrong accents", **here}
@@ -296,10 +295,10 @@ def _run_quiet_memory(quiet: Scenario) -> None:
         assert completed.returncode == 0 and completed.stderr == b"", completed.stderr
         return completed.stdout.decode("utf-8")
 
-    assert "2 saved memories" in command("list")
-    assert "Undone: 2 memories" in command("undo", "all")
+    assert "1 saved memory" in command("list")
+    assert "Undone: 1 memory" in command("undo", "all")
     assert quiet.event("UserPromptSubmit", session_id="d", **ask) == ""
-    assert "Restored: 2 memories" in command("restore")
+    assert "Restored: 1 memory" in command("restore")
     assert reason in quiet.event("UserPromptSubmit", session_id="d", **ask)
     assert quiet.hook_log() == "", quiet.hook_log()
 
