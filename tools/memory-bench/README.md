@@ -48,7 +48,7 @@ gets the same ones through its own import path. The task's own issue and pull re
   are off. The user's own settings, memory and connectors are not loaded.
 - Hidden tests are added after the agent has finished, in a separate copy, and run without network.
 - An arm whose server did not connect is an error and is run again. It never counts as a failure.
-- Runs are shuffled within each trial round, so a slow hour does not fall on one arm.
+- One task's arms run next to each other in random order, so a slow hour does not fall on one arm.
 
 ## Decision rule, fixed before the first measurement
 

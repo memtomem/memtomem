@@ -33,7 +33,7 @@ from arms import AGENT_FILES, ARMS, Context, Setup, add_variant
 ARMS |= {arm.name: arm for arm in (ClaudeMem(), MemPalace())}
 
 BUILTIN_TOOLS = "Bash,Read,Edit,Write,ToolSearch,Skill"
-TIMEOUT_S = 1200
+TIMEOUT_S = 3600  # a stuck run, not a slow machine; --run-budget is the real limit
 TEST_TIMEOUT_S = 900
 # Outside HOME, because the agent's sandbox denies all of HOME.
 ROOT = Path(os.environ.get("MEMBENCH_ROOT", Path(tempfile.gettempdir()).anchor + "tmp/membench"))
@@ -530,9 +530,13 @@ def cmd_run(opt) -> int:
         for arm in arms
         for trial in range(1, opt.trials + 1)
     ]
-    # Shuffled within each trial round, so slow drift in the service hits every arm alike.
-    random.Random(opt.seed).shuffle(jobs)
-    jobs.sort(key=lambda job: job[3])
+    # One task's arms run next to each other, in random order: drift in the service or the machine
+    # hits them alike, and an unfinished batch still holds complete comparisons.
+    rng = random.Random(opt.seed)
+    rng.shuffle(jobs)
+    order = sorted({job[1]["id"] for job in jobs})
+    rng.shuffle(order)
+    jobs.sort(key=lambda job: (job[3], order.index(job[1]["id"])))
     for repo in repos.values():
         repo.venv()
     spent = 0.0
