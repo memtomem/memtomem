@@ -789,6 +789,7 @@ def config_unset(keys: tuple[str, ...]) -> None:
     ``mm init --fresh``.
     """
     from memtomem.config import (
+        UnusableConfigFileError,
         _atomic_write_json,
         _config_write_lock,
         _override_path,
@@ -871,6 +872,9 @@ def config_unset(keys: tuple[str, ...]) -> None:
             elif path.exists():
                 path.unlink()
                 lines.append("Note: config.json now empty, file removed.")
+    except UnusableConfigFileError as exc:
+        click.echo(click.style(str(exc), fg="red"))
+        raise SystemExit(1) from None
     except TimeoutError:
         click.echo(
             click.style(
