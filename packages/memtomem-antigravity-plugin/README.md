@@ -96,6 +96,10 @@ Binding needs:
 - a server that is not yet bound to another repository. A binding lasts until the memtomem
   server process restarts, so working in a second repository needs that restart first.
 
+A linked git worktree binds its main checkout's project, unless the worktree has a tier of
+its own or sits inside another registered project's directory. Register the tier in the main
+checkout.
+
 Without a registered tier, or outside a Git repository, search and recall say so and read
 user-scope memory only; remember saves only cross-project preferences and personal notes,
 and refuses a project fact or a project-only destination rather than storing it in user

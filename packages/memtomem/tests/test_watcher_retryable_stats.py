@@ -135,7 +135,7 @@ async def test_reindex_returns_the_path_after_a_retryable_embedding_failure(stac
     _write(note, "new-marker")
     embedder = _failing_embedder(comp, monkeypatch)
     watcher = _watcher(comp)
-    current: set[Path] = set()
+    current: set[str] = set()
 
     assert await watcher._reindex(note, current) == note
     assert embedder.calls == 1
@@ -212,7 +212,7 @@ async def test_retries_stop_at_the_bound_and_the_row_is_kept(stack, monkeypatch,
             _edit(watcher, note, "new-marker")
 
             async def gave_up() -> bool:
-                return note not in watcher._pending and any(
+                return str(note) not in watcher._pending and any(
                     "mm index" in r.getMessage() for r in caplog.records
                 )
 
@@ -253,7 +253,7 @@ async def test_a_new_event_starts_the_count_again(stack, monkeypatch, caplog):
 
         # The processor clears the counts before its first await; plant one after.
         assert await _until(processing)
-        watcher._stats_retry_attempts[note] = _BACKFILL_MAX_ATTEMPTS - 1
+        watcher._stats_retry_attempts[str(note)] = _BACKFILL_MAX_ATTEMPTS - 1
         with caplog.at_level(logging.ERROR, logger=watcher_module.__name__):
             _edit(watcher, note, "new-marker")
 
@@ -282,15 +282,15 @@ async def test_a_failing_relink_hold_does_not_restart_the_count(stack, monkeypat
     watcher = _watcher(comp)
 
     for _ in range(_BACKFILL_MAX_ATTEMPTS + 2):
-        assert await watcher._flush_batch({note}) == {note}
+        assert await watcher._flush_batch({str(note)}) == {str(note)}
     assert embedder.calls == _BACKFILL_MAX_ATTEMPTS
     assert hold["calls"] == _BACKFILL_MAX_ATTEMPTS + 2
 
     hold["settled"] = True
-    assert await watcher._flush_batch({note}) == set()
+    assert await watcher._flush_batch({str(note)}) == set()
     assert embedder.calls == _BACKFILL_MAX_ATTEMPTS
     assert await _rows(comp) == [note]
-    assert note not in watcher._stats_retry_attempts
+    assert str(note) not in watcher._stats_retry_attempts
 
 
 def _failing_summary(monkeypatch, failures: int) -> list[str]:
@@ -314,12 +314,12 @@ async def test_a_summary_failure_after_the_write_is_retried_and_settles(stack, m
     _write(note, "new-marker")
     watcher = _watcher(comp)
 
-    assert await watcher._flush_batch({note}) == {note}
+    assert await watcher._flush_batch({str(note)}) == {str(note)}
     assert len(calls) == 1
     assert await _has(comp, note, "new-marker")
     assert await _rows(comp) == [note]
 
-    assert await watcher._flush_batch({note}) == set()
+    assert await watcher._flush_batch({str(note)}) == set()
     assert len(calls) == 2
     assert await _rows(comp) == []
 
@@ -334,7 +334,7 @@ async def test_a_summary_failure_at_the_bound_keeps_the_row(stack, monkeypatch):
     watcher = _watcher(comp)
 
     for _ in range(_BACKFILL_MAX_ATTEMPTS - 1):
-        assert await watcher._flush_batch({note}) == {note}
-    assert await watcher._flush_batch({note}) == set()
+        assert await watcher._flush_batch({str(note)}) == {str(note)}
+    assert await watcher._flush_batch({str(note)}) == set()
     assert len(calls) == _BACKFILL_MAX_ATTEMPTS
     assert await _rows(comp) == [note]

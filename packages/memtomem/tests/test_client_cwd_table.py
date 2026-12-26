@@ -74,7 +74,7 @@ TABLE: dict[str, dict[str, str]] = {
         "mem_scratch_promote": "file",
     },
     "export-dir": {"mem_export": "output_file"},
-    "absolute-only": {"mem_project_bind": "project_root"},
+    "absolute-only": {"mem_project_bind": "project_root", "mem_status": "project_dir"},
     "stored-spelling": {
         "mem_ask": "source_filter",
         "mem_auto_tag": "source_filter",

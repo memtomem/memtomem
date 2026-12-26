@@ -16,6 +16,7 @@ from uuid import UUID
 
 from memtomem.models import Chunk, NamespaceFilter, ScopeFilter
 from memtomem.tools.code_refs import (
+    MAX_SECONDS,
     STALE,
     STATUS_ORDER,
     CheckedCitation,
@@ -70,6 +71,7 @@ async def verify_code(
     namespace_filter: NamespaceFilter | None = None,
     scope_filter: ScopeFilter | None = None,
     limit: int = 50,
+    max_seconds: float = MAX_SECONDS,
 ) -> VerificationReport:
     """Check the newest ``limit`` memories, or exactly ``chunk_ids``, against ``root``.
 
@@ -101,7 +103,7 @@ async def verify_code(
     memories = [MemoryText(c.content, c.created_at, c.metadata.tags) for c in chunks]
 
     def run() -> tuple[CodeVerifier, list[MemoryCheck | None]]:
-        verifier = CodeVerifier(root, project_root=project_context_root)
+        verifier = CodeVerifier(root, project_root=project_context_root, max_seconds=max_seconds)
         return verifier, verifier.check(memories)
 
     verifier, checks = await asyncio.to_thread(run)

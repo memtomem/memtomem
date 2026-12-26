@@ -48,10 +48,14 @@ from memtomem.search.reranker.factory import create_reranker, load_reranker
 from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
     fold_path_form,
+    norm_dir_prefix,
     norm_path,
     resolve_path,
+    resolved_spelling,
     resolves_under_any_root,
+    root_relative_path,
 )
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
@@ -1038,7 +1042,16 @@ def _refuse_if_env_sets_memory_dirs() -> None:
 
 
 def _roots_overlap(one: Path, other: Path) -> bool:
-    return resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one])
+    """Whether either directory contains the other, or both are the same one.
+
+    A directory that does not exist yet has no identity to compare, so the
+    comparison of ``check_read_only_roots_disjoint`` is asked too. It still
+    knows an existing parent under another case (#2499).
+    """
+    if resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one]):
+        return True
+    a, b = norm_dir_prefix(one), norm_dir_prefix(other)
+    return root_relative_path(a, b) is not None or root_relative_path(b, a) is not None
 
 
 def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
@@ -1046,8 +1059,9 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
 
     ``IndexingConfig.check_read_only_roots_disjoint`` refuses the two lists
     together on the next load, which can keep memtomem from starting (#4451).
-    That check compares spellings. This one also knows an existing directory
-    under another case, since the caller creates the directory next.
+    Here it is asked before the caller creates the directory. Both checks know
+    an existing directory, or an existing parent of a missing one, under another
+    case.
     """
     for entry in protected:
         if _roots_overlap(resolved, entry):
@@ -1329,8 +1343,9 @@ async def remove_memory_dir(
     Body: ``{path: str, delete_chunks?: bool}``. ``delete_chunks=False`` (the
     default) is the safe behaviour — only the registration is removed,
     indexed chunks stay searchable. ``delete_chunks=True`` additionally
-    drops the chunks of every source under the removed dir that no
-    still-configured index root contains. A nested root, an enclosing root,
+    drops chunks whose stored keys match the removed directory's literal
+    prefix after Unicode form folding, unless a configured root still
+    contains the source. A nested root, an enclosing root,
     or the same path listed in another tier keeps its sources, since it would
     index them again anyway (#2524, #2534). The dir's status
     ``delete_chunk_count``, which the confirm dialog shows, is a preview of
@@ -1354,7 +1369,9 @@ async def remove_memory_dir(
       before this request: another tab, the CLI, a ``config.json`` edit, or
       the watcher. The sweep applies the rule to the roots and rows present
       when it runs, so it can delete more or fewer chunks than the dialog
-      showed. More only when a nested root went away or files were indexed
+      showed. Rows counted through a case alias stay indexed, as do rows
+      with a possible surviving owner whose identity cannot be checked.
+      More only when a nested root went away or files were indexed
       under the dir, which leaves chunks under the dir that no remaining root
       would index. The route does not re-check the count, because any
       watcher write that changes the dir's chunks would fail it (#2537).
@@ -1452,22 +1469,18 @@ async def remove_memory_dir(
                 deleted_chunks = 0
                 sweep_refused = False
                 if delete_chunks:
-                    from memtomem.indexing.engine import norm_dir_prefix, swept_on_remove
+                    from memtomem.indexing.engine import swept_on_remove
 
-                    # The same form :func:`norm_dir_prefix` builds (Unicode form
-                    # folded where the filesystem folds it, a trailing
-                    # ``os.sep``; #647), made from the path checked above
-                    # instead of resolving it again after the await.
-                    # A second resolve would follow a symlink swapped in
-                    # meanwhile and sweep that directory (#2539).
-                    prefix = (
-                        resolved_norm if resolved_norm.endswith(os.sep) else resolved_norm + os.sep
-                    )
+                    # Use the address checked above. A second resolve could
+                    # follow a swapped symlink (#2539).
+                    removed = str(resolved)
                     # Every root still configured now that this one is gone. A
-                    # source any of them contains stays (#2524, #2534); the
-                    # status ``delete_chunk_count`` the dialog shows applies the
-                    # same rule.
-                    surviving = [norm_dir_prefix(p) for p in config.indexing.all_index_roots()]
+                    # source any of them contains stays (#2524, #2534).
+                    surviving = [
+                        resolved_spelling(Path(p).expanduser())
+                        for p in config.indexing.all_index_roots()
+                    ]
+                    memo = RootMatchCache()
                     # One transaction that waits for another task's (#3181).
                     # ``delete_by_source`` does not suspend, so the loop held the
                     # event loop for its whole length already; holding the writer
@@ -1483,8 +1496,7 @@ async def remove_memory_dir(
                                 # Judged and deleted by the stored key: resolving
                                 # it would follow a path that has since become a
                                 # link to another source's rows (#2835, #2878).
-                                key = fold_path_form(str(source_path))
-                                if swept_on_remove(key, prefix, surviving):
+                                if swept_on_remove(str(source_path), removed, surviving, memo=memo):
                                     swept += await storage.delete_by_source(
                                         source_path, as_stored=True
                                     )
