@@ -493,3 +493,59 @@ def test_unnamed_save_keeps_legacy_top_k_hidden_by_env_var(
     save_config_overrides(config)
 
     assert _disk(path)["rerank"] == {"top_k": 100}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("MEMTOMEM_RERANK__TOP_K", "50"), ("MEMTOMEM_RERANK", '{"top_k": 50}')],
+    ids=["field", "section"],
+)
+def test_unnamed_save_keeps_legacy_top_k_hidden_by_its_own_variable(
+    path: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    """The variable can carry the old name too; the saved value applies again without it."""
+    _write(path, {"rerank": {"top_k": 100}, "indexing": MIGRATED})
+    monkeypatch.setenv(name, value)
+    config = _load()
+    assert config.rerank.min_pool == 50
+    save_config_overrides(config)
+
+    assert _disk(path)["rerank"] == {"top_k": 100}
+    monkeypatch.delenv(name)
+    assert _load().rerank.min_pool == 100
+
+
+def test_unnamed_save_prunes_min_pool_edited_to_the_value_of_a_top_k_variable(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The variable does not hide a saved ``min_pool``, so this match is an edit."""
+    _write(path, {"rerank": {"min_pool": 30}, "indexing": MIGRATED})
+    monkeypatch.setenv("MEMTOMEM_RERANK__TOP_K", "50")
+    config = _load()
+    assert config.rerank.min_pool == 30
+    config.rerank.min_pool = 50
+    save_config_overrides(config)
+
+    assert _disk(path) == {"indexing": MIGRATED}
+    assert _load().rerank.min_pool == 50
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_saving_another_min_pool_retires_legacy_top_k(path: Path, named: bool) -> None:
+    _write(path, {"rerank": {"top_k": 100}, "indexing": MIGRATED})
+    config = _load()
+    config.rerank.min_pool = 30
+    save_config_overrides(config, changed={"rerank.min_pool"} if named else None)
+
+    assert _disk(path)["rerank"] == {"min_pool": 30}
+    assert _load().rerank.min_pool == 30
+
+
+def test_unnamed_save_keeps_legacy_top_k_while_a_fragment_is_ignored(path: Path) -> None:
+    """The fragment can set another value once it is fixed, so 20 is not redundant."""
+    fragment = path.parent / "config.d" / "a.json"
+    write_new_revision(fragment, json.dumps({"rerank": {"min_pool": 40, "max_pool": 10}}))
+    _write(path, {"rerank": {"top_k": 20}, "indexing": MIGRATED})
+    save_config_overrides(_build_config(migrate=False, quiet=True, strict_overrides=False))
+
+    assert _disk(path)["rerank"] == {"top_k": 20}

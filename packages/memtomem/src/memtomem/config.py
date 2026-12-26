@@ -4735,6 +4735,16 @@ def save_config_overrides(
                     # sets, so this match does not make that value redundant.
                     if requested is None and env_var_owning(section_name, key) is not None:
                         continue
+                    # The same holds for a saved ``rerank.top_k`` behind a variable of
+                    # that name. It does not hide a saved ``min_pool``, so a value the
+                    # load does not give is an edit (#4452).
+                    if (
+                        requested is None
+                        and (section_name, key) == ("rerank", "min_pool")
+                        and env_var_owning("rerank", "top_k") is not None
+                        and live_val == saved.rerank.min_pool
+                    ):
+                        continue
                     # Nor does it while config.d content for the section is ignored.
                     # A live value the file does not give is an edit, not a kept entry.
                     if (
