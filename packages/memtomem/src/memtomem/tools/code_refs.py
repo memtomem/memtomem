@@ -329,17 +329,76 @@ class CodeVerifier:
         self._last_copy: tuple[str, _Copy] | None = None
 
     def main_worktree_dir(self) -> Path | None:
-        """The counterpart of ``root`` in the main worktree, if this is a linked one."""
+        """The counterpart of ``root`` in the main worktree, if this is a linked one.
+
+        Where the main worktree has no such directory, the nearest one above that
+        it has. A symlink there is not followed: what it points to is not the same
+        place in this repository.
+
+        The repository has to list a worktree here. Git also answers in a
+        directory that holds a copy of, or a link to, a worktree's ``.git`` file,
+        and that must not reach a project (ADR-0050 D2).
+        """
         main = self._main_top()
-        below = _below(self._root, self._real_top)
-        return None if main is None else main / (below or "")
+        if main is None or not self._is_listed():
+            return None
+        main = main.resolve()
+        place = main / (_below(self._root, self._real_top) or "")
+        while place != main and not _is_own_directory(place):
+            place = place.parent
+        return place
+
+    def seconds_left(self) -> float:
+        """What is left of the time limit, for a second verifier in the same run."""
+        return self._deadline - time.monotonic()
 
     def _main_top(self) -> Path | None:
+        """The top of the main worktree, if this is a linked one and git tells.
+
+        A submodule's common directory is inside its superproject's, and names
+        the checkout in ``core.worktree``. That is a setting, so the ``.git`` file
+        there has to name the common directory. A bare repository has none,
+        whatever its directory is called: with a bare ``repo/.git`` the worktrees
+        are beside each other in ``repo``, which is no checkout.
+        """
+        from memtomem.indexing.dir_stats import _worktree_names_admin
+
         common = self._must("rev-parse", "--path-format=absolute", "--git-common-dir")
         git_dir = Path(common.removesuffix("\n"))
-        if git_dir.name != ".git" or git_dir.parent.resolve() == self._real_top:
-            return None
-        return git_dir.parent
+        if git_dir.name == ".git":
+            main = git_dir.parent
+            if main.resolve() == self._real_top:
+                return None
+            bare = self._must(
+                f"--git-dir={git_dir}",
+                "config",
+                "--type=bool",
+                "--default=false",
+                "--get",
+                "core.bare",
+            )
+            if bare.strip() == "true":
+                return None
+        else:
+            setting = self._must(
+                f"--git-dir={git_dir}", "config", "--default", "", "--get", "core.worktree"
+            ).removesuffix("\n")
+            if not setting:
+                return None
+            main = git_dir / setting
+            if not _worktree_names_admin(main, git_dir):
+                return None
+        return None if main.resolve() == self._real_top else main
+
+    def _is_listed(self) -> bool:
+        """Whether the repository lists a worktree at this place."""
+        listed = self._must("worktree", "list", "--porcelain").split("\n")
+        prefix = "worktree "
+        return any(
+            _below(self._real_top, Path(line[len(prefix) :])) == ""
+            for line in listed
+            if line.startswith(prefix)
+        )
 
     def _project_prefix(self, project_root: Path) -> str:
         """Where the project is below the worktree's top, ``""`` or ending in a slash.
@@ -399,15 +458,17 @@ class CodeVerifier:
         finally:
             timer.cancel()
         if expired.is_set():
-            raise _LimitReached(f"git {args[0]} took too long")
+            raise _LimitReached(f"git {_subcommand(args)} took too long")
         if len(out) > _MAX_GIT_OUTPUT_BYTES:
-            raise _LimitReached(f"git {args[0]} returned too much")
+            raise _LimitReached(f"git {_subcommand(args)} returned too much")
         return os.fsdecode(out) if process.returncode == 0 else None
 
     def _must(self, *args: str) -> str:
         out = self._git(*args)
         if out is None:
-            raise GitCheckError(f"git {args[0]} failed; is {self._cwd} inside a Git worktree?")
+            raise GitCheckError(
+                f"git {_subcommand(args)} failed; is {self._cwd} inside a Git worktree?"
+            )
         return out
 
     # -- what is here now --
@@ -1216,6 +1277,19 @@ def _name_status(out: str) -> list[tuple[str, str, str]]:
 
 def _is_absolute(cited: str) -> bool:
     return re.match(r"/|[A-Za-z]:/", cited) is not None
+
+
+def _is_own_directory(path: Path) -> bool:
+    """Whether ``path`` is a directory with no symlink on the way to it."""
+    try:
+        return path.is_dir() and path.resolve() == path
+    except (OSError, RuntimeError):
+        return False
+
+
+def _subcommand(args: tuple[str, ...]) -> str:
+    """What an error calls the command: not an option before it, which can hold a path."""
+    return next((arg for arg in args if not arg.startswith("-")), "")
 
 
 def _below(path: Path, top: Path) -> str | None:

@@ -197,7 +197,7 @@ function _buildNsCard(ns, defaultNs) {
     const badge = document.createElement('span');
     badge.className = 'badge badge-blue';
     badge.style.marginLeft = '6px';
-    badge.style.fontSize = '0.7rem';
+    badge.style.fontSize = 'var(--text-xs)';
     badge.textContent = 'Default';
     name.appendChild(badge);
   }
@@ -241,7 +241,7 @@ function _buildNsCard(ns, defaultNs) {
     renameBtn.addEventListener('click', () => renameNamespace(ns.namespace, card));
 
     const delBtn = document.createElement('button');
-    delBtn.className = 'btn-danger btn-xs';
+    delBtn.className = 'btn-ghost btn-danger btn-xs';
     delBtn.dataset.i18n = 'common.delete';
     delBtn.textContent = t('common.delete');
     delBtn.addEventListener('click', () => deleteNamespace(ns.namespace, delBtn));

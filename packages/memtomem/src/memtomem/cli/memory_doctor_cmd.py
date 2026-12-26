@@ -22,8 +22,13 @@ un-indexed files; this command makes that visible.
 
 Checks (per configured ``memory_dir``):
 
-* **db_coverage** — files on disk the engine would index but that have zero
-  chunks in the DB ("indexed N/M"). The headline signal.
+* **db_coverage** — indexable files on disk that have zero chunks in the DB
+  ("indexed N/M"). The headline signal. Files ``mm index`` skips before chunking
+  (size limit, binary, non-regular) are split out to ``db_coverage_skipped``.
+* **db_coverage_skipped** — files on disk with zero chunks in the DB that
+  ``mm index`` skips before chunking (over the size limit, binary, or not a
+  regular file). Split out from ``db_coverage`` because advising
+  ``mm index <dir>`` cannot clear them (#4435).
 * **stale_index** — indexed files whose chunks, as the file gives them now,
   differ from the stored ones, so ``mem_search`` may answer from older text
   or retrieval metadata and nothing says so (#2078). The file is re-chunked
@@ -1312,6 +1317,42 @@ def _read_chunk_states(
     return states
 
 
+def _read_source_or_refusal(path: Path) -> tuple[str | None, str | None, str | None]:
+    """Read ``path`` under the indexer's read limits.
+
+    Returns ``(content, refusal_reason, unchecked_error)``:
+    - Readable indexable text: ``(content, None, None)``
+    - Refused before chunking (size limit, binary, non-regular): ``(None, reason, None)``
+    - OS read error (other than absence): ``(None, None, exc_type_name)``
+    - Missing file: ``(None, None, None)``
+    """
+    from memtomem.indexing import engine as engine_mod
+    from memtomem.indexing.dir_stats import stat_error_means_absent
+    from memtomem.indexing.engine import (
+        _read_source_bytes,
+        _SourceNotRegular,
+        _SourceTooLarge,
+    )
+    from memtomem.indexing.redaction_exemption import indexer_text
+
+    try:
+        data = _read_source_bytes(path)
+    except _SourceTooLarge:
+        limit = engine_mod._MAX_INDEX_FILE_BYTES
+        limit_label = f"{limit // (1024 * 1024)}MB" if limit >= 1024 * 1024 else f"{limit}B"
+        return None, f"over the {limit_label} size limit", None
+    except _SourceNotRegular:
+        return None, "not a regular file", None
+    except OSError as exc:
+        if stat_error_means_absent(exc):
+            return None, None, None
+        return None, None, type(exc).__name__
+    content = indexer_text(data, errors="replace")
+    if "\x00" in content[:8192]:
+        return None, "binary", None
+    return content, None, None
+
+
 def _read_indexable_content(path: Path) -> str | None:
     """The text of ``path`` under the indexer's read limits, or ``None``.
 
@@ -1324,20 +1365,7 @@ def _read_indexable_content(path: Path) -> str | None:
     Opened by path, with no earlier ``stat`` to compare: a link that moves to
     another regular file before the open is read as that file.
     """
-    from memtomem.indexing.engine import (
-        _read_source_bytes,
-        _SourceNotRegular,
-        _SourceTooLarge,
-    )
-    from memtomem.indexing.redaction_exemption import indexer_text
-
-    try:
-        data = _read_source_bytes(path)
-    except (OSError, _SourceNotRegular, _SourceTooLarge):
-        return None
-    content = indexer_text(data, errors="replace")
-    if "\x00" in content[:8192]:
-        return None
+    content, _reason, _err = _read_source_or_refusal(path)
     return content
 
 
@@ -2207,20 +2235,51 @@ def _analyze_dir(
             )
         )
 
-    # 2. db_coverage — on disk, no chunks (including any the staleness
-    # re-confirm just found emptied).
-    uncovered = sorted(p for k, p in disk_norm.items() if k not in db_norm or k in emptied)
-    report.db_covered = len(disk_norm) - len(uncovered)
+    # 2. db_coverage / db_coverage_skipped — on disk, no chunks (including
+    # any the staleness re-confirm just found emptied). Files the indexer
+    # refuses before chunking (over the size limit, binary, non-regular) are
+    # split out so we don't advise ``mm index <dir>`` for them (#4435).
+    uncovered_all = sorted(p for k, p in disk_norm.items() if k not in db_norm or k in emptied)
+    uncovered: list[Path] = []
+    skipped_uncovered: list[tuple[Path, str]] = []
+    not_counted = 0  # could not be read, or gone since the walk listed it
+    for p in uncovered_all:
+        content, reason, err = _read_source_or_refusal(p)
+        if err is not None:
+            unchecked[str(p)] = err
+            not_counted += 1
+        elif reason is not None:
+            skipped_uncovered.append((p, reason))
+        elif content is None:
+            not_counted += 1
+        else:
+            uncovered.append(p)
+    report.disk_indexable = len(disk_norm) - len(skipped_uncovered) - not_counted
+    report.db_covered = len(disk_norm) - len(uncovered_all)
     if uncovered:
         report.findings.append(
             Finding(
                 check="db_coverage",
                 severity="warn",
                 summary=(
-                    f"{len(uncovered)}/{len(disk_norm)} indexable file(s) have no DB "
+                    f"{len(uncovered)}/{report.disk_indexable} indexable file(s) have no DB "
                     "chunks — `mem_search` can't find them (run `mm index <dir>`)"
                 ),
                 items=[p.name for p in uncovered],
+            )
+        )
+    if skipped_uncovered:
+        report.findings.append(
+            Finding(
+                check="db_coverage_skipped",
+                severity="warn",
+                summary=(
+                    f"{len(skipped_uncovered)} file(s) on disk cannot be indexed — "
+                    "`mm index` skips them, so `mem_search` can't find them "
+                    "(split or shrink files over the size limit, or add unwanted "
+                    "paths to `indexing.exclude_patterns`)"
+                ),
+                items=[f"{p.name} ({reason})" for p, reason in skipped_uncovered],
             )
         )
 
@@ -2549,7 +2608,7 @@ def _analyze_index_file(
             )
         )
 
-    # index_orphan — indexable files on disk the TOC doesn't point at. The
+    # index_orphan — discovered files on disk the TOC doesn't point at. The
     # index file itself / excluded meta files are not in ``disk_norm`` (the
     # engine excludes them), so they're never flagged here.
     orphans = sorted(p for k, p in disk_norm.items() if k not in listed_norm)
@@ -2560,7 +2619,7 @@ def _analyze_index_file(
                 severity="warn",
                 summary=(
                     f"{len(orphans)} file(s) on disk not listed in {index_file_name} "
-                    "(index orphans — present and indexable but absent from the TOC)"
+                    "(index orphans — present on disk but absent from the TOC)"
                 ),
                 items=[p.name for p in orphans],
             )
