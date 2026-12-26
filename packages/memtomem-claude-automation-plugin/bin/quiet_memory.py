@@ -92,9 +92,10 @@ INLINE_SYNC_FILES = 40  # more changed files than this are indexed by a detached
 MAX_FILE_BYTES = 65_536  # a larger Markdown file is left out of the index
 INLINE_SYNC_BYTES = 200_000  # like INLINE_SYNC_FILES, for the size of the changed files
 PUBLISH_WAIT_S = 0.05  # for the project's lock, in a hook; a command waits longer
+COMMIT_LOCK_WAIT_S = 1.0  # after a commit nobody is waiting for an answer
 COMMAND_WAIT_S = 5.0
 INDEX_WAIT_S = 2.0  # for the index, in a command; a hook waits LOCK_WAIT_S
-GIT_DEADLINE_S = 1.0
+GIT_DEADLINE_S = 5.0  # for all git calls after one command; the hook itself has 12 seconds
 
 INDEX_VERSION = "4"
 UNDO_COMMAND = "/memtomem-automation:undo"
@@ -451,11 +452,40 @@ def has_secret(*parts: str) -> bool:
     return any(re.search(pattern, text) for pattern in SECRET_PATTERNS)
 
 
+def _plain(text: str) -> str:
+    return re.sub(r"[*`]+", "", text)
+
+
 def _unsafe(*parts: str) -> bool:
     """Whether text looks like a secret, as it is or as it reads without emphasis marks."""
     text = "\n".join(parts)
-    plain = re.sub(r"[*`]+", "", text)
+    plain = _plain(text)
     return has_secret(text) or (plain != text and has_secret(plain))
+
+
+def _secret_words(code: str, complete: bool) -> Optional[Set[str]]:
+    """What may be the secret itself in code that looks like it holds one. None if unclear.
+
+    These are the names, the words with a digit and the hyphenated words of each line a pattern
+    matched, and of the line after it, where the value of a label can stand.
+    """
+    plain = _plain(code)
+    near: Set[int] = set()
+    for text in (code, plain):  # the same lines in both
+        for pattern in SECRET_PATTERNS:
+            for match in re.finditer(pattern, text):
+                first, last = (text.count("\n", 0, at) for at in match.span())
+                near.update(range(first, last + 2))
+    lines = plain.split("\n")
+    if not near or (max(near) >= len(lines) and not complete):
+        return None
+    words: Set[str] = set()
+    for number in near.intersection(range(len(lines))):
+        for word in re.findall(r"\w+", lines[number]):
+            if _is_name(word) or (len(word) >= 4 and re.search(r"\d", word)):
+                words.add(word.lower())
+        words.update(w.lower() for w in re.findall(r"\w+(?:-\w+)+", lines[number]) if len(w) >= 8)
+    return words
 
 
 def _safe(text: Any) -> str:
@@ -559,6 +589,8 @@ class Store:
         self.log: Any = lambda message: None
         self.trash = ""  # where undone memories go; one that is there is not saved again
         self.wait = LOCK_WAIT_S
+        self.publish_wait = PUBLISH_WAIT_S
+        self.gave_up = False  # a save was given up because another session held the lock
         self.inline_sync = True  # False on the prompt path: big updates go to a detached run
         self._db: Optional[sqlite3.Connection] = None
 
@@ -832,7 +864,7 @@ class Store:
         path = os.path.join(self.folder, name)
         temporary = os.path.join(self.folder, f".{memory_id}.{os.getpid()}.tmp")
         try:
-            with locked(self.folder, PUBLISH_WAIT_S):
+            with locked(self.folder, self.publish_wait):
                 if os.path.lexists(path) or self._undone(name):
                     return None
                 try:
@@ -845,7 +877,7 @@ class Store:
                     if os.path.lexists(temporary):
                         os.unlink(temporary)
         except Busy:
-            self.log("save skipped: another session is saving")
+            self.gave_up = True
             return None
         try:
             self.update([name], safe=raw)
@@ -976,6 +1008,10 @@ _SENTENCE_END = (
 )
 
 
+# The same for a title, whatever follows it: no other text may be taken for a part of it.
+_TITLE_END = r"(?<=[.!?。])(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bvs\.)(?<!\bcf\.)\s+"
+
+
 def _sentences(text: str) -> List[str]:
     """Plain sentences, with code blocks, quotes, tables and headings left out."""
     text = re.sub(r"(?s)```.*?(?:```|\Z)", "\n\n", text)
@@ -1031,37 +1067,41 @@ def capture_commit(
     if not sha or not worth_saving(subject, body):
         return []
     files: List[str] = []
-    changes: List[Tuple[List[str], List[str]]] = []  # added and removed lines of each file
+    added: List[List[str]] = []  # by file
+    code: List[str] = []
     room = MAX_CODE_CHARS
     for item in commit.get("files") or []:
         path = _norm_path(str(item.get("path") or ""))
         if not path or re.search(_LOCK_FILE, path):
             continue
         files.append(path)
-        change: Tuple[List[str], List[str]] = ([], [])
-        for key, kept in zip(("added", "removed"), change):
+        start = len(code)
+        for key in ("added", "removed"):
             for line in item.get(key) or []:
                 room -= len(line)
                 if room < 0:
                     break
-                kept.append(line)
-        changes.append(change)
+                code.append(line)
+            if key == "added":
+                added.append(code[start:])
     text = _commit_text(subject, body)
     # The whole message and every file name are checked, not only what is stored.
-    if _unsafe(subject, body, "\n".join(files)):
+    message = "\n".join([subject, body, *files])
+    if _unsafe(message):
         store.log("save skipped: the commit contains something that looks like a secret")
         return []
+    if _unsafe("\n".join(code)):
+        # Which file the match belongs to cannot always be told, so no file gives anything. The
+        # message and the file names are kept only if they do not repeat what was found.
+        words = _secret_words("\n".join(code), complete=room >= 0)
+        shown = _plain(message).lower()
+        if words is None or any(word in shown for word in words):
+            store.log("save skipped: the commit may repeat something that looks like a secret")
+            return []
+        store.log("changed lines were left out: something in them looks like a secret")
+        added, code = [], []
     files = files[:MAX_FILES]
-    changes, tainted = _without_secrets(changes)
-    if tainted:
-        store.log("a file's lines were left out: they contain something that looks like a secret")
-    barred_names = {name.lower() for line in tainted for name in re.findall(_IDENT, line)}
-    barred_marks = set(map(_fingerprint, tainted))
-    code = [line for change in changes for kept in change for line in kept]
-    per_file: List[List[str]] = []
-    for added, _ in changes:
-        marks = dict.fromkeys(filter(None, map(_fingerprint, added)))
-        per_file.append([mark for mark in marks if mark not in barred_marks])
+    per_file = [list(dict.fromkeys(filter(None, map(_fingerprint, lines)))) for lines in added]
     per_file = [marks for marks in per_file if marks]
     lines: Dict[str, None] = {}
     share = max(MAX_LINES // max(len(per_file), 1), 5)
@@ -1076,39 +1116,14 @@ def capture_commit(
         "session": session,
         "event": event,
         "files": files,
-        "names": _top_names(code, barred_names),
+        "names": _top_names(code),
         "lines": list(lines)[:MAX_LINES],
     }
     memory = store.save("commit-" + sha[:16].lower(), meta, text)
     return [memory] if memory else []
 
 
-def _without_secrets(
-    changes: List[Tuple[List[str], List[str]]],
-) -> Tuple[List[Tuple[List[str], List[str]]], List[str]]:
-    """The changes, emptied for each file whose lines look like a secret, and the lines taken out.
-
-    What those lines contain is not taken from another file either: a token that is recognised
-    in one place may stand bare in the next.
-    """
-    if not _unsafe("\n".join(line for change in changes for kept in change for line in kept)):
-        return changes, []
-    clean: List[Tuple[List[str], List[str]]] = []
-    tainted: List[str] = []
-    for added, removed in changes:
-        if _unsafe("\n".join([*added, *removed])):
-            tainted += [*added, *removed]
-            clean.append(([], []))
-        else:
-            clean.append((added, removed))
-    if _unsafe("\n".join(line for change in clean for kept in change for line in kept)):
-        # The pieces only look like a secret together, so no file can be named.
-        tainted += [line for change in clean for kept in change for line in kept]
-        clean = [([], []) for _ in clean]
-    return clean, tainted
-
-
-def _top_names(code: Iterable[str], barred: Any = frozenset()) -> List[str]:
+def _top_names(code: Iterable[str]) -> List[str]:
     """Names a change touched: the ones it defines first, then the most used."""
     counts: Dict[str, int] = {}
     uses: Dict[str, int] = Counter()
@@ -1120,8 +1135,7 @@ def _top_names(code: Iterable[str], barred: Any = frozenset()) -> List[str]:
     for name, lines in uses.items():
         if _is_name(name):
             counts[name.lower()] = counts.get(name.lower(), 0) + lines
-    allowed = [name for name in counts if name not in barred]
-    return sorted(allowed, key=lambda name: (-counts[name], name))[:MAX_NAMES]
+    return sorted(counts, key=lambda name: (-counts[name], name))[:MAX_NAMES]
 
 
 def _iso(value: Any) -> str:
@@ -1488,7 +1502,7 @@ def _fit(good: List[Tuple[Surfaced, str]]) -> List[Surfaced]:
     room = MAX_CONTEXT_CHARS - len(FRAME)
     for item, date in good:
         if out:
-            title = re.split(_SENTENCE_END, item.text, maxsplit=1)[0]
+            title = re.split(_TITLE_END, item.text, maxsplit=1)[0]
             item = item._replace(text=_shorten(title, MAX_TITLE_CHARS), label=date)
         else:
             limit = MAX_TEXT_CHARS if len(good) == 1 else FIRST_TEXT_CHARS
@@ -1755,8 +1769,13 @@ def made_commits(git_dir: str, command: str, payload: Dict[str, Any]) -> List[Tu
     return out[-3:]
 
 
-def _git(directory: str, arguments: List[str], limit: int) -> Optional[str]:
-    """What git prints, up to *limit* bytes. None when it fails or passes the deadline."""
+def _git(
+    directory: str, arguments: List[str], limit: int, until: float
+) -> Optional[Tuple[str, bool]]:
+    """(what git prints up to *limit* bytes, whether it was cut). None when it is not done in time.
+
+    *until* is a time of the monotonic clock.
+    """
     import subprocess
     import threading
 
@@ -1772,6 +1791,7 @@ def _git(directory: str, arguments: List[str], limit: int) -> Optional[str]:
     assert process.stdout is not None
     pipe = process.stdout.fileno()
     chunks: List[bytes] = []
+    whole = threading.Event()
     done = threading.Event()
 
     def drain() -> None:
@@ -1779,40 +1799,47 @@ def _git(directory: str, arguments: List[str], limit: int) -> Optional[str]:
         while room > 0:
             chunk = os.read(pipe, min(room, 65_536))
             if not chunk:
+                whole.set()
                 break
             chunks.append(chunk)
             room -= len(chunk)
         done.set()
 
     threading.Thread(target=drain, daemon=True).start()
-    finished = done.wait(GIT_DEADLINE_S)
+    finished = done.wait(max(until - time.monotonic(), 0))
     process.kill()
     process.wait()
     if not finished:
         # The thread may still be reading, so the pipe is left to the end of this process.
         return None
     process.stdout.close()
-    return b"".join(chunks).decode("utf-8", "replace")
+    return b"".join(chunks).decode("utf-8", "replace"), not whole.is_set()
 
 
-def own_email(directory: str) -> str:
+def own_email(directory: str, until: float) -> str:
     """The email git would commit with in this repository, as it works that out itself."""
-    match = re.search(r"<([^<>]*)>", _git(directory, ["var", "GIT_COMMITTER_IDENT"], 4096) or "")
+    printed = _git(directory, ["var", "GIT_COMMITTER_IDENT"], 4096, until)
+    match = re.search(r"<([^<>]*)>", printed[0]) if printed else None
     return match.group(1) if match else ""
 
 
-def read_commit(directory: str, sha: str) -> Optional[Dict[str, Any]]:
-    """One commit in the shape capture_commit() takes. Reads at most a bounded part of the diff."""
+def read_commit(directory: str, sha: str, until: float) -> Optional[Dict[str, Any]]:
+    """One commit in the shape capture_commit() takes, or None when it could not be read.
+
+    Only a bounded part of the diff is read. The file where that part ends gives nothing: half a
+    line no longer looks like the secret it may hold.
+    """
     arguments = [
         "-c", "log.showSignature=false", "-c", "core.quotePath=false", "show", "--no-color",
         "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
         "-U0", "--format=%H%x00%ct%x00%ae%x00%ce%x00%s%x00%b%x00", sha,
     ]  # fmt: skip
-    raw = _git(directory, arguments, MAX_CODE_CHARS * 6)
-    if raw is None:
+    printed = _git(directory, arguments, MAX_CODE_CHARS * 6, until)
+    if printed is None:
         return None
+    raw, cut = printed
     parts = raw.split("\0", 6)
-    if len(parts) != 7:
+    if len(parts) != 7:  # the message itself was cut
         return None
     files: List[Dict[str, Any]] = []
     in_hunk = False
@@ -1827,6 +1854,8 @@ def read_commit(directory: str, sha: str) -> Optional[Dict[str, Any]]:
             in_hunk = True
         elif in_hunk and files and line[:1] in "+-" and line:
             files[-1]["added" if line[0] == "+" else "removed"].append(line[1:])
+    if cut and files:
+        files.pop()
     return {
         "sha": parts[0],
         "time": parts[1],
@@ -1895,8 +1924,17 @@ class Hook:
     def _show(self, store: Store, event: str, **query: Any) -> None:
         if not os.path.isdir(store.folder):
             return
+        found: List[Surfaced] = []
+        taken: Set[str] = set()
         try:
-            found = recall(store, seen=self.session.seen(), **query)
+            for _ in range(MAX_SURFACED):
+                found = recall(store, seen=self.session.seen() | taken, **query)
+                # The others are shown on the strength of the first one. If another hook just
+                # showed that one, what is left has to be good enough by itself.
+                if not found or self._claim(found[0], event):
+                    break
+                taken.add(found[0].memory_id)
+                found = []
         except sqlite3.OperationalError:
             raise  # locked or not writable: not a damaged file
         except sqlite3.DatabaseError:
@@ -1904,18 +1942,14 @@ class Hook:
             store.drop_index()
             start_sync(store)
             return
-        if not found:
-            return
-        shown = [
-            item
-            for item in found
-            if self.session.claim(
-                item.memory_id, {"event": event, "why": item.why, "score": round(item.score, 2)}
-            )
-        ]
+        shown = found[:1] + [item for item in found[1:] if self._claim(item, event)]
         if shown:
             self.context = render(shown)
             self.messages.append(_shown_line(shown))
+
+    def _claim(self, item: Surfaced, event: str) -> bool:
+        record = {"event": event, "why": item.why, "score": round(item.score, 2)}
+        return self.session.claim(item.memory_id, record)
 
     def prompt(self) -> None:
         prompt = self.payload.get("prompt")
@@ -1998,20 +2032,34 @@ class Hook:
                 continue
             store = self.store(project)
             saved: List[Memory] = []
+            store.publish_wait = COMMIT_LOCK_WAIT_S
+            until = time.monotonic() + GIT_DEADLINE_S
             try:
-                own = own_email(directory)
+                own = own_email(directory, until)
                 for sha, replaced in commits:
-                    if replaced:
-                        old = f"commit-{replaced[:16]}.md"
-                        move_to_trash([(store.folder, old)], "amended", PUBLISH_WAIT_S)
-                    commit = read_commit(directory, sha)
+                    commit = read_commit(directory, sha, until) if own else None
+                    if not commit:
+                        self.log("a commit was not saved: git did not answer in time or in full")
+                        continue
                     # An amended or applied commit can carry someone else's words.
-                    if commit and own and own == commit["author"] == commit["committer"]:
+                    if own == commit["author"] == commit["committer"]:
                         saved += capture_commit(store, commit, self.session_id, self.event)
+                    if replaced and not store.gave_up:
+                        self._replace(store, f"commit-{replaced[:16]}.md")
+                    if store.gave_up:
+                        self.log("a commit was not saved: another session was saving")
+                        store.gave_up, store.publish_wait = False, 0.0  # waited long enough
             finally:
                 self._saved(saved)
                 store.close()
             return
+
+    def _replace(self, store: Store, name: str) -> None:
+        """Take the note of an amended commit away, once the new commit has been dealt with."""
+        try:
+            move_to_trash([(store.folder, name)], "amended", store.publish_wait)
+        except Busy:
+            self.log("an amended commit's old note was left: another session was saving")
 
     def stop(self) -> None:
         message = self.payload.get("last_assistant_message")
@@ -2021,6 +2069,8 @@ class Hook:
         try:
             if not (self.session.marked("command") or self.session.marked("elsewhere")):
                 self._saved(capture_conclusions(store, message, self.session_id, self.event))
+                if store.gave_up:
+                    self.log("a conclusion was not saved: another session was saving")
         finally:
             store.close()
 

@@ -59,9 +59,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `/memtomem-automation:undo` takes back the last save, a session's or all of them, and
   `/memtomem-automation:restore` reverses that. It uses no language model and no network. A
   response or a commit whose message or file names seem to contain a password, key or token is not
-  saved. When only changed lines do, nothing from those files' lines is stored. Lock files, other
-  generated files and changes beyond 60,000 characters are not checked, and none of their lines is
-  stored in any form.
+  saved. When only its changed lines do, the commit keeps its message and file names and nothing
+  from the lines of any file, and it is not saved if the message or a file name seems to repeat
+  what was found. Lock files, other generated files and changes beyond 60,000 characters are not
+  checked, and none of their lines is stored in any form.
 
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
   `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and

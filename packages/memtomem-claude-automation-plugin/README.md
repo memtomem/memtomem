@@ -109,15 +109,19 @@ still indexed, without making Claude wait. If the last edit reaches the queue af
 the response has ended, the next response indexes it.
 
 A message that seems to hold a password, key or token is not saved. A commit is not
-saved when its message or a file name does. When only changed lines do, the commit is
-saved without anything from those files' lines: no name and no hash, not even one that
-also occurs in another file. Only their file names stay. The check covers all of this
-before anything is written. It does not cover lock files and other generated files
-(`package-lock.json`, `npm-shrinkwrap.json`, `go.sum`, `*.lock`, `*-lock.yaml`,
-`*-lock.yml`, `*.min.js`, `*.min.css`, `*.svg`, `*.snap`, `*.map`, `*.ipynb`), or
-changes beyond the first 60,000 characters. Nothing from the listed files is stored, not
-even their names. From the rest only file names are stored, and they are checked. The
-check knows common formats, not every secret.
+saved when its message or a file name does. When only its changed lines do, no name and
+no hash is stored from any file of that commit, only its message and file names. If a
+name, a word with a digit or a hyphenated word from the matching line or the line after
+it also stands in the message or a file name, or if it is unclear which line matched,
+the commit is not saved at all. This check runs before anything is written. It does not
+cover lock files and other generated files (`package-lock.json`, `npm-shrinkwrap.json`,
+`go.sum`, `*.lock`, `*-lock.yaml`, `*-lock.yml`, `*.min.js`, `*.min.css`, `*.svg`,
+`*.snap`, `*.map`, `*.ipynb`), or changes beyond the first 60,000 characters. When a
+diff is too long to be read whole, the file where the reading stops gives nothing.
+Nothing from the listed files is stored, not even their names. From the rest only file
+names are stored, and they are checked. The check knows common formats, not every
+secret, and a plain word used as a password is not recognised when the message repeats
+it.
 
 Uninstalling the plugin deletes its index and the session records. The
 notes themselves stay.

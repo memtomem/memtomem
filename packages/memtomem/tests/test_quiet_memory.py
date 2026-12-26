@@ -6,6 +6,7 @@ seeded with "no mm", so the developer's own ``mm`` and store are never touched.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -55,7 +56,8 @@ import runpy, sys
 sys.path.insert(0, {str(_PLUGIN / "bin")!r})
 import quiet_memory
 quiet_memory.RECALL_DEADLINE_S = 600.0
-quiet_memory.GIT_DEADLINE_S = quiet_memory.PUBLISH_WAIT_S = 60.0
+quiet_memory.GIT_DEADLINE_S = 60.0
+quiet_memory.PUBLISH_WAIT_S = quiet_memory.COMMIT_LOCK_WAIT_S = 60.0
 sys.argv = [{str(_DISPATCHER)!r}, sys.argv[1]]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
@@ -269,7 +271,7 @@ def test_a_secret_in_the_message_or_a_file_name_keeps_the_commit_out(
 
 
 @pytest.mark.parametrize("where", ["added line", "removed line", "emphasis"])
-def test_a_secret_in_a_changed_line_leaves_out_everything_of_that_file(
+def test_a_secret_in_a_changed_line_leaves_out_every_name_and_hash(
     box: Sandbox, where: str
 ) -> None:
     token = _fake_token()
@@ -290,44 +292,117 @@ def test_a_secret_in_a_changed_line_leaves_out_everything_of_that_file(
     )
     (path,) = box.files()
     meta, text = qm.parse_memory(path.read_text(encoding="utf-8"))
-    # The message, the file names and the clean file's names and lines stay.
+    # The message and the file names stay. The clean file gives nothing either: which file a match
+    # belongs to cannot always be told.
     assert text == f"{_SUBJECT}. {_BODY}"
     assert meta["files"] == ["conf/vault.py", "other.py", "src/http_header.py"]
-    assert meta["names"] == ["parse_header", "raw_bytes"]
-    assert meta["lines"] == [qm._fingerprint(line) for line in _CODE.splitlines()]
-    assert "lines were left out" in box.log()
+    assert "names" not in meta and "lines" not in meta
+    assert "changed lines were left out" in box.log()
     _nowhere(box, token, "sesame", "rusty_gate", "first_key")
 
 
-def _capture(root: Path, *files: dict) -> dict:
+def _capture(root: Path, *files: dict, subject: str = _SUBJECT, body: str = _BODY) -> list[dict]:
+    """The front matter of what one commit saves: one note or none."""
     store = qm.open_store(root / "store")
-    commit = {"sha": "ab12", "time": _day(1), "subject": _SUBJECT, "body": _BODY, "files": files}
-    (memory,) = qm.capture_commit(store, commit)
+    commit = {"sha": "ab12", "time": _day(1), "subject": subject, "body": body, "files": files}
+    saved = qm.capture_commit(store, commit)
     store.close()
-    return qm.parse_memory(Path(memory.path).read_text(encoding="utf-8"))[0]
+    return [qm.parse_memory(Path(note.path).read_text(encoding="utf-8"))[0] for note in saved]
 
 
-def test_what_a_secret_file_holds_is_not_taken_from_another_file(tmp_path: Path) -> None:
-    # Bare, the value looks like any identifier; only the first file shows what it is.
-    shared = "door = open_vault(meadow_river, second_key)"
-    meta = _capture(
-        tmp_path,
-        {"path": "a.py", "added": ["password = meadow_river", shared], "removed": []},
-        {"path": "b.py", "added": [shared, "use_door(meadow_river)", *_CODE.splitlines()]},
-    )
-    assert meta["names"] == ["parse_header", "raw_bytes", "use_door"]
-    assert qm._fingerprint(shared) not in meta["lines"]
-    assert qm._fingerprint(_CODE.splitlines()[0]) in meta["lines"]
-
-
-def test_a_secret_split_over_two_files_leaves_out_both(tmp_path: Path) -> None:
-    meta = _capture(
-        tmp_path,
-        {"path": "a.py", "added": ["open_vault(first_key)", "-----BEGIN"], "removed": []},
-        {"path": "b.py", "added": ["PRIVATE KEY-----", "close_vault(second_key)"], "removed": []},
-    )
+@pytest.mark.parametrize(
+    "changes",
+    [
+        # Two matches, the second one across two files.
+        [["password = sample", "client_secret ="], ["meadow_river42", "use_door(meadow_river42)"]],
+        # The value only reads as one word without the emphasis marks.
+        [["password = meadow_**river**"], ["read_table(meadow_river)"]],
+        # The same value bare in another file.
+        [["password = meadow_river"], ["use_door(meadow_river)", *_CODE.splitlines()]],
+        # Only the two files together look like a secret.
+        [["open_vault(first_key)", "-----BEGIN"], ["PRIVATE KEY-----", "close_vault(last_key)"]],
+    ],
+)
+def test_one_match_anywhere_leaves_out_the_names_and_hashes_of_all_files(
+    tmp_path: Path, changes: list[list[str]]
+) -> None:
+    files = [{"path": f"{n}.py", "added": lines, "removed": []} for n, lines in enumerate(changes)]
+    (meta,) = _capture(tmp_path, *files)
     assert "names" not in meta and "lines" not in meta
-    assert meta["files"] == ["a.py", "b.py"]
+    assert meta["files"] == ["0.py", "1.py"]
+
+
+@pytest.mark.parametrize(
+    ("line", "subject", "body", "path"),
+    [
+        ("password = meadow_river", "fix: rotate meadow_river for local tests", "", "a.py"),
+        ("password = meadow_river", _SUBJECT, "It was **Meadow_River** before.", "a.py"),
+        ("password = meadow_river", _SUBJECT, _BODY, "conf/old_meadow_river.py"),
+        ("password = meadow_**river**", "fix: rotate meadow_river for local tests", "", "a.py"),
+        ("password = hunter2", "fix: do not accept hunter2 any more", "", "a.py"),
+        ("password =\n    meadow_river", "fix: rotate meadow_river for local tests", "", "a.py"),
+        ("password: meadow-river-bank", "fix: rotate meadow-river-bank at night", "", "a.py"),
+    ],
+)
+def test_a_value_beside_a_secret_label_that_the_message_or_a_path_repeats_refuses_the_commit(
+    tmp_path: Path, line: str, subject: str, body: str, path: str
+) -> None:
+    clean = {"path": "b.py", "added": _CODE.splitlines(), "removed": []}
+    files = [{"path": path, "added": line.split("\n"), "removed": []}, clean]
+    assert _capture(tmp_path, *files, subject=subject, body=body) == []
+    # The label alone, or a word of an untouched line, does not refuse it.
+    files[0] = {"path": "a.py", "added": ["password = x", "", "", "meadow_river()"]}
+    subject = "fix: ask for the password in meadow_river again"
+    assert len(_capture(tmp_path, *files, subject=subject)) == 1
+
+
+def test_a_label_at_the_end_of_what_is_read_refuses_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its value may be on the next line, which was not read.
+    monkeypatch.setattr(qm, "MAX_CODE_CHARS", 20)
+    assert _capture(tmp_path, {"path": "a.py", "added": ["password =", "meadow_river"]}) == []
+
+
+def _git_that_prints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    monkeypatch.setattr(
+        qm, "_git", lambda directory, arguments, limit, until: (text[:limit], len(text) >= limit)
+    )
+
+
+_HEAD = "ab12\x001700000000\x00a@b\x00a@b\x00fix: a thing\x00"
+
+
+def test_a_file_that_was_cut_while_reading_gives_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def part(path: str, line: str) -> str:
+        return f"diff --git a/{path} b/{path}\n@@ -0,0 +1 @@\n+{line}\n"
+
+    first, second = part("a.py", "whole_line()"), part("b.py", "meadow_river_password = 1")
+    text = f"{_HEAD}body\x00{first}{second}"
+    monkeypatch.setattr(qm, "MAX_CODE_CHARS", 1000)
+    _git_that_prints(tmp_path, monkeypatch, text)
+    commit = qm.read_commit(str(tmp_path), "ab12", 0.0)
+    assert [item["path"] for item in commit["files"]] == ["a.py", "b.py"]
+    # Cut inside the name, so what is left no longer looks like a label.
+    monkeypatch.setattr(qm, "MAX_CODE_CHARS", 1)
+    cut = len(text) - len("_password = 1\n")
+    monkeypatch.setattr(qm, "_git", lambda *_: (text[:cut], True))
+    commit = qm.read_commit(str(tmp_path), "ab12", 0.0)
+    assert commit["files"] == [{"path": "a.py", "added": ["whole_line()"], "removed": []}]
+    # Cut inside the message: nothing at all.
+    monkeypatch.setattr(qm, "_git", lambda *_: (_HEAD + "bo", True))
+    assert qm.read_commit(str(tmp_path), "ab12", 0.0) is None
+
+
+def test_a_large_file_that_is_not_read_does_not_cut_the_next_one_open(box: Sandbox) -> None:
+    (box.repo / "big.svg").write_text("<path/>\n" * 60_000, encoding="utf-8")
+    box.commit("next.py", _CODE, _SUBJECT, _BODY)
+    box.committed()
+    (path,) = box.files()
+    meta, _ = qm.parse_memory(path.read_text(encoding="utf-8"))
+    assert "names" not in meta and "lines" not in meta
 
 
 def test_messages_with_a_secret_save_nothing(box: Sandbox) -> None:
@@ -403,6 +478,37 @@ def test_amending_replaces_the_memory(saved: Sandbox) -> None:
     saved.committed(command="git commit --amend -m x", tool_response=printed)
     (path,) = saved.files()
     assert "cp1252" in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("failure", ["git", "lock"])
+def test_an_amended_note_stays_until_its_replacement_is_saved(
+    saved: Sandbox, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    (before,) = saved.files()
+    saved.git("commit", "-q", "--amend", "-m", "fix: decode headers as cp1252 instead of latin-1")
+    monkeypatch.setenv("HOME", str(saved.home))
+    monkeypatch.setenv("USERPROFILE", str(saved.home))
+    for name, value in saved.env.items():
+        if name.startswith("GIT_"):
+            monkeypatch.setenv(name, value)
+    if failure == "git":
+        monkeypatch.setattr(qm, "read_commit", lambda *_: None)
+    else:
+        monkeypatch.setattr(qm, "COMMIT_LOCK_WAIT_S", 0.0)
+    log: list[str] = []
+    payload = {
+        "session_id": "s1",
+        "cwd": str(saved.repo),
+        "tool_name": "Bash",
+        "tool_input": {"command": "git commit --amend -m x"},
+        "tool_response": _reply(f"[main {saved.git('rev-parse', '--short', 'HEAD')}] x"),
+        "duration_ms": 9000,
+    }
+    with qm.locked(str(before.parent), 0) if failure == "lock" else contextlib.nullcontext():
+        assert qm.handle("PostToolUse", payload, str(saved.data), log.append) == ""
+    assert saved.files() == [before]
+    (line,) = log
+    assert line.startswith("a commit was not saved: ") and "cp1252" not in line
 
 
 def test_linked_worktree_shares_the_project_and_a_forged_one_does_not(
@@ -695,6 +801,23 @@ def test_the_best_note_brings_its_reason_and_the_others_their_title(tmp_path: Pa
     assert last.text == notes[0]["text"].strip()
 
 
+def test_a_title_ends_where_the_subject_does(tmp_path: Path) -> None:
+    store = qm.open_store(tmp_path / "store")
+    subjects = ("Fix frob_table, e.g. for joins", "Fix frob_table", "Fix frob_table, rows etc.")
+    for number, subject in enumerate(subjects):
+        body = "because old locks were stale, requests failed."
+        commit = {"sha": f"ab{number}", "time": _day(9 - number), "subject": subject, "body": body}
+        assert qm.capture_commit(store, commit)
+    leading = {"sha": "ff", "time": _day(20), "subject": "Fix frob_table lock", "body": ""}
+    assert qm.capture_commit(store, leading)
+    found = qm.recall(store, prompt="frob_table lock")
+    assert sorted(item.text for item in found[1:]) == [
+        "Fix frob_table, e.g. for joins.",
+        "Fix frob_table, rows etc.",
+        "Fix frob_table.",
+    ]
+
+
 def test_titles_follow_an_edit_only_behind_a_note_that_is_sure(tmp_path: Path) -> None:
     notes = [{"text": f"Note {n}", "created": _day(n + 1), "files": ["a.py"]} for n in range(3)]
     store = _notes(tmp_path, *notes)
@@ -743,6 +866,48 @@ def test_two_hooks_that_both_saw_nothing_shown_do_not_both_show(
     ]
     assert _BODY in answers[0]
     assert answers[1] == ""
+
+
+def test_when_the_leading_note_is_taken_its_titles_are_not_shown_alone(
+    saved: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(saved.home))
+    monkeypatch.setenv("USERPROFILE", str(saved.home))
+    monkeypatch.setattr(qm, "RECALL_DEADLINE_S", 600.0)
+    store = qm.open_store(saved.files()[0].parent, saved.index())
+    for name in ("strong", "middle", "weak"):
+        meta = {"files": ["a.py"], "created": _day(1), "source": name}
+        store.save(name, meta, f"Note {name}. It has a reason.")
+    store.close()
+    path = str(saved.repo / "a.py")
+    tool_input = {"file_path": path, "old_string": "x = 1", "new_string": "x = 2"}
+    payload = {"cwd": str(saved.repo), "tool_name": "Edit", "tool_input": tool_input}
+
+    def edit(session: str, weights: dict, taken: str) -> str:
+        project = saved.files()[0].parent.name
+        qm.Session(str(saved.data), session, project).point(weights)
+        claim = qm.Session.claim
+        # Another hook takes that note between this one's lookup and its claim.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                qm.Session,
+                "claim",
+                lambda self, name, record: name != taken and claim(self, name, record),
+            )
+            out = qm.handle(
+                "PostToolUse", {"session_id": session, **payload}, str(saved.data), lambda _: None
+            )
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+    weak = {"strong": 1.0, "weak": 0.2}
+    assert edit("c1", weak, "nothing").count("\n- ") == 2
+    assert edit("c2", weak, "strong") == ""
+    # One that is good enough to lead comes with its reason.
+    context = edit("c3", {"strong": 1.0, "middle": 0.9, "weak": 0.2}, "strong")
+    assert context.startswith(f"{qm.FRAME}\n- Note middle. It has a reason.")
+    assert "Note strong" not in context
+    assert "Note middle" in edit("c4", {"strong": 1.0, "middle": 0.9}, "nothing")
+    assert "Note strong" in edit("c5", {"strong": 1.0, "middle": 0.9}, "middle")
 
 
 def test_an_edited_or_deleted_file_never_comes_back_in_its_old_form(saved: Sandbox) -> None:
@@ -1386,9 +1551,10 @@ def test_a_stuck_git_is_given_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     fake.write_text("#!/bin/sh\nsleep 20\n", encoding="utf-8")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    assert qm.GIT_DEADLINE_S <= 5  # of the hook's 12 seconds, for all its git calls together
     start = time.monotonic()
-    assert qm.read_commit(str(tmp_path), "0" * 40) is None
-    assert time.monotonic() - start < 8
+    assert qm.read_commit(str(tmp_path), "0" * 40, start + 0.2) is None
+    assert time.monotonic() - start < 10
 
 
 def test_every_shown_field_is_free_of_tags(saved: Sandbox) -> None:
