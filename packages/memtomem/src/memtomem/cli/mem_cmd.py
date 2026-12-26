@@ -57,6 +57,7 @@ from memtomem.memory_scope import (
     SHARED_MEMORY_MARKER,
     MemoryScopeError,
     ProjectEntryRelinked,
+    is_retired_entry,
     project_tier_dir,
     project_uses_entry_files,
     relinked_project_entry,
@@ -413,7 +414,8 @@ def _require_local_tier_ignored(root: Path) -> None:
 _ENTRY_FILES_MARKER_TEXT = json.dumps({"layout": ENTRY_FILES_LAYOUT, "version": 1}) + "\n"
 # (file at the project root, why, the rule). Every writer leaves a ``.<name>.lock``
 # beside the file it wrote, so without the first rule each entry would add one to
-# ``git status``; the second is for the day files that older versions still append to.
+# ``git status``. The second keeps a change that was made after a squash merge, and both
+# sides of a day file that older versions still append to.
 _ENTRY_FILES_RULES = (
     (
         ".gitignore",
@@ -422,7 +424,7 @@ _ENTRY_FILES_RULES = (
     ),
     (
         ".gitattributes",
-        "# memtomem: keep both sides' entries when a shared day file changed on two branches",
+        "# memtomem: keep both sides when shared memory changed on two branches",
         ".memtomem/memories/** merge=union",
     ),
 )
@@ -532,8 +534,14 @@ def _keeps_entry_files(root: Path) -> bool:
 
 
 def _shared_entries_on_disk(tier_dir: Path) -> int:
-    """How many Markdown files with text the tier holds, for the note after a clone."""
-    return sum(1 for f in tier_dir.rglob("*.md") if f.is_file() and f.stat().st_size)
+    """How many Markdown files with a memory the tier holds, for the note after a clone."""
+    return sum(
+        1
+        for f in tier_dir.rglob("*.md")
+        if f.is_file()
+        and (text := f.read_text(encoding="utf-8", errors="replace")).strip()
+        and not is_retired_entry(f, "project_shared", text)
+    )
 
 
 def _echo_entries_to_index(tier_dir: Path) -> None:

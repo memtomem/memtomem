@@ -1686,13 +1686,8 @@ def remove_lines(
     *,
     expected_source_span_hash: str | None,
     expected_identity: tuple[int, int] | None = None,
-    empty_when_blank: bool = False,
 ) -> Rewrite:
     """Remove lines [start_line, end_line] (1-based, inclusive) from file.
-
-    ``empty_when_blank`` writes a file that would keep only whitespace as 0
-    bytes, for a repository on entry files (ADR-0051): two branches that delete
-    the same memory then leave the same file, and it merges.
 
     Never creates; see :func:`_rewrite_in_place` for what a removed or replaced
     source raises. A delete whose source somebody else already removed is not a
@@ -1705,18 +1700,29 @@ def remove_lines(
     and a source whose ``splitlines()`` rows are not its LF rows raises
     :class:`NonLfLineBreakError`, both having written nothing.
     """
+    return _rewrite_in_place(
+        file_path,
+        expected_identity,
+        line_removal_edit(
+            file_path, start_line, end_line, expected_source_span_hash=expected_source_span_hash
+        ),
+    )
+
+
+def line_removal_edit(
+    file_path: Path, start_line: int, end_line: int, *, expected_source_span_hash: str | None
+) -> Callable[[str], str]:
+    """The edit :func:`remove_lines` makes, apart from the write, as :func:`chunk_body_edit` is."""
 
     def edit(text: str) -> str:
         lines = text.splitlines()
         require_lf_line_breaks(text)
         _validate_source_span(lines, start_line, end_line, expected_source_span_hash)
         result = without_lines(lines, start_line, end_line, text.endswith("\n"))
-        if empty_when_blank and not result.strip():
-            result = ""
         _edit_open_fence(file_path, text, result, len(lines) - end_line)
         return result
 
-    return _rewrite_in_place(file_path, expected_identity, edit)
+    return edit
 
 
 def read_pre_image(file_path: Path, *, bounded: bool = True) -> PreImage:

@@ -789,6 +789,19 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "The same source's adjacent sidecar, taken only if a writer already "
         "left one. Entered after the detached lock.",
     ),
+    (
+        "tools/entry_replacement.py",
+        "EntryReplacement.prepare",
+        0,
+        "async_writable_memory_file_lock",
+    ): (
+        MEMORY_L2,
+        "",
+        "Memory file (L2), the new entry file of an ADR-0051 edit. Nested in the "
+        "L2 of the file it replaces, and the one place two are taken apart from "
+        "each other: the new name is random and not on disk yet, so no other "
+        "holder can be waiting for it while it waits for the old file.",
+    ),
     ("server/tools/memory_crud.py", "_locked_chunk", 0, "async_memory_file_lock"): (
         MEMORY_L2,
         "",
@@ -812,6 +825,17 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "parent gone. The branch removes no bytes, and before the fix the "
         "sidecar acquire could FAIL it outright wherever the directory is "
         "simply absent, such as an unmounted store.",
+    ),
+    ("server/tools/memory_crud.py", "_create_batch_entry", 0, "async_writable_memory_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Memory file (L2), one new entry file of a batch (ADR-0051).",
+    ),
+    ("server/tools/memory_crud.py", "_undo_created_entries", 0, "async_memory_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Memory file (L2), one at a time: the new files a failed batch removes. "
+        "Degrading form, since a removed directory leaves nothing to undo.",
     ),
     ("server/tools/memory_crud.py", "mem_batch_add", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,

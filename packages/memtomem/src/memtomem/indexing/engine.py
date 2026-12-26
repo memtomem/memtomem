@@ -53,7 +53,12 @@ from memtomem.indexing.differ import DiffResult, compute_diff
 from memtomem.indexing.append_attribution import AppendRegion, Attribution, attribute_append
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
-from memtomem.memory_scope import project_tier_dir, project_tier_is_relinked
+from memtomem.memory_scope import (
+    holds_retired_line,
+    is_retired_entry,
+    project_tier_dir,
+    project_tier_is_relinked,
+)
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats, stored_namespace
 from memtomem.session_provenance import chunk_context
 from memtomem.storage.base import WRITER_WAIT_S
@@ -1381,6 +1386,12 @@ class IndexEngine:
         elif projection is None:
             _, _, _, projection = self._gate_inputs(decision_path, content)
         content = projection.content
+        if holds_retired_line(content) and is_retired_entry(
+            decision_path, self._resolve_scope(decision_path, resolved=True)[0], content
+        ):
+            # ADR-0051: a replaced or deleted shared memory, whatever else a merge
+            # left in the file. The caller drops its rows as for an empty file.
+            return []
         chunks = self._chunk_projected_content(file_path, content)
         if projection.redaction_count:
             for chunk in chunks:

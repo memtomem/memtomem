@@ -88,6 +88,8 @@ _MUST_GATE = {
     ("server/tools/hermes_mirror.py", "mem_hermes_mirror_apply"),
     ("server/tools/session.py", "_write_summary_archive"),
     ("tools/header_migration.py", "apply_header_migrations"),
+    ("tools/entry_replacement.py", "prepare"),
+    ("server/tools/memory_crud.py", "_create_batch_entry"),
 }
 
 #: Acquires that are deliberately ungated, each with the reason.
@@ -106,6 +108,8 @@ _EXEMPT = {
     ("services/namespace_management.py", "_coordinated_mutation"),
     # Deletes index rows; its own gates live in the tool body above the lock.
     ("server/tools/memory_crud.py", "mem_delete"),
+    # Removes only files its own call created, under the gate that let it create them.
+    ("server/tools/memory_crud.py", "_undo_created_entries"),
     # Serialises live-collection searches through a lock in the runtime directory;
     # it touches no memory file.
     ("collections/credentials.py", "search_lock"),

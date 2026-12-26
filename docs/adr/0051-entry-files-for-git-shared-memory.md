@@ -31,10 +31,12 @@ The default target is `{date}/{day-file stem}-{token}.md` under the tier directo
 digits, chosen once per operation before the target is resolved, so a namespace retarget inside the lock keeps it.
 This is the name ADR-0043 already decodes for a share copy, so a rebuild restores the namespace in released versions
 too, with the limits a day file's name has today (long or unusual namespaces do not decode). The write refuses a file
-that exists, and never appends to one. A batch is one write and one file. An explicit `file=` for `project_shared` is
+that exists, and never appends to one. A batch creates one file per item: when several items shared a file,
+two people changing different items merged into garbled or doubled text. The caller still sees all or nothing, since a
+batch that fails removes the files it created. An entry file therefore holds one entry. An explicit `file=` for `project_shared` is
 refused: two writers naming one file is the conflict this layout removes.
 
-### 2. A change leaves the old file empty
+### 2. A change retires the old file
 
 Two people can change or remove the same memory on two branches. Measured with git 2.54 on one entry file whose
 edit keeps most of the text; merge, rebase, squash and cherry-pick gave the same answer in every cell:
@@ -43,22 +45,33 @@ edit keeps most of the text; merge, rebase, squash and cherry-pick gave the same
 |---|---|---|
 | Rewrite in place | conflict | conflict |
 | Unlink, write a new file | conflict | conflict |
-| Truncate to 0 bytes, write a new file | clean | clean |
+| Replace with constant content, write a new file | clean | clean |
 
 Unlinking fails because git pairs the removed file with the similar new one as a rename. With an edit that replaces
-most of the text it merged cleanly, so whether it conflicts depends on the edit. So in an opted-in
-repository:
+most of the text it merged cleanly, so whether it conflicts depends on the edit.
 
-- **Delete** removes the chunk's lines as today. When only whitespace would remain, the file is written as 0 bytes
-  and kept.
-- **Edit** writes the file's whole edited text to a new entry file, then truncates the old one. The new file
-  records the old one's token in its header (`> replaces: <token>`).
+The constant content is one line, `<!-- memtomem: replaced -->`, and not 0 bytes. When a branch that was squash-merged
+meets the changed file, git has no common version of it. It then takes the side with text over an empty one, and the
+memory came back. Over the line, `merge=union` keeps both, and the line wins: with it, an edit and a delete, merged and
+rebased, on the own branch and on another person's, all stayed made.
 
-Both sides produce the same empty file, so it merges as identical. Two concurrent edits both survive as two
-memories that name the same `replaces` token, which is how a reader can tell. An edit wins over a concurrent
-delete.
+So in an opted-in repository:
 
-An empty file indexes to no chunks. Removing old empty files is a later, separate command.
+- **Delete** writes the line. When the chunk was only part of a long memory, the rest first goes to a new entry file, as
+  an edit's text does.
+- **Edit** writes the file's whole edited text to a new entry file and indexes it, then writes the line to the old one.
+  The new file records the old one's token in its header (`> replaces: <token>`).
+- **An entry file that holds the line, anywhere in it, is retired** and indexes to no chunks. This applies only to a
+  file with an entry-file name in an opted-in `project_shared` tier. Every index pass and check takes its chunks from one
+  function, so the rule is there; other readers work from stored chunks. An entry whose own text holds the line is
+  refused when it is written.
+- **A retired file is left as git merged it.** Rewriting it to the line alone would change files in a checkout whose
+  owner did not ask for it.
+
+Two concurrent edits both survive as two memories that name the same `replaces` token, which is how a reader can tell. An
+edit wins over a concurrent delete.
+
+Removing old retired files is a later, separate command.
 
 ### 3. An entry names its author
 
@@ -80,9 +93,14 @@ registration stays an explicit act of trust (ADR-0011).
 
 ## Limits
 
-- **A memory removed on a branch that was already squash-merged comes back.** The merge has no common version of
-  the file, so git takes the full side over the empty one. Measured; it merges cleanly and restores the text.
-- Editing entry files by hand can still conflict.
+- **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not
+  there.
+- **An edit keeps the original author tag.** The tag names who wrote the entry, not who last changed it.
+- **The change after a squash merge relies on `merge=union`**, which setup writes to `.gitattributes`. Without that rule
+  the merge conflicts.
+- A retired file can still hold the old text after such a merge. It is not indexed.
+- Editing entry files by hand can still conflict, or be merged line by line under `merge=union`.
 - A released version that ignores the marker keeps appending to the day file. `merge=union` avoids the marker
-  lines there, but it can interleave two entries.
+  lines there, but it can interleave two entries. It also indexes a retired file as one comment line, or as the text a
+  merge left beside it.
 - The old text stays in git history, as it does today.

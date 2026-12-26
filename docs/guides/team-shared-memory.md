@@ -22,7 +22,7 @@ The command registers the tier on your machine and writes:
 |---|---|
 | `.memtomem/shared-memory.json` | `{"layout": "entry-files", "version": 1}`. Every memtomem that supports it keeps one file per shared memory here. |
 | `.gitignore` | `.memtomem/memories/**/.*.lock`, for the lock file each write leaves beside its entry |
-| `.gitattributes` | `.memtomem/memories/** merge=union`, for the day files that older versions still append to |
+| `.gitattributes` | `.memtomem/memories/** merge=union`, so that a change made after a squash merge stays made, and for the day files that older versions still append to |
 
 Run it again whenever you like: it keeps what those files hold and adds only what is missing.
 Add `--dry-run` to see the state first, and `--dry-run --json` for one JSON object.
@@ -48,7 +48,7 @@ git add .memtomem/memories && git commit -m "Record the deploy day"
 
 An agent does the same with `mem_add(scope="project_shared", confirm_project_shared=True)`.
 Each save creates its own file, such as `.memtomem/memories/2026-12-27/2026-12-27-3f9a1c0b7d42.md`,
-and a batch creates one file for the whole batch. Leave out `--file`, `file=` or `file`: a write
+and a batch creates one file for each of its entries. Leave out `--file`, `file=` or `file`: a write
 to a named file is refused here.
 
 After `git pull`, index what arrived. A running memtomem server that watches the directory does
@@ -68,9 +68,11 @@ it does not prove who wrote the entry.
 
 ### Edits and deletes
 
-An edit writes the whole edited text to a new file and empties the old one. A delete empties the
-file. Emptied files stay in the repository at 0 bytes, because that is what lets two branches change
-the same memory and still merge. They hold nothing to index. Leave them where they are.
+An edit writes the whole edited text to a new file and replaces the old file's content with one line,
+`<!-- memtomem: replaced -->`. A delete replaces the content with the same line. When you delete one part of
+a long memory, the rest moves to a new file. These one-line files stay in the repository, because that is
+what lets two branches change the same memory and still merge. memtomem does not index them. Leave them
+where they are.
 
 | On two branches | After the merge |
 |---|---|
@@ -84,22 +86,24 @@ every row with each of them.
 
 If an edit stops halfway, the message names the file that holds the edited text and the file that
 may still hold the earlier one. The edited text is saved, so do not send the edit again: delete the
-entry you do not want.
+entry you do not want. A batch that fails is undone as a whole.
 
 ## Limits
 
-- **A deleted memory can come back after a squash merge.** If a branch was squash-merged and you then
-  delete, on that same branch, a memory it had added, merging the branch again restores the text.
-  Delete it on a branch made from the merged one.
+- **Picking only an edit can conflict.** `git cherry-pick` of an edit onto a branch that never had the
+  memory stops with a conflict. Pick the commit that added the memory first.
+- **An edit keeps the original author.** The tag says who wrote the entry, not who last changed it.
+- **After a squash merge, a replaced file can hold old text beside the line.** memtomem ignores the whole
+  file. A memory whose own text has that line on a line of its own is refused when you save it.
 - **Text stays in git history**, as every committed file does. The privacy guard scans a shared entry
   before it is written, and `force_unsafe` does not apply to this tier.
-- **Hand edits are ordinary edits.** Two people who change the same lines of one file in an editor
-  get a normal git conflict.
+- **Hand edits are ordinary edits.** When two people change the same lines of one file in an editor, the
+  union rule keeps both versions of those lines. Edit through memtomem to keep two separate entries.
 - **Day files from before the setup stay as they are.** They are still searched, and an edit changes
   them in place.
 - **A memtomem without this feature keeps appending to the day file.** The union rule keeps both
-  sides' lines without conflict markers, and it can interleave two entries. Upgrade everyone to
-  avoid that.
+  sides' lines without conflict markers, and it can interleave two entries. It also shows a replaced
+  file as one comment line. Upgrade everyone to avoid both.
 - **A damaged `shared-memory.json` refuses shared writes** until it is fixed, instead of going back
   to the day file without saying so.
 

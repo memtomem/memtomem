@@ -2,12 +2,13 @@
 
 An edit made in place conflicts with any other change to the same lines, and so
 does replacing the file: git pairs a removed file with a similar new one as a
-rename. Truncating the old file to nothing and writing the new text to a new
-file merges cleanly, because both sides leave the same empty file behind.
+rename. So the new text goes to a new file and the old file becomes one constant
+line (``memory_scope.RETIRED_ENTRY_LINE``), the same bytes whoever changed it and
+whether it was edited or deleted. Both sides of a merge then hold the same file.
 
-The order is what keeps the text safe. The whole edited text is on disk and
-indexed before the old file loses a byte, so a failure at any point leaves the
-earlier text, the edited one, or both, and never neither.
+The order is what keeps the text safe. The whole new text is on disk and indexed
+before the old file loses a byte, so a failure at any point leaves the earlier
+text, the new one, or both, and never neither.
 """
 
 from __future__ import annotations
@@ -22,9 +23,12 @@ from typing import TYPE_CHECKING
 
 from memtomem._settlement import settle_thread_write
 from memtomem.memory_scope import (
+    RETIRED_ENTRY_LINE,
+    RETIRED_LINE_REFUSAL,
     EntryFileName,
     MemoryScopeError,
     entry_file_exists_refusal,
+    holds_retired_line,
     new_entry_token,
     parse_entry_file,
     resolve_scope_target,
@@ -38,9 +42,11 @@ from memtomem.source_provenance import (
     UnsupportedSourceError,
 )
 from memtomem.tools.memory_writer import (
+    Appended,
     PreImage,
     Rewrite,
     SourceChangedError,
+    WrittenSource,
     append_blocks,
     read_for_append,
     rewrite_whole_file,
@@ -55,7 +61,7 @@ _REPLACES = "> replaces:"
 
 
 class EntryReplacementIncompleteError(RewriteRefusedError):
-    """The edited text is in its new file, but the old file was not emptied.
+    """The new file holds its text, but the old file was not retired.
 
     A ``RewriteRefusedError`` because the callers' answer is the same: the old
     file is not rolled back, which here would write to a file this edit never
@@ -95,12 +101,37 @@ def with_replaced_token(text: str, token: str) -> str:
     return "\n".join([*lines[:at], *header, *lines[end:]])
 
 
-class EntryReplacement:
-    """One edit of an entry file, in the two steps the edit surfaces run.
+def remove_created_entry(created: Appended) -> bool:
+    """Remove an entry file this process just created; whether it is gone.
 
-    :meth:`prepare` writes and indexes the new file and :meth:`empty_old` is the
+    Only the file that was written: the same inode, holding what was written to
+    it or, after a write that failed, its beginning. One somebody has replaced or
+    added to since is theirs.
+    """
+    path = created.source.source_path
+    try:
+        info = path.lstat()
+        if created.source.identity not in (None, (info.st_dev, info.st_ino)):
+            return False
+        held = path.read_bytes().replace(b"\r\n", b"\n")
+        if not created.text.encode("utf-8").startswith(held):
+            return False
+        path.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        logger.warning("Could not remove the new entry file %s", path, exc_info=True)
+        return False
+    return True
+
+
+class EntryReplacement:
+    """One edit or partial delete of an entry file, in the two steps the surfaces run.
+
+    :meth:`prepare` writes and indexes the new file and :meth:`retire_old` is the
     rewrite of the old one. Both take the pre-image the surface read and judged,
-    under the old file's locks, which the caller holds throughout.
+    under the old file's locks, which the caller holds throughout. A delete that
+    leaves no text writes no new file.
     """
 
     def __init__(
@@ -112,7 +143,10 @@ class EntryReplacement:
         *,
         chunk: Chunk,
         project_memory_dirs: list,
+        deletes: bool = False,
     ) -> None:
+        self._deletes = deletes
+        self._written: Appended | None = None
         self._engine = index_engine
         self._source_file = source_file
         self._name = name
@@ -126,8 +160,8 @@ class EntryReplacement:
         #: What indexing the new file did, once it did.
         self.stats: IndexingStats | None = None
 
-    def _compose(self, pre_image: PreImage) -> str:
-        """The new file's whole text. Raises what the in-place edit raises, before any write."""
+    def _compose(self, pre_image: PreImage) -> str | None:
+        """The new file's whole text, ``None`` for a delete that leaves none. Raises what the in-place edit raises, before any write."""
         from memtomem.indexing.redaction_exemption import indexer_text
 
         try:
@@ -135,6 +169,10 @@ class EntryReplacement:
         except UnicodeDecodeError as exc:
             raise StaleSourceProvenanceError("Source is no longer readable UTF-8") from exc
         edited = self._edit(self._base)
+        if self._deletes and not edited.strip():
+            return None
+        if holds_retired_line(edited):
+            raise RewriteRefusedError(RETIRED_LINE_REFUSAL)
         result = with_replaced_token(edited, self._name.token)
         self._line_shift = result.count("\n") - edited.count("\n")
         return result
@@ -158,6 +196,8 @@ class EntryReplacement:
         )
 
         text = await asyncio.to_thread(self._compose, pre_image)
+        if text is None:
+            return
         date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         name = self._name.successor(date_str=date_str, token=new_entry_token())
         try:
@@ -222,10 +262,16 @@ class EntryReplacement:
             raise RewriteRefusedError(str(exc)) from exc
         except OSError as exc:
             # A full disk, say: the file can be there with part of the text.
+            partial = Appended(text, WrittenSource(target, None))
+            if await asyncio.to_thread(remove_created_entry, partial):
+                raise RewriteRefusedError(
+                    f"{target} could not be written, so nothing was changed. Retry."
+                ) from exc
             raise EntryReplacementIncompleteError(
-                f"{target} could not be written completely, so the edit was not made and "
-                f"{self._source_file} keeps the earlier text. Delete the new file if it is there."
+                f"{target} could not be written completely, so nothing was changed and "
+                f"{self._source_file} keeps the earlier text. Delete the new file."
             ) from exc
+        self._written = appended
         self.created = target
         if cancelled is not None:
             raise cancelled
@@ -243,21 +289,71 @@ class EntryReplacement:
         if self.stats.errors or not self.stats.current_files:
             raise EntryReplacementIncompleteError(self.incomplete_detail())
 
-    def empty_old(self, pre_image: PreImage) -> Rewrite:
-        """Truncate the old file, unless it stopped being the one the edit was made from."""
+    def retire_old(self, pre_image: PreImage) -> Rewrite:
+        """Leave only the constant line in the old file, unless it changed since it was read."""
 
-        def _empty(text: str) -> str:
+        def _retire(text: str) -> str:
             if text != self._base:
                 raise StaleSourceProvenanceError("The entry changed while it was edited")
-            return ""
+            return f"{RETIRED_ENTRY_LINE}\n"
 
-        return rewrite_whole_file(self._source_file, pre_image.identity, _empty)
+        return rewrite_whole_file(self._source_file, pre_image.identity, _retire)
+
+    async def run(self, pre_image: PreImage, storage) -> None:
+        """Both steps, for a surface that re-indexes the old file itself."""
+        try:
+            await self.prepare(pre_image)
+            _, cancelled = await settle_thread_write(
+                "memory entry replacement", self.retire_old, pre_image
+            )
+        except EntryReplacementIncompleteError:
+            if await self.undo_delete(storage):
+                raise RewriteRefusedError(
+                    "The rest of the memory could not be indexed in a new file; nothing was "
+                    "deleted. Retry."
+                ) from None
+            raise
+        except Exception as exc:
+            if self.created is None or await self.undo_delete(storage):
+                raise
+            raise EntryReplacementIncompleteError(self.incomplete_detail()) from exc
+        if cancelled is not None:
+            raise cancelled
+
+    async def undo_delete(self, storage) -> bool:
+        """Remove the new file of a partial delete that did not finish; whether it is gone.
+
+        It holds only text the old file still has, so with the old file as it
+        was the delete has simply not happened. An edit's new file is the only
+        copy of the edited text and is never removed.
+        """
+        if not self._deletes or self._written is None:
+            return False
+        created = self._written
+
+        def _undo() -> bool:
+            from memtomem.indexing.redaction_exemption import indexer_text
+
+            try:
+                intact = indexer_text(self._source_file.read_bytes()) == self._base
+            except (OSError, UnicodeDecodeError):
+                return False
+            return intact and remove_created_entry(created)
+
+        if not await asyncio.to_thread(_undo):
+            return False
+        await storage.delete_by_source(created.source.source_path)
+        self.created = self._written = None
+        return True
 
     def incomplete_detail(self) -> str:
+        saved, change = (
+            ("rest of the memory", "delete") if self._deletes else ("edited text", "edit")
+        )
         return (
-            f"entry_replacement_incomplete: the edited text was saved to {self.created}, but the "
-            f"edit did not finish, so {self._source_file} may still hold the earlier text. "
-            "Nothing was lost. Do not repeat the edit: run `mm index` on the new file if search "
+            f"entry_replacement_incomplete: the {saved} was saved to {self.created}, but the "
+            f"{change} did not finish, so {self._source_file} may still hold the earlier text. "
+            f"Nothing was lost. Do not repeat the {change}: run `mm index` on the new file if search "
             "does not find it, and delete the earlier entry if it is still there."
         )
 
@@ -289,9 +385,19 @@ def incomplete_once_created(replacement: EntryReplacement | None) -> Iterator[No
 
 
 def entry_replacement(
-    index_engine, chunk: Chunk, edit: Callable[[str], str], *, project_memory_dirs: list
+    index_engine,
+    chunk: Chunk,
+    edit: Callable[[str], str],
+    *,
+    project_memory_dirs: list,
+    deletes: bool = False,
 ) -> EntryReplacement | None:
-    """How to edit ``chunk``'s file by replacement, or ``None`` for an edit in place.
+    """How to change ``chunk``'s file by replacement, or ``None`` for a change in place.
+
+    ``deletes`` says ``edit`` removes the chunk: one that leaves no text retires
+    the file without a new one, and one that leaves some (a long memory is
+    several chunks) moves the rest, because two branches that cut different
+    lines out of one file would not merge.
 
     Only a file named like an entry file is replaced, in the tier of a
     repository that opted in: a day file from before it did is edited in place.
@@ -316,4 +422,5 @@ def entry_replacement(
         edit,
         chunk=chunk,
         project_memory_dirs=project_memory_dirs,
+        deletes=deletes,
     )

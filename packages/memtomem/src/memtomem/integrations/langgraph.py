@@ -662,6 +662,9 @@ class MemtomemStore:
             return {"error": "shared_layout_refused", "detail": str(exc)}
         author_notice = rules.notice(tags)
         tags = rules.tagged(tags)
+        retired = rules.refusal(content, title, tags)
+        if retired is not None:
+            return {"error": "shared_layout_refused", "detail": retired}
 
         # ADR-0011 §5 Gate A, now told which tier it is scanning for. It reads
         # the entry as it is written, title and tags included.

@@ -50,8 +50,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   --entry-files` sets a repository up to keep one file per shared memory. After that, `mem_add`,
   `mem_batch_add`, `mm add`, the Web UI and the LangGraph adapter create a new file for each
   `project_shared` write and tag it `author:<name>`, from the new `memory.author` setting or from
-  `git config user.name`. An edit writes a new file and empties the old one, and a delete empties the
-  file, so changes to the same memory on two branches also merge. A teammate runs
+  `git config user.name`. An edit writes a new file and leaves one constant line in the old one, and a
+  delete leaves the same line, so changes to the same memory on two branches also merge. A teammate runs
   `mm mem init --scope project_shared` once after cloning, and that run prints the command that
   indexes the memories already there. A repository without the setup, and the `user` and
   `project_local` tiers, work as before. See

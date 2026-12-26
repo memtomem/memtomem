@@ -1008,6 +1008,39 @@ def is_entry_file(path: Path) -> bool:
     return parse_entry_file(path) is not None
 
 
+#: The one line a replaced or deleted entry file holds (ADR-0051 §2). Not 0 bytes:
+#: when a branch that was squash-merged is merged again, git has no common version
+#: of the file and takes the side with text over an empty one, which brought the
+#: memory back. With this line the union merge rule keeps both, and the line wins.
+RETIRED_ENTRY_LINE = "<!-- memtomem: replaced -->"
+
+RETIRED_LINE_REFUSAL = (
+    f"The text holds the line `{RETIRED_ENTRY_LINE}`, which marks a replaced or deleted shared "
+    "memory, so the entry would never be found; nothing was written. Change that line and retry."
+)
+
+
+def holds_retired_line(text: str) -> bool:
+    """Whether :data:`RETIRED_ENTRY_LINE` is a whole line of ``text``, newlines as the indexer reads them."""
+    return f"\n{RETIRED_ENTRY_LINE}\n" in f"\n{text}\n"
+
+
+def is_retired_entry(path: Path, scope: str, text: str) -> bool:
+    """Whether ``text``, read from ``path``, is a replaced or deleted entry file.
+
+    Wherever the line is: a union merge can leave the old text above or below
+    it. Only for a file named like an entry file, in a ``project_shared`` tier
+    that opted in; anywhere else the line is ordinary text. A marker that cannot
+    be read does not bring the text back.
+    """
+    if scope != "project_shared" or not holds_retired_line(text) or not is_entry_file(path):
+        return False
+    try:
+        return uses_entry_files(path, scope)
+    except MemoryScopeError:
+        return True
+
+
 def entry_file_exists_refusal(target: Path) -> str:
     """The refusal for a write whose own new file is already there."""
     return f"{target} already exists; nothing was written. Retry to write to a new file."

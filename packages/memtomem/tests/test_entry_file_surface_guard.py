@@ -43,6 +43,8 @@ ENTRY_WRITERS = {
     # Names its own unique file and hands it to ``_mem_add_core``.
     "server/tools/consolidation.py::_consolidate_apply_held": PLUMBING,
     "server/tools/memory_crud.py::_append_entries": PLUMBING,
+    "server/tools/memory_crud.py::_batch_add_entry_files": PLUMBING,
+    "server/tools/memory_crud.py::_create_batch_entry": PLUMBING,
     "server/tools/memory_crud.py::_day_file_retarget": PLUMBING,
     "server/tools/memory_crud.py::_mem_add_core": SHARED,
     "server/tools/memory_crud.py::mem_batch_add": SHARED,
@@ -56,12 +58,12 @@ ENTRY_WRITERS = {
 #: What each function that rewrites a memory file in place must also use.
 REWRITERS = {
     "server/tools/memory_crud.py::mem_edit": "entry_replacement",
-    "server/tools/memory_crud.py::_delete_chunk": "uses_entry_files",
+    "server/tools/memory_crud.py::_delete_chunk": "entry_replacement",
     "web/routes/chunks.py::edit_chunk": "entry_replacement",
-    "web/routes/chunks.py::delete_chunk": "uses_entry_files",
+    "web/routes/chunks.py::delete_chunk": "entry_replacement",
     # Moves the header of entries written before entry files existed, on request.
     "tools/header_migration.py::rewrite_entry_headers": None,
-    "tools/entry_replacement.py::empty_old": None,
+    "tools/entry_replacement.py::retire_old": None,
     "tools/memory_writer.py::replace_chunk_body": None,
     "tools/memory_writer.py::replace_lines": None,
     "tools/memory_writer.py::remove_lines": None,

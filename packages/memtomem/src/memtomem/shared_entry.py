@@ -22,7 +22,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from memtomem.memory_scope import MemoryScopeError, uses_entry_files
+from memtomem.memory_scope import (
+    RETIRED_LINE_REFUSAL,
+    MemoryScopeError,
+    holds_retired_line,
+    uses_entry_files,
+)
 
 if TYPE_CHECKING:
     from memtomem.config import Mem2MemConfig
@@ -126,6 +131,16 @@ class SharedEntryRules:
         if self.author_tag is None or _names_author(tags):
             return tags
         return [*(tags or []), self.author_tag]
+
+    def refusal(self, content: str, title: str | None, tags: list[str] | None) -> str | None:
+        """Why this entry cannot be written to an entry file, or ``None``."""
+        if not self.entry_files:
+            return None
+        from memtomem.indexing.redaction_exemption import indexer_text
+
+        parts = "\n".join([content, title or "", *(tags or [])])
+        text = indexer_text(parts.encode("utf-8", "replace"))
+        return RETIRED_LINE_REFUSAL if holds_retired_line(text) else None
 
     def notice(self, *tag_lists: Sequence[str] | None) -> str | None:
         """What the result says when an entry with one of ``tag_lists`` has no author."""

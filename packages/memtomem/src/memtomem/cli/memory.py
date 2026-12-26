@@ -229,13 +229,13 @@ async def _add(
 
     from memtomem.tools.memory_writer import entry_guard_text, entry_open_fence, open_fence_refusal
 
-    # An entry that leaves a fence open makes every later entry in the file
-    # code inside it (#3618).
-    fence = entry_open_fence(content, title, tags)
-    if fence is not None:
-        raise click.ClickException(open_fence_refusal(fence))
-
     def _guard_entry(entry_tags: list[str]) -> privacy.WriteGuardResult:
+        # An entry that leaves a fence open makes every later entry in the file
+        # code inside it (#3618).
+        fence = entry_open_fence(content, title, entry_tags)
+        if fence is not None:
+            raise click.ClickException(open_fence_refusal(fence))
+
         # The entry as it is written: the title and tags go into the file too.
         guard = privacy.enforce_write_guard(
             entry_guard_text(content, title, entry_tags),
@@ -320,6 +320,9 @@ async def _add(
             raise click.ClickException(str(exc)) from exc
         author_notice = rules.notice(tags)
         authored = rules.tagged(tags) or []
+        retired = rules.refusal(content, title, authored)
+        if retired is not None:
+            raise click.ClickException(retired)
         if authored != tags:
             # The guard above ran before the project, and so its author tag,
             # was known; the tag goes into the file too.

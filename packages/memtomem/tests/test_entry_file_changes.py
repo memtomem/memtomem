@@ -11,7 +11,12 @@ import pytest
 from helpers import StubCtx
 from memtomem.server.component_factory import close_components, create_components
 from memtomem.config import Mem2MemConfig
-from memtomem.memory_scope import day_file_declaration, is_entry_file, parse_entry_file
+from memtomem.memory_scope import (
+    RETIRED_ENTRY_LINE,
+    day_file_declaration,
+    is_entry_file,
+    parse_entry_file,
+)
 from memtomem.server.context import AppContext
 from memtomem.tools import entry_replacement as entry_replacement_module
 from memtomem.tools.entry_replacement import with_replaced_token
@@ -24,6 +29,9 @@ BODY = "\n".join(
     f"Line {n} of a memory long enough for git to call two copies similar." for n in range(12)
 )
 EDITED = BODY.replace("Line 3 ", "Line three, corrected, ")
+
+
+RETIRED = b"<!-- memtomem: replaced -->\n"
 
 
 async def _edit(p, chunk, text: str, surface: str = "mcp") -> tuple[bool, str]:
@@ -69,14 +77,14 @@ surfaces = pytest.mark.parametrize("surface", ["mcp", "web"])
 
 
 @surfaces
-async def test_an_edit_goes_to_a_new_file_and_leaves_the_old_one_empty(opted_in, surface):  # noqa: F811
+async def test_an_edit_goes_to_a_new_file_and_retires_the_old_one(opted_in, surface):  # noqa: F811
     old, chunk = await _added(opted_in, tags=["ops"], namespace="shared:proj")
     before = old.read_text(encoding="utf-8")
 
     ok, answer = await _edit(opted_in, chunk, EDITED, surface)
 
     assert ok, answer
-    assert old.read_bytes() == b""
+    assert old.read_bytes() == RETIRED
     (new,) = set(_memories(opted_in.tier)) - {old}
     assert is_entry_file(new) and day_file_declaration(new) == ("shared:proj", True)
     token = parse_entry_file(old).token  # type: ignore[union-attr]
@@ -108,41 +116,78 @@ async def test_the_edited_entry_can_be_edited_again(opted_in, surface):  # noqa:
     text = third.read_text(encoding="utf-8")
     assert text.count("> replaces:") == 1
     assert f"> replaces: {parse_entry_file(second).token}" in text  # type: ignore[union-attr]
-    assert first.read_bytes() == second.read_bytes() == b""
+    assert first.read_bytes() == second.read_bytes() == RETIRED
 
 
-async def test_editing_one_entry_of_a_batch_keeps_the_others(opted_in):  # noqa: F811
+async def _batch(p, *texts: str, **kw) -> str:
     from memtomem.server.tools.memory_crud import mem_batch_add
 
-    ctx = StubCtx(AppContext.from_components(opted_in.comp))
-    await mem_batch_add(
-        entries=[{"key": k, "value": f"{k} {BODY}"} for k in ("One", "Two", "Three")],
+    ctx = StubCtx(AppContext.from_components(p.comp))
+    return await mem_batch_add(
+        entries=[{"key": "Same title", "value": t} for t in texts],
         scope="project_shared",
         confirm_project_shared=True,
         ctx=ctx,
+        **kw,
     )
-    (old,) = _memories(opted_in.tier)
-    two = next(
-        c for c in await opted_in.comp.storage.list_chunks_by_source(old) if "Two" in c.content
-    )
-    ok, answer = await _edit(opted_in, two, "Two, corrected", "web")
-    assert ok, answer
-    (new,) = set(_memories(opted_in.tier)) - {old}
-    rows = await opted_in.comp.storage.list_chunks_by_source(new)
-    assert [c.content.split()[0] for c in sorted(rows, key=lambda c: c.metadata.start_line)] == [
-        "One",
-        "Two,",
-        "Three",
-    ]
-    assert "Two, corrected" in answer
+
+
+async def _long(p, surface: str) -> tuple[Path, list]:
+    """One memory long enough to be several chunks."""
+    text = "\n\n".join(f"Paragraph {n}. " + "word " * 180 for n in range(6))
+    await _mcp_add(p, text, title="Long")
+    (path,) = _memories(p.tier)
+    chunks = await p.comp.storage.list_chunks_by_source(path)
+    assert len(chunks) > 1
+    return path, sorted(chunks, key=lambda c: c.metadata.start_line)
 
 
 @surfaces
-async def test_deleting_the_only_entry_keeps_an_empty_file(opted_in, surface):  # noqa: F811
+async def test_deleting_part_of_a_long_memory_moves_the_rest(opted_in, surface):  # noqa: F811
+    """Cutting lines out of the file in place would conflict, or merge into a garbled text."""
+    path, chunks = await _long(opted_in, surface)
+    ok, answer = await _delete(opted_in, chunks[1], surface)
+    assert ok, answer
+    assert path.read_bytes() == RETIRED
+    (new,) = set(_memories(opted_in.tier)) - {path}
+    text = new.read_text(encoding="utf-8")
+    assert f"> replaces: {parse_entry_file(path).token}" in text  # type: ignore[union-attr]
+    assert "Paragraph 0." in text and chunks[1].content.strip() not in text
+    rows = await opted_in.comp.storage.list_chunks_by_source(new)
+    assert len(rows) >= len(chunks) - 1
+
+
+@surfaces
+@pytest.mark.parametrize("fails", ["index_new", "retire"])
+async def test_a_partial_delete_that_fails_leaves_the_memory_whole(opted_in, surface, fails):  # noqa: F811
+    path, chunks = await _long(opted_in, surface)
+    before = path.read_bytes()
+    engine = opted_in.comp.index_engine
+    index_file = engine.index_file
+
+    async def _index(target, **kw):
+        if fails == "index_new" and Path(target) != path:
+            raise RuntimeError("no index for the new file")
+        return await index_file(target, **kw)
+
+    def _refuse(*_a, **_k):
+        raise SourceRemovedError("the old file is gone")
+
+    opted_in.monkeypatch.setattr(engine, "index_file", _index)
+    if fails == "retire":
+        opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _refuse)
+    ok, answer = await _delete(opted_in, chunks[1], surface)
+    if surface == "mcp" or fails == "index_new":
+        assert not ok, answer
+    assert _memories(opted_in.tier) == [path] and path.read_bytes() == before
+
+
+@surfaces
+async def test_a_deleted_entry_keeps_one_line(opted_in, surface):  # noqa: F811
     path, chunk = await _added(opted_in)
     ok, answer = await _delete(opted_in, chunk, surface)
     assert ok, answer
-    assert path.read_bytes() == b""
+    assert path.read_bytes() == RETIRED
     assert await opted_in.comp.storage.list_chunks_by_source(path) == []
 
 
@@ -229,7 +274,7 @@ async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
     assert old.read_bytes() == before
     new = set(_memories(opted_in.tier)) - {old}
     if fails == "create":
-        assert new == set() and "keeps the earlier text" in answer
+        assert new == set() and "nothing was changed" in answer
         return
     (path,) = new
     assert EDITED in path.read_text(encoding="utf-8")
@@ -430,7 +475,7 @@ async def test_two_clones_merge_without_a_conflict(clones, how, ann_does, bob_do
     assert [phrase for phrase in said if phrase in text] == kept
     assert "<<<<" not in text
     if (ann_does, bob_does) == ("edit", "edit"):
-        (first,) = [f for f in _memories(ann.tier) if f.read_bytes() == b""]
+        (first,) = [f for f in _memories(ann.tier) if f.read_bytes() == RETIRED]
         assert text.count(f"> replaces: {parse_entry_file(first).token}") == 2  # type: ignore[union-attr]
 
     # And the merged tree indexes to exactly those memories.
@@ -467,18 +512,161 @@ async def test_the_union_rule_merges_the_day_files_of_older_versions(clones):
     assert "from ann" in text and "from bob" in text and "<<<<" not in text
 
 
-async def test_the_documented_limit_a_delete_after_a_squash_merge_comes_back(clones):
-    """docs/guides/team-shared-memory.md states it; this says when it stops being true."""
-    ann, bob = await clones()
-    await _act(bob, "add")
-    assert _combine(ann.root, bob.root, "squash")
-    (path,) = [f for f in _memories(bob.tier) if "from bob" in f.read_text(encoding="utf-8")]
-    (chunk,) = await bob.comp.storage.list_chunks_by_source(path)
-    ok, answer = await _delete(bob, chunk)
+async def _change(p, needle: str, action: str) -> None:
+    """``action`` on the one memory whose text holds ``needle``, committed."""
+    p.monkeypatch.chdir(p.root)
+    (chunk,) = [
+        c
+        for f in _memories(p.tier)
+        for c in await p.comp.storage.list_chunks_by_source(f)
+        if needle in c.content
+    ]
+    ok, answer = (
+        await _edit(p, chunk, f"{chunk.content}\nchanged by {p.root.name}")
+        if action == "edit"
+        else await _delete(p, chunk)
+    )
     assert ok, answer
-    _git(bob.root, "commit", "-qam", "delete")
-    assert _combine(ann.root, bob.root, "merge")
-    assert "from bob" in "".join(f.read_text(encoding="utf-8") for f in _memories(ann.tier))
+    _git(p.root, "add", "-A")
+    _git(p.root, "commit", "-qm", f"{action} {needle}")
+
+
+async def _live(p) -> list[str]:
+    """What the merged tree indexes to, from the files alone."""
+    await p.comp.index_engine.index_path(p.tier, force=True)
+    rows = [
+        c.content for f in _memories(p.tier) for c in await p.comp.storage.list_chunks_by_source(f)
+    ]
+    return sorted(rows)
+
+
+UNION = ".memtomem/memories/** merge=union\n"
+
+
+async def _with_union(clones):
+    """Two clones of a repository set up as ``mm mem init --entry-files`` sets one up."""
+    ann, bob = await clones()
+    (ann.root / ".gitattributes").write_text(UNION)
+    _git(ann.root, "add", "-A")
+    _git(ann.root, "commit", "-qm", "rules")
+    _git(bob.root, "pull", "-q", str(ann.root), "main")
+    return ann, bob
+
+
+@pytest.mark.parametrize("how", HOW)
+@pytest.mark.parametrize(
+    ("ann_does", "bob_does", "expected"),
+    [
+        (("item b", "edit"), ("item c", "edit"), ["item a", "item b*ann", "item c*bob"]),
+        (("item a", "delete"), ("item b", "delete"), ["item c"]),
+        (("item a", "edit"), ("item b", "delete"), ["item a*ann", "item c"]),
+        (("item a", "edit"), ("item a", "delete"), ["item a*ann", "item b", "item c"]),
+        (("item a", "delete"), ("item a", "delete"), ["item b", "item c"]),
+    ],
+)
+async def test_items_of_one_batch_change_apart(clones, how, ann_does, bob_does, expected):
+    ann, bob = await _with_union(clones)
+    ann.monkeypatch.chdir(ann.root)
+    assert not (await _batch(ann, "item a", "item b", "item c")).startswith("Error")
+    _git(ann.root, "add", "-A")
+    _git(ann.root, "commit", "-qm", "batch")
+    _git(bob.root, "pull", "-q", str(ann.root), "main")
+    await bob.comp.index_engine.index_path(bob.tier)
+    await _change(ann, *ann_does)
+    await _change(bob, *bob_does)
+
+    assert _combine(ann.root, bob.root, how)
+
+    def text(name: str) -> str:
+        item, _, who = name.partition("*")
+        return f"{item}\nchanged by {who}" if who else item
+
+    assert await _live(ann) == sorted([BODY, *map(text, expected)])
+
+
+@pytest.mark.parametrize("how", ["merge", "rebase"])
+@pytest.mark.parametrize("action", ["edit", "delete"])
+@pytest.mark.parametrize("who", ["own branch", "another person"])
+async def test_a_change_after_a_squash_merge_stays_made(clones, how, action, who):
+    """git has no common version of the file then, and took the text back over an empty one."""
+    ann, bob = await _with_union(clones)
+    _git(bob.root, "checkout", "-qb", "feature")
+    await _act(bob, "add")
+    _git(bob.root, "branch", "-f", "main", "feature")
+    assert _combine(ann.root, bob.root, "squash")
+    changer = bob if who == "own branch" else ann
+    await changer.comp.index_engine.index_path(changer.tier)
+    await _change(changer, "from bob", action)
+
+    # bob's old branch and the squashed main meet again.
+    _git(bob.root, "fetch", "-q", str(ann.root), "+main:squashed")
+    command = ["merge", "--no-edit", "squashed"] if how == "merge" else ["rebase", "squashed"]
+    assert _git(bob.root, *command, check=False).returncode == 0
+    assert not _git(bob.root, "status", "--porcelain").stdout
+
+    text = "A new memory from bob"
+    changed = [f"{text}\nchanged by {changer.root.name}"] if action == "edit" else []
+    assert await _live(bob) == sorted([BODY, *changed])
+
+
+async def test_the_documented_limit_an_edit_picked_without_its_memory_conflicts(clones):
+    ann, bob = await _with_union(clones)
+    await _act(bob, "add")
+    await _change(bob, "from bob", "edit")
+    _git(ann.root, "fetch", "-q", str(bob.root), "+main:bob")
+    assert _git(ann.root, "cherry-pick", "bob", check=False).returncode != 0
+
+
+# ── the retired line ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{line}\n",
+        "{line}\n\n## A\n\nold text\n",
+        "\n## A\n\nold text\n{line}\n",
+        "\n## A\n{line}\n\nold text",
+        "\r\n## A\r\n{line}\r\nold text",
+    ],
+)
+async def test_the_line_retires_an_entry_file_wherever_it_is(opted_in, text):  # noqa: F811
+    path, _chunk = await _added(opted_in)
+    path.write_bytes(text.format(line=RETIRED_ENTRY_LINE).encode())
+    before = path.read_bytes()
+    await opted_in.comp.index_engine.index_file(path)
+    assert await opted_in.comp.storage.list_chunks_by_source(path) == []
+    # Left as git merged it: rewriting would dirty the checkout.
+    assert path.read_bytes() == before
+
+
+async def test_the_line_is_ordinary_text_anywhere_else(opted_in):  # noqa: F811
+    engine = opted_in.comp.index_engine
+    held = f"## A\n\nold text\n{RETIRED_ENTRY_LINE}\nmore\n"
+    day = _today()
+    entry = f"{day}/{day}-{T}.md"
+    (opted_in.root / ".memtomem" / "memories.local").mkdir()
+    local = opted_in.root / ".memtomem" / "memories.local"
+    opted_in.comp.config.indexing.project_memory_dirs.append(local)
+    for path in (opted_in.tier / f"{day}.md", opted_in.user / entry, local / entry):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(held, encoding="utf-8")
+        assert engine.chunk_content(path, held), path
+    entry_path = opted_in.tier / entry
+    entry_path.parent.mkdir(exist_ok=True)
+    assert engine.chunk_content(entry_path, held) == []
+    assert engine.chunk_content(entry_path, held.replace("replaced -->", "replaced --> x"))
+    (opted_in.root / ".memtomem" / "shared-memory.json").unlink()
+    assert engine.chunk_content(entry_path, held)
+
+
+@surfaces
+async def test_an_edit_that_would_retire_its_own_entry_is_refused(opted_in, surface):  # noqa: F811
+    path, chunk = await _added(opted_in)
+    before = path.read_bytes()
+    ok, answer = await _edit(opted_in, chunk, f"a\n{RETIRED_ENTRY_LINE}\nb", surface)
+    assert not ok and RETIRED_ENTRY_LINE in answer, answer
+    assert _memories(opted_in.tier) == [path] and path.read_bytes() == before
 
 
 async def test_a_cold_rebuild_restores_the_namespace(opted_in, tmp_path):  # noqa: F811

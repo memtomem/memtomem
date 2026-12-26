@@ -842,6 +842,9 @@ async def add_memory(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     author_notice = rules.notice(req.tags)
     entry_tags = rules.tagged(req.tags)
+    retired = rules.refusal(req.content, req.title, entry_tags)
+    if retired is not None:
+        raise HTTPException(status_code=422, detail=retired)
 
     # Trust-boundary redaction guard. Mirrors MCP ``mem_add`` so the
     # same secret patterns block writes regardless of which surface

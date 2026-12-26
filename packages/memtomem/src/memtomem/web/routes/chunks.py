@@ -16,7 +16,7 @@ from memtomem.embedding.identity import embedder_identity, embedding_mismatch_co
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import NamespaceResolutionError, StaleQueryEmbeddingError
 from memtomem.indexing.scope_guard import path_changed_detail, scope_held_notice
-from memtomem.memory_scope import MemoryScopeError, uses_entry_files
+from memtomem.memory_scope import MemoryScopeError
 from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter
 from memtomem.search.visibility import resolve_visible_chunk
 from memtomem.storage.base import WRITER_WAIT_S
@@ -59,6 +59,7 @@ from memtomem.tools.memory_writer import (
     WrittenSource,
     chunk_body_edit,
     explain_read_only_span,
+    line_removal_edit,
     non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
@@ -537,7 +538,7 @@ async def edit_chunk(
                     # LF instead, and written nothing (#3793).
                     None
                     if meta.source_read_only
-                    else replacement.empty_old
+                    else replacement.retire_old
                     if replacement is not None
                     else lambda pre: replace_chunk_body(
                         meta.source_file,
@@ -1044,11 +1045,21 @@ async def delete_chunk(
                             "namespace has its own, then retry."
                         ),
                     )
-                # A repository on entry files keeps an emptied file as 0 bytes
+                # An entry file in a repository that opted in is retired, not cut
                 # (ADR-0051); a marker that cannot be used refuses the write.
                 try:
-                    empty_when_blank = await asyncio.to_thread(
-                        uses_entry_files, source, inferred_scope
+                    replacement = await asyncio.to_thread(
+                        entry_replacement,
+                        index_engine,
+                        fresh,
+                        line_removal_edit(
+                            source,
+                            meta.start_line,
+                            meta.end_line,
+                            expected_source_span_hash=meta.source_span_hash,
+                        ),
+                        project_memory_dirs=config.indexing.project_memory_dirs,
+                        deletes=True,
                     )
                 except MemoryScopeError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1119,18 +1130,23 @@ async def delete_chunk(
                     # Armed before the call, not after: a partial write that
                     # then raises is exactly the case the flag must cover.
                     mutation_attempted = True
-                    _, cancelled = await settle_thread_write(
-                        "memory delete",
-                        remove_lines,
-                        source,
-                        meta.start_line,
-                        meta.end_line,
-                        expected_source_span_hash=meta.source_span_hash,
-                        expected_identity=expected_identity,
-                        empty_when_blank=empty_when_blank,
-                    )
-                    if cancelled is not None:
-                        raise cancelled
+                    if replacement is not None:
+                        await replacement.run(pre_image, storage)
+                    else:
+                        _, cancelled = await settle_thread_write(
+                            "memory delete",
+                            remove_lines,
+                            source,
+                            meta.start_line,
+                            meta.end_line,
+                            expected_source_span_hash=meta.source_span_hash,
+                            expected_identity=expected_identity,
+                        )
+                        if cancelled is not None:
+                            raise cancelled
+                except EntryReplacementIncompleteError as exc:
+                    logger.error("Chunk delete %s did not finish", chunk_id, exc_info=True)
+                    raise HTTPException(status_code=500, detail=str(exc)) from exc
                 except SourceRemovedError:
                     # Somebody removed the source between the stat above and the
                     # write (#2367). The write refused rather than recreating
