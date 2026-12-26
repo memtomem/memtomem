@@ -770,3 +770,76 @@ def test_a_path_that_dropping_v1_turns_into_a_host_is_not_shown(provider, host, 
 def test_an_unusual_url_that_is_written_plainly_shows_its_host(url, host):
     [ep] = _endpoints(EmbeddingConfig(provider="openai", base_url=url))
     assert (ep.host, ep.remote) == (host, True)
+
+
+@pytest.mark.parametrize("url", _MISWRITTEN)
+def test_a_miswritten_url_is_read_not_failed_on(url):
+    """``describe_inference_endpoints`` gives the same answer for a URL that raises."""
+    ep = ie.classify_url("embedding", "ollama", url, configured=url)
+    assert (ep.host, ep.remote) == ("an unreadable URL", True)
+
+
+def test_a_path_that_dropping_v1_turns_into_a_host_is_read_not_failed_on():
+    url = "https:////mark/v1"
+    resolved = ie.embedding_base_url("openai", url)
+    assert resolved == "https://mark"
+    ep = ie.classify_url("embedding", "openai", resolved, configured=url)
+    assert (ep.host, ep.remote) == ("an unreadable URL", True)
+
+
+# Longer than httpx allows once it is percent-encoded, which it checks when a URL is rebuilt.
+_OVER_LONG = "한" * 7400
+
+_RAISES_FOR_EVERY_PROVIDER = {
+    "zone": "http://[fe80::1%이더넷]/v1",
+    "loopback-zone": "http://[::1%이더넷]/v1",
+    "surrogate": "https://h.example/\ud800/v1",
+}
+_RAISES_WHEN_REBUILT = {
+    "path": f"https://h.example/{_OVER_LONG}/v1",
+    "query": f"https://h.example/v1?k={_OVER_LONG}",
+    "user": f"https://{_OVER_LONG}@h.example/v1",
+    "fragment": f"https://h.example/v1#{_OVER_LONG}",
+}
+
+
+@pytest.mark.parametrize(
+    ("component", "provider", "url"),
+    [
+        pytest.param(component, provider, url, id=f"{component}-{provider}-{name}")
+        for component, providers in (
+            ("embedding", ("openai", "ollama")),
+            ("llm", ("openai", "ollama", "anthropic")),
+        )
+        for provider in providers
+        for name, url in (
+            _RAISES_FOR_EVERY_PROVIDER | (_RAISES_WHEN_REBUILT if provider == "openai" else {})
+        ).items()
+    ],
+)
+def test_a_url_that_cannot_be_read_is_still_listed(component, provider, url):
+    """And the other components with it: one bad setting must not hide the rest."""
+    embedding = EmbeddingConfig(provider="openai")
+    llm = LLMConfig(enabled=True, provider="anthropic")
+    if component == "embedding":
+        embedding = EmbeddingConfig(provider=provider, base_url=url)
+    else:
+        llm = LLMConfig(enabled=True, provider=provider, base_url=url)
+    hosts = {"embedding": "api.openai.com", "llm": "api.anthropic.com", "rerank": "api.cohere.ai"}
+    hosts[component] = "an unreadable URL"
+    endpoints = _endpoints(embedding, llm, RerankConfig(enabled=True, provider="cohere"))
+    assert [(ep.component, ep.host, ep.remote) for ep in endpoints] == [
+        (name, host, True) for name, host in hosts.items()
+    ]
+    assert {ep.component: ep.provider for ep in endpoints}[component] == provider
+
+
+def test_an_error_no_httpx_exception_covers_does_not_end_the_list(monkeypatch):
+    """httpx lets ``OverflowError`` out for some punycode labels, on Python 3.13 and not 3.12."""
+
+    def overflow(url):
+        raise OverflowError("Python int too large to convert to C ssize_t")
+
+    monkeypatch.setattr(ie, "_host_of", overflow)
+    [ep] = _endpoints(EmbeddingConfig(provider="ollama", base_url="https://h.example"))
+    assert (ep.host, ep.remote) == ("an unreadable URL", True)

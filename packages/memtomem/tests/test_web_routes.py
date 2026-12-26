@@ -9028,3 +9028,24 @@ class TestInferenceEndpointsRoute:
         [endpoint] = resp.json()["endpoints"]
         assert (endpoint["host"], endpoint["remote"]) == ("an unreadable URL", True)
         assert "usermark" not in resp.text
+
+    async def test_a_base_url_that_cannot_be_read_is_listed(self, app, client: AsyncClient):
+        from memtomem.config import Mem2MemConfig
+
+        app.state.config = Mem2MemConfig(
+            embedding={
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "base_url": "https://h.example/" + "한" * 7400 + "/v1",
+            },
+            llm={"enabled": True, "provider": "ollama", "base_url": "http://[fe80::1%이더넷]"},
+        )
+        resp = await client.get("/api/inference-endpoints")
+        assert resp.status_code == 200
+        assert [
+            (e["component"], e["provider"], e["host"], e["remote"])
+            for e in resp.json()["endpoints"]
+        ] == [
+            ("embedding", "openai", "an unreadable URL", True),
+            ("llm", "ollama", "an unreadable URL", True),
+        ]
