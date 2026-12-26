@@ -561,37 +561,52 @@ def test_entry_files_belong_to_the_shared_tier_of_a_git_repository(repo, tmp_pat
     assert not (plain / ".memtomem").exists()
 
 
-def test_a_teammate_registers_the_clone_and_is_told_how_to_index_it(repo, tmp_path, monkeypatch):
-    """The committed marker alone changes nothing on a machine that has not run init."""
-    from click.testing import CliRunner
+def test_a_teammate_registers_the_clone_and_is_told_how_to_index_it(repo, tmp_path):
+    """The committed marker alone changes nothing on a machine that has not run init.
 
-    from memtomem.cli import cli
+    Each ``mm`` is a process of its own: the CLI reads its configuration's path at import.
+    """
+    import os
+    import shlex
+    import sys
 
-    monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "none")
-    assert _init(*SETUP).exit_code == 0
-    add = ["--scope", "project_shared", "--confirm-project-shared", "-n", "shared:proj"]
-    added = CliRunner().invoke(cli, ["add", "we deploy on tuesdays", *add])
-    assert added.exit_code == 0, added.output
-    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "memory"], check=True)
+    def mm(home: str, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "HOME": str(tmp_path / home),
+            "USERPROFILE": str(tmp_path / home),
+            "MEMTOMEM_EMBEDDING__PROVIDER": "none",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        return subprocess.run(
+            [sys.executable, "-c", "from memtomem.cli import cli; cli()", *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
 
-    set_home(monkeypatch, tmp_path / "home2")
+    shared = ("--scope", "project_shared", "--confirm-project-shared")
+    setup = mm("home", repo, "mem", "init", *shared, "--entry-files")
+    assert setup.returncode == 0, setup.stderr
+    added = mm("home", repo, "add", "we deploy on tuesdays", *shared, "-n", "shared:proj")
+    assert added.returncode == 0, added.stderr
+    for args in (["add", "-A"], ["commit", "-qm", "memory"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+
     (tmp_path / "home2").mkdir()
     clone = (tmp_path / "cl one").resolve()
     subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
-    monkeypatch.chdir(clone)
-    refused = CliRunner().invoke(cli, ["add", "not yet", *add])
-    assert refused.exit_code != 0
+    assert mm("home2", clone, "add", "not yet", *shared).returncode != 0
+    assert len(_memories(clone / ".memtomem" / "memories")) == 1
 
-    result = _init("--confirm-project-shared")
-    assert result.exit_code == 0, result.output
-    assert "1 shared memory file from this repository still needs indexing" in result.output
-    (command,) = re.findall(r"^    (mm index .*)$", result.output, re.MULTILINE)
-
-    import shlex
-
-    indexed = CliRunner().invoke(cli, shlex.split(command)[1:])
-    assert indexed.exit_code == 0, indexed.output
-    found = CliRunner().invoke(cli, ["recall", "--namespace", "shared:proj", "--format", "json"])
-    assert "we deploy on tuesdays" in found.output
-    assert "indexing" not in _init("--confirm-project-shared").output
+    result = mm("home2", clone, "mem", "init", *shared)
+    assert result.returncode == 0, result.stderr
+    assert "1 shared memory file from this repository still needs indexing" in result.stdout
+    (command,) = re.findall(r"^    (mm index .*)$", result.stdout, re.MULTILINE)
+    assert mm("home2", clone, *shlex.split(command)[1:]).returncode == 0
+    found = mm("home2", clone, "recall", "--tag-filter", "author:Jay", "--format", "json")
+    assert "we deploy on tuesdays" in found.stdout
+    assert "indexing" not in mm("home2", clone, "mem", "init", *shared).stdout
