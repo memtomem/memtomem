@@ -1081,7 +1081,7 @@ def _warn_label_ineligible_kinds(label: str | None, inc: set[str]) -> None:
     """Warn when --label is given but cannot apply to (some of) ``--include``.
 
     ADR-0022 invariant 10: ``--label`` governs only agents/commands. Ineligible
-    included kinds (skills/settings/project-memory) run label-less; a label with
+    included kinds (skills/settings/mcp-servers) run label-less; a label with
     no eligible kind in ``--include`` is a warned no-op, never an error.
     """
     if label is None or label == "latest":

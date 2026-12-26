@@ -1,4 +1,4 @@
-"""memtomem context sync — push context.md + included artifacts to runtimes."""
+"""memtomem context sync — push context.md, or the kinds ``--include`` names, to runtimes."""
 
 from __future__ import annotations
 
@@ -86,12 +86,13 @@ def sync_cmd(
     force_unsafe: bool,
     runtimes: tuple[str, ...],
 ) -> None:
-    """Push context.md + included artifacts to detected agent files.
+    """Push context.md, or the artifact kinds --include names, to the runtimes.
 
-    Regenerates the detected project-memory files (CLAUDE.md / GEMINI.md /
-    .cursorrules / …) from ``.memtomem/context.md``. For every kind passed via
-    ``--include`` it also fans out the canonical artifacts: skills, agents,
-    commands, settings, and (opt-in) mcp-servers. ``--all-projects`` pushes
+    Without ``--include`` it regenerates the detected project-memory files
+    (CLAUDE.md / GEMINI.md / .cursorrules / …) from ``.memtomem/context.md``.
+    With ``--include`` it fans out only the kinds named — skills, agents,
+    commands, settings, and (opt-in) mcp-servers — and leaves the
+    project-memory files as they are. ``--all-projects`` pushes
     every enrolled/discovered project (project_shared tier only); ``--scope`` /
     ``--label`` pick the artifact tier; ``--force-unsafe`` bypasses Gate A on a
     reviewed false positive (user / project_local destinations only);
@@ -100,6 +101,15 @@ def sync_cmd(
     # sync accepts mcp-servers on top of the shared kinds (#1311); the other
     # context commands keep the default _KNOWN_INCLUDES set.
     inc = _ctx._parse_include(include, allowed=_ctx._SYNC_INCLUDES)
+    if include and not inc:
+        # A run without kinds regenerates the project-memory files, so an
+        # --include that parsed to nothing (an empty shell variable) must not
+        # fall through to it.
+        raise click.UsageError(
+            "--include names no kind. Name at least one of "
+            f"{', '.join(sorted(_ctx._SYNC_INCLUDES))}, or drop --include to push "
+            f"{CONTEXT_FILENAME}."
+        )
 
     # --runtime filters the artifact fan-out (skills/agents/commands) only.
     runtime_filter = tuple(dict.fromkeys(runtimes)) or None
@@ -185,24 +195,28 @@ def _run_sync_legs(
     force_unsafe: bool = False,
     runtime_filter: tuple[str, ...] | None = None,
 ) -> bool:
-    """Run one project's sync legs (project memory + included artifact kinds).
+    """Run one project's sync legs: project memory, or the kinds in ``inc``.
+
+    A non-empty ``inc`` selects those kinds only — ``context.md`` is not read
+    and no project-memory file is written; a yellow note says so when there
+    is a ``context.md`` that was left unpushed.
 
     Returns False only on the single-project missing-``context.md`` early
-    refusal (no legs ran — the caller must not print ``Synced.``, the
-    historical behavior Codex impl review caught a regression on, and now
-    exits non-zero so a script/CI can detect the refusal); True on every
-    path that ran the legs.
+    refusal (no legs ran — the caller must not print ``Pushed.`` and exits
+    non-zero so a script/CI can detect the refusal); True on every path that
+    ran the legs.
 
-    The extracted body of ``mm context sync`` — the single-project path
-    calls it once with ``batch=False`` and keeps its historical behavior
-    byte-identical. ``--all-projects`` (ADR-0025) calls it per project
-    with ``batch=True``, which changes exactly two things:
+    The body of ``mm context sync`` — the single-project path calls it once
+    with ``batch=False``. ``--all-projects`` (ADR-0025) calls it per project
+    with ``batch=True``, which changes three things:
 
-    - a missing ``context.md`` is a yellow note (a registered project
+    - on a run without kinds, a missing ``context.md`` is a yellow note (a registered project
       without project memory is not a batch failure; the single-project
       red "run init first" guidance stays single-only), and
     - ``_warn_label_ineligible_kinds`` is suppressed — the batch
-      orchestrator prints it once, not once per project.
+      orchestrator prints it once, not once per project, and
+    - the mcp-servers leg asks for confirmation per project (``--yes``
+      skips it); a single-project run takes ``--include`` as consent.
 
     The batch caller passes ``scope_flag="project_shared"`` explicitly:
     the settings leg resolves its scope via ``_resolve_cli_scope``, which
@@ -212,7 +226,15 @@ def _run_sync_legs(
     """
     ctx_path = _ctx._context_path(root)
 
-    if ctx_path.exists():
+    if inc:
+        if ctx_path.exists():
+            # No command is named here: a batch row may be another project.
+            click.secho(
+                f"  (project memory not pushed: --include was given; {CONTEXT_FILENAME} "
+                "is pushed only by a run without --include)",
+                fg="yellow",
+            )
+    elif ctx_path.exists():
         sections = _ctx.parse_context(ctx_path)
         if not sections:
             # Mirror generate_cmd's empty-guard (line ~932). parse_context
@@ -248,7 +270,7 @@ def _run_sync_legs(
                 click.echo(
                     "No agent files detected. Use 'mm context generate --agent all' to create them."
                 )
-    elif not inc and not batch:
+    elif not batch:
         click.secho(f"{CONTEXT_FILENAME} not found. Run 'mm context init' first.", fg="red")
         return False
     else:
