@@ -30,6 +30,13 @@ from test_entry_files import (  # noqa: F401  (fixtures)
 )
 
 
+UNION = (
+    ".memtomem/memories/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/*-"
+    + "[0-9a-f]" * 12
+    + ".md merge=union"
+)
+
+
 def _link(link: Path, to: Path) -> None:
     try:
         link.symlink_to(to, target_is_directory=to.is_dir())
@@ -446,7 +453,7 @@ def test_a_rule_that_overrules_the_setup_is_reported(repo, file, rule, said):
     path = repo / file
     path.parent.mkdir(parents=True, exist_ok=True)
     own = {
-        ".gitattributes": ".memtomem/memories/** merge=union\n",
+        ".gitattributes": f"{UNION}\n",
         ".gitignore": ".memtomem/memories/**/.*.lock\n",
     }.get(file, "")
     path.write_text(f"{own}{rule}\n", encoding="utf-8")
@@ -642,7 +649,7 @@ def test_setup_does_not_turn_on_what_git_did_not_confirm(repo, monkeypatch, answ
         (".gitignore", ".memtomem/\n", "Git ignores shared memory"),
         (
             ".gitattributes",
-            ".memtomem/memories/** merge=union\n.memtomem/memories/** -merge\n",
+            f"{UNION}\n.memtomem/memories/** -merge\n",
             "merge=union",
         ),
     ],

@@ -36,8 +36,8 @@ too, with the limits a day file's name has today (long or unusual namespaces do 
 that exists, and never appends to one. A batch creates one file per item: when several items shared a file,
 two people changing different items merged into garbled or doubled text. An entry file therefore holds one entry. A batch
 that fails removes the files it created, so the caller sees all or nothing. A process that dies halfway cannot do that.
-With an idempotency key, the tokens follow from the key and the entries, so repeating the call finds the files that were
-written, checks them and completes the rest. **Without a key, an interrupted batch leaves a visible part of itself.** An explicit `file=` for `project_shared` is
+Repeating the call with the same idempotency key finds the files that were written and completes the rest **in
+the cases tested**; a review found others where it does not, and that part is under decision. Do not rely on it. **Without a key, an interrupted batch leaves a visible part of itself.** An explicit `file=` for `project_shared` is
 refused: two writers naming one file is the conflict this layout removes.
 
 ### 2. A change retires the old file
@@ -96,12 +96,41 @@ of the searchable text only in some entries. The author is what the writer's mac
 ### 4. Setup
 
 `mm mem init --scope project_shared --entry-files` writes the marker, an ignore rule for `.*.lock` files, and
-`.memtomem/memories/** merge=union` for the day files that older versions still append to. A teammate runs
+a `merge=union` rule for entry files only, which it recognises by the shape of their names. It must not cover
+day files, nor anything else that holds several entries: there `union` interleaves the entries of two branches without a
+conflict (measured: three of seven combinations of edits and deletes gave wrong text). Setup replaces the wider rule that
+earlier builds wrote, and refuses another rule that has the same effect. A teammate runs
 `mm mem init --scope project_shared` once after cloning. Setup asks Git whether the rules take effect for an entry and a
 lock file, and does not write the marker when another rule overrules them. Finding a marker never registers a directory by itself:
 registration stays an explicit act of trust (ADR-0011).
 
+### 5. Day files from before
+
+A repository that opts in can have day files with many entries. Without `union` a clash in one is a visible conflict,
+never wrong text. To have fewer of them:
+
+- **A change moves the entry out.** An edit writes the entry to an entry file and removes it from the day file; a delete
+  removes the same lines. Two branches that change the same entry therefore merge clean, as in §2, and so do changes to
+  entries that are apart. Changes to two *neighbouring* entries still conflict. Text that is not one saved entry is
+  changed in place.
+- **`--split-day-files` moves all of them at once.** The new names follow from the day file and the entry, so two branches
+  that both split merge clean. Each entry keeps its text, creation time, tags and namespace; none gets an author it did not
+  name. The day file keeps one line, `<!-- memtomem: split into entry files -->`, rather than nothing, so that a branch
+  from before the split conflicts in every case, one that emptied the same file included. A day file with other text in it
+  is left alone. The split needs committed memories and is one change to review. As with an edit, the new rows start
+  without what only the local database held: use counts, relations, and tags changed there.
+
 ## Limits
+
+- **A revert asks when the memory changed since.** Reverting an add, an edit or a delete works, and so does reverting that
+  revert, or a merge commit. Reverting an add or an edit whose memory was edited or deleted later is a conflict, because
+  the commit's file is a retired line by then. So is reverting an add or an edit on one branch while another branch changes the
+  memory. Reverting one of two concurrent edits brings the original text back beside
+  the other edit.
+- **`git revert` on a branch that was already squash-merged takes nothing back.** The revert removes files that the merge base
+  never had, so to git the branch has not changed, and merging it again keeps the memories, without a word. This is how git
+  treats every file, and memtomem has no part in it. A delete made through memtomem on that branch does stay made (§2), and
+  so does a revert of the squash commit itself.
 
 - **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not
   there.
@@ -110,9 +139,12 @@ registration stays an explicit act of trust (ADR-0011).
 - **An edit keeps the original author tag.** The tag names who wrote the entry, not who last changed it.
 - **The change after a squash merge relies on `merge=union`**, which setup writes to `.gitattributes`. Without that rule
   the merge conflicts.
-- A retired file can still hold the old text after such a merge. It is not indexed.
+- **An edit made with a version that ignores the marker can be hidden.** It changes the entry file in place. When another
+  branch retires that file at the same time, the merge is clean and the line wins. The edit stays in the file. The same state
+  appears without harm after a squash merge, and the two cannot be told apart from the file, so memtomem reports it in
+  neutral words: an index pass counts retired files that still hold text, and running `mm mem init` again lists them. Everyone
+  sharing a repository should have a version that knows this layout before it is turned on.
 - Editing entry files by hand can still conflict, or be merged line by line under `merge=union`.
-- A released version that ignores the marker keeps appending to the day file. `merge=union` avoids the marker
-  lines there, but it can interleave two entries. It also indexes a retired file as one comment line, or as the text a
+- A released version that ignores the marker keeps appending to the day file, where two branches conflict as before. It also indexes a retired file as one comment line, or as the text a
   merge left beside it.
 - The old text stays in git history, as it does today.

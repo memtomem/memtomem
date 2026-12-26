@@ -31,7 +31,7 @@ import subprocess  # nosec B404
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from collections.abc import Iterator
-from typing import cast, get_args
+from typing import TYPE_CHECKING, cast, get_args
 
 import click
 
@@ -55,6 +55,7 @@ from memtomem.config import (
 from memtomem.memory_scope import (
     ENTRY_FILES_LAYOUT,
     SHARED_MEMORY_MARKER,
+    SPLIT_DAY_FILE_LINE,
     MemoryScopeError,
     ProjectEntryRelinked,
     is_retired_entry,
@@ -62,9 +63,13 @@ from memtomem.memory_scope import (
     project_uses_entry_files,
     relinked_project_entry,
     resolve_project_tier_write_dir,
+    retired_entry_text,
     shared_memory_marker_path,
 )
 
+
+if TYPE_CHECKING:
+    from memtomem.tools.day_files import DayFileSplit
 
 _MEMORY_SCOPE_CHOICES = list(get_args(TargetScope))
 
@@ -414,8 +419,7 @@ def _require_local_tier_ignored(root: Path) -> None:
 _ENTRY_FILES_MARKER_TEXT = json.dumps({"layout": ENTRY_FILES_LAYOUT, "version": 1}) + "\n"
 # (file at the project root, why, the rule). Every writer leaves a ``.<name>.lock``
 # beside the file it wrote, so without the first rule each entry would add one to
-# ``git status``. The second keeps a change that was made after a squash merge, and both
-# sides of a day file that older versions still append to.
+# ``git status``. The second keeps a change that was made after a squash merge.
 _ENTRY_FILES_RULES = (
     (
         ".gitignore",
@@ -424,9 +428,19 @@ _ENTRY_FILES_RULES = (
     ),
     (
         ".gitattributes",
-        "# memtomem: keep both sides when shared memory changed on two branches",
-        ".memtomem/memories/** merge=union",
+        "# memtomem: keep both sides when one entry file changed on two branches",
+        # Entry files only, by the shape of their names. In a day file, which holds
+        # many entries, the union interleaves them without a word.
+        ".memtomem/memories/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/*-"
+        + "[0-9a-f]" * 12
+        + ".md merge=union",
     ),
+)
+# What earlier builds of this feature wrote; it covered day files too.
+_WIDE_UNION_RULE = ".memtomem/memories/** merge=union"
+_WIDE_UNION_COMMENTS = (
+    "# memtomem: keep both sides when shared memory changed on two branches",
+    "# memtomem: keep both sides' entries when a shared day file changed on two branches",
 )
 
 
@@ -453,6 +467,7 @@ def _has_rule(data: bytes, rule: str) -> bool:
 
 # What the rules are for, asked of Git about paths like the ones the writers use.
 _SAMPLE_ENTRY = ".memtomem/memories/2000-01-01/2000-01-01-000000000000.md"
+_SAMPLE_DAY_FILE = ".memtomem/memories/2000-01-01.md"
 _SAMPLE_LOCK = ".memtomem/memories/2000-01-01/.2000-01-01-000000000000.md.lock"
 
 
@@ -463,8 +478,15 @@ def _entry_files_state(root: Path) -> dict[str, bool]:
     except MemoryScopeError as exc:
         raise click.ClickException(str(exc)) from exc
     for name, _why, rule in _ENTRY_FILES_RULES:
-        state[name] = _has_rule(_rule_file_bytes(root, name), rule)
+        data = _rule_file_bytes(root, name)
+        state[name] = _has_rule(data, rule) and not _has_rule(data, _WIDE_UNION_RULE)
     return state
+
+
+def _without_wide_union(data: bytes) -> bytes:
+    """``data`` without the rule, and its comment, that earlier builds wrote."""
+    old = {row.encode() for row in (_WIDE_UNION_RULE, *_WIDE_UNION_COMMENTS)}
+    return b"".join(row for row in data.splitlines(keepends=True) if row.strip() not in old)
 
 
 def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
@@ -483,12 +505,22 @@ def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
         questions.append(("check-ignore", _SAMPLE_LOCK, True))
     if state[".gitattributes"]:
         try:
-            answer = _ask_git(root, "check-attr", "merge", "--", _SAMPLE_ENTRY)
+            answer = _ask_git(root, "check-attr", "merge", "--", _SAMPLE_ENTRY, _SAMPLE_DAY_FILE)
         except OSError as exc:
             return unasked.format(exc)
         if answer.returncode != 0:
             return unasked.format(_git_failure(answer))
-        if answer.stdout.strip() != f"{_SAMPLE_ENTRY}: merge: union".encode():
+        day = f"{_SAMPLE_DAY_FILE}: merge: union".encode()
+        rows = answer.stdout.splitlines()
+        if day in rows and not _has_rule(
+            _rule_file_bytes(root, ".gitattributes"), _WIDE_UNION_RULE
+        ):
+            return (
+                "Git merges shared day files with `merge=union`, which mixes the entries of two "
+                "branches without a conflict. Remove the rule that covers them; `git check-attr "
+                f"merge -- {_SAMPLE_DAY_FILE}` shows what Git uses."
+            )
+        if f"{_SAMPLE_ENTRY}: merge: union".encode() not in rows:
             return (
                 "Git does not merge shared memory with `merge=union`. Another rule in a "
                 ".gitattributes file, or in .git/info/attributes, overrules the one in "
@@ -517,7 +549,7 @@ def _write_entry_files_setup(root: Path) -> None:
     Until the marker is there nothing changes, so a run that stops halfway, or
     that finds a rule in the way, leaves a repository that works as before.
     """
-    from memtomem.context._atomic import atomic_write_text
+    from memtomem.context._atomic import atomic_write_bytes, atomic_write_text
 
     state = _entry_files_state(root)
     try:
@@ -525,6 +557,12 @@ def _write_entry_files_setup(root: Path) -> None:
             if state[name]:
                 continue
             existing = _rule_file_bytes(root, name)
+            if _has_rule(existing, _WIDE_UNION_RULE):
+                existing = _without_wide_union(existing)
+                atomic_write_bytes(root / name, existing)
+                click.secho(f"  Removed `{_WIDE_UNION_RULE}` from {name}", fg="green")
+                if _has_rule(existing, rule):
+                    continue
             lead = ("" if existing.endswith(b"\n") else "\n") + "\n" if existing else ""
             with open(root / name, "ab") as fh:
                 fh.write(f"{lead}{why}\n{rule}\n".encode())
@@ -569,6 +607,69 @@ def _ask_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
         raise OSError(f"no answer within {_GIT_CHECK_TIMEOUT_S} s") from None
 
 
+def _split_plans(root: Path) -> list[DayFileSplit]:
+    from memtomem.tools.day_files import plan_split
+
+    tier_dir = resolve_project_tier_write_dir("project_shared", root)
+    if not tier_dir.is_dir():
+        return []
+    # The tier may not be registered yet, and is what this run registers.
+    return plan_split(tier_dir, [tier_dir])
+
+
+def _split_report(root: Path) -> dict[str, str]:
+    """What ``--split-day-files`` would do to each day file."""
+    return {
+        plan.path.name: f"left as it is: {plan.skipped}"
+        if plan.skipped
+        else f"{len(plan.entries)} entries"
+        for plan in _split_plans(root)
+    }
+
+
+def _require_committed_memories(root: Path) -> None:
+    """Refuse a split on top of uncommitted changes: it could be neither reviewed nor undone alone."""
+    try:
+        answer = _ask_git(root, "status", "--porcelain", "--", ".memtomem/memories")
+        cause = None if answer.returncode == 0 else _git_failure(answer)
+    except OSError as exc:
+        cause = str(exc)
+    if cause is not None:
+        raise click.ClickException(f"could not ask Git about uncommitted memories ({cause}).")
+    if answer.stdout.strip():
+        raise click.ClickException(
+            "There are uncommitted changes under .memtomem/memories. Commit them first, so that "
+            "the split is one change of its own."
+        )
+
+
+async def _split_day_files(root: Path) -> None:
+    from memtomem.cli._bootstrap import cli_components
+    from memtomem.tools.day_files import split_day_file
+
+    plans = _split_plans(root)
+    if not plans:
+        click.echo("  No shared day file to split.")
+        return
+    done = left = 0
+    async with cli_components() as comp:
+        for plan in plans:
+            why = plan.skipped or await split_day_file(comp.storage, comp.index_engine, plan)
+            if why is None:
+                done += 1
+                click.secho(f"  Split {plan.path.name} into {len(plan.entries)} files", fg="green")
+            else:
+                left += 1
+                click.echo(f"  Left {plan.path.name} as it is: {why}")
+    if done:
+        click.echo(
+            "  Commit this as one change. A branch from before it that changed one of these day "
+            "files gets a conflict there: merge such branches first."
+        )
+    if left:
+        click.echo(f"  {left} not split; their entries still work and leave the file when edited.")
+
+
 def _keeps_entry_files(root: Path) -> bool:
     """Whether the registered tier is one of entry files, saying so when its marker is unusable."""
     try:
@@ -578,22 +679,55 @@ def _keeps_entry_files(root: Path) -> bool:
         return False
 
 
-def _shared_entries_on_disk(tier_dir: Path) -> int:
-    """How many Markdown files with a memory the tier holds, for the note after a clone.
-
-    Read as the index reads them: regular files up to its size limit, and no link.
-    """
+def _shared_texts(tier_dir: Path) -> Iterator[tuple[Path, str]]:
+    """The tier's Markdown files as the index reads them: regular, up to its size limit, no link."""
     from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
     from memtomem.indexing.redaction_exemption import indexer_text
 
-    count = 0
-    for path in tier_dir.rglob("*.md"):
+    for path in sorted(tier_dir.rglob("*.md")):
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_INDEX_FILE_BYTES:
-            continue
-        text = indexer_text(_read_regular_file_nofollow(path) or b"", errors="replace")
-        count += bool(text.strip()) and not is_retired_entry(path, "project_shared", text)
-    return count
+        if stat.S_ISREG(info.st_mode) and info.st_size <= _MAX_INDEX_FILE_BYTES:
+            data = _read_regular_file_nofollow(path) or b""
+            yield path, indexer_text(data, errors="replace")
+
+
+def _shared_entries_on_disk(tier_dir: Path) -> int:
+    """How many files with a memory the tier holds, for the note after a clone."""
+    return sum(
+        text.strip() not in ("", SPLIT_DAY_FILE_LINE)
+        and not is_retired_entry(path, "project_shared", text)
+        for path, text in _shared_texts(tier_dir)
+    )
+
+
+def _retired_with_text(tier_dir: Path) -> list[str]:
+    """The replaced or deleted memories whose file still holds text, relative to the tier."""
+    return [
+        path.relative_to(tier_dir).as_posix()
+        for path, text in _shared_texts(tier_dir)
+        if is_retired_entry(path, "project_shared", text) and retired_entry_text(text)
+    ]
+
+
+_RETIRED_SHOWN = 20
+
+
+def _echo_retired_with_text(tier_dir: Path) -> None:
+    try:
+        held = _retired_with_text(tier_dir)
+    except OSError:
+        return
+    if not held:
+        return
+    click.echo(
+        "  These replaced memories still hold text. It is not searched. It is either the earlier "
+        "text, kept by a merge, or a change somebody on an older memtomem made at the same time. "
+        "If you need it, save it again as a new memory:"
+    )
+    for name in held[:_RETIRED_SHOWN]:
+        click.echo(f"    {tier_dir / name}")
+    if len(held) > _RETIRED_SHOWN:
+        click.echo(f"    and {len(held) - _RETIRED_SHOWN} more; --dry-run --json lists all")
 
 
 def _echo_entries_to_index(tier_dir: Path, *, newly_registered: bool) -> None:
@@ -644,6 +778,8 @@ class _InitReport:
     registered: bool | None = None
     gitignore: str | None = None
     entry_files: dict[str, bool] | None = None
+    split_day_files: dict[str, str] | None = None
+    replaced_with_text: list[str] | None = None
     ready: bool = False
     refusal: _InitRefusal | None = None
 
@@ -741,6 +877,11 @@ def _echo_init_report(report: _InitReport, *, as_json: bool) -> None:
         if report.entry_files is None:
             # Only a run with --entry-files looks at it.
             del payload["entry_files"]
+        if report.split_day_files is None:
+            del payload["split_day_files"]
+        if report.replaced_with_text is None:
+            # Only a repository on entry files can have them.
+            del payload["replaced_with_text"]
         click.echo(json.dumps(payload))
         return
 
@@ -769,17 +910,35 @@ def _echo_init_report(report: _InitReport, *, as_json: bool) -> None:
         ("Ready", report.ready),
     ):
         click.echo(f"  {label}: {show(value)}")
+    for name, what in (report.split_day_files or {}).items():
+        click.echo(f"  Split {name}: {what}")
+    for name in report.replaced_with_text or ():
+        click.echo(f"  Replaced, still holds text: {name}")
     if report.refusal is not None:
         click.echo(f"  Refusal ({report.refusal.reason}): {report.refusal.message}")
 
 
 def _run_init_dry_run(
-    scope: TargetScope, *, needs_confirmation: bool, as_json: bool, entry_files: bool = False
+    scope: TargetScope,
+    *,
+    needs_confirmation: bool,
+    as_json: bool,
+    entry_files: bool = False,
+    split_day_files: bool = False,
 ) -> None:
     try:
         report = _inspect_init(
             scope, needs_confirmation=needs_confirmation, entry_files=entry_files
         )
+        if (
+            scope == "project_shared"
+            and report.refusal is None
+            and report.tier_dir_exists
+            and _keeps_entry_files(Path(report.project_root))
+        ):
+            report.replaced_with_text = _retired_with_text(Path(cast(str, report.tier_dir)))
+        if split_day_files and report.refusal is None:
+            report.split_day_files = _split_report(Path(report.project_root))
     except Exception as exc:  # any configuration read failure is the answer
         failure = click.ClickException(str(exc) or type(exc).__name__)
         if as_json:
@@ -823,6 +982,16 @@ def _run_init_dry_run(
     ),
 )
 @click.option(
+    "--split-day-files",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --entry-files, move the entries of existing shared day files into "
+        "files of their own. Look at --dry-run first. Needs the shared memories "
+        "committed, so that the split is one change to review."
+    ),
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
@@ -840,7 +1009,12 @@ def _run_init_dry_run(
     help="With --dry-run, print the report as one JSON object.",
 )
 def init_cmd(
-    scope: str, confirm_project_shared: bool, entry_files: bool, dry_run: bool, as_json: bool
+    scope: str,
+    confirm_project_shared: bool,
+    entry_files: bool,
+    split_day_files: bool,
+    dry_run: bool,
+    as_json: bool,
 ) -> None:
     """Create and register the project memory tier for the current project.
 
@@ -880,6 +1054,11 @@ def init_cmd(
     enough, and registering a tier that came with a clone prints the command that
     indexes the memories already in it.
 
+    ``--split-day-files`` also moves the entries of existing shared day files into
+    files of their own, with their creation times, tags and namespaces. It adds no
+    author to an entry that names none. A day file with other text in it is left
+    alone.
+
     ``--dry-run`` reports the current state and writes nothing. A later run
     checks everything again; one that reaches registration takes the config
     lock, so it creates ``~/.memtomem/.config.json.lock`` when absent, even
@@ -892,12 +1071,15 @@ def init_cmd(
         raise click.UsageError("--json requires --dry-run.")
     if entry_files and scope != "project_shared":
         raise click.UsageError("--entry-files requires --scope project_shared.")
+    if split_day_files and not entry_files:
+        raise click.UsageError("--split-day-files requires --entry-files.")
     if dry_run:
         _run_init_dry_run(
             cast(TargetScope, scope),
             needs_confirmation=scope == "project_shared" and not confirm_project_shared,
             as_json=as_json,
             entry_files=entry_files,
+            split_day_files=split_day_files,
         )
         return
 
@@ -997,6 +1179,8 @@ def init_cmd(
     if scope == "project_local":
         _require_local_tier_ignored(root)
     if entry_files:
+        if split_day_files:
+            _require_committed_memories(root)
         _write_entry_files_setup(root)
 
     try:
@@ -1023,8 +1207,11 @@ def init_cmd(
         click.echo(f"Already initialized: {tier_dir} exists and is registered. Nothing to do.")
     else:
         click.echo(f"  {tier_dir} was already registered; directory recreated.")
+    if split_day_files:
+        asyncio.run(_split_day_files(root))
     if scope == "project_shared" and _keeps_entry_files(root):
         _echo_entries_to_index(tier_dir, newly_registered=newly_registered)
+        _echo_retired_with_text(tier_dir)
 
 
 @mem.command("rescan")

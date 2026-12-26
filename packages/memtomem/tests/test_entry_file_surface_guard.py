@@ -48,6 +48,8 @@ ENTRY_WRITERS = {
     "server/tools/memory_crud.py::mem_batch_add": SHARED,
     "server/tools/multi_agent.py::mem_agent_share": PLUMBING,
     "shared_entry.py::target": PLUMBING,
+    "tools/day_files.py::_create": PLUMBING,
+    "tools/day_files.py::plan_day_file": PLUMBING,
     "tools/entry_replacement.py::_create": PLUMBING,
     "tools/memory_writer.py::append_entry": PLUMBING,
     "web/routes/scratch.py::promote_scratch": USER_ONLY,
@@ -62,6 +64,7 @@ REWRITERS = {
     "web/routes/chunks.py::delete_chunk": "entry_replacement",
     # Moves the header of entries written before entry files existed, on request.
     "tools/header_migration.py::rewrite_entry_headers": None,
+    "tools/day_files.py::split_day_file": None,
     "tools/entry_replacement.py::retire_old": None,
     "tools/memory_writer.py::replace_chunk_body": None,
     "tools/memory_writer.py::replace_lines": None,

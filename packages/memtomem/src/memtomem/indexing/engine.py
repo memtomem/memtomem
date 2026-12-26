@@ -54,11 +54,13 @@ from memtomem.indexing.append_attribution import AppendRegion, Attribution, attr
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
 from memtomem.memory_scope import (
+    SPLIT_DAY_FILE_LINE,
     holds_retired_line,
     is_retired_entry,
     keeps_entry_file,
     project_tier_dir,
     project_tier_is_relinked,
+    retired_entry_text,
 )
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats, stored_namespace
 from memtomem.session_provenance import chunk_context
@@ -689,6 +691,7 @@ class IndexFileResult(_IndexFileBase, total=False):
     # True when the source was held instead of re-indexed because its project
     # rows would have changed scope or project root (#2923).
     scope_held: bool
+    retired_with_text: bool
     # True on the three returns after which the file's stored chunks describe
     # the content this call read: the committed write, the receipt hit, and the
     # emptied file whose rows were removed. Aggregated into
@@ -1196,6 +1199,7 @@ class IndexEngine:
             chunks_missing_vectors=missing_vectors,
             mutated=unreported_mutations or any(r.get("mutated", False) for r in file_results),
             scope_held=any(r.get("scope_held", False) for r in file_results),
+            retired_files_with_text=sum(bool(r.get("retired_with_text")) for r in file_results),
             unreported_mutations=unreported_mutations,
         )
 
@@ -1387,6 +1391,8 @@ class IndexEngine:
         elif projection is None:
             _, _, _, projection = self._gate_inputs(decision_path, content)
         content = projection.content
+        if content.strip() == SPLIT_DAY_FILE_LINE:
+            return []
         if holds_retired_line(content) and is_retired_entry(
             decision_path, self._resolve_scope(decision_path, resolved=True)[0], content
         ):
@@ -2306,6 +2312,7 @@ class IndexEngine:
             chunks_missing_vectors=await self._count_missing_vectors(self._unchanged_ids([result])),
             mutated=result.get("mutated", False),
             scope_held=result.get("scope_held", False),
+            retired_files_with_text=int(result.get("retired_with_text", False)),
             excluded_files=1 if result.get("excluded") else 0,
             relinked_files=1 if result.get("relinked") else 0,
             current_files=1 if result.get("current") else 0,
@@ -3648,6 +3655,8 @@ class IndexEngine:
                 "errors": [],
                 "mutated": deleted > 0,
                 "current": True,
+                "retired_with_text": is_retired_entry(decision_path, scope_val, content)
+                and bool(retired_entry_text(content)),
             }
 
         if ns_decision.reason == "mixed_force_refused":
@@ -4314,6 +4323,7 @@ class IndexEngine:
             }
             any_mutated = False
             any_scope_held = False
+            retired_with_text = 0
             all_errors: list[str] = []
             retryable_errors: list[str] = []
             blocked_paths: list[str] = []
@@ -4442,6 +4452,7 @@ class IndexEngine:
                 agg["blocked_project_shared"] += result.get("blocked_project_shared", 0)
                 any_mutated = any_mutated or result.get("mutated", False)
                 any_scope_held = any_scope_held or result.get("scope_held", False)
+                retired_with_text += bool(result.get("retired_with_text"))
                 if result.get("exempted"):
                     agg["exempted"] += 1
                     exempted_paths.append(str(fp))
@@ -4494,6 +4505,7 @@ class IndexEngine:
                 "blocked_project_shared_files": agg["blocked_project_shared"],
                 "mutated": any_mutated,
                 "scope_held": any_scope_held,
+                "retired_files_with_text": retired_with_text,
                 "namespaces_preserved_against_rules": tally.preserved_against_rules,
                 "namespaces_reassigned": tally.reassigned,
                 "namespace_moves": list(tally.summary()),

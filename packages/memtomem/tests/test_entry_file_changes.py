@@ -207,15 +207,6 @@ async def test_without_the_marker_changes_stay_in_place(project, surface):  # no
 
 
 @surfaces
-async def test_a_day_file_from_before_the_opt_in_is_edited_in_place(project, surface):  # noqa: F811
-    path, chunk = await _added(project)
-    _write_marker(project.root)
-    ok, answer = await _edit(project, chunk, EDITED, surface)
-    assert ok, answer
-    assert _memories(project.tier) == [path] and "Line three" in path.read_text(encoding="utf-8")
-
-
-@surfaces
 async def test_an_unusable_marker_refuses_both_changes(opted_in, surface):  # noqa: F811
     path, chunk = await _added(opted_in)
     before = path.read_bytes()
@@ -521,18 +512,6 @@ async def test_the_day_file_conflicts_where_entry_files_do_not(clones, how, ann_
     assert not _combine(ann.root, bob.root, how)
 
 
-async def test_the_union_rule_merges_the_day_files_of_older_versions(clones):
-    """The rule ``mm mem init --entry-files`` writes, for a writer that ignores the marker."""
-    ann, bob = await clones(marker=False)
-    for p in (ann, bob):
-        (p.root / ".gitattributes").write_text(".memtomem/memories/** merge=union\n")
-        await _act(p, "add")
-    assert _combine(ann.root, bob.root, "merge")
-    (day,) = _memories(ann.tier)
-    text = day.read_text(encoding="utf-8")
-    assert "from ann" in text and "from bob" in text and "<<<<" not in text
-
-
 async def _change(p, needle: str, action: str) -> None:
     """``action`` on the one memory whose text holds ``needle``, committed."""
     p.monkeypatch.chdir(p.root)
@@ -561,7 +540,11 @@ async def _live(p) -> list[str]:
     return sorted(rows)
 
 
-UNION = ".memtomem/memories/** merge=union\n"
+UNION = (
+    ".memtomem/memories/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/*-"
+    + "[0-9a-f]" * 12
+    + ".md merge=union\n"
+)
 
 
 async def _with_union(clones):

@@ -21,6 +21,7 @@ _SRC = Path(memtomem.__file__).resolve().parent
 # belongs here, with its hold.
 _CALLERS = {
     ("server/tools/memory_crud.py", "_mutate_file_and_reindex"),
+    ("tools/day_files.py", "split_day_file"),
     ("tools/entry_replacement.py", "_create"),
     ("tools/memory_mutation.py", "mutate_source_and_reindex"),
     ("tools/memory_mutation.py", "preflight_refusal"),

@@ -43,6 +43,7 @@ REGISTRY = {
     "server/tools/memory_crud.py::_mem_add_core": "modify",
     "server/tools/memory_crud.py::mem_batch_add": "modify",
     "server/tools/memory_crud.py::_save_batch_entry": "modify",
+    "tools/day_files.py::split_day_file": "plain",
     "tools/entry_replacement.py::_create": "modify",
     "tools/memory_mutation.py::mutate_source_and_reindex": "modify",
     "web/routes/chunks.py::delete_chunk": "modify",

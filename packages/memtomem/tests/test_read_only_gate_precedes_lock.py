@@ -88,6 +88,7 @@ _MUST_GATE = {
     ("server/tools/hermes_mirror.py", "mem_hermes_mirror_apply"),
     ("server/tools/session.py", "_write_summary_archive"),
     ("tools/header_migration.py", "apply_header_migrations"),
+    ("tools/day_files.py", "split_day_file"),
     ("tools/entry_replacement.py", "prepare"),
     ("server/tools/memory_crud.py", "_batch_add_entry_files"),
     ("server/tools/memory_crud.py", "_save_batch_entry"),

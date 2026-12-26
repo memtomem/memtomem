@@ -1285,8 +1285,10 @@ async def delete_chunk(
                         scope_held = stats.scope_held
                         excluded = bool(stats.excluded_files)
 
-                    if replacement is not None and await storage.list_chunks_by_source(
-                        source, as_stored=True
+                    if (
+                        replacement is not None
+                        and not replacement.from_day_file
+                        and await storage.list_chunks_by_source(source, as_stored=True)
                     ):
                         # The retired file holds no memory whatever the re-index
                         # did, and what the delete left lives in the new file: no

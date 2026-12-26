@@ -610,7 +610,10 @@ def test_the_rules_do_what_they_are_for(repo):
 
     ignored = git("check-ignore", f"{day}/.x.md.lock", f"{day}.md", ".memtomem/memories/.d.md.lock")
     assert ignored.split() == [f"{day}/.x.md.lock", ".memtomem/memories/.d.md.lock"]
-    assert "merge: union" in git("check-attr", "merge", "--", f"{day}.md")
+    entry = f"{day}/2026-01-02-{TOKEN}.md"
+    assert "merge: union" in git("check-attr", "merge", "--", entry)
+    # A day file holds many entries, which the union would mix without a conflict.
+    assert "merge: unspecified" in git("check-attr", "merge", "--", f"{day}.md")
     assert "merge: unspecified" in git("check-attr", "merge", "--", "README.md")
 
 

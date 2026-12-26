@@ -673,6 +673,8 @@ _DAY_FILE_RE = re.compile(
     r"(?P<date>\d{4}-\d{2}-\d{2})--(?P<slug>.+)-(?P<digest>[0-9a-f]{%d})\.md" % _NS_DIGEST_LEN
 )
 
+_BARE_DAY_FILE_RE = re.compile(r"\d{4}-\d{2}-\d{2}\.md")
+
 #: How many hex digits of a random token :func:`share_copy_file_name` appends.
 _SHARE_TOKEN_LEN = 12
 
@@ -1021,6 +1023,11 @@ def is_entry_file(path: Path) -> bool:
 #: memory back. With this line the union merge rule keeps both, and the line wins.
 RETIRED_ENTRY_LINE = "<!-- memtomem: replaced -->"
 
+#: What a day file holds once its entries were moved to files of their own. Not 0
+#: bytes: a branch from before the split that empties the same file would merge
+#: with that without a word, and the entries it deleted would live on.
+SPLIT_DAY_FILE_LINE = "<!-- memtomem: split into entry files -->"
+
 RETIRED_LINE_REFUSAL = (
     f"The text holds the line `{RETIRED_ENTRY_LINE}`, which marks a replaced or deleted shared "
     "memory, so the entry would never be found; nothing was written. Change that line and retry."
@@ -1030,6 +1037,30 @@ RETIRED_LINE_REFUSAL = (
 def holds_retired_line(text: str) -> bool:
     """Whether :data:`RETIRED_ENTRY_LINE` is a whole line of ``text``, newlines as the indexer reads them."""
     return f"\n{RETIRED_ENTRY_LINE}\n" in f"\n{text}\n"
+
+
+def retired_entry_text(text: str) -> str:
+    """What a retired entry file holds beside :data:`RETIRED_ENTRY_LINE`, ``""`` for nothing.
+
+    Text here is either the old one, which a merge kept after a squash merge, or
+    a change somebody on a version without this layout made to the file at the
+    same time. Which of the two it is cannot be told from the file.
+    """
+    return "\n".join(row for row in text.split("\n") if row != RETIRED_ENTRY_LINE).strip()
+
+
+def retired_text_note(count: int) -> str:
+    """What an index pass says about ``count`` files with :func:`retired_entry_text`."""
+    files = "1 replaced shared memory" if count == 1 else f"{count} replaced shared memories"
+    return (
+        f"Still holds text: {files}. It is not indexed. It can be a change that somebody on an "
+        "older memtomem made at the same time; `mm mem init --scope project_shared` lists the files."
+    )
+
+
+def is_day_file_name(name: str) -> bool:
+    """Whether ``name`` is the default namespace's day file or another namespace's."""
+    return _BARE_DAY_FILE_RE.fullmatch(name) is not None or _DAY_FILE_RE.fullmatch(name) is not None
 
 
 def keeps_entry_file(path: Path, scope: str) -> bool:

@@ -34,6 +34,7 @@ from memtomem.memory_scope import (
     MemoryScopeError,
     entry_file_exists_refusal,
     holds_retired_line,
+    is_day_file_name,
     new_entry_token,
     parse_entry_file,
     resolve_entry_target,
@@ -47,12 +48,14 @@ from memtomem.source_provenance import (
     StaleSourceProvenanceError,
     UnsupportedSourceError,
 )
+from memtomem.tools.day_files import CREATED_LINE_RE, EntrySpan, entry_at
 from memtomem.tools.memory_writer import (
     PreImage,
     Rewrite,
     SourceChangedError,
     WrittenSource,
     append_blocks,
+    read_bound_pre_image,
     read_for_append,
     rewrite_whole_file,
 )
@@ -64,7 +67,7 @@ logger = logging.getLogger(__name__)
 
 # The header lines ``memory_writer`` and this module generate. Only an exact one is
 # taken for generated: a quotation the author opens with is text.
-_CREATED_RE = re.compile(r"> created: \d{4}-\d{2}-\d{2}T[0-9:.+Z-]+")
+_CREATED_RE = CREATED_LINE_RE
 _REPLACES_RE = re.compile(r"> replaces: [0-9a-f]{12}")
 _TAGS = "> tags: "
 
@@ -164,7 +167,7 @@ def _entry_head(lines: list[str]) -> tuple[int, int, int]:
     return heading, at, end
 
 
-def successor_text(edited: str, old: str, token: str, author_tag: str | None) -> str:
+def successor_text(edited: str, old: str, token: str | None, author_tag: str | None) -> str:
     """The text of the file that replaces ``old``, from the ``edited`` text of its entry.
 
     The one place a successor's header is made. It is the edited one, and always
@@ -179,7 +182,10 @@ def successor_text(edited: str, old: str, token: str, author_tag: str | None) ->
     header = [row for row in lines[at:end] if not _REPLACES_RE.fullmatch(row)]
     if not any(_CREATED_RE.fullmatch(row) for row in header):
         header[:0] = [row for row in old_lines[old_at:old_end] if _CREATED_RE.fullmatch(row)][:1]
-    header.insert(1 if header and _CREATED_RE.fullmatch(header[0]) else 0, f"> replaces: {token}")
+    if token is not None:
+        # An entry that leaves a day file replaces no file.
+        at_created = bool(header) and _CREATED_RE.fullmatch(header[0]) is not None
+        header.insert(int(at_created), f"> replaces: {token}")
     if author_tag is not None:
         row = next((i for i, text in enumerate(header) if text.startswith(_TAGS)), None)
         tags = [] if row is None else MarkdownChunker._parse_tags_value(header[row][7:], [])
@@ -231,15 +237,23 @@ class EntryReplacement:
         self._engine = index_engine
         self._source_file = source_file
         self._name = name
+        self._tier = source_file.parent if self.from_day_file else source_file.parent.parent
         self._edit = edit
         self._chunk = chunk
         self._project_memory_dirs = project_memory_dirs
         self._base = ""
         self._line_shift = 0
+        #: The entry's place in a day file; ``None`` for a file that is one entry.
+        self._span: EntrySpan | None = None
         #: The new file, from the moment it may hold the edited text.
         self.created: Path | None = None
         #: What indexing the new file did, once it did.
         self.stats: IndexingStats | None = None
+
+    @property
+    def from_day_file(self) -> bool:
+        """Whether the entry leaves a day file, which keeps its others."""
+        return not self._name.token
 
     def _compose(self, pre_image: PreImage) -> str | None:
         """The new file's whole text, ``None`` for a delete that leaves none. Raises what the in-place edit raises, before any write."""
@@ -249,13 +263,21 @@ class EntryReplacement:
             self._base = indexer_text(pre_image.data)
         except UnicodeDecodeError as exc:
             raise StaleSourceProvenanceError("Source is no longer readable UTF-8") from exc
-        edited = self._edit(self._base)
+        edited, old = self._edit(self._base), self._base
+        if self.from_day_file:
+            meta = self._chunk.metadata
+            self._span = entry_at(self._base, meta.start_line, meta.end_line)
+            if self._span is None:
+                raise StaleSourceProvenanceError("The entry changed while it was edited")
+            tail = len(self._base) - self._span.end
+            edited = edited[self._span.start : len(edited) - tail]
+            old = self._base[self._span.start : self._span.end]
         if self._deletes and not edited.strip():
             return None
         if holds_retired_line(edited):
             raise RewriteRefusedError(RETIRED_LINE_REFUSAL)
         result = successor_text(
-            edited, self._base, self._name.token, author_tag_in(self._chunk.metadata.tags)
+            edited, old, self._name.token or None, author_tag_in(self._chunk.metadata.tags)
         )
         self._line_shift = result.count("\n") - edited.count("\n")
         return result
@@ -285,7 +307,7 @@ class EntryReplacement:
         name = self._name.successor(date_str=date_str, token=new_entry_token())
         try:
             target = resolve_entry_target(
-                self._source_file.parent.parent,
+                self._tier,
                 name,
                 project_memory_dirs=self._project_memory_dirs,
             )
@@ -380,11 +402,16 @@ class EntryReplacement:
             raise EntryReplacementIncompleteError(self.incomplete_detail())
 
     def retire_old(self, pre_image: PreImage) -> Rewrite:
-        """Leave only the constant line in the old file, unless it changed since it was read."""
+        """Leave the constant line in an entry file, and a day file without the entry.
+
+        Refused when the file changed since it was read.
+        """
 
         def _retire(text: str) -> str:
             if text != self._base:
                 raise StaleSourceProvenanceError("The entry changed while it was edited")
+            if self._span is not None:
+                return text[: self._span.start] + text[self._span.end :]
             return f"{RETIRED_ENTRY_LINE}\n"
 
         return rewrite_whole_file(self._source_file, pre_image.identity, _retire)
@@ -453,6 +480,8 @@ class EntryReplacement:
             return None
         rows = await storage.list_chunks_by_source(self.created, limit=None)
         at = self._chunk.metadata.start_line + self._line_shift
+        if self._span is not None:
+            at -= self._span.first_line - 1
         before = [row for row in rows if row.metadata.start_line <= at]
         return max(before, key=lambda row: row.metadata.start_line, default=None)
 
@@ -474,6 +503,18 @@ def incomplete_once_created(replacement: EntryReplacement | None) -> Iterator[No
         raise EntryReplacementIncompleteError(replacement.incomplete_detail()) from exc
 
 
+def _is_one_entry(chunk: Chunk) -> bool:
+    """Whether a day file's chunk is one saved entry or a part of one."""
+    from memtomem.indexing.redaction_exemption import indexer_text
+
+    try:
+        text = indexer_text(read_bound_pre_image(chunk.metadata.source_file)[0].data)
+    except (OSError, UnicodeDecodeError):
+        # The in-place path reads it again and says what is wrong.
+        return False
+    return entry_at(text, chunk.metadata.start_line, chunk.metadata.end_line) is not None
+
+
 def entry_replacement(
     index_engine,
     chunk: Chunk,
@@ -489,8 +530,9 @@ def entry_replacement(
     several chunks) moves the rest, because two branches that cut different
     lines out of one file would not merge.
 
-    Only a file named like an entry file is replaced, in the tier of a
-    repository that opted in: a day file from before it did is edited in place.
+    In the tier of a repository that opted in, an entry file is replaced, and an
+    entry of a day file from before moves to a file of its own. Everything else
+    is changed in place, and so is a day file's text that is not one saved entry.
 
     Raises:
         MemoryScopeError: The repository's marker cannot be used.
@@ -503,6 +545,12 @@ def entry_replacement(
         return None
     name = parse_entry_file(source_file)
     tier = source_file.parent.parent
+    if name is None and is_day_file_name(source_file.name):
+        # One entry of many: it moves out, and the day file keeps the rest.
+        if not _is_one_entry(chunk):
+            return None
+        stem = source_file.stem
+        name, tier = EntryFileName(stem[:10], stem[10:], ""), source_file.parent
     if name is None or (tier.name, tier.parent.name) != ("memories", ".memtomem"):
         return None
     return EntryReplacement(

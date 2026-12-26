@@ -6,6 +6,11 @@ Memories in the `project_shared` tier are Markdown files in the repository, so a
 them the way it shares code: commit, push, pull. This guide sets a repository up so that
 memories two people save, edit or delete on different branches merge without a conflict.
 
+**Before you start, everyone who shares the repository should have a memtomem that knows this layout.**
+Someone on an older version who edits a memory changes its file in place. If somebody else edits or deletes
+the same memory at that time, Git merges both without a conflict and the older version's edit is not
+searched. [What happens to it](#when-someone-uses-an-older-version) is below.
+
 ## Set the repository up, once
 
 From the repository's root:
@@ -22,7 +27,7 @@ The command registers the tier on your machine and writes:
 |---|---|
 | `.memtomem/shared-memory.json` | `{"layout": "entry-files", "version": 1}`. Every memtomem that supports it keeps one file per shared memory here. |
 | `.gitignore` | `.memtomem/memories/**/.*.lock`, for the lock file each write leaves beside its entry |
-| `.gitattributes` | `.memtomem/memories/** merge=union`, so that a change made after a squash merge stays made, and for the day files that older versions still append to |
+| `.gitattributes` | A `merge=union` rule for the new one-memory files, so that a change made after a squash merge stays made. It does not cover day files, where it would mix memories. |
 
 Run it again whenever you like: it keeps what those files hold and adds only what is missing. If another rule in
 the repository overrules one of these, the command says which check failed and does not turn the setup on.
@@ -95,9 +100,56 @@ If an edit stops halfway, the message names the file that holds the edited text 
 may still hold the earlier one. The edited text is saved, so do not send the edit again: delete the
 entry you do not want.
 
-A batch that fails is undone as a whole. If its process is killed halfway, what was saved stays. Repeat the
-same `mem_batch_add` with the same `idempotency_key` and it completes the batch; without a key, check what is
-there before you send it again.
+A batch that fails is undone as a whole. If its process is killed halfway, what was saved stays. Check what
+is there before you send it again, with or without an `idempotency_key`.
+
+### Undoing with git revert
+
+`git revert` of a commit that saved, edited or deleted a memory works, and so does reverting that revert or a
+merge commit. Index afterwards. Three cases need care:
+
+- **The branch was already squash-merged.** Reverting the commit on that branch and merging it again takes nothing
+  back, and Git does not say so. Revert the squash commit on the main branch, or delete the memories with
+  memtomem.
+- **The memory changed since, or on another branch.** Git stops with a conflict, and nothing is lost. `git revert --abort`, then
+  edit or delete the memory as it is now.
+- **Two people had edited it, and you revert one edit.** The original comes back beside the other edit. Delete
+  the one you do not want.
+
+## Day files you already have
+
+Shared memories saved before the setup are in day files, many in one file. They keep working. When you edit
+one, it moves to a file of its own; when you delete one, it leaves the day file. Two branches that change the
+same memory, or memories that are apart, merge. Changes to two memories next to each other in one day file
+still conflict, and Git shows it.
+
+To move them all at once:
+
+```bash
+mm mem init --scope project_shared --entry-files --split-day-files --confirm-project-shared --dry-run
+mm mem init --scope project_shared --entry-files --split-day-files --confirm-project-shared
+git add .memtomem/memories && git commit -m "One file per shared memory"
+```
+
+- **Merge open branches first.** A branch from before the split that changed one of these day files gets a
+  conflict there. Keep the one-line version of the day file, then make the change again on the memory's new file.
+- Commit your memories before you run it. It refuses otherwise, so that the split is one change of its own.
+- Every memory keeps its text, creation time, tags and namespace. No author is added.
+- A day file with other text in it, such as a note written by hand, is left as it is and named.
+- Memories get new search rows. Use counts, relations and tags you changed only in memtomem's database stay
+  with the old rows.
+
+## When someone uses an older version
+
+Their edit is not lost: it stays in the replaced file, under the line that says it was replaced. memtomem does
+not search it, and says so:
+
+- `mm index` and `mem_index` count such files: `Still holds text: 1 replaced shared memory`.
+- `mm mem init --scope project_shared`, run again, lists them. With `--dry-run --json` you get all of them
+  under `replaced_with_text`.
+
+The same thing happens without harm when a merge after a squash merge keeps the earlier text. The file looks
+alike in both cases, so read it. If you need the text, save it again as a new memory.
 
 ## Limits
 
@@ -109,13 +161,11 @@ there before you send it again.
   file. A memory whose own text has that line on a line of its own is refused when you save it.
 - **Text stays in git history**, as every committed file does. The privacy guard scans a shared entry
   before it is written, and `force_unsafe` does not apply to this tier.
-- **Hand edits are ordinary edits.** When two people change the same lines of one file in an editor, the
+- **Hand edits are ordinary edits.** When two people change the same lines of one memory file in an editor, the
   union rule keeps both versions of those lines. Edit through memtomem to keep two separate entries.
-- **Day files from before the setup stay as they are.** They are still searched, and an edit changes
-  them in place.
-- **A memtomem without this feature keeps appending to the day file.** The union rule keeps both
-  sides' lines without conflict markers, and it can interleave two entries. It also shows a replaced
-  file as one comment line. Upgrade everyone to avoid both.
+- **A memtomem without this feature keeps appending to the day file**, so two branches conflict there as they did
+  before. It shows a replaced file as one comment line, and its edits can end up
+  [in a replaced file](#when-someone-uses-an-older-version).
 - **A pull that turns the setup on or off while a save waits refuses that save.** Send it again.
 - **A damaged `shared-memory.json` refuses shared writes** until it is fixed, instead of going back
   to the day file without saying so.

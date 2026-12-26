@@ -2410,10 +2410,14 @@ async def mem_edit(
             return mutate_err
         assert stats is not None
         if replacement is not None and replacement.stats is not None:
-            return (
-                f"Memory updated in {replacement.created}\n"
-                f"- Replaces {meta.source_file}, which stays in the repository as one line "
+            left = (
+                f"- Moved out of {meta.source_file}, which keeps its other entries\n"
+                if replacement.from_day_file
+                else f"- Replaces {meta.source_file}, which stays in the repository as one line "
                 "so that other changes to it merge\n"
+            )
+            return (
+                f"Memory updated in {replacement.created}\n{left}"
                 f"- Re-indexed: {replacement.stats.indexed_chunks} chunks"
             ) + _rewrite_notices("edit", stats, meta.source_file)
 
