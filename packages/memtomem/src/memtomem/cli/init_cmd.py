@@ -1735,6 +1735,79 @@ def _emit_mcp_paste_hints() -> None:
     click.echo("  (Claude Code picks up ./.mcp.json in this project automatically.)")
 
 
+# ── Local model availability ──────────────────────────────────────────
+
+
+def _fall_back_when_model_unavailable(state: dict) -> None:
+    """Set up keyword search when the chosen local model cannot be loaded.
+
+    Runs before ``config.json`` is written: a store saved with a model that
+    cannot be downloaded fails every add and search, keyword search included.
+    The identity saved is ``none``, so the store is stamped as holding no
+    vectors and nothing is ever written under a model that did not produce it.
+    ``mm setup`` (or ``mm init`` with the same preset) turns the model on later
+    through the ordinary switch.
+
+    A store that already holds chunks under a dense identity keeps the chosen
+    model: another identity would ask for a reset that deletes its vectors.
+    """
+    from memtomem.cli import _model_check
+
+    state.pop("_model_fallback", None)
+    if (state.get("provider") or "").lower() != "onnx" or _model_check.model_set_by_environment():
+        return
+    if _saved_onnx_variant() != "fp32":
+        return  # A quantized variant loads from its local artifact directory.
+    model, dimension = state["model"], state["dimension"]
+    download = not state["non_interactive"]
+    if download and not _model_check.model_cached(model):
+        from memtomem.embedding.aliases import approx_size_mb, format_size, resolve_embedder_id
+
+        size = approx_size_mb(resolve_embedder_id(model))
+        about = f" (about {format_size(size)}, once)" if size else ""
+        click.echo(f"  Downloading the semantic search model {model}{about}.")
+        click.echo("  Ctrl-C skips it and sets up keyword search.")
+    reason = _model_check.local_model_problem(model, dimension, download=download)
+    if reason is None:
+        return
+
+    click.secho(f"  The semantic search model {model} is not available: {reason}.", fg="yellow")
+    try:
+        keep = _model_check.store_holds_dense_chunks(Path(state["db_path"]).expanduser())
+    except (OSError, RuntimeError, ValueError):
+        keep = True
+    if keep:
+        click.secho(
+            "  This store already uses a semantic search model, so its settings are kept. "
+            "Adding and searching fail until the model can be loaded; then run "
+            f"'{_cli_command(state, 'warmup')}'.",
+            fg="yellow",
+        )
+        return
+    click.secho(
+        "  Setting up keyword search instead; saving and searching memories work without it. "
+        f"Run '{_cli_command(state, 'setup')}' when the model can be downloaded to turn "
+        "semantic search on.",
+        fg="yellow",
+    )
+    click.echo()
+    state["_model_fallback"] = {
+        "provider": "onnx",
+        "model": model,
+        "dimension": dimension,
+        "reason": reason,
+    }
+    state["provider"], state["model"], state["dimension"] = "none", "", 0
+
+
+def _saved_onnx_variant() -> str:
+    try:
+        data = json.loads((Path.home() / ".memtomem/config.json").read_text(encoding="utf-8"))
+        return str(data["embedding"]["onnx_variant"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "fp32"
+
+
 # ── Write config & summary ────────────────────────────────────────────
 
 
@@ -2407,6 +2480,22 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         # recorded a policy, and only a reset can record one.
         policy_mismatch = stored_policy is not None and stored_policy != policy_fingerprint
         if mismatch is None and not policy_mismatch:
+            return
+
+        if state.get("_model_fallback") and store_has_nothing_to_reset(
+            *await embedding_reset_counts(storage)
+        ):
+            # The user chose a model and this run replaced it; an empty store
+            # stamped for that model would refuse every add until it is reset,
+            # and the reset has nothing to delete.
+            await storage.reset_embedding_meta(
+                dimension=embedding.dimension,
+                provider=embedding.provider,
+                model=embedding.model,
+                policy_fingerprint=policy_fingerprint,
+                max_sequence_tokens=embedding.max_sequence_tokens,
+            )
+            click.echo("  The empty store was set to keyword search.")
             return
 
         shown_stored = mismatch["stored"] if mismatch else stored
@@ -4537,6 +4626,10 @@ def _write_config_and_summary(
         )
         raise SystemExit(1) from None
     click.echo(f"  Config: {scrub_text(str(config_path))}")
+    if base_dir == Path.home():
+        from memtomem.cli._setup_state import update_setup_state
+
+        update_setup_state(pending_model=state.get("_model_fallback"))
     # Only once the config is saved, and before anything below can end the run (#4023).
     _apply_deferred_wizard_writes(state)
     # Reconcile indexes before MCP registration or summary hooks can raise:
@@ -4631,7 +4724,12 @@ def _write_config_and_summary(
 
     # Summary
     click.echo()
-    click.secho("  Setup complete!", fg="green", bold=True)
+    fallback = state.get("_model_fallback")
+    if fallback:
+        click.secho("  Setup complete, with keyword search only.", fg="yellow", bold=True)
+        click.echo(f"  Semantic search is off: {fallback['reason']}.")
+    else:
+        click.secho("  Setup complete!", fg="green", bold=True)
     click.echo()
     if state["provider"] == "none":
         click.echo("  Provider:   none (BM25 keyword search only)")
@@ -5724,6 +5822,7 @@ def init(
             )
 
     state["non_interactive"] = non_interactive
+    _fall_back_when_model_unavailable(state)
     previous_fts = _previous_fts_target()
     _write_config_and_summary(
         state,

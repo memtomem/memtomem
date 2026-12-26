@@ -548,6 +548,19 @@ def pytest_fixture_setup(fixturedef, request):
 
 
 @pytest.fixture(autouse=True)
+def _local_model_available(
+    _real_home_write_guard: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``mm init`` / ``mm setup`` find the local model usable, without asking.
+
+    The real check downloads the model or asks the model host for it, so an
+    init test would depend on the network. A subprocess still runs it.
+    """
+    monkeypatch.setattr("memtomem.cli._model_check.local_model_problem", lambda *_a, **_k: None)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_remote_inference_announcements():
     """Each test starts with no remote endpoint announced yet.
 

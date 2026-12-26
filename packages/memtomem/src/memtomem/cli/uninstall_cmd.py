@@ -665,7 +665,7 @@ def _collect_inventory(db_path: Path) -> _Inventory:
     # (deleting it would reintroduce the os.replace inode race for a waiting
     # writer), so it persists in state_dir and must be cleaned here or it would
     # keep the directory non-empty after uninstall.
-    for name in (".current_session", ".server.pid", ".config.json.lock"):
+    for name in (".current_session", ".server.pid", ".config.json.lock", "setup.json"):
         candidate = state_dir / name
         if _entry_present(candidate):
             other.append(candidate)

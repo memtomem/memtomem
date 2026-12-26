@@ -180,6 +180,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm init` sets up keyword search when the semantic search model cannot be downloaded.** Behind
+  a proxy that refuses the model host, or offline, the recommended preset printed `Setup complete!`
+  and every later `mm add` and `mm search` failed with `403 Forbidden`, keyword search included. The
+  wizard now downloads and loads the model before it saves the config, and Ctrl-C skips the download;
+  `--non-interactive` asks the model host for it without downloading. When the model is not
+  available, setup says why and saves keyword search instead, and `mm setup` turns semantic search
+  on later. A store that already holds chunks under a model keeps its settings.
+
 - **`mm index <file>` and `mem_index` say so when a file's type is not indexed.** Naming a file
   with an unsupported extension, such as `notes.jsonl`, printed `Indexed 1 file(s): 0 new` and
   exited 0, although nothing in it could be found. It now prints `Not indexed`, with the setting

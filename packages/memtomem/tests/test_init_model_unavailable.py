@@ -1,0 +1,219 @@
+"""``mm init`` when the semantic search model cannot be downloaded.
+
+With the recommended preset the wizard saved a model nobody could load and
+printed "Setup complete!"; every add and search then failed, keyword search
+included, because the E5 tokenizer is needed at startup.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from _subprocess_env import subprocess_env
+
+from memtomem.cli import _model_check, _setup_state
+
+from .test_init_embedding_switch_next_steps import _store_state
+from .test_init_fts_tokenizer_rebuild import Store, _mm, home as home, onnx_extra as onnx_extra
+
+pytestmark = pytest.mark.usefixtures("onnx_extra")
+
+BLOCKED = "the model host answered HTTP 403"
+
+
+@pytest.fixture
+def blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+
+
+def _config(home: Path) -> dict:
+    return json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+
+
+def _round_trip(store: Store) -> None:
+    added = _mm("add", "purple walrus deploys")
+    assert added.exit_code == 0, added.output
+    found = _mm("search", "walrus")
+    assert found.exit_code == 0, found.output
+    assert "purple walrus deploys" in found.output
+
+
+def test_blocked_model_leaves_a_working_keyword_store(home: Path, blocked: None) -> None:
+    store = Store(home)
+
+    result = store.init("--preset", "english")
+
+    assert result.exit_code == 0, result.output
+    assert "Setup complete!" not in result.output
+    assert f"Semantic search is off: {BLOCKED}." in result.output
+    assert "'mm setup'" in result.output
+    assert _config(home)["embedding"]["provider"] == "none"
+    pending = _setup_state.read_setup_state()["pending_model"]
+    assert (pending["provider"], pending["model"], pending["dimension"]) == (
+        "onnx",
+        "multilingual-e5-small",
+        384,
+    )
+    _round_trip(store)
+    mismatch, _coverage = _store_state()
+    assert mismatch is None
+
+
+def test_an_empty_store_stamped_for_the_model_is_restamped(home: Path) -> None:
+    """The state 0.8.0 left behind: a dense stamp and no chunks."""
+    store = Store(home)
+    assert store.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
+    _create_store()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+        result = store.init("--preset", "english")
+
+    assert result.exit_code == 0, result.output
+    assert "The empty store was set to keyword search." in result.output
+    _round_trip(store)
+
+
+def test_a_store_with_dense_chunks_keeps_its_model(home: Path) -> None:
+    store = Store(home)
+    assert store.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
+    _create_store(with_chunk=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+        result = store.init("--provider", "onnx", "--model", "bge-m3")
+
+    assert result.exit_code == 0, result.output
+    assert "This store already uses a semantic search model" in result.output
+    assert _config(home)["embedding"]["model"] == "bge-m3"
+    assert "pending_model" not in _setup_state.read_setup_state()
+
+
+def test_a_later_successful_init_clears_the_pending_model(home: Path) -> None:
+    store = Store(home)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+        store.init("--preset", "english")
+    assert _setup_state.setup_state_path().exists()
+
+    store.init("--preset", "minimal")
+
+    assert not _setup_state.setup_state_path().exists()
+
+
+def test_a_model_chosen_by_the_environment_is_left_alone(
+    home: Path, blocked: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MEMTOMEM_EMBEDDING__MODEL", "bge-m3")
+    monkeypatch.setenv("MEMTOMEM_EMBEDDING__DIMENSION", "1024")
+
+    result = Store(home).init("--provider", "onnx", "--model", "bge-m3")
+
+    assert result.exit_code == 0, result.output
+    assert _config(home)["embedding"]["provider"] == "onnx"
+
+
+def _create_store(*, with_chunk: bool = False) -> None:
+    """Open the configured store once, as the first command after init does."""
+    import asyncio
+
+    from memtomem.cli.config_cmd import _fresh_effective_config
+    from memtomem.models import Chunk, ChunkMetadata
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    cfg = _fresh_effective_config()
+
+    async def _open() -> None:
+        storage = SqliteBackend(
+            cfg.storage,
+            dimension=cfg.embedding.dimension,
+            embedding_provider=cfg.embedding.provider,
+            embedding_model=cfg.embedding.model,
+        )
+        await storage.initialize()
+        if with_chunk:
+            await storage.upsert_chunks(
+                [
+                    Chunk(
+                        content="kept",
+                        metadata=ChunkMetadata(source_file=Path("/x/kept.md")),
+                        embedding=[0.1] * cfg.embedding.dimension,
+                    )
+                ]
+            )
+        await storage.close()
+
+    asyncio.run(_open())
+
+
+class _Refuse(http.server.BaseHTTPRequestHandler):
+    def do_CONNECT(self) -> None:
+        self.send_error(403)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def refusing_proxy() -> Iterator[str]:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Refuse)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_real_check_behind_a_refusing_proxy(tmp_path: Path, refusing_proxy: str) -> None:
+    """The unpatched check, in a process whose only way out answers 403."""
+    home = tmp_path / "home"
+    home.mkdir()
+    env = subprocess_env(
+        {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("HF_", "MEMTOMEM_"))},
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "HTTPS_PROXY": refusing_proxy,
+            "https_proxy": refusing_proxy,
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }
+    )
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", "from memtomem.cli import cli; cli()", *args],
+            env=env,
+            cwd=home,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+        )
+
+    init = run("init", "--non-interactive", "--preset", "english", "--mcp", "skip")
+    assert init.returncode == 0, init.stderr
+    assert "keyword search only" in init.stdout
+    assert "403" in init.stdout
+    added = run("add", "purple walrus deploys")
+    assert added.returncode == 0, added.stderr
+    assert "purple walrus deploys" in run("search", "walrus").stdout
+
+
+def test_reason_names_the_cause_without_the_url() -> None:
+    from types import SimpleNamespace
+
+    class HubError(Exception):
+        response = SimpleNamespace(status_code=403)
+
+    wrapped = RuntimeError("see https://user:secret@host/x")
+    wrapped.__cause__ = HubError("https://user:secret@host/x")
+
+    assert _model_check._reason(wrapped) == "the model host answered HTTP 403"
