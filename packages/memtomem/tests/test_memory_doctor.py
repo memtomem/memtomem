@@ -954,6 +954,8 @@ def _insert_chunk(
     tags: tuple[str, ...] = (),
     valid_from_unix: int | None = None,
     valid_to_unix: int | None = None,
+    chunk_type: str = "raw_text",
+    language: str = "en",
 ) -> None:
     """Insert one ``chunks`` row (read-only doctor never touches FTS).
 
@@ -967,8 +969,8 @@ def _insert_chunk(
     db.execute(
         "INSERT INTO chunks (id, content, content_hash, source_file, heading_hierarchy, "
         "start_line, end_line, created_at, updated_at, access_count, last_accessed_at, "
-        "importance_score, tags, valid_from_unix, valid_to_unix) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "importance_score, tags, valid_from_unix, valid_to_unix, chunk_type, language) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             chunk_id,
             content if content is not None else f"content of {chunk_id}",
@@ -985,6 +987,8 @@ def _insert_chunk(
             json.dumps(list(tags)),
             valid_from_unix,
             valid_to_unix,
+            chunk_type,
+            language,
         ),
     )
     db.commit()
@@ -1786,6 +1790,8 @@ def _insert_real_chunks(backend, config, path: Path, *, updated_at=_FIXTURE_INDE
             tags=tuple(c.metadata.tags),
             valid_from_unix=c.metadata.valid_from_unix,
             valid_to_unix=c.metadata.valid_to_unix,
+            chunk_type=c.metadata.chunk_type.value,
+            language=c.metadata.language,
         )
     return len(chunks)
 

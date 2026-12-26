@@ -18,6 +18,7 @@ from memtomem.services.search_service import (
     run_search,
     validate_scope_vocabulary,
 )
+from memtomem.storage.base import parse_chunk_type_filter, parse_language_filter
 from memtomem.tools.temporal import format_source_name
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,8 @@ async def mem_ask(
     namespace: str | None = None,
     source_filter: str | None = None,
     tag_filter: str | None = None,
+    chunk_type: str | None = None,
+    language: str | None = None,
     as_of: str | None = None,
     scope: str | None = None,
     ctx: CtxType = None,
@@ -51,6 +54,10 @@ async def mem_ask(
         namespace: Scope to a specific namespace.
         source_filter: Filter by source file path.
         tag_filter: Filter by tags (comma-separated, OR logic).
+        chunk_type: Filter by chunk types or aliases (``code``, ``doc``,
+            ``class``, ``function``).
+        language: Filter by programming/natural languages or extensions
+            (``python``, ``.ts``, ``rust``, ``code``).
         as_of: Temporal bound for retroactive search — ``YYYY-MM-DD`` or
             ``YYYY-QN``, default now. Chunks whose ``valid_from`` /
             ``valid_to`` frontmatter excludes that point drop out; chunks
@@ -77,6 +84,8 @@ async def mem_ask(
         parse_as_of_bound(as_of)
         scope = validate_scope_vocabulary(scope)
         ScopeFilter.parse(scope)
+        parse_chunk_type_filter(chunk_type)
+        parse_language_filter(language)
     except (InvalidTemporalBoundError, InvalidFilterSyntaxError) as e:
         return f"Error: {e}"
 
@@ -99,6 +108,8 @@ async def mem_ask(
         top_k=top_k,
         source_filter=source_filter,
         tag_filter=tag_filter,
+        chunk_type=chunk_type,
+        language=language,
         namespace=namespace,
         current_namespace=app.current_namespace,
         as_of=as_of,

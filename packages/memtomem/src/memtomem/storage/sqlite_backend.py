@@ -89,6 +89,7 @@ from memtomem.storage.sqlite_meta import MetaManager
 from memtomem.storage.sqlite_namespace import NamespaceOps
 from memtomem.storage.sqlite_scope import scope_context_sql
 from memtomem.storage.sqlite_search_ops import (  # noqa: F401
+    EXACT_FALLBACK_MAX_CANDIDATES,
     VEC_MAX_KNN_K,
     _FTS_CONTENT_COLUMN,
     _FTS_SOURCE_COLUMN,
@@ -2528,7 +2529,8 @@ class SqliteBackend(
             for id_batch in _param_batches(ids):
                 rows.extend(
                     db.execute(
-                        f"SELECT id, rowid, start_line, end_line, source_span_hash, source_read_only FROM chunks "
+                        f"SELECT id, rowid, start_line, end_line, source_span_hash, "
+                        f"source_read_only, chunk_type, language FROM chunks "
                         f"WHERE id IN ({placeholders(len(id_batch))})",
                         id_batch,
                     ).fetchall()
@@ -2541,6 +2543,8 @@ class SqliteBackend(
                     or row[3] != chunk_by_id[row[0]].metadata.end_line
                     or row[4] != chunk_by_id[row[0]].metadata.source_span_hash
                     or bool(row[5]) != chunk_by_id[row[0]].metadata.source_read_only
+                    or row[6] != str(chunk_by_id[row[0]].metadata.chunk_type)
+                    or row[7] != chunk_by_id[row[0]].metadata.language
                 )
             ]
             if not changed:
@@ -2551,13 +2555,16 @@ class SqliteBackend(
                 [(-rowid - 1, -rowid - 1, str(chunk.id)) for chunk, rowid in changed],
             )
             db.executemany(
-                "UPDATE chunks SET start_line=?, end_line=?, source_span_hash=?, source_read_only=? WHERE id=?",
+                "UPDATE chunks SET start_line=?, end_line=?, source_span_hash=?, "
+                "source_read_only=?, chunk_type=?, language=? WHERE id=?",
                 [
                     (
                         chunk.metadata.start_line,
                         chunk.metadata.end_line,
                         chunk.metadata.source_span_hash,
                         int(chunk.metadata.source_read_only),
+                        str(chunk.metadata.chunk_type),
+                        chunk.metadata.language,
                         str(chunk.id),
                     )
                     for chunk, _ in changed

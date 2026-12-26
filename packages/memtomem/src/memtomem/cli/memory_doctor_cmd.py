@@ -1159,10 +1159,22 @@ def _coerce_validity(valid_from: object, valid_to: object) -> _Validity:
     return one(valid_from), one(valid_to)
 
 
+_ChunkDoctorState = tuple[
+    str,
+    tuple[str, ...],
+    int,
+    int,
+    tuple[str, ...],
+    _Validity,
+    str,
+    str,
+]
+
+
 def _read_chunk_states(
     db_path: Path, dir_key: str
-) -> dict[str, dict[str, tuple[str, tuple[str, ...], int, int, tuple[str, ...], _Validity]]] | None:
-    """Per-source ``{chunk_id: (hash, hierarchy, start, end, tags, validity)}``.
+) -> dict[str, dict[str, _ChunkDoctorState]] | None:
+    """Per-source ``{chunk_id: (hash, hierarchy, start, end, tags, validity, chunk_type, language)}``.
 
     A batched, read-only superset of ``SqliteBackend.get_chunk_index_state``:
     one prefix-scoped query per dir rather than one per file. Hash, hierarchy
@@ -1184,7 +1196,7 @@ def _read_chunk_states(
     try:
         rows = conn.execute(
             "SELECT source_file, id, content_hash, heading_hierarchy, start_line, end_line,"
-            " tags, valid_from_unix, valid_to_unix"
+            " tags, valid_from_unix, valid_to_unix, chunk_type, language"
             " FROM chunks WHERE substr(source_file, 1, ?) = ?",
             (len(prefix), prefix),
         ).fetchall()
@@ -1192,9 +1204,7 @@ def _read_chunk_states(
         return None
     finally:
         conn.close()
-    states: dict[
-        str, dict[str, tuple[str, tuple[str, ...], int, int, tuple[str, ...], _Validity]]
-    ] = {}
+    states: dict[str, dict[str, _ChunkDoctorState]] = {}
     unreadable: set[str] = set()
     for (
         source_file,
@@ -1206,6 +1216,8 @@ def _read_chunk_states(
         tags_json,
         valid_from,
         valid_to,
+        chunk_type,
+        language,
     ) in rows:
         try:
             hierarchy = tuple(json.loads(heading_json))
@@ -1234,6 +1246,8 @@ def _read_chunk_states(
             *span,
             tags,
             _coerce_validity(valid_from, valid_to),
+            str(chunk_type or ""),
+            str(language or ""),
         )
     for source_file in unreadable:
         states.pop(source_file, None)
@@ -1269,9 +1283,7 @@ def _read_indexable_content(path: Path) -> str | None:
     return content
 
 
-def _read_source_state(
-    db_path: Path, source_file: str
-) -> dict[str, tuple[str, tuple[str, ...], int, int, tuple[str, ...], _Validity]] | None:
+def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDoctorState] | None:
     """Re-read one source's chunk state, fresh. See :func:`_confirm_stale`.
 
     Same shape as :func:`_read_chunk_states` — including the trailing retrieval
@@ -1288,14 +1300,15 @@ def _read_source_state(
     try:
         rows = conn.execute(
             "SELECT id, content_hash, heading_hierarchy, start_line, end_line, tags,"
-            " valid_from_unix, valid_to_unix FROM chunks WHERE source_file = ?",
+            " valid_from_unix, valid_to_unix, chunk_type, language"
+            " FROM chunks WHERE source_file = ?",
             (norm_path(Path(source_file)),),
         ).fetchall()
     except sqlite3.DatabaseError:
         return None
     finally:
         conn.close()
-    state: dict[str, tuple[str, tuple[str, ...], int, int, tuple[str, ...], _Validity]] = {}
+    state: dict[str, _ChunkDoctorState] = {}
     for (
         chunk_id,
         content_hash,
@@ -1305,6 +1318,8 @@ def _read_source_state(
         tags_json,
         valid_from,
         valid_to,
+        chunk_type,
+        language,
     ) in rows:
         try:
             hierarchy = tuple(json.loads(heading_json))
@@ -1324,6 +1339,8 @@ def _read_source_state(
             *span,
             tags,
             _coerce_validity(valid_from, valid_to),
+            str(chunk_type or ""),
+            str(language or ""),
         )
     return state
 
@@ -1414,7 +1431,7 @@ def _rechunk(engine: object, path: Path) -> _Rechunked:
 
 
 def _confirm_stale(
-    state: dict[str, tuple[str, tuple[str, ...], int, int, tuple[str, ...], _Validity]],
+    state: dict[str, _ChunkDoctorState],
     rechunked: _Rechunked,
 ) -> Literal["stale", "fresh", "skip"]:
     """Do this file's stored chunks still describe what is on disk?
@@ -1461,6 +1478,11 @@ def _confirm_stale(
         if persisted is None:
             continue
         if (persisted[2], persisted[3]) != (chunk.metadata.start_line, chunk.metadata.end_line):
+            return "stale"
+        if len(persisted) >= 8 and (persisted[6], persisted[7]) != (
+            chunk.metadata.chunk_type.value,
+            chunk.metadata.language,
+        ):
             return "stale"
     return "fresh"
 

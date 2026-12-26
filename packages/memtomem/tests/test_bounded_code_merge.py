@@ -157,7 +157,7 @@ def test_merged_chunk_reports_the_symbol_that_contains_all_of_it(e5_like_config,
     assert merged
     for chunk in merged:
         assert chunk.metadata.heading_hierarchy == ("sample",)
-        assert chunk.metadata.chunk_type == ChunkType.RAW_TEXT
+        assert chunk.metadata.chunk_type == ChunkType.CODE_BLOCK
         assert "def first" not in (chunk.metadata.retrieval_context or "")
 
 
@@ -209,16 +209,15 @@ def test_a_mid_line_boundary_survives_the_merge(e5_like_config, tmp_path):
 def test_typescript_merging_can_restore_whole_line_ownership(e5_like_config, tmp_path):
     """The other direction, which the Python parser never reaches.
 
-    tree-sitter starts a symbol after ``export ``, so offset 7 is a cut in the
-    middle of line 1 and both pieces own a partial line. Merging them back gives
-    a chunk that owns whole lines, and recomputing the flag — rather than OR-ing
-    the inputs, which could only keep it set — reports that correctly.
-
-    Measured: with both passes off the spans are 7/22 tokens, both read-only;
-    with them on, one 29-token chunk that is not.
+    Two statements on line 1 put a symbol cut at ``function f`` (offset 13), in
+    the middle of line 1, so both pieces own a partial line. Merging them back
+    gives a chunk that owns whole lines, and recomputing the flag — rather than
+    OR-ing the inputs, which could only keep it set — reports that correctly.
+    Meanwhile ``export`` / ``declare`` wrappers stay owned by their outer
+    declaration rather than splitting mid-line after ``export ``.
     """
     pytest.importorskip("tree_sitter")
-    text = "export function f(): void {}\n"
+    text = "const x = 1; function f(): void {}\n"
     off = e5_like_config.model_copy(update={"min_chunk_tokens": 0, "target_chunk_tokens": 0})
 
     unmerged = chunk_code(tmp_path / "sample.ts", text, off)
@@ -227,6 +226,12 @@ def test_typescript_merging_can_restore_whole_line_ownership(e5_like_config, tmp
     chunks = chunk_code(tmp_path / "sample.ts", text, e5_like_config)
     assert_partition(chunks, text)
     assert [c.metadata.source_read_only for c in chunks] == [False]
+
+    exported = chunk_code(tmp_path / "exp.ts", "export function f(): void {}\n", off)
+    assert [c.metadata.source_read_only for c in exported] == [False]
+    assert [(c.metadata.chunk_type, c.metadata.heading_hierarchy) for c in exported] == [
+        (ChunkType.JS_FUNCTION, ("exp", "f"))
+    ]
 
 
 def test_typescript_path_merges_too(e5_like_config, tmp_path):

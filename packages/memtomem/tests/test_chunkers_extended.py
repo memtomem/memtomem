@@ -132,12 +132,12 @@ def foo():
         ]
 
     def test_syntax_error_falls_back_to_whole_file(self, chunker):
-        """Invalid Python should fall back to a single whole-file chunk."""
+        """Invalid Python should fall back to a CODE_BLOCK chunk."""
         bad_code = "def broken(\n    x = {unclosed"
         chunks = chunker.chunk_file(Path("/broken.py"), bad_code)
         assert len(chunks) == 1
         assert chunks[0].content == bad_code
-        assert chunks[0].metadata.chunk_type == ChunkType.RAW_TEXT
+        assert chunks[0].metadata.chunk_type == ChunkType.CODE_BLOCK
 
 
 # ===================================================================
@@ -203,9 +203,8 @@ class TestJavaScriptChunker:
     def test_syntax_error_falls_back(self, chunker):
         bad_js = "function broken( { unclosed"
         chunks = chunker.chunk_file(Path("/bad.js"), bad_js)
-        # Fallback: single whole-file chunk
         assert len(chunks) == 1
-        assert chunks[0].metadata.chunk_type == ChunkType.RAW_TEXT
+        assert chunks[0].metadata.chunk_type == ChunkType.CODE_BLOCK
 
     @needs_ts_js
     def test_js_language_metadata(self, chunker):
@@ -231,28 +230,32 @@ class TestJavaScriptChunker:
         )
         chunks = chunker.chunk_file(Path(f"/mod{suffix}"), code)
         assert [
-            (c.metadata.heading_hierarchy, c.metadata.start_line, c.metadata.end_line)
+            (
+                c.metadata.heading_hierarchy,
+                c.metadata.chunk_type,
+                c.metadata.start_line,
+                c.metadata.end_line,
+            )
             for c in chunks
         ] == [
-            (("mod", "Shape"), 1, 3),
-            (("mod", "Id"), 4, 4),
-            (("mod", "Color"), 5, 7),
-            (("mod", "Base"), 8, 8),
-            (("mod", "Circle"), 9, 9),
-            (("mod", "Exported"), 10, 10),
-            (("mod", "Alias"), 11, 11),
-            (("mod", "Mode"), 12, 12),
-            (("mod", "Shared"), 13, 13),
-            (("mod", "Widget"), 14, 14),
-            (("mod", "area"), 15, 17),
+            (("mod", "Shape"), ChunkType.CODE_CLASS, 1, 3),
+            (("mod", "Id"), ChunkType.CODE_BLOCK, 4, 4),
+            (("mod", "Color"), ChunkType.CODE_CLASS, 5, 7),
+            (("mod", "Base"), ChunkType.CODE_CLASS, 8, 8),
+            (("mod", "Circle"), ChunkType.CODE_CLASS, 9, 9),
+            (("mod", "Exported"), ChunkType.CODE_CLASS, 10, 10),
+            (("mod", "Alias"), ChunkType.CODE_BLOCK, 11, 11),
+            (("mod", "Mode"), ChunkType.CODE_CLASS, 12, 12),
+            (("mod", "Shared"), ChunkType.CODE_CLASS, 13, 13),
+            (("mod", "Widget"), ChunkType.CODE_CLASS, 14, 14),
+            (("mod", "area"), ChunkType.JS_FUNCTION, 15, 17),
         ]
-        assert all(c.metadata.chunk_type == ChunkType.JS_FUNCTION for c in chunks)
 
     @needs_ts_ts
     def test_typescript_declaration_only_file_does_not_fall_back(self, chunker):
         chunks = chunker.chunk_file(Path("/types.ts"), "interface Shape {\n  x: number;\n}\n")
         assert [(c.metadata.heading_hierarchy, c.metadata.chunk_type) for c in chunks] == [
-            (("types", "Shape"), ChunkType.JS_FUNCTION)
+            (("types", "Shape"), ChunkType.CODE_CLASS)
         ]
 
     @needs_ts_ts
@@ -285,6 +288,7 @@ class TestJavaScriptChunker:
             (("mod", "A.B"), 9, 9),
             (("mod", "Shared"), 10, 10),
             (("mod", "Legacy"), 11, 11),
+            (("mod",), 12, 12),
             (("mod", "area"), 13, 15),
         ]
 

@@ -590,6 +590,14 @@ def create_tables(
         ON chunks(namespace)
     """)
     db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chunks_chunk_type
+        ON chunks(chunk_type)
+    """)
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chunks_language
+        ON chunks(language COLLATE NOCASE)
+    """)
+    db.execute("""
         CREATE INDEX IF NOT EXISTS idx_chunks_created_at
         ON chunks(created_at)
     """)

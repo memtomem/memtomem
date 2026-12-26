@@ -422,6 +422,10 @@ def _matches_metadata(
     if metadata_filter.chunk_types:
         if str(chunk.metadata.chunk_type) not in set(metadata_filter.chunk_types):
             return False
+    if metadata_filter.languages:
+        allowed_langs = {lang.lower() for lang in metadata_filter.languages}
+        if chunk.metadata.language.lower() not in allowed_langs:
+            return False
     if metadata_filter.tags_any:
         if not set(metadata_filter.tags_any) & set(chunk.metadata.tags):
             return False
@@ -1712,6 +1716,7 @@ class SearchPipeline:
         project_context_root: Path | None = None,
         source_exact: list[str] | tuple[str, ...] | None = None,
         chunk_types: list[str] | tuple[str, ...] | None = None,
+        languages: list[str] | tuple[str, ...] | None = None,
         created_from: datetime | None = None,
         created_before: datetime | None = None,
         exclude_source_roots: tuple[Path, ...] | None = None,
@@ -1774,6 +1779,7 @@ class SearchPipeline:
         metadata_candidate = SearchMetadataFilter(
             source_exact=tuple(sorted(set(source_exact or ()))),
             chunk_types=tuple(sorted(set(chunk_types or ()))),
+            languages=tuple(sorted({lang.lower() for lang in (languages or ()) if lang})),
             created_from=created_from,
             created_before=created_before,
         )
@@ -1783,6 +1789,7 @@ class SearchPipeline:
             (
                 metadata_candidate.source_exact,
                 metadata_candidate.chunk_types,
+                metadata_candidate.languages,
                 metadata_candidate.created_from,
                 metadata_candidate.created_before,
             )

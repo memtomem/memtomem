@@ -7,6 +7,8 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 
+from memtomem.models import CODE_CHUNK_TYPES
+
 OutputFormat = Literal["compact", "verbose", "structured"]
 """Format spec shared by ``mem_search`` and ``mem_agent_search``.
 
@@ -53,16 +55,35 @@ def _format_single_result(r, *, verbose: bool = False) -> str:
     return _format_compact_result(r)
 
 
+def _format_line_range(start_line: int, end_line: int, *, parens: bool) -> str:
+    if start_line <= 0:
+        return ""
+    span = f"L{start_line}-{end_line}" if end_line >= start_line else f"L{start_line}"
+    return f"({span})" if parens else span
+
+
 def _format_compact_result(r) -> str:
-    """Compact format: minimal tokens, no UUID, short path, score 2dp."""
+    """Compact format: minimal tokens, no UUID, short path, score 2dp.
+
+    Preserves ``{source}`` immediately after ``|`` (and any ``[namespace]``
+    badge) for ``memtomem-stm`` ``CompactResultParser`` compatibility, placing
+    ``(Lstart-end)`` at the tail after `` > `` when ``start_line > 0``.
+    """
     meta = r.chunk.metadata
     hierarchy = " > ".join(meta.heading_hierarchy) if meta.heading_hierarchy else ""
     ns_badge = f" [{meta.namespace}]" if meta.namespace != "default" else ""
     source = _short_path(meta.source_file)
+    line_badge = _format_line_range(
+        getattr(meta, "start_line", 0), getattr(meta, "end_line", 0), parens=True
+    )
 
     header = f"[{r.rank}] {r.score:.2f} |{ns_badge} {source}"
     if hierarchy:
         header += f" > {hierarchy}"
+        if line_badge:
+            header += f" {line_badge}"
+    elif line_badge:
+        header += f" > {line_badge}"
 
     ctx = getattr(r, "context", None)
     if ctx and (ctx.window_before or ctx.window_after):
@@ -88,8 +109,13 @@ def _format_verbose_result(r) -> str:
 
     chunk_id = str(r.chunk.id)
     source = _display_path(meta.source_file)
-    header = f"**[{r.rank}]** score={r.score:.4f} | id={chunk_id} |{ns_badge} {source}" + (
-        f" | {hierarchy}" if hierarchy else ""
+    line_info = _format_line_range(
+        getattr(meta, "start_line", 0), getattr(meta, "end_line", 0), parens=False
+    )
+    header = (
+        f"**[{r.rank}]** score={r.score:.4f} | id={chunk_id} |{ns_badge} {source}"
+        + (f" | {hierarchy}" if hierarchy else "")
+        + (f" | {line_info}" if line_info else "")
     )
 
     ctx = getattr(r, "context", None)
@@ -117,12 +143,16 @@ def _format_verbose_result(r) -> str:
 
 
 def _source_fields(meta) -> dict:
-    out = {
+    out: dict[str, object] = {
         "source_file": _display_path(meta.source_file),
         "heading_hierarchy": list(meta.heading_hierarchy),
         "start_line": meta.start_line,
         "end_line": meta.end_line,
     }
+    if meta.chunk_type in CODE_CHUNK_TYPES:
+        out["chunk_type"] = str(meta.chunk_type)
+    if meta.language and meta.language != "en":
+        out["language"] = meta.language
     if meta.scope != "user":
         out["scope"] = meta.scope
     for key in ("valid_from_unix", "valid_to_unix"):

@@ -266,10 +266,12 @@ Hybrid search combines exact keyword matches with results that match the meaning
 | `top_k` | Number of results (default 10, max 100) | `20` |
 | `source_filter` | File path substring (recommended) or glob | `"docs/adr"`, `".yaml"` |
 | `tag_filter` | Comma-separated tags, OR logic | `"redis,cache"` |
+| `chunk_type` | Comma-separated `ChunkType` values or aliases (`"code"`, `"doc"`, `"prose"`, `"class"`, `"function"`). Under bounded chunking (`hard_max_chunk_tokens > 0`), short spans packed across top-level symbol boundaries are stored as `code_block` (matched by `"code"`, whereas `"class"` / `"function"` match spans wholly enclosed by one symbol) | `"code"`, `"python_function,code_class"` |
+| `language` | Comma-separated languages, code extensions (`.h` expands to `c,cpp`), or `"code"` | `"python"`, `".ts,rust"`, `"code"` |
 | `namespace` | Scope to namespace: one value, comma list, or glob. `"!system"` selects every namespace except the system ones, even under an active session namespace | `"work"`, `"!system"` |
 | `as_of` | Temporal validity query — only return chunks valid on this date (default = current time). Date-only `YYYY-MM-DD` or quarter `YYYY-QN`. Chunks without `valid_from`/`valid_to` frontmatter are always-valid and unaffected. | `"2024-Q3"` |
-| `bm25_weight` / `dense_weight` | Override RRF weights (default `1.0`) | `2.0` |
-| `context_window` | Expand each result with ±N adjacent chunks (`0` = disabled). Neighbours inherit the visibility filters — hidden system namespaces, the project-scope boundary, temporal validity — but not the selection filters (`tag_filter`, chunk types, created-date bounds), so a hidden neighbour shrinks the window instead of surfacing | `1` |
+| `bm25_weight` / `dense_weight` | Override RRF weights (default `1.0`; finite `>= 0`, not both `0`; `0` disables that leg) | `2.0` |
+| `context_window` | Expand each result with ±N adjacent chunks (`0` = disabled). Neighbours inherit the visibility filters — hidden system namespaces, the project-scope boundary, temporal validity — but not the selection filters (`tag_filter`, `chunk_type`, `language`, created-date bounds), so a hidden neighbour shrinks the window instead of surfacing | `1` |
 | `output_format` | `"compact"` (default), `"verbose"`, or `"structured"` (JSON with `hints` field) | `"structured"` |
 | `verbose` | Deprecated: use `output_format="verbose"`. A non-default `output_format` overrides it | `true` |
 | `scope` | Memory tier filter: one value, comma list, or glob; omitted uses user plus current-project tiers | `"user,project_local"`, `"project_*"` |

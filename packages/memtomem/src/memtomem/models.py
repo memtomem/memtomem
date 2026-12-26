@@ -59,6 +59,18 @@ class ChunkType(StrEnum):
     PROCEDURE = "procedure"
 
 
+CODE_CHUNK_TYPES: frozenset[ChunkType] = frozenset(
+    {
+        ChunkType.PYTHON_FUNCTION,
+        ChunkType.PYTHON_CLASS,
+        ChunkType.JS_FUNCTION,
+        ChunkType.CODE_FUNCTION,
+        ChunkType.CODE_CLASS,
+        ChunkType.CODE_BLOCK,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ChunkMetadata:
     source_file: Path

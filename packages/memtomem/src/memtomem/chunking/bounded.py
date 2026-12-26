@@ -17,7 +17,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memtomem.chunking.base import split_source_lines
+from memtomem.chunking.code_ast import (
+    JS_NON_SYMBOL_EXPR_TYPES,
+    classify_js_declaration,
+    extract_js_declaration_name,
+    extract_treesitter_node_name,
+    is_wrapped_js_inner_node,
+    parse_with_spec,
+    unwrap_js_callable_value,
+    unwrap_js_declaration,
+)
 from memtomem.chunking.code_languages import (
+    ALL_CODE_EXTENSIONS,
     JS_EXTENSIONS,
     PYTHON_EXTENSIONS,
     TS_EXTENSIONS,
@@ -26,7 +37,6 @@ from memtomem.chunking.code_languages import (
     language_for_extension,
     spec_for_extension,
 )
-from memtomem.chunking.treesitter_code import extract_treesitter_node_name, parse_with_spec
 from memtomem.models import Chunk, ChunkMetadata, ChunkType
 
 if TYPE_CHECKING:
@@ -432,28 +442,24 @@ def _javascript_structure(path: Path, text: str) -> tuple[list[_Symbol], set[int
     symbols: list[_Symbol] = []
     statements: set[int] = set()
     stack = [tree.root_node]
-    kinds = {
-        "function_declaration",
-        "generator_function_declaration",
-        "class_declaration",
-        "method_definition",
-        "arrow_function",
-        "function_expression",
-    }
     while stack:
         node = stack.pop()
         stack.extend(reversed(node.named_children))
         start, end = offsets[node.start_byte], offsets[node.end_byte]
         if node.type.endswith(("statement", "declaration")):
             statements.add(start)
-        if node.type in kinds:
-            name_node = node.child_by_field_name("name")
-            if name_node is None and node.parent is not None:
-                name_node = node.parent.child_by_field_name("name")
-            name = (
-                raw[name_node.start_byte : name_node.end_byte].decode() if name_node else node.type
-            )
-            body = node.child_by_field_name("body")
+        if node.type in JS_NON_SYMBOL_EXPR_TYPES or is_wrapped_js_inner_node(node):
+            continue
+        sym_kind, _ctype, body = classify_js_declaration(node)
+        if sym_kind is not None:
+            inner = unwrap_js_declaration(node)
+            name = extract_js_declaration_name(node, raw)
+            if not name and node.parent is not None and inner == node:
+                p_name = node.parent.child_by_field_name("name")
+                if p_name is not None:
+                    name = raw[p_name.start_byte : p_name.end_byte].decode()
+            if not name:
+                name = (unwrap_js_callable_value(inner) or inner).type
             signature_end = offsets[body.start_byte] if body else min(end, start + 1000)
             symbols.append(
                 _Symbol(
@@ -461,7 +467,7 @@ def _javascript_structure(path: Path, text: str) -> tuple[list[_Symbol], set[int
                     end,
                     name,
                     text[start:signature_end][:4000],
-                    kind="class" if "class" in node.type else "function",
+                    kind=sym_kind,
                 )
             )
     return symbols, statements
@@ -523,13 +529,24 @@ def _treesitter_structure(
     return symbols, statements, active_spec.name
 
 
-def _enclosing_symbols(symbols: list[_Symbol], start: int, end: int) -> tuple[_Symbol, ...]:
-    """Symbols containing the *whole* range, outermost first.
+def _enclosing_symbols(
+    symbols: list[_Symbol], start: int, end: int, text: str | None = None
+) -> tuple[_Symbol, ...]:
+    """Symbols containing the *whole* non-whitespace range, outermost first.
 
     Containment, not "contains the first character": a merged span can outgrow
     the symbol it started in, and naming that symbol would label a chunk after a
-    body it only partly holds.
+    body it only partly holds. Leading and trailing blank lines absorbed onto a
+    span are trimmed before checking containment so a trailing newline or PEP 8
+    separator never strips a single-symbol chunk of its enclosing symbol.
     """
+    if text is not None:
+        sub = text[start:end]
+        lstripped = sub.lstrip()
+        if not lstripped:
+            return ()
+        start = start + (len(sub) - len(lstripped))
+        end = end - (len(sub) - len(sub.rstrip()))
     return tuple(
         sorted(
             (s for s in symbols if s.start <= start and end <= s.end),
@@ -675,9 +692,12 @@ def chunk_code(
     packed = _merge_short_code_spans(text, packed, budget, config.min_chunk_tokens)
     packed = _pack_code_spans(text, packed, budget, config.target_chunk_tokens, ceiling)
     result: list[Chunk] = []
+    non_symbol_default = (
+        ChunkType.CODE_BLOCK if suffix in ALL_CODE_EXTENSIONS else ChunkType.RAW_TEXT
+    )
     for start, end in packed:
-        enclosing = _enclosing_symbols(symbols, start, end)
-        kind = ChunkType.RAW_TEXT
+        enclosing = _enclosing_symbols(symbols, start, end, text)
+        kind = non_symbol_default
         if enclosing:
             if suffix in PYTHON_EXTENSIONS:
                 kind = (
@@ -686,7 +706,9 @@ def chunk_code(
                     else ChunkType.PYTHON_FUNCTION
                 )
             elif suffix in JS_EXTENSIONS | TS_EXTENSIONS:
-                kind = ChunkType.JS_FUNCTION
+                kind = (
+                    ChunkType.CODE_CLASS if enclosing[-1].kind == "class" else ChunkType.JS_FUNCTION
+                )
             else:
                 kind = (
                     ChunkType.CODE_CLASS
@@ -734,7 +756,7 @@ def chunk_code(
         details = [budget.trim(comments, detail_limit)]
         # Same containment rule as the hierarchy above: a merged chunk that
         # outgrew an inner symbol must not carry that symbol's signature either.
-        for symbol in reversed(_enclosing_symbols(symbols, start, end)):
+        for symbol in reversed(_enclosing_symbols(symbols, start, end, text)):
             details.extend(
                 (budget.trim(symbol.signature, detail_limit), budget.trim(symbol.doc, detail_limit))
             )

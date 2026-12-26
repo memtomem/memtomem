@@ -42,7 +42,12 @@ C/C++, C#, Kotlin, Swift, Ruby, Bash) use optional tree-sitter parsing
 (including TSX grammar and C→C++ retry for `.h` headers). Tier-2 code
 extensions and syntax errors or missing parsers fall back to original text
 splitting. Descriptions include enclosing symbols, signatures, Python
-docstrings and nearby comments. Splitting uses original Unicode character
+docstrings and nearby comments. Short spans under `min_chunk_tokens` and
+adjacent spans under `target_chunk_tokens` pack across top-level symbol
+boundaries to maintain a contiguous character partition, and any span that
+outgrows a single enclosing symbol is typed `code_block` (so `chunk_type="code"`
+matches all bounded code chunks while `"class"` / `"function"` match spans
+wholly enclosed by one class or function). Splitting uses original Unicode character
 slices, never decoded token IDs.
 
 Oversized JSON containers are divided by JSON Pointer. Long string values are

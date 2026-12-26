@@ -45,6 +45,7 @@ from memtomem.services.search_service import (
     run_search,
     validate_scope_vocabulary,
 )
+from memtomem.storage.base import parse_chunk_type_filter, parse_language_filter
 from memtomem.config import MAX_CONTEXT_WINDOW_CHUNKS
 from memtomem.server.validation import MAX_QUERY_LENGTH
 
@@ -58,6 +59,8 @@ async def mem_search(
     top_k: int = 10,
     source_filter: str | None = None,
     tag_filter: str | None = None,
+    chunk_type: str | None = None,
+    language: str | None = None,
     namespace: str | None = None,
     as_of: str | None = None,
     bm25_weight: float | None = None,
@@ -78,6 +81,8 @@ async def mem_search(
         top_k: Number of results to return (default 10)
         source_filter: Source path filter — substring, or glob with *, ?, []
         tag_filter: Comma-separated tags; matches chunks carrying ANY of them
+        chunk_type: Chunk types/aliases (``code``, ``doc``, ``class``, ``function``)
+        language: Languages/code extensions (``python``, ``.ts``, ``code``)
         namespace: Namespace scope — value, comma list (``work,personal``) or
             glob (``proj:*``), not both. Omitted, system namespaces are hidden;
             naming one includes it.
@@ -89,8 +94,7 @@ async def mem_search(
         bm25_weight: RRF weight for keyword matches (default 1.0; raise to favor)
         dense_weight: RRF weight for meaning matches (default 1.0). Both must be
             finite and >= 0, not both zero; 0 disables that leg
-        context_window: Expand each result with ±N adjacent chunks (0 = off).
-            Neighbours obey visibility rules, not tag/type/date filters
+        context_window: Expand ±N adjacent chunks (0 = off); obeys visibility, not filters
         verbose: Deprecated — use output_format="verbose"
         output_format: "compact" (default), "verbose" (adds UUID / pipeline stats),
             or "structured" (JSON). A non-default value overrides ``verbose``.
@@ -99,24 +103,20 @@ async def mem_search(
             applies: inside a project ``user`` + that project's tiers, outside
             one ``user`` only. Pass ``project_shared`` from outside a project to
             search across projects.
-        rerank: ``false`` skips the cross-encoder stage and collapses the pool
-            to ``top_k`` — the fast path for latency-bounded callers, so it
-            narrows recall as well as changing the score scale. Omitted/``true``
+        rerank: ``false`` skips cross-encoder and collapses the pool to ``top_k``
+            (fast path, lower recall, different score scale). Omitted/``true``
             follows server config; English-only models skip other scripts.
         record: ``false`` = background read, for fan-out callers: no
             access-count increments, no query history, caches neither read
             nor filled — so results can differ from a cached answer.
-        deadline_ms: Server processing budget in ms; past it, a retryable
-            error instead of results.
+        deadline_ms: Server processing budget in ms; past it, retryable error.
 
-    A count below ``top_k`` can mean filters excluded candidates or the index
-    holds no more. Raising ``top_k`` widens the request; it does not promise
-    more results.
+    A count below ``top_k`` means filters or index size capped hits; raising
+    ``top_k`` widens the request and does not promise more results.
 
-    ``output_format="structured"`` adds a top-level ``score_scale`` naming the
-    scale ``score`` is on: ``rerank`` (model-dependent range; ``reranker`` names
-    the model), ``rrf``, ``bm25``/``dense``, or ``none`` (filter-only — no
-    relevance scale). Compare scores only within one scale.
+    ``output_format="structured"`` adds top-level ``score_scale`` (``rerank`` +
+    ``reranker``, ``rrf``, ``bm25``/``dense``, or ``none``); compare scores only
+    within one scale.
     """
     if not query.strip():
         return "Error: query cannot be empty."
@@ -148,6 +148,8 @@ async def mem_search(
         # forwarding the padded one would put ``" user "`` into the SQL.
         scope = validate_scope_vocabulary(scope)
         ScopeFilter.parse(scope)
+        parse_chunk_type_filter(chunk_type)
+        parse_language_filter(language)
     except (
         InvalidTemporalBoundError,
         InvalidRrfWeightError,
@@ -164,6 +166,8 @@ async def mem_search(
         top_k=top_k,
         source_filter=source_filter,
         tag_filter=tag_filter,
+        chunk_type=chunk_type,
+        language=language,
         namespace=namespace,
         current_namespace=app.current_namespace,
         as_of=as_of,

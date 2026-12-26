@@ -72,6 +72,13 @@ def _row_screen(hide_unavailable: bool) -> str:
 # candidates a smaller earlier attempt already retrieved (#2119).
 VEC_MAX_KNN_K = 4096
 
+# Maximum visible ``chunks`` rows matching an indexed ``SearchMetadataFilter``
+# SQL predicate for which ``dense_search`` will fall back from a saturated
+# ``VEC_MAX_KNN_K`` KNN pass to ``chunks CROSS JOIN chunks_vec`` rowid point
+# lookups. Above this threshold, ``dense_search`` keeps the bounded KNN pool
+# rather than decoding thousands of rows or issuing thousands of vtab lookups.
+EXACT_FALLBACK_MAX_CANDIDATES = 1024
+
 # Substring identifying sqlite-vec's own refusal of an oversized KNN ``k``
 # (full text: ``k value in knn query too large, provided <k> and the limit is
 # <cap>``). The clamp above should make it unreachable; it stays as the ONLY
@@ -173,6 +180,12 @@ def _metadata_filter_sql(
             f"{column_alias}chunk_type IN ({placeholders(len(metadata_filter.chunk_types))})"
         )
         params.extend(metadata_filter.chunk_types)
+    if metadata_filter.languages:
+        lowered_langs = [lang.lower() for lang in metadata_filter.languages]
+        conditions.append(
+            f"{column_alias}language COLLATE NOCASE IN (SELECT value FROM json_each(?))"
+        )
+        params.append(json.dumps(lowered_langs))
     # ``chunks.created_at`` is stored as a UTC ISO-8601 string and compared
     # lexically, so the bound is normalized here rather than trusted from the
     # caller — the web route did normalize, every other caller did not.
@@ -475,17 +488,20 @@ class SearchOpsMixin:
                 )
 
             ns_clause = ""
+            ns_fallback_clause = ""
             ns_params: list = []
             if namespace_filter:
-                frag, ns_params = namespace_sql(namespace_filter)
+                frag, ns_params = namespace_sql(namespace_filter, column_alias="c.")
                 if frag:
-                    ns_clause = f"AND c.{frag}"
+                    ns_clause = f"AND ({frag})"
+                    ns_fallback_clause = f"AND (CASE WHEN ({frag}) THEN 1 ELSE 0 END = 1)"
 
             # ADR-0011 §6: always-on scope-context fragment.
             scope_frag, scope_params = scope_context_sql(
                 scope_filter, project_context_root, column_alias="c."
             )
             scope_clause = f"AND ({scope_frag})"
+            scope_fallback_clause = f"AND (CASE WHEN ({scope_frag}) THEN 1 ELSE 0 END = 1)"
             tie_break = scope_sort_priority_case("c.")
             # ``tags_any`` and the public ``source_filter`` are honored, but never
             # in SQL here (#2191/#2221). Either selective predicate in the outer
@@ -514,6 +530,7 @@ class SearchOpsMixin:
             metadata_clause = f"AND ({metadata_frag})" if metadata_frag else ""
 
             vec_max_knn_k = _sb.VEC_MAX_KNN_K
+            exact_fallback_max_candidates = _sb.EXACT_FALLBACK_MAX_CANDIDATES
 
             def _query(conn: sqlite3.Connection) -> list:
                 # ADR-0011 §6 + PR-D review (round 2): sqlite-vec's
@@ -662,6 +679,60 @@ class SearchOpsMixin:
                     # remain bounded by the unfiltered candidate count.
                     if len(rows) >= top_k or inner_k >= knn_ceiling:
                         break
+                # Indexed rowid-lookup fallback for selective ``SearchMetadataFilter``
+                # SQL predicates on stores exceeding ``VEC_MAX_KNN_K``: when adaptive
+                # KNN hit the 4,096 ceiling and still returned fewer than ``top_k``
+                # rows, count matching visible ``chunks`` rows (using the ``chunks``
+                # B-tree indexes, without joining ``chunks_vec``) capped at
+                # ``exact_cap + 1`` (up to ``EXACT_FALLBACK_MAX_CANDIDATES = 1024``).
+                # Neither ``scope_clause``, ``ns_clause``, nor Python post-filters
+                # (``tags_any`` / ``source_filter``) can trigger this probe on their
+                # own. When ``0 < candidate_count <= exact_cap``, ``CROSS JOIN``
+                # forces SQLite to drive from the indexed ``chunks`` rows into O(1)
+                # ``chunks_vec`` rowid point lookups instead of a full ``vec0`` scan.
+                has_python_post_filter = bool(required_tags or required_source_filter)
+                exact_cap = min(exact_fallback_max_candidates, knn_ceiling)
+                need_exact_fallback = (
+                    escalate
+                    and not exhaustive
+                    and total_vec_rows > knn_ceiling
+                    and exact_cap > 0
+                    and bool(metadata_clause)
+                    and len(rows) < top_k
+                )
+                if need_exact_fallback:
+                    # Wrap ``ns_frag`` and ``scope_frag`` in ``CASE WHEN`` so
+                    # SQLite cannot pick ``idx_chunks_scope`` or
+                    # ``idx_chunks_namespace`` over the selective
+                    # ``SearchMetadataFilter`` index (``idx_chunks_language``,
+                    # ``idx_chunks_chunk_type``, ``idx_chunks_source``,
+                    # ``idx_chunks_created_at``).
+                    probe_count_sql = f"""SELECT COUNT(*) FROM (
+                           SELECT 1
+                           FROM chunks c
+                           WHERE {visibility} {ns_fallback_clause} {scope_fallback_clause} {metadata_clause}
+                           LIMIT ?
+                       )"""
+                    candidate_count = conn.execute(
+                        probe_count_sql,
+                        ns_params + scope_params + metadata_params + [exact_cap + 1],
+                    ).fetchone()[0]
+                    if 0 < candidate_count <= exact_cap:
+                        exact_outer_limit = exact_cap if has_python_post_filter else top_k
+                        exact_sql = f"""SELECT c.*, vec_distance_L2(v.embedding, ?) AS distance
+                               FROM chunks c
+                               CROSS JOIN chunks_vec v ON v.rowid = c.rowid
+                               WHERE {visibility} {ns_fallback_clause} {scope_fallback_clause} {metadata_clause}
+                               ORDER BY distance, {tie_break}, c.id
+                               LIMIT ?"""
+                        rows = conn.execute(
+                            exact_sql,
+                            [serialize_f32(embedding)]
+                            + ns_params
+                            + scope_params
+                            + metadata_params
+                            + [exact_outer_limit],
+                        ).fetchall()
                 return rows
 
             rows = await self._run_read_in_thread(db, _query)

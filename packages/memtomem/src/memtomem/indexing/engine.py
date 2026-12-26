@@ -54,7 +54,14 @@ from memtomem.indexing.append_attribution import AppendRegion, Attribution, attr
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
 from memtomem.memory_scope import project_tier_dir, project_tier_is_relinked
-from memtomem.models import Chunk, ChunkMetadata, IndexingStats, stored_namespace
+from memtomem.models import (
+    CODE_CHUNK_TYPES,
+    Chunk,
+    ChunkMetadata,
+    ChunkType,
+    IndexingStats,
+    stored_namespace,
+)
 from memtomem.session_provenance import chunk_context
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD, RELINKED_HOLD
@@ -5022,6 +5029,51 @@ def _heading_level(heading: str) -> int:
     return level
 
 
+_SYMBOL_CODE_CHUNK_TYPES: frozenset[ChunkType] = frozenset(
+    {
+        ChunkType.PYTHON_CLASS,
+        ChunkType.CODE_CLASS,
+        ChunkType.PYTHON_FUNCTION,
+        ChunkType.JS_FUNCTION,
+        ChunkType.CODE_FUNCTION,
+    }
+)
+
+
+def _is_code_chunk(chunk: Chunk) -> bool:
+    """True when *chunk* comes from a source-code file or carries a code ChunkType."""
+    return (
+        chunk.metadata.source_file.suffix.lower() in ALL_CODE_EXTENSIONS
+        or chunk.metadata.chunk_type in CODE_CHUNK_TYPES
+    )
+
+
+def _has_merged_code_symbols(chunk: Chunk) -> bool:
+    """True when *chunk* already collapsed sibling leaf symbol names into ``retrieval_context``."""
+    ctx = chunk.metadata.retrieval_context
+    if not ctx:
+        return False
+    return any(line.strip().startswith("Symbols:") for line in ctx.splitlines())
+
+
+def _code_symbol_parent_scope(chunk: Chunk) -> tuple[str, ...]:
+    """Return the enclosing module/class scope of a symbol code chunk.
+
+    An unmerged function or class ``("m", "Sym")`` has parent ``("m",)`` and a
+    member ``("m", "A", "sym")`` has parent ``("m", "A")``. Once ``_merge_pair``
+    collapses two homogeneous siblings, ``heading_hierarchy`` already *is* that
+    common parent (``("m",)`` or ``("m", "A")``) and ``retrieval_context``
+    records ``Symbols: ...`` — returning ``h`` directly lets 3+ short sibling
+    functions or short sibling classes (e.g. one-line exception classes)
+    continue packing while preventing ``("m", "A")`` merged members from
+    crossing into a top-level ``("m", "Top")`` symbol.
+    """
+    h = chunk.metadata.heading_hierarchy
+    if _has_merged_code_symbols(chunk):
+        return h
+    return h[:-1] if len(h) >= 2 else h
+
+
 def _can_merge(current: Chunk, nxt: Chunk, *, current_is_short: bool = False) -> bool:
     """Check if two chunks can be merged.
 
@@ -5029,23 +5081,40 @@ def _can_merge(current: Chunk, nxt: Chunk, *, current_is_short: bool = False) ->
     hierarchy gate; larger chunks still need structural kinship
     (identical / headingless / sibling / same-path ancestor-descendant).
 
-    Short-chunk leniency tiers:
-
-    - **Identical top-level root** (``ch[0] == nh[0]``): cross-subsection
-      orphans rescued while distinct top-level entries (mem_add's
-      ``## Cache Decision`` vs ``## Database Decision``) stay separate.
-    - **Heading inversion** (``cur_level > nxt_level``): a short chunk
-      whose root is a deeper heading level than the next chunk's root is
-      structurally orphaned (the chunker saw ``## X`` before the doc's
-      real ``# Y`` root). Fold forward. Only markdown-style ``#`` headings
-      participate — plain-string hierarchies like ``("H1",)`` keep level 0
-      and so never trigger this, preserving mem_add protection.
-
-    ``current_is_short=True`` is set by Pass 1 and Pass 3 (tail sweep); Pass 2
-    (greedy packing) uses the strict kinship rules only.
+    For source-code chunks, merging obeys strict homogeneity invariants so
+    ``chunk_type`` filters and symbol hierarchies never degrade:
+    1. Distinct ``chunk_type`` values never merge (blocks ``CODE_BLOCK`` +
+       symbol and ``class`` + ``function`` cross-merges).
+    2. Homogeneous symbol chunks (classes with classes, functions with
+       functions) only merge within the same enclosing module/class scope
+       (:func:`_code_symbol_parent_scope`), preserving dropped names in
+       ``Symbols: ...`` and blocking cross-scope merges.
     """
     if current.metadata.source_file != nxt.metadata.source_file:
         return False
+    if _is_code_chunk(current) or _is_code_chunk(nxt):
+        if current.metadata.chunk_type != nxt.metadata.chunk_type:
+            return False
+        ch = current.metadata.heading_hierarchy
+        nh = nxt.metadata.heading_hierarchy
+        ctype = current.metadata.chunk_type
+        if ctype in _SYMBOL_CODE_CHUNK_TYPES:
+            if not ch or not nh:
+                return False
+            if (
+                ch == nh
+                and not _has_merged_code_symbols(current)
+                and not _has_merged_code_symbols(nxt)
+            ):
+                return True
+            cur_parent = _code_symbol_parent_scope(current)
+            nxt_parent = _code_symbol_parent_scope(nxt)
+            return bool(cur_parent) and cur_parent == nxt_parent
+        if ch == nh or not ch:
+            return True
+        if len(ch) >= 2 and len(nh) >= 2 and ch[:-1] == nh[:-1]:
+            return True
+        return bool(current_is_short and nh and ch[0] == nh[0])
     if current.metadata.heading_hierarchy == nxt.metadata.heading_hierarchy:
         return True
     # Allow headingless short chunk to merge forward into the next section
@@ -5123,7 +5192,75 @@ def _build_merged_content(current: Chunk, nxt: Chunk, merged_hierarchy: tuple[st
     return f"{left}\n\n{right}"
 
 
-def _merge_pair(current: Chunk, nxt: Chunk) -> Chunk:
+def _merge_code_retrieval_context(
+    current: Chunk,
+    nxt: Chunk,
+    hierarchy: tuple[str, ...],
+    *,
+    cur_symbols: tuple[str, ...] = (),
+    nxt_symbols: tuple[str, ...] = (),
+) -> tuple[str, tuple[str, ...]]:
+    """Build ``retrieval_context`` and structured symbol list for a merged code chunk.
+
+    Carries merged symbol names as a structured ``tuple[str, ...]`` across
+    merge passes rather than re-parsing ``Symbols: ...`` text, so Rust
+    lifetimes (``Foo<'a>``), C++ operators (``operator<``), and multi-arg
+    generics (``Foo<A, B>``) deduplicate losslessly.
+    """
+    cur_dropped = tuple(s for s in current.metadata.heading_hierarchy[len(hierarchy) :] if s)
+    nxt_dropped = tuple(s for s in nxt.metadata.heading_hierarchy[len(hierarchy) :] if s)
+
+    existing_contexts = [
+        ctx.strip()
+        for ctx in (current.metadata.retrieval_context, nxt.metadata.retrieval_context)
+        if ctx and ctx.strip()
+    ]
+    if (
+        not cur_dropped
+        and not nxt_dropped
+        and not cur_symbols
+        and not nxt_symbols
+        and not existing_contexts
+    ):
+        return "", ()
+
+    breadcrumb = " > ".join(hierarchy)
+    lines: list[str] = [breadcrumb] if breadcrumb else []
+    symbols: list[str] = []
+    for sym in (*cur_symbols, *cur_dropped, *nxt_symbols, *nxt_dropped):
+        if sym and sym not in symbols:
+            symbols.append(sym)
+    extra_lines: list[str] = []
+    for idx_ctx, raw_ctx in enumerate(
+        (current.metadata.retrieval_context, nxt.metadata.retrieval_context)
+    ):
+        if not raw_ctx or not raw_ctx.strip():
+            continue
+        has_structured = bool(cur_symbols if idx_ctx == 0 else nxt_symbols)
+        for raw_line in raw_ctx.strip().splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped == breadcrumb:
+                continue
+            if stripped.startswith("Symbols:"):
+                if not has_structured:
+                    for item in stripped.removeprefix("Symbols:").split(","):
+                        name = item.strip()
+                        if name and name not in symbols:
+                            symbols.append(name)
+            elif stripped not in extra_lines:
+                extra_lines.append(stripped)
+    if symbols:
+        lines.append(f"Symbols: {', '.join(symbols)}")
+    lines.extend(extra_lines)
+    return "\n".join(lines), tuple(symbols)
+
+
+def _merge_pair(
+    current: Chunk,
+    nxt: Chunk,
+    *,
+    symbol_store: dict[int, tuple[str, ...]] | None = None,
+) -> Chunk:
     """Produce a single Chunk by merging ``current`` and ``nxt``.
 
     Uses ``dataclasses.replace`` so any ``ChunkMetadata`` field added
@@ -5136,10 +5273,36 @@ def _merge_pair(current: Chunk, nxt: Chunk) -> Chunk:
     :meth:`_apply_namespace` / :meth:`_apply_scope`.
     """
     hierarchy = _merged_hierarchy(current, nxt)
-    content = _build_merged_content(current, nxt, hierarchy)
     entry_times = [
         t for t in (current.metadata.entry_created_at, nxt.metadata.entry_created_at) if t
     ]
+    if _is_code_chunk(current) or _is_code_chunk(nxt):
+        content = f"{current.content}\n\n{nxt.content}"
+        cur_syms = symbol_store.pop(id(current), ()) if symbol_store is not None else ()
+        nxt_syms = symbol_store.pop(id(nxt), ()) if symbol_store is not None else ()
+        merged_ctx, merged_syms = _merge_code_retrieval_context(
+            current,
+            nxt,
+            hierarchy,
+            cur_symbols=cur_syms,
+            nxt_symbols=nxt_syms,
+        )
+        new_meta = dataclasses.replace(
+            current.metadata,
+            heading_hierarchy=hierarchy,
+            end_line=nxt.metadata.end_line,
+            retrieval_context=merged_ctx,
+            tags=tuple(set(current.metadata.tags) | set(nxt.metadata.tags)),
+            source_read_only=current.metadata.source_read_only or nxt.metadata.source_read_only,
+            entry_created_at=min(entry_times) if entry_times else None,
+        )
+        line_map = current.source_line_map() + (0,) + nxt.source_line_map()
+        merged_chunk = Chunk(content=content, metadata=new_meta, line_map=line_map)
+        if symbol_store is not None and merged_syms:
+            symbol_store[id(merged_chunk)] = merged_syms
+        return merged_chunk
+
+    content = _build_merged_content(current, nxt, hierarchy)
     new_meta = dataclasses.replace(
         current.metadata,
         heading_hierarchy=hierarchy,
@@ -5207,6 +5370,8 @@ def _merge_short_chunks(
     if max_tokens <= min_tokens:
         max_tokens = max(min_tokens * 4, 512)
 
+    symbol_store: dict[int, tuple[str, ...]] = {}
+
     # ---- Pass 1: min enforcement (hierarchy-agnostic) ----
     pass1: list[Chunk] = []
     i = 0
@@ -5229,7 +5394,7 @@ def _merge_short_chunks(
             # worsen the chunk size, and preserves the orphan's context.
             if merged_tokens > max_tokens and nxt_tokens <= max_tokens:
                 break
-            c = _merge_pair(c, nxt)
+            c = _merge_pair(c, nxt, symbol_store=symbol_store)
             cur_tokens = _estimate_tokens(c.content)
             i += 1
         pass1.append(c)
@@ -5247,7 +5412,7 @@ def _merge_short_chunks(
                 merged_tokens = cur_tokens + _estimate_tokens(nxt.content) + 1
                 if merged_tokens > max_tokens:
                     break
-                c = _merge_pair(c, nxt)
+                c = _merge_pair(c, nxt, symbol_store=symbol_store)
                 cur_tokens = _estimate_tokens(c.content)
                 i += 1
             pass2.append(c)
@@ -5267,7 +5432,7 @@ def _merge_short_chunks(
             # already above max, absorbing the tail orphan is fine.
             within_ceiling = combined <= max_tokens or prev_tokens > max_tokens
             if within_ceiling and _can_merge(prev, last, current_is_short=True):
-                pass2[-2] = _merge_pair(prev, last)
+                pass2[-2] = _merge_pair(prev, last, symbol_store=symbol_store)
                 pass2.pop()
 
     return pass2
