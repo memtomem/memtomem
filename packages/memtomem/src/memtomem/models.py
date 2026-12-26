@@ -713,3 +713,6 @@ class IndexingStats:
     # Context at indexing time, including reused ids from attributed appends.
     # A storage read when recording the event could already see a later edit.
     write_contexts: tuple[tuple[UUID, str], ...] = field(default=(), repr=False)
+    # One message for each file whose read failed. Its rows are held and nothing
+    # was indexed; ``errors`` leaves it out because the hold is the handling.
+    unread_files: tuple[str, ...] = ()

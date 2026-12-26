@@ -372,7 +372,7 @@ async def _index(
     print_index_errors(
         agg["errors"],
         retryable_errors=agg["retryable_errors"],
-        retry_hint="re-run the same `mm index` command once the chunk store is reachable.",
+        retry_hint="re-run the same `mm index` command once the cause is gone.",
     )
     if agg["errors"] or agg["blocked"]:
         raise click.exceptions.Exit(1)
@@ -533,6 +533,8 @@ def _make_indexer(comp):
                 # once that child succeeds a permanent remainder drops next.
                 retryable=bool(stats.retryable_errors),
             )
+        if unread := getattr(stats, "unread_files", ()):
+            raise _IndexingStatsError("; ".join(unread), retryable=True)
         if stats.total_files == 0 or (
             not existed_as_file and stats.deleted_chunks == 0 and not target.is_dir()
         ):

@@ -6,6 +6,7 @@ used to print ``Indexed 1 file(s)`` and exit 0 while nothing was searchable.
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,7 +15,7 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem.cli import _bootstrap, cli
-from memtomem.cli.indexing import _make_indexer
+from memtomem.cli.indexing import _IndexingStatsError, _make_indexer
 from memtomem.server.tools import indexing as indexing_tool
 
 from .helpers import set_home
@@ -145,3 +146,38 @@ async def test_mem_index_reports_an_error(
     out = await indexing_tool.mem_index(path=str(file))
 
     assert out.startswith("Error: Not indexed: memtomem does not index .jsonl files")
+
+
+@pytest.fixture
+def unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from memtomem.indexing import engine
+
+    def refuse(*_args: object, **_kwargs: object) -> bytes:
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(engine, "_read_source_bytes", refuse)
+
+
+@pytest.mark.usefixtures("unreadable")
+@pytest.mark.parametrize("target", ["notes/a.md", "notes"])
+def test_a_file_that_cannot_be_read_is_not_reported_as_indexed(home: Path, target: str) -> None:
+    (home / "notes").mkdir()
+    (home / "notes" / "a.md").write_text("# a\n\nhello\n", encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["index", str(home / target)])
+
+    assert result.exit_code == 1
+    assert "a.md: cannot be read (Permission denied)" in result.output
+
+
+@pytest.mark.usefixtures("unreadable")
+async def test_debounce_drain_retries_a_file_that_cannot_be_read(
+    components, memory_dir: Path
+) -> None:
+    file = memory_dir / "a.md"
+    file.write_text("hello\n", encoding="utf-8")
+
+    with pytest.raises(_IndexingStatsError, match="cannot be read") as caught:
+        await _make_indexer(components)(str(file), None, False)
+
+    assert caught.value.retryable

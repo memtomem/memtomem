@@ -181,7 +181,7 @@ class TestIndexStreamConversion:
         assert f"ERROR: {permanent}" in out
         assert f"ERROR (retryable): {retryable}" in out
         assert out.count(retryable) == 1
-        assert "re-run the same `mm index` command once the chunk store is reachable" in out
+        assert "re-run the same `mm index` command once the cause is gone" in out
 
 
 class TestDebounceIndexClassification:

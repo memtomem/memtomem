@@ -353,6 +353,10 @@ async def run_with_progress(
                             retryable_errs = evt.get("retryable_errors") or []
                             if retryable_errs:
                                 agg["retryable_errors"].extend(retryable_errs)
+                            # A file named to a command and not read is a failure here.
+                            unread = evt.get("unread_files") or []
+                            agg["errors"].extend(unread)
+                            agg["retryable_errors"].extend(unread)
                             agg["namespaces_preserved_against_rules"] += evt.get(
                                 "namespaces_preserved_against_rules", 0
                             )

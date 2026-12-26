@@ -706,6 +706,8 @@ class TestIndexingStatsFieldOrder:
         from memtomem.models import IndexingStats
 
         names = [f.name for f in fields(IndexingStats)]
+        assert names[-1] == "unread_files"
+        names = names[:-1]
         assert names[-1] == "write_contexts"  # #3333
         names = names[:-1]
         assert names[-1] == "unreported_mutations"  # #3943
