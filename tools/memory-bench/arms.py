@@ -285,7 +285,7 @@ class Memtomem(RepoInstructions):
             mcp={name: server},
             plugin_dirs=[plugin],
             allowed=[f"mcp__{name}__*", "Skill"],
-            server_reads=[python.resolve().parents[1], self.checkout / "packages", hub],
+            server_reads=[python.resolve().parents[2], self.checkout / "packages", hub],
             info={"records": (store / "kept.txt").read_text()},
         )
 
