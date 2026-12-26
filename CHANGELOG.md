@@ -44,6 +44,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   affects a URL that worked, such as `https://gateway.example/u/@me`: write the `@` as `%40`. It
   applies to `embedding.base_url` and `llm.base_url`, in the path, the query and the fragment.
 
+- **Japanese and Chinese notes need one rebuild of the keyword index.** Keyword search now finds
+  words inside Japanese and Chinese text (see Fixed), but only in chunks indexed from this release
+  on. Upgrade every process that opens the store, then rebuild its keyword index as
+  [the configuration guide](docs/guides/configuration.md#japanese-and-chinese-text-in-the-keyword-index)
+  describes. Until then, chunks indexed earlier are found as before. Stores set to `kiwipiepy`,
+  and stores with only Korean or English notes, need nothing.
+
 ### Added
 
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
@@ -186,6 +193,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   a dead pointer then named an earlier line, so that line was removed and the dead one stayed. The
   `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
   LF, CRLF or CR, as the parser counts it.
+- **Keyword search finds words inside Japanese and Chinese text.** `unicode61` reads a run of
+  Japanese or Chinese characters as one word, so a query found it only from its first character:
+  with keyword search alone, 577 of 600 Japanese and 587 of 600 Chinese questions from two public
+  reading sets returned nothing. Such runs are now indexed as overlapping pairs of characters, and
+  queries match those pairs. The paragraph that answers the question was among the first 10 results
+  for 4% of the Japanese and 2% of the Chinese questions before, and for over 98% of both now. Results
+  for the Korean and English sets measured with it did not change. The keyword index of such text
+  is about 2.3 times larger. `MemtomemHybridStore` and stores set to `kiwipiepy` match as before.
 
 - **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
   JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
