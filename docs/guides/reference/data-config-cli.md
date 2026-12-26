@@ -902,7 +902,8 @@ happen to the source:
 | flat→dir layout adoption | no | no | yes (its original job, `--to` omitted) |
 | MCP server definitions (`mcp-servers`) | no | yes (cross-project only) | no |
 
-Shared rules, all verbs: destination collisions always refuse (no
+Shared rules for all three verbs, except the flat→dir adoption (`migrate`
+without `--to`): destination collisions always refuse (no
 `--force` valve); destination runtime fan-out is **not** generated —
 the result prints the exact follow-up `mm context sync` command (for
 `mcp-servers`, `cd <dst> && mm context sync --include=mcp-servers

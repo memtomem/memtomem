@@ -183,8 +183,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
   `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
   --help` and the guides advised `mm context sync` without `--include`. Run as printed, it pushed
-  none of the artifacts, and in a project with a `.memtomem/context.md` it replaced `CLAUDE.md`,
-  `AGENTS.md` and the other instruction files. They now print, for example,
+  none of the artifacts, and where `.memtomem/context.md` has sections it could replace the
+  `CLAUDE.md`, `AGENTS.md` and other instruction files it found. They now print, for example,
   `mm context sync --include=agents --scope user`. `mm context migrate … --to project_local` no
   longer advises a sync, because that tier has no runtime fan-out.
 

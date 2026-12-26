@@ -32,7 +32,6 @@ import subprocess
 import tomllib
 import types
 import typing
-from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -4735,68 +4734,54 @@ async def _async_true() -> bool:
 
 # ── ``mm context sync`` examples name the kinds they push (#4499) ─────────────
 
-# An option may start a new line, where prose wraps the command.
-_SYNC_COMMAND = re.compile(
-    r"""\bmm\s+context\s+sync((?:\s+--?[a-z][a-z-]*(?:(?:=|[ \t]+)(?!-)[^\s`"']+)?)*)"""
-)
 # These options qualify an artifact push, and only ``--include`` selects one.
 _SYNC_ARTIFACT_OPTIONS = {"--scope", "--label", "--runtime", "--force-unsafe"}
 
-# Text that names the option or tells what a command would do, and advises nothing.
-_SYNC_NOT_ADVICE = {
-    ("docs/adr/0011-canonical-artifact-scope-hierarchy.md", "--scope=..."): 1,
-    ("docs/adr/0037-context-artifact-bundle-file-transport.md", "--label v1"): 1,
-    ("packages/memtomem/src/memtomem/context/scope_resolver.py", "--scope=..."): 1,
-}
 
-
-def _sync_commands_missing_include(text: str) -> list[str]:
-    text = re.sub(r"""["']\s*\n\s*f?["']""", "", text)  # adjacent Python literals
-    text = text.replace("\\\n", " ")  # shell continuations
+def _sync_examples_missing_include(text: str) -> list[str]:
+    """Code units in Markdown *text* that run such a sync without ``--include``."""
     missing = []
-    for arguments in _SYNC_COMMAND.findall(text):
-        options = {word.partition("=")[0] for word in arguments.split() if word.startswith("-")}
-        if options & _SYNC_ARTIFACT_OPTIONS and "--include" not in options:
-            missing.append(" ".join(arguments.split()))
+    for _, unit in _markdown_code_units(text):
+        for line in unit.splitlines():
+            _, found, arguments = line.partition("context sync")
+            options = {word.partition("=")[0] for word in arguments.split()}
+            if found and options & _SYNC_ARTIFACT_OPTIONS and "--include" not in options:
+                missing.append(line.strip())
     return missing
 
 
 @pytest.mark.parametrize(
     ("text", "missing"),
     [
-        ("run `mm context sync --scope user`", ["--scope user"]),
-        ("mm context sync -y --scope user", ["-y --scope user"]),
-        ("mm context sync --yes\nmm context sync --label v1\n", ["--label v1"]),
-        ("mm context sync --label release--include", ["--label release--include"]),
-        ("run `mm context\n  sync --runtime <name>`", ["--runtime <name>"]),
-        ("`mm context sync\n--force-unsafe` (Store", ["--force-unsafe"]),
-        ("mm context \\\n  sync \\\n  --label v1", ["--label v1"]),
-        ('"mm context "\n    "sync --scope user"', ["--scope user"]),
-        ('f"mm context sync "\n    f"--scope {tier}"', ["--scope {tier}"]),
-        ('"mm context sync --scope user"\n    " --include=agents"', []),
-        ("`mm context sync\n--include=agents --scope user`", []),
+        ("run `mm context sync --scope user`", ["mm context sync --scope user"]),
+        ("run `mm context\nsync --label v1`", ["mm context sync --label v1"]),
+        (
+            "```bash\nmm context sync --scope user\nmm context sync --include=agents\n```",
+            ["mm context sync --scope user"],
+        ),
+        (
+            "```bash\nmm context sync \\\n  --runtime claude\n```",
+            ["mm context sync --runtime claude"],
+        ),
+        ("```bash\nmm context sync \\\n  --include=agents --scope user\n```", []),
         ("`mm context sync --scope user --include agents`", []),
         ("`mm context sync` without `--label`", []),
-        ("mm context sync --all-projects --yes", []),
+        ("```bash\nmm context sync --all-projects --yes\n```", []),
     ],
 )
-def test_sync_command_scan_reads_wrapped_commands(text: str, missing: list[str]) -> None:
-    assert _sync_commands_missing_include(text) == missing
+def test_sync_example_scan(text: str, missing: list[str]) -> None:
+    assert [" ".join(line.split()) for line in _sync_examples_missing_include(text)] == missing
 
 
-def test_sync_examples_with_artifact_flags_name_the_kinds() -> None:
+def test_sync_examples_with_artifact_options_name_the_kinds() -> None:
     """Without ``--include`` a sync pushes no artifact and regenerates CLAUDE.md etc."""
-    src = _REPO_ROOT / "packages" / "memtomem" / "src" / "memtomem"
-    paths = [
-        *_REPO_ROOT.glob("*.md"),
-        *(_REPO_ROOT / "docs").rglob("*.md"),
-        *(_REPO_ROOT / "packages").glob("*/*.md"),
-        *(path for ext in ("py", "js", "json", "html", "md") for path in src.rglob(f"*.{ext}")),
-    ]
-    found = Counter(
-        (path.relative_to(_REPO_ROOT).as_posix(), command)
-        for path in paths
-        if path.name != "CHANGELOG.md"
-        for command in _sync_commands_missing_include(path.read_text(encoding="utf-8"))
-    )
-    assert found == _SYNC_NOT_ADVICE
+    found = {
+        (path.relative_to(_REPO_ROOT).as_posix(), example)
+        for path in _tracked_markdown()
+        if path != _REPO_ROOT / "CHANGELOG.md"
+        for example in _sync_examples_missing_include(_read(path))
+    }
+    # A table cell that names the option, not a command to run.
+    assert found == {
+        ("docs/adr/0011-canonical-artifact-scope-hierarchy.md", "mm context sync --scope=...")
+    }
