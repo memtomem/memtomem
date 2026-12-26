@@ -251,6 +251,180 @@ class TestRelations:
         assert "(2 links)" in result
 
 
+class TestSingleBoundaryPerCall:
+    """A call that screens several chunks resolves the boundary once (#4460).
+
+    The resolver answering A for the first read and B for the second models
+    the linked-worktree lookup re-reading records on every call: a tool that
+    resolved per chunk would screen its source against A and its target
+    against B, and store the cross-project relation. Each test pins the
+    resolver to flip on its second call and asserts both that it was called
+    exactly once and that nothing cross-project was written.
+    """
+
+    @staticmethod
+    def _flip(monkeypatch, *, first: Path | None = MINE, second: Path | None = ELSEWHERE):
+        resolutions: list[None] = []
+
+        def flip(_app):
+            resolutions.append(None)
+            return first if len(resolutions) == 1 else second
+
+        monkeypatch.setattr("memtomem.server.tools.search._resolve_project_context_root", flip)
+        return resolutions
+
+    async def test_link_screens_both_ends_against_one_boundary(self, monkeypatch):
+        from memtomem.server.tools import cross_ref
+
+        mine = _chunk("mine", scope="project_shared", project_root=MINE)
+        other = _chunk("other", scope="project_shared", project_root=ELSEWHERE)
+        app = _app_returning(None, context=MINE)
+        app.storage.get_chunk = AsyncMock(side_effect=[mine, other])
+        app.storage.add_relation = AsyncMock()
+        monkeypatch.setattr(cross_ref, "_get_app_initialized", AsyncMock(return_value=app))
+        resolutions = self._flip(monkeypatch)
+
+        result = await cross_ref.mem_link(source_id=str(mine.id), target_id=str(other.id), ctx=None)
+
+        assert resolutions == [None]
+        assert result == f"Chunk {other.id} not found."
+        app.storage.add_relation.assert_not_awaited()
+
+    async def test_link_preserves_none_boundary_without_re_resolving(self, monkeypatch):
+        """``None`` (outside every registered project) is a real boundary, not "omitted"."""
+        from memtomem.server.tools import cross_ref
+
+        user_chunk = _chunk("user note", scope="user", project_root=None)
+        other = _chunk("other", scope="project_shared", project_root=ELSEWHERE)
+        app = _app_returning(None, context=None)
+        app.storage.get_chunk = AsyncMock(side_effect=[user_chunk, other])
+        app.storage.add_relation = AsyncMock()
+        monkeypatch.setattr(cross_ref, "_get_app_initialized", AsyncMock(return_value=app))
+        resolutions = self._flip(monkeypatch, first=None, second=ELSEWHERE)
+
+        result = await cross_ref.mem_link(
+            source_id=str(user_chunk.id), target_id=str(other.id), ctx=None
+        )
+
+        assert resolutions == [None]
+        assert result == f"Chunk {other.id} not found."
+        app.storage.add_relation.assert_not_awaited()
+
+    async def test_unlink_screens_both_ends_against_one_boundary(self, monkeypatch):
+        from memtomem.server.tools import cross_ref
+
+        mine = _chunk("mine", scope="project_shared", project_root=MINE)
+        other = _chunk("other", scope="project_shared", project_root=ELSEWHERE)
+        app = _app_returning(None, context=MINE)
+        app.storage.get_chunk = AsyncMock(side_effect=[mine, other])
+        app.storage.delete_relation = AsyncMock(return_value=True)
+        monkeypatch.setattr(cross_ref, "_get_app_initialized", AsyncMock(return_value=app))
+        resolutions = self._flip(monkeypatch)
+
+        result = await cross_ref.mem_unlink(
+            source_id=str(mine.id), target_id=str(other.id), ctx=None
+        )
+
+        assert resolutions == [None]
+        assert result == f"Chunk {other.id} not found."
+        app.storage.delete_relation.assert_not_awaited()
+
+    async def test_related_resolves_boundary_once_for_chunk_and_listing(self, monkeypatch):
+        from memtomem.server.tools import cross_ref
+
+        anchor = _chunk("anchor", scope="project_shared", project_root=MINE)
+        visible = _chunk("visible neighbour", scope="project_shared", project_root=MINE)
+        foreign = _chunk("foreign neighbour", scope="project_shared", project_root=ELSEWHERE)
+        app = _app_returning(None, context=MINE)
+        rows = {c.id: c for c in (anchor, visible, foreign)}
+        app.storage.get_chunk = AsyncMock(side_effect=lambda cid, **_kwargs: rows.get(cid))
+        app.storage.get_related = AsyncMock(
+            return_value=[(visible.id, "related"), (foreign.id, "related")]
+        )
+        monkeypatch.setattr(cross_ref, "_get_app_initialized", AsyncMock(return_value=app))
+        resolutions = self._flip(monkeypatch)
+
+        result = await cross_ref.mem_related(chunk_id=str(anchor.id), ctx=None)
+
+        assert resolutions == [None]
+        assert "visible neighbour" in result
+        assert "foreign neighbour" not in result
+
+    async def test_reflect_save_screens_all_related_chunks_under_one_boundary(self, monkeypatch):
+        from memtomem.server.tools import memory_crud, reflection
+
+        insight = _chunk("an insight", scope="project_shared", project_root=MINE)
+        mine = _chunk("mine", scope="project_shared", project_root=MINE)
+        foreign = _chunk("foreign", scope="project_shared", project_root=ELSEWHERE)
+        app = _app_returning(None, context=MINE)
+        rows = {insight.id: insight, mine.id: mine, foreign.id: foreign}
+        app.storage.get_chunk = AsyncMock(side_effect=lambda cid, **_kwargs: rows.get(cid))
+        app.storage.add_relation = AsyncMock()
+        app.index_engine = SimpleNamespace(
+            _chunk_projected_content=lambda _src, text: [SimpleNamespace(content=text)]
+        )
+
+        stats = SimpleNamespace(
+            excluded_files=[],
+            relinked_files=[],
+            appended_chunk_ids=(insight.id,),
+            appended_attribution="exact",
+        )
+
+        async def fake_add_core(**kwargs):
+            kwargs["on_appended"]("an insight")
+            return "Insight saved.", stats
+
+        monkeypatch.setattr(memory_crud, "_mem_add_core", fake_add_core)
+        monkeypatch.setattr(reflection, "_get_app_initialized", AsyncMock(return_value=app))
+        resolutions = self._flip(monkeypatch)
+
+        await reflection.mem_reflect_save(
+            insight="an insight",
+            related_chunks=[str(mine.id), str(foreign.id)],
+            ctx=None,
+        )
+
+        assert resolutions == [None]
+        app.storage.add_relation.assert_awaited_once_with(mine.id, insight.id, "informs_reflection")
+
+    async def test_reflect_save_contains_boundary_error_after_append(self, monkeypatch):
+        """A boundary resolution error post-append degrades to unlinked rather than escaping."""
+        from memtomem.server.tools import memory_crud, reflection
+
+        insight = _chunk("an insight", scope="project_shared", project_root=MINE)
+        mine = _chunk("mine", scope="project_shared", project_root=MINE)
+        app = _app_returning(None, context=MINE)
+        app.storage.add_relation = AsyncMock()
+        stats = SimpleNamespace(
+            excluded_files=[],
+            relinked_files=[],
+            appended_chunk_ids=(insight.id,),
+            appended_attribution="exact",
+        )
+
+        async def fake_add_core(**kwargs):
+            kwargs["on_appended"]("an insight")
+            return "Insight saved.", stats
+
+        def boom(_app):
+            raise RuntimeError("project dir unavailable")
+
+        monkeypatch.setattr(memory_crud, "_mem_add_core", fake_add_core)
+        monkeypatch.setattr(reflection, "_get_app_initialized", AsyncMock(return_value=app))
+        monkeypatch.setattr("memtomem.server.tools.search._resolve_project_context_root", boom)
+
+        result = await reflection.mem_reflect_save(
+            insight="an insight",
+            related_chunks=[str(mine.id)],
+            ctx=None,
+        )
+
+        assert result.startswith("Insight saved.")
+        assert reflection._UNLINKED_NOTICE in result
+        app.storage.add_relation.assert_not_awaited()
+
+
 class TestReflect:
     """ "Most Connected" must not describe the caller's blind spots."""
 

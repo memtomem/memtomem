@@ -27,6 +27,7 @@ Layers:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 from collections import Counter
@@ -1748,6 +1749,172 @@ async def test_nested_roots_no_false_uncovered(tmp_path, monkeypatch):
     # Both files are indexed, so neither dir has a coverage gap.
     assert not any(f.check == "db_coverage" for f in parent_report.findings)
     assert not any(f.check == "db_coverage" for f in child_report.findings)
+
+
+@pytest.mark.asyncio
+async def test_db_coverage_separates_files_refused_by_indexer(tmp_path, monkeypatch):
+    """#4435: ``db_coverage`` must not advise ``mm index <dir>`` for files it skips."""
+    from helpers import isolate_memtomem_env
+
+    from memtomem.embedding.noop import NoopEmbedder
+    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES, IndexEngine
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-refused-proj" / "memory"
+    mem_dir.mkdir(parents=True)
+    small = mem_dir / "small.md"
+    small.write_text("# Small\n\nIndexed note.\n", encoding="utf-8")
+    big = mem_dir / "big.md"
+    with big.open("wb") as fh:
+        fh.truncate(_MAX_INDEX_FILE_BYTES + 1)
+    binary = mem_dir / "bin.md"
+    binary.write_bytes(b"header\x00binary payload")
+    (mem_dir / "MEMORY.md").write_text(
+        "- [Small](small.md) — ok\n- [Binary](bin.md) — listed\n",
+        encoding="utf-8",
+    )
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "doctor.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    backend = SqliteBackend(
+        config.storage, dimension=0, embedding_provider="none", embedding_model=""
+    )
+    await backend.initialize()
+    try:
+        engine = IndexEngine(
+            storage=backend,
+            embedder=NoopEmbedder(),
+            config=config.indexing,
+            namespace_config=config.namespace,
+        )
+        stats = await engine.index_path(mem_dir)
+        assert stats.indexed_chunks == 1
+        assert len(stats.errors) == 2
+    finally:
+        await backend.close()
+
+    # Only small.md is indexable and already covered; big.md & bin.md are skipped.
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    report = next(r for r in reports if not r.path.startswith("("))
+    assert (report.db_covered, report.disk_indexable) == (1, 1)
+    by = _findings_by_check(report)
+    assert "db_coverage" not in by
+    skipped = by["db_coverage_skipped"]
+    assert skipped.severity == "warn"
+    assert skipped.items == ["big.md (over the 10MB size limit)", "bin.md (binary)"]
+    assert "`mm index <dir>`" not in skipped.summary
+    assert "skips them" in skipped.summary
+    assert "indexable" not in by["index_orphan"].summary
+    assert by["index_orphan"].items == ["big.md"]
+
+    # Adding an ordinary unindexed file (plus one with NUL past 8192 chars, which
+    # the indexer accepts) keeps only those two in ``db_coverage``.
+    todo = mem_dir / "todo.md"
+    todo.write_text("# Todo\n\nNeeds indexing.\n", encoding="utf-8")
+    late_nul = mem_dir / "late_nul.md"
+    late_nul.write_bytes(b"a" * 8200 + b"\x00tail")
+
+    reports2 = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    report2 = next(r for r in reports2 if not r.path.startswith("("))
+    assert (report2.db_covered, report2.disk_indexable) == (1, 3)
+    by2 = _findings_by_check(report2)
+    assert by2["db_coverage"].items == ["late_nul.md", "todo.md"]
+    assert "2/3 indexable file(s)" in by2["db_coverage"].summary
+    assert by2["db_coverage_skipped"].items == [
+        "big.md (over the 10MB size limit)",
+        "bin.md (binary)",
+    ]
+
+    # CLI output and exit code: warn-only stays exit 0, JSON marks status "issues".
+    import memtomem.cli.memory_doctor_cmd as mod
+
+    monkeypatch.setattr(mod, "_load_config_read_only", lambda: config)
+    res = CliRunner().invoke(cli, ["memory", "doctor", "--json"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    assert payload["status"] == "issues"
+    dir_json = next(d for d in payload["dirs"] if not d["path"].startswith("("))
+    checks = {f["check"]: f for f in dir_json["findings"]}
+    assert checks["db_coverage"]["items"] == ["late_nul.md", "todo.md"]
+    assert checks["db_coverage_skipped"]["items"] == [
+        "big.md (over the 10MB size limit)",
+        "bin.md (binary)",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_db_coverage_skipped_formats_sub_megabyte_limit_and_unchecked(tmp_path, monkeypatch):
+    """Monkeypatched small byte limit renders in bytes; unreadable uncovered files go to unchecked."""
+    from helpers import isolate_memtomem_env
+
+    import memtomem.cli.memory_doctor_cmd as mod
+    from memtomem.indexing import engine as engine_mod
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / "notes"
+    mem_dir.mkdir()
+    (mem_dir / "over.md").write_text("x" * 100, encoding="utf-8")
+    (mem_dir / "ok.md").write_text("short", encoding="utf-8")
+    denied = mem_dir / "denied.md"
+    denied.write_text("secret", encoding="utf-8")
+    monkeypatch.setattr(engine_mod, "_MAX_INDEX_FILE_BYTES", 64)
+
+    real_read_source = engine_mod._read_source_bytes
+
+    def guarded_read(path, **kwargs):
+        if Path(path) == denied.resolve():
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_read_source(path, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", guarded_read)
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "missing.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    report = next(r for r in reports if not r.path.startswith("("))
+    assert (report.db_covered, report.disk_indexable) == (0, 1)
+    by = _findings_by_check(report)
+    assert by["db_coverage"].items == ["ok.md"]
+    assert by["db_coverage_skipped"].items == ["over.md (over the 64B size limit)"]
+    assert by["unchecked_path"].items == [f"{denied.resolve()} [PermissionError]"]
+    assert "mem_search" not in by["unchecked_path"].summary
+    assert mod._read_indexable_content(mem_dir / "ok.md") == "short"
+
+
+@pytest.mark.parametrize("gone", [errno.ENOENT, errno.ENOTDIR, errno.ELOOP])
+def test_db_coverage_leaves_out_a_file_that_is_gone_since_the_walk(tmp_path, monkeypatch, gone):
+    """There is nothing to index, and nothing that could not be checked."""
+    from helpers import isolate_memtomem_env
+
+    from memtomem.indexing import engine as engine_mod
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / "notes"
+    mem_dir.mkdir()
+    for name in ("ok.md", "gone.md"):
+        (mem_dir / name).write_text("short", encoding="utf-8")
+    real_read_source = engine_mod._read_source_bytes
+
+    def read(path, **kwargs):
+        if Path(path).name == "gone.md":
+            raise OSError(gone, os.strerror(gone), str(path))
+        return real_read_source(path, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "_read_source_bytes", read)
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "missing.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    report = next(r for r in reports if not r.path.startswith("("))
+    by = _findings_by_check(report)
+    assert (report.db_covered, report.disk_indexable) == (0, 1)
+    assert by["db_coverage"].items == ["ok.md"]
+    assert "unchecked_path" not in by and "db_coverage_skipped" not in by
 
 
 # ── CLI ─────────────────────────────────────────────────────────────
@@ -3484,6 +3651,35 @@ class TestDocsParity:
         source = _source_check_severities()
         assert source["stale_index"] == "warn"
         assert source["stale_index_blocked"] == "warn"
+
+    def test_db_coverage_remediation_pinned_across_doc_surfaces(self):
+        """#4435: ``db_coverage`` advises ``mm index``, ``db_coverage_skipped`` does not."""
+        ref = (
+            Path(__file__).resolve().parents[3]
+            / "docs"
+            / "guides"
+            / "reference"
+            / "organization-maintenance.md"
+        ).read_text(encoding="utf-8")
+
+        assert "run `mm index <dir>`" in _summary_tail("db_coverage")
+        cov_row = next(line for line in ref.splitlines() if line.startswith("| `db_coverage` |"))
+        assert "`mm index <dir>`" in cov_row
+        assert "db_coverage_skipped" in cov_row
+
+        skipped_tail = _summary_tail("db_coverage_skipped")
+        assert "skips them" in skipped_tail
+        assert "`mm index <dir>`" not in skipped_tail
+        skipped_row = next(
+            line for line in ref.splitlines() if line.startswith("| `db_coverage_skipped` |")
+        )
+        assert "skips" in skipped_row
+
+        assert "indexable" not in _summary_tail("index_orphan")
+        orphan_row = next(
+            line for line in ref.splitlines() if line.startswith("| `index_orphan` |")
+        )
+        assert "indexable" not in orphan_row
 
     def test_budget_caps_match_documented_numbers(self):
         import memtomem.cli.memory_doctor_cmd as mod

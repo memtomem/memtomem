@@ -1404,3 +1404,47 @@ def test_register_case_only_home_sibling_is_not_saved_home_relative(
     ]
     assert _cfg.register_project_memory_dir(mine) is False
     assert _cfg.register_project_memory_dir(sibling) is False
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "/vault/.memtomem/memories",
+        123,
+        True,
+        {"path": "/vault/.memtomem/memories"},
+    ],
+)
+def test_register_refuses_non_list_project_memory_dirs(
+    home: Path, tmp_path: Path, bad_value: object
+) -> None:
+    """A non-null, non-list ``indexing.project_memory_dirs`` must fail closed (#4387)."""
+    override = _cfg._override_path()
+    override.parent.mkdir(parents=True, exist_ok=True)
+    before = json.dumps({"indexing": {"auto_discover": False, "project_memory_dirs": bad_value}})
+    override.write_text(before, encoding="utf-8")
+
+    tier = tmp_path / "proj" / ".memtomem" / "memories"
+    with pytest.raises(ValueError, match=r"indexing\.project_memory_dirs"):
+        _cfg.project_memory_dir_registered(tier)
+    with pytest.raises(ValueError, match=r"indexing\.project_memory_dirs"):
+        register_project_memory_dir(tier)
+
+    assert override.read_text(encoding="utf-8") == before
+
+
+def test_mm_mem_init_refuses_non_list_project_memory_dirs_and_preserves_config(
+    home: Path, project: Path
+) -> None:
+    """CLI ``mm mem init`` refuses and leaves config.json untouched when the field is not a list (#4387)."""
+    override = _cfg._override_path()
+    override.parent.mkdir(parents=True, exist_ok=True)
+    before = json.dumps(
+        {"indexing": {"auto_discover": False, "project_memory_dirs": "/vault/.memtomem/memories"}}
+    )
+    override.write_text(before, encoding="utf-8")
+
+    result = _invoke(["init", "--scope", "project_shared", "--confirm-project-shared"])
+    assert result.exit_code == 1
+    assert "indexing.project_memory_dirs" in result.output
+    assert override.read_text(encoding="utf-8") == before
