@@ -24,6 +24,7 @@ import asyncio
 import errno
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess  # nosec B404
@@ -42,6 +43,7 @@ from memtomem.cli.context_cmd import (
     GITIGNORE_IS_LINK,
     _append_gitignore_marker,
     _find_project_root,
+    _read_regular_file_nofollow,
     gitignore_marker_state,
 )
 from memtomem.config import (
@@ -51,10 +53,15 @@ from memtomem.config import (
     register_project_memory_dir,
 )
 from memtomem.memory_scope import (
+    ENTRY_FILES_LAYOUT,
+    SHARED_MEMORY_MARKER,
     MemoryScopeError,
     ProjectEntryRelinked,
     project_tier_dir,
+    project_uses_entry_files,
+    relinked_project_entry,
     resolve_project_tier_write_dir,
+    shared_memory_marker_path,
 )
 
 
@@ -139,6 +146,13 @@ def _gitignore_unreadable_message(root: Path) -> str:
     return (
         f"{root / '.gitignore'} cannot be read as UTF-8 text. Aborting before registration so "
         "the project_local tier is never registered without git protection."
+    )
+
+
+def _entry_files_need_git_message(root: Path) -> str:
+    return (
+        f"--entry-files sets up memory that is shared through git, and {root} is not a git "
+        "repository. Run `git init` first."
     )
 
 
@@ -394,6 +408,150 @@ def _require_local_tier_ignored(root: Path) -> None:
         raise click.ClickException(_tier_tracked_alias_message(root, tier, tier_parent))
 
 
+# ── ADR-0051: one file per write for a repository's shared memory ──
+
+_ENTRY_FILES_MARKER_TEXT = json.dumps({"layout": ENTRY_FILES_LAYOUT, "version": 1}) + "\n"
+# (file at the project root, why, the rule). Every writer leaves a ``.<name>.lock``
+# beside the file it wrote, so without the first rule each entry would add one to
+# ``git status``; the second is for the day files that older versions still append to.
+_ENTRY_FILES_RULES = (
+    (
+        ".gitignore",
+        "# memtomem: lock files beside shared memory",
+        ".memtomem/memories/**/.*.lock",
+    ),
+    (
+        ".gitattributes",
+        "# memtomem: keep both sides' entries when a shared day file changed on two branches",
+        ".memtomem/memories/** merge=union",
+    ),
+)
+
+
+def _rule_file_bytes(root: Path, name: str) -> bytes:
+    """``root / name`` as it is now, ``b""`` when it is missing. Refuses what cannot be appended to."""
+    if relinked_project_entry(root, Path(name), judge_leaf=True) is not None:
+        raise click.ClickException(
+            f"{ProjectEntryRelinked(name)} Aborting before anything was written."
+        )
+    try:
+        data = _read_regular_file_nofollow(root / name)
+    except FileNotFoundError:
+        return b""
+    except OSError as exc:
+        raise click.ClickException(f"could not read {root / name}: {exc}") from exc
+    if data is None:
+        raise click.ClickException(f"{root / name} is not a regular file.")
+    return data
+
+
+def _has_rule(data: bytes, rule: str) -> bool:
+    return rule.encode() in (line.strip() for line in data.splitlines())
+
+
+def _entry_files_state(root: Path) -> dict[str, bool]:
+    """Which parts of the entry-files setup ``root`` has. Raises for one that cannot be used."""
+    try:
+        state = {SHARED_MEMORY_MARKER: project_uses_entry_files(root)}
+    except MemoryScopeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    for name, _why, rule in _ENTRY_FILES_RULES:
+        state[name] = _has_rule(_rule_file_bytes(root, name), rule)
+    return state
+
+
+def _write_entry_files_setup(root: Path) -> None:
+    """Write what ``--entry-files`` adds and is missing, the marker last.
+
+    Until the marker is there nothing changes, so a run that stops halfway leaves
+    a repository that works as before and a second run finishes the setup.
+    """
+    from memtomem.context._atomic import atomic_write_text
+
+    state = _entry_files_state(root)
+    try:
+        for name, why, rule in _ENTRY_FILES_RULES:
+            if state[name]:
+                continue
+            existing = _rule_file_bytes(root, name)
+            lead = ("" if existing.endswith(b"\n") else "\n") + "\n" if existing else ""
+            with open(root / name, "ab") as fh:
+                fh.write(f"{lead}{why}\n{rule}\n".encode())
+            click.secho(f"  Added `{rule}` to {name}", fg="green")
+        if not state[SHARED_MEMORY_MARKER]:
+            atomic_write_text(shared_memory_marker_path(root), _ENTRY_FILES_MARKER_TEXT)
+            click.secho(f"  Wrote .memtomem/{SHARED_MEMORY_MARKER}", fg="green")
+    except OSError as exc:
+        raise click.ClickException(
+            f"could not write the entry-files setup: {exc}. Aborting before registration."
+        ) from exc
+    if all(state.values()):
+        click.echo("  One file per shared memory is already set up here.")
+    else:
+        click.echo(
+            f"  Commit .memtomem/{SHARED_MEMORY_MARKER}, .gitignore and .gitattributes. After "
+            "cloning, each teammate runs `mm mem init --scope project_shared` once."
+        )
+    if _git_ignores(root, f".memtomem/{SHARED_MEMORY_MARKER}"):
+        click.secho(
+            f"  Warning: Git ignores .memtomem/{SHARED_MEMORY_MARKER}, so it and the shared "
+            "memories would not be committed. `git check-ignore -v "
+            f".memtomem/{SHARED_MEMORY_MARKER}` names the rule.",
+            fg="yellow",
+            err=True,
+        )
+
+
+def _git_ignores(root: Path, name: str) -> bool:
+    """Whether Git says ``name`` under ``root`` is ignored; ``False`` when it cannot say."""
+    git = shutil.which("git")
+    if git is None:
+        return False
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARIABLES}
+    try:
+        result = subprocess.run(  # nosec B603
+            [git, "-C", str(root), "check-ignore", "--quiet", "--", name],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_GIT_CHECK_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def _keeps_entry_files(root: Path) -> bool:
+    """Whether the registered tier is one of entry files, saying so when its marker is unusable."""
+    try:
+        return project_uses_entry_files(root)
+    except MemoryScopeError as exc:
+        click.secho(f"  Warning: {exc}", fg="yellow", err=True)
+        return False
+
+
+def _shared_entries_on_disk(tier_dir: Path) -> int:
+    """How many Markdown files with text the tier holds, for the note after a clone."""
+    return sum(1 for f in tier_dir.rglob("*.md") if f.is_file() and f.stat().st_size)
+
+
+def _echo_entries_to_index(tier_dir: Path) -> None:
+    """Tell a teammate that registering a cloned tier did not index what it already holds."""
+    try:
+        count = _shared_entries_on_disk(tier_dir)
+    except OSError:
+        return
+    if count:
+        files = "file from this repository still needs"
+        if count > 1:
+            files = "files from this repository still need"
+        click.echo(
+            f"  {count} shared memory {files} indexing. Run:\n"
+            f"    mm index {shlex.quote(str(tier_dir))}"
+        )
+
+
 @dataclass
 class _InitRefusal:
     reason: str
@@ -417,6 +575,7 @@ class _InitReport:
     tier_dir_exists: bool | None = None
     registered: bool | None = None
     gitignore: str | None = None
+    entry_files: dict[str, bool] | None = None
     ready: bool = False
     refusal: _InitRefusal | None = None
 
@@ -437,7 +596,9 @@ def _non_directory_entry(root: Path, tier: Path) -> str | None:
     return None
 
 
-def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitReport:
+def _inspect_init(
+    scope: TargetScope, *, needs_confirmation: bool, entry_files: bool = False
+) -> _InitReport:
     """Report the state ``mm mem init`` would start from. Writes nothing.
 
     Looks in the order the command does and stops at the first refusal. Raises
@@ -478,6 +639,14 @@ def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitRepor
         return report.refuse("tier_not_directory", _tier_not_directory_message(root, blocker))
     report.tier_dir_exists = tier_dir.is_dir()
 
+    if entry_files:
+        if not (root / ".git").exists():
+            return report.refuse("no_git_repo", _entry_files_need_git_message(root))
+        try:
+            report.entry_files = _entry_files_state(root)
+        except click.ClickException as exc:
+            return report.refuse("entry_files_blocked", exc.message)
+
     try:
         canonical_project_tier_dir(tier_dir)
     except ValueError as exc:
@@ -490,13 +659,18 @@ def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitRepor
         and report.tier_dir_exists
         and report.registered
         and report.gitignore in ("present", "not_applicable")
+        and all((report.entry_files or {}).values())
     )
     return report
 
 
 def _echo_init_report(report: _InitReport, *, as_json: bool) -> None:
     if as_json:
-        click.echo(json.dumps(asdict(report)))
+        payload = asdict(report)
+        if report.entry_files is None:
+            # Only a run with --entry-files looks at it.
+            del payload["entry_files"]
+        click.echo(json.dumps(payload))
         return
 
     def show(value: object) -> str:
@@ -516,6 +690,10 @@ def _echo_init_report(report: _InitReport, *, as_json: bool) -> None:
         ("Config directory resolves to", report.config_dir_resolved),
         ("Registered (a run would not add it)", report.registered),
         (".gitignore marker", report.gitignore),
+        *(
+            (f"Entry files: {name}", present)
+            for name, present in (report.entry_files or {}).items()
+        ),
         ("Needs confirmation", report.needs_confirmation),
         ("Ready", report.ready),
     ):
@@ -524,9 +702,13 @@ def _echo_init_report(report: _InitReport, *, as_json: bool) -> None:
         click.echo(f"  Refusal ({report.refusal.reason}): {report.refusal.message}")
 
 
-def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: bool) -> None:
+def _run_init_dry_run(
+    scope: TargetScope, *, needs_confirmation: bool, as_json: bool, entry_files: bool = False
+) -> None:
     try:
-        report = _inspect_init(scope, needs_confirmation=needs_confirmation)
+        report = _inspect_init(
+            scope, needs_confirmation=needs_confirmation, entry_files=entry_files
+        )
     except Exception as exc:  # any configuration read failure is the answer
         failure = click.ClickException(str(exc) or type(exc).__name__)
         if as_json:
@@ -559,6 +741,17 @@ def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: 
     ),
 )
 @click.option(
+    "--entry-files",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --scope=project_shared, set the repository up to keep one file per "
+        "shared memory, so that memories two people save merge without a conflict: "
+        "writes .memtomem/shared-memory.json and one rule each in .gitignore and "
+        ".gitattributes, all to be committed."
+    ),
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
@@ -575,7 +768,9 @@ def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: 
     default=False,
     help="With --dry-run, print the report as one JSON object.",
 )
-def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: bool) -> None:
+def init_cmd(
+    scope: str, confirm_project_shared: bool, entry_files: bool, dry_run: bool, as_json: bool
+) -> None:
     """Create and register the project memory tier for the current project.
 
     ADR-0011 project-tier writes (``mm add`` / MCP ``mem_add`` with
@@ -607,6 +802,13 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     exposing registration over MCP would let the same principal the gate
     blocks self-authorize (#1700).
 
+    ``--entry-files`` also commits the project to one file per shared memory
+    (ADR-0051). It is safe to repeat, keeps what ``.gitignore`` and
+    ``.gitattributes`` hold, and refuses a ``.memtomem/shared-memory.json`` it
+    cannot read. A teammate runs the command without it: the committed file is
+    enough, and registering a tier that came with a clone prints the command that
+    indexes the memories already in it.
+
     ``--dry-run`` reports the current state and writes nothing. A later run
     checks everything again; one that reaches registration takes the config
     lock, so it creates ``~/.memtomem/.config.json.lock`` when absent, even
@@ -617,11 +819,14 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     """
     if as_json and not dry_run:
         raise click.UsageError("--json requires --dry-run.")
+    if entry_files and scope != "project_shared":
+        raise click.UsageError("--entry-files requires --scope project_shared.")
     if dry_run:
         _run_init_dry_run(
             cast(TargetScope, scope),
             needs_confirmation=scope == "project_shared" and not confirm_project_shared,
             as_json=as_json,
+            entry_files=entry_files,
         )
         return
 
@@ -679,6 +884,12 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     if blocker is not None:
         raise click.ClickException(_tier_not_directory_message(root, blocker))
 
+    if entry_files:
+        if not (root / ".git").exists():
+            raise click.ClickException(_entry_files_need_git_message(root))
+        # Before the mkdir: a part that cannot be used refuses the whole run.
+        _entry_files_state(root)
+
     if scope == "project_local":
         try:
             wrote, msg = _append_gitignore_marker(root)
@@ -714,6 +925,8 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     # registration so a tier Git would let be staged is never registered.
     if scope == "project_local":
         _require_local_tier_ignored(root)
+    if entry_files:
+        _write_entry_files_setup(root)
 
     try:
         newly_registered = register_project_memory_dir(tier_dir)
@@ -735,6 +948,8 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
             "  note: a running MCP server picks up the new tier on its next memory operation, "
             "and a running `mm web` the next time its page loads."
         )
+        if scope == "project_shared" and _keeps_entry_files(root):
+            _echo_entries_to_index(tier_dir)
     elif not created:
         click.echo(f"Already initialized: {tier_dir} exists and is registered. Nothing to do.")
     else:
