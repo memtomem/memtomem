@@ -180,6 +180,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm memory doctor --fix --apply` no longer removes a live pointer line when the index holds a
+  Unicode line separator (#4469).** After a U+2028, U+2029, U+0085, vertical tab, form feed or
+  U+001C to U+001E, the command counted one line more than the Markdown parser does. The number of
+  a dead pointer then named an earlier line, so that line was removed and the dead one stayed. The
+  `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
+  LF, CRLF or CR, as the parser counts it.
+
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
   the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
