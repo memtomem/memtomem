@@ -38,6 +38,7 @@ from memtomem.config import (
 )
 from memtomem import privacy
 from memtomem import __version__ as _memtomem_version
+from memtomem.embedding.identity import embedder_identity, embedding_mismatch_config_fix
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import (
     EmbeddingError,
@@ -96,6 +97,7 @@ from memtomem.indexing.dir_stats import (  # noqa: F401
     norm_dir_prefix,
     remove_sweeps_nothing,
     resolve_owning_memory_dir,
+    stat_kind,
     swept_on_remove,
 )
 from memtomem.indexing.namespace_resolver import (  # noqa: F401
@@ -330,7 +332,7 @@ class _SourceNotRegular(Exception):
 
 
 class _SourceTooLarge(Exception):
-    """A source holds more than ``_MAX_INDEX_FILE_BYTES``; ``size`` is the bytes seen."""
+    """A source holds more than the read's limit; ``size`` is the bytes seen."""
 
     def __init__(self, size: int) -> None:
         super().__init__(size)
@@ -338,13 +340,16 @@ class _SourceTooLarge(Exception):
 
 
 def _read_regular_descriptor(
-    descriptor: int, *, expected: os.stat_result | None = None
+    descriptor: int, *, expected: os.stat_result | None = None, limit: int | None = None
 ) -> tuple[bytes, os.stat_result]:
     """The content of the regular file behind ``descriptor``, and its ``fstat``.
 
     The size is checked on the descriptor and again on what was read, since the
-    file can grow in between; at most one byte past the limit is read.
+    file can grow in between; at most one byte past the limit is read. ``limit``
+    is in bytes, ``_MAX_INDEX_FILE_BYTES`` when not given.
     """
+    if limit is None:
+        limit = _MAX_INDEX_FILE_BYTES
     info = os.fstat(descriptor)
     if not stat_module.S_ISREG(info.st_mode):
         raise _SourceNotRegular
@@ -352,10 +357,10 @@ def _read_regular_descriptor(
     # pre-exclusion stat before consuming any bytes from this descriptor.
     if expected is not None and not os.path.samestat(expected, info):
         raise SourceRelinkedError("Source changed between stat and open; retry")
-    if info.st_size > _MAX_INDEX_FILE_BYTES:
+    if info.st_size > limit:
         raise _SourceTooLarge(info.st_size)
     chunks: list[bytes] = []
-    remaining = _MAX_INDEX_FILE_BYTES + 1
+    remaining = limit + 1
     while remaining > 0:
         block = os.read(descriptor, min(remaining, 1 << 20))
         if not block:
@@ -363,7 +368,7 @@ def _read_regular_descriptor(
         chunks.append(block)
         remaining -= len(block)
     data = b"".join(chunks)
-    if len(data) > _MAX_INDEX_FILE_BYTES:
+    if len(data) > limit:
         raise _SourceTooLarge(len(data))
     return data, info
 
@@ -373,8 +378,12 @@ def _read_source_bytes(
     *,
     expected: os.stat_result | None = None,
     bound_to: Path | None = None,
+    limit: int | None = None,
 ) -> bytes:
-    """Read the source at ``path`` without waiting on a pipe, no further than the limit.
+    """Read the source at ``path`` without waiting on a pipe, if it holds at most ``limit``.
+
+    ``limit`` is in bytes, ``_MAX_INDEX_FILE_BYTES`` when not given; at most one
+    byte past it is read.
 
     A symlink is followed. With ``expected``, a different file raises
     :class:`SourceRelinkedError` before the read. Raises ``OSError`` where the path does not open or
@@ -392,13 +401,15 @@ def _read_source_bytes(
     if expected is None or expected.st_ino != 0 or bound_to is None:
         descriptor = os.open(path, _SOURCE_READ_FLAGS)
         try:
-            return _read_regular_descriptor(descriptor, expected=expected)[0]
+            return _read_regular_descriptor(descriptor, expected=expected, limit=limit)[0]
         finally:
             os.close(descriptor)
-    return _read_bound_source_bytes(path, expected, bound_to)
+    return _read_bound_source_bytes(path, expected, bound_to, limit=limit)
 
 
-def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_to: Path) -> bytes:
+def _read_bound_source_bytes(
+    path: str | Path, expected: os.stat_result, bound_to: Path, *, limit: int | None = None
+) -> bytes:
     """:func:`_read_source_bytes` for a source with no inode: the open is bound to ``bound_to``.
 
     Whatever else goes wrong with the open or the read is read in the light of
@@ -414,7 +425,7 @@ def _read_bound_source_bytes(path: str | Path, expected: os.stat_result, bound_t
         except SourcePathChangedError as exc:
             raise SourceRelinkedError("Source path changed while it was opened; retry") from exc
         try:
-            return _read_regular_descriptor(descriptor, expected=expected)[0]
+            return _read_regular_descriptor(descriptor, expected=expected, limit=limit)[0]
         finally:
             os.close(descriptor)
     except SourceRelinkedError:
@@ -470,6 +481,7 @@ def _decoded_source(data: bytes, name: str) -> str:
 class StoredSourceRead(TypedDict):
     """What :func:`read_stored_source` found at a stored key."""
 
+    text: str
     content_hash: str
     device: int
     inode: int
@@ -503,8 +515,10 @@ def read_stored_source(source_key: str) -> StoredSourceRead | str:
         return f"cannot be read ({type(exc).__name__})"
     finally:
         os.close(descriptor)
+    text = _decoded_source(data, Path(source_key).name)
     return {
-        "content_hash": content_hash(_decoded_source(data, Path(source_key).name)),
+        "text": text,
+        "content_hash": content_hash(text),
         "device": info.st_dev,
         "inode": info.st_ino,
         "links": info.st_nlink,
@@ -1254,6 +1268,7 @@ class IndexEngine:
         *,
         path_scope: PathScope = "configured",
         index_roots: IndexRoots | None = None,
+        unchecked: list[tuple[Path, str]] | None = None,
     ) -> list[Path]:
         """Enumerate files ``index_path`` would visit for ``path``.
 
@@ -1262,9 +1277,33 @@ class IndexEngine:
         future surface that needs to introspect the file set go through
         here. Mirrors the file-vs-dir branching at the top of
         ``_index_path_inner`` so the preview cannot drift from reality.
+
+        ``unchecked`` is for a caller that has to tell "not a file" from "could
+        not be checked". Given a list, an entry whose ``stat`` fails for a
+        reason other than absence is appended to it as ``(path, error class
+        name)`` and left out of the result, whatever the interpreter: without
+        the list such an entry raises on Python 3.12 and 3.13 and is skipped on
+        3.14 (#4438, #4472).
         """
+        supplied = path
         path = resolve_path(path)
         if path_scope == "configured" and not self._is_within_memory_dirs(path):
+            return []
+        if unchecked is not None:
+            # The spelling the caller gave is asked first: resolving drops a
+            # component it cannot read, and what is left may be another path.
+            seen = len(unchecked)
+            if supplied != path:
+                _stat_kind(supplied, unchecked)
+            if len(unchecked) > seen:
+                return []
+            kind = _stat_kind(path, unchecked)
+            if kind == "file":
+                return [] if self.is_excluded(path) else [path]
+            if kind == "dir":
+                return self._discover_files(
+                    path, recursive, index_roots=index_roots, unchecked=unchecked
+                )
             return []
         if path.is_file():
             # The indexer refuses an excluded file whatever the scope, so a
@@ -2336,6 +2375,7 @@ class IndexEngine:
                 top_k=1,
                 namespace_filter=ns_filter,
                 project_context_root=project_context_root,
+                probe_identity=embedder_identity(self._embedder),
             )
             return bool(results and results[0].score >= threshold)
         except Exception:
@@ -2491,36 +2531,54 @@ class IndexEngine:
         if len(stored) > 1 and force:
             return NamespaceDecision(target=ruled, stored=stored, reason="mixed_force_refused")
 
-        undecoded_name = False
         if not stored:
-            # A source the store has never seen, or one whose database is gone:
-            # a day file's name still says which namespace it was written for
-            # (ADR-0043). Above the session binding, so ``mem_index`` in a bound
-            # session rebuilds a tree into the namespaces it was written in;
-            # below stored rows, so a file whose rows were moved keeps the move.
-            from memtomem.memory_scope import day_file_declaration
+            return self._unstored_namespace_decision(file_path, ruled, new_source_namespace)
 
-            declared, shaped = day_file_declaration(file_path)
-            if declared is not None:
-                return NamespaceDecision(
-                    target=self._carve_out(declared), reason="declared_by_name"
-                )
-            undecoded_name = shaped
+        # Several namespaces, no ``force``: only the changed chunks take this.
+        return NamespaceDecision(target=ruled, stored=stored, reason="resolved")
 
-        if not stored and new_source_namespace is not None:
+    def _unstored_namespace_decision(
+        self, file_path: Path, ruled: str | None, new_source_namespace: str | None = None
+    ) -> NamespaceDecision:
+        """:meth:`_namespace_decision` for a source with no stored rows.
+
+        ``ruled`` is the path rules' answer. Synchronous and storage-free, so
+        ``mm memory doctor`` can ask it what a rebuild would decide
+        (:meth:`rebuild_namespace_for`).
+        """
+        # A source the store has never seen, or one whose database is gone:
+        # a day file's name still says which namespace it was written for
+        # (ADR-0043). Above the session binding, so ``mem_index`` in a bound
+        # session rebuilds a tree into the namespaces it was written in;
+        # below stored rows, so a file whose rows were moved keeps the move.
+        from memtomem.memory_scope import day_file_declaration
+
+        declared, shaped = day_file_declaration(file_path)
+        if declared is not None:
+            return NamespaceDecision(target=self._carve_out(declared), reason="declared_by_name")
+
+        if new_source_namespace is not None:
             # The only place a bound namespace applies: a source the store has
             # never seen. Deliberately *below* the preserved and mixed-force
             # branches, so binding can neither move an indexed file nor slip
             # past the refusal a mixed file earns (#2104).
             return NamespaceDecision(
-                target=new_source_namespace,
-                reason="bound_new_source",
-                undecoded_name=undecoded_name,
+                target=new_source_namespace, reason="bound_new_source", undecoded_name=shaped
             )
 
-        return NamespaceDecision(
-            target=ruled, stored=stored, reason="resolved", undecoded_name=undecoded_name
-        )
+        return NamespaceDecision(target=ruled, reason="resolved", undecoded_name=shaped)
+
+    def rebuild_namespace_for(
+        self, file_path: Path, *, resolved_roots: frozenset[Path] | None = None
+    ) -> str:
+        """The namespace ``file_path``'s chunks get from an index pass into an empty database.
+
+        As stored: the untagged carve-out is its stored spelling. No caller
+        namespace and no session binding is assumed. ``file_path`` is the
+        resolved path a pass decides on (:func:`_decision_path`).
+        """
+        ruled, _ = self._resolve_namespace_directed(file_path, None, resolved_roots=resolved_roots)
+        return self._canonical_namespace(self._unstored_namespace_decision(file_path, ruled).target)
 
     def _carve_out(self, namespace: str) -> str | None:
         """``namespace`` as the resolver answers it: ``None`` for the untagged default.
@@ -3067,6 +3125,13 @@ class IndexEngine:
 
         mismatch = getattr(self._storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):
+            config_fix = embedding_mismatch_config_fix(mismatch)
+            fix = (
+                f"To fix it, {config_fix}."
+                if config_fix
+                else "Run 'mm embedding-reset --mode apply-current', then "
+                "'mm index --force <path>' (or mem_index(force=true))."
+            )
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3074,8 +3139,7 @@ class IndexEngine:
                 "deleted": 0,
                 "errors": [
                     "Embedding configuration differs from stored vectors; indexing is "
-                    "disabled. Run 'mm embedding-reset --mode apply-current', then "
-                    "'mm index --force <path>' (or mem_index(force=true))."
+                    f"disabled. {fix}"
                 ],
             }
 
@@ -3571,9 +3635,8 @@ class IndexEngine:
 
         if ns_decision.reason == "mixed_force_refused":
             # Reached only when a namespace-bearing upsert would follow. The
-            # absolute path goes to the log; the raised message carries the
-            # bare name because bulk error strings are echoed verbatim through
-            # the web complete event, which redacts host paths.
+            # absolute path goes to the log and stays out of the raised message:
+            # the web complete event forwards bulk error strings verbatim.
             logger.error(
                 "Refusing forced re-index of %s: chunks span namespaces %s",
                 file_path,
@@ -3583,13 +3646,20 @@ class IndexEngine:
             # flatten a per-file exception, and prefixing in two layers renders
             # ``mixed.md: mixed.md: …``. The single-file callers surface the
             # exception type itself, which names the file in the log above.
+            # Each sentence is pinned by a test. The last one is worded after
+            # ``print_missing_vector_advisory``, whose remedy leads back here.
             raise NamespaceMixedUnderForceError(
                 f"chunks span several namespaces "
                 f"({', '.join(sorted(ns_decision.stored))}) and a forced re-index "
-                "rewrites every one of them, so all rows would collapse into one "
-                "namespace. Re-run without --force, pass an explicit namespace to "
-                "choose the target, use --reassign-namespaces to apply the current "
-                "rules on purpose, or split the file per namespace."
+                "would put every current chunk in one namespace, so this file was "
+                "skipped. To do that on purpose, run "
+                "`mm index --force --namespace <name> <file>`, or "
+                "`mm index --reassign-namespaces <file>` to use the namespace the "
+                "current rules give. With embeddings enabled, a successful run of "
+                "either command also re-embeds the file. A forced re-index that "
+                "keeps the namespaces apart needs a separate file for each. A plain "
+                "`mm index <file>` does not restore missing vectors for chunks it "
+                "reports as unchanged."
             )
 
         # Always run hash-aware diff: ``compute_diff`` reuses existing chunk
@@ -4884,7 +4954,12 @@ class IndexEngine:
         return any(part.endswith(suffix) for suffix in cls._EXCLUDED_SUFFIXES)
 
     def _discover_files(
-        self, directory: Path, recursive: bool, *, index_roots: IndexRoots | None = None
+        self,
+        directory: Path,
+        recursive: bool,
+        *,
+        index_roots: IndexRoots | None = None,
+        unchecked: list[tuple[Path, str]] | None = None,
     ) -> list[Path]:
         supported = self.active_extensions()
         user_spec = self._get_user_exclude_spec()
@@ -4913,19 +4988,44 @@ class IndexEngine:
                 fp, memory_dirs, user_spec, worktree_cache=worktree_cache, walk_root=directory
             )
 
+        def wanted(fp: Path) -> bool:
+            if fp.suffix.lower() not in supported:
+                return False
+            rel = fp.relative_to(directory)
+            if any(self._is_excluded_part(part) for part in rel.parts):
+                return False
+            return not is_excluded(fp, rel)
+
         files: list[Path] = []
-        if recursive:
+        if recursive and unchecked is not None:
+            # The ``stat`` comes first, as ``is_file()`` does below: the filters
+            # resolve the entry, and only a file has been resolved here before.
+            # An entry that could not be checked is named only if the walk
+            # would otherwise take it.
+            walk = directory.rglob("*")
+            while True:
+                try:
+                    fp = next(walk)
+                except StopIteration:
+                    break
+                except OSError as exc:
+                    # The walk itself can raise part way. What it had not
+                    # reached yet is unknown, and the caller is told so.
+                    unchecked.append((directory, type(exc).__name__))
+                    break
+                refused: list[tuple[Path, str]] = []
+                kind = _stat_kind(fp, refused)
+                if refused:
+                    if wanted(fp):
+                        unchecked.extend(refused)
+                elif kind == "file" and wanted(fp):
+                    files.append(fp)
+        elif recursive:
             for fp in directory.rglob("*"):
                 if not fp.is_file():
                     continue
-                if fp.suffix.lower() not in supported:
-                    continue
-                rel = fp.relative_to(directory)
-                if any(self._is_excluded_part(part) for part in rel.parts):
-                    continue
-                if is_excluded(fp, rel):
-                    continue
-                files.append(fp)
+                if wanted(fp):
+                    files.append(fp)
         else:
             # Non-recursive walk intentionally lists every entry matching a
             # supported extension without filtering via ``is_file()``, matching
@@ -4938,6 +5038,14 @@ class IndexEngine:
                     continue
                 files.append(fp)
         return sorted(files)
+
+
+def _stat_kind(path: Path, unchecked: list[tuple[Path, str]]) -> Literal["file", "dir", "other"]:
+    """``file``, ``dir`` or neither; an entry that cannot be checked goes to *unchecked*."""
+    kind, error = stat_kind(path)
+    if error is not None:
+        unchecked.append((path, error))
+    return kind if kind in ("file", "dir") else "other"  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------

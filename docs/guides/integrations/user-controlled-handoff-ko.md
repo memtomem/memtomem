@@ -44,8 +44,12 @@ MCP 또는 skill을 새로 설치했다면 모든 기존 에이전트 세션을 
 | 런타임 | 저장 또는 재개 호출 |
 |---|---|
 | Claude Code 플러그인 | `/memtomem:handoff save to codex-cli` 또는 `/memtomem:handoff resume <ID>` |
-| Codex CLI | `Use $memtomem-handoff to save this work for kimi-code.` |
+| Codex CLI | `Use $memtomem:memtomem-handoff to save this work for kimi-code.` |
 | Kimi Code | `Use the memtomem-handoff skill to resume handoff_id <ID> for kimi-code.` |
+
+Codex CLI는 플러그인 스킬 이름 앞에 플러그인 이름 `memtomem:`을 붙입니다.
+스킬을 `~/.agents/skills`에 직접 복사했다면 접두어 없이 `$memtomem-handoff`로
+호출합니다.
 
 첫 단어로 `s`/`r`을 쓰면 각각 `save`/`resume`의 단축 입력으로 처리됩니다
 (예: `/memtomem:handoff s to codex-cli`, `/memtomem:handoff r <ID>`). 첫 단어가
@@ -80,11 +84,12 @@ Claude Code에서 Codex CLI로 넘기는 예시입니다.
 Codex CLI에 다음 프롬프트를 그대로 사용할 수 있습니다.
 
 ```text
-Use $memtomem-handoff to resume handoff_id <ID> for codex-cli.
+Use $memtomem:memtomem-handoff to resume handoff_id <ID> for codex-cli.
 
 아직 파일을 수정하지 마세요.
 1. objective, completed, validation, blockers, next_action을 요약하세요.
 2. 저장된 project_root, git_head, worktree_state를 실제 Git과 비교하세요.
+   project_root가 다른 worktree이면 비교하지 말고 그 경로를 알려 주세요.
 3. divergence가 있으면 작업을 중단하고 차이를 보고하세요.
 4. 실행 계획을 제안한 뒤 제 승인을 기다리세요.
 5. 테스트, commit, push, 새 Handoff 저장도 아직 하지 마세요.

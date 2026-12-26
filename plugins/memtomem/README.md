@@ -1,9 +1,9 @@
 # memtomem for Codex
 
 Project memory for Codex CLI, backed by the exact-pinned memtomem MCP server:
-`$memtomem-handoff` saves a checkpoint when a session ends and loads it back
-with `resume`, `$memtomem-brief` compiles the project context and the open
-handoff IDs when the next session starts, and `$memtomem-harvest` turns finished
+`$memtomem:memtomem-handoff` saves a checkpoint when a session ends and loads it back
+with `resume`, `$memtomem:memtomem-brief` compiles the project context and the open
+handoff IDs when the next session starts, and `$memtomem:memtomem-harvest` turns finished
 work and recent commits into durable memories (see
 [Project workflows](../../docs/guides/project-workflows.md)). The plugin also
 ships skills for search, date-based recall, status, explicit saves, explicit
@@ -56,14 +56,14 @@ cd /path/to/project
 uvx --python 3.12 --from 'memtomem[onnx]==0.8.0' mm mem init --scope project_local
 ```
 
-The plugin does not self-authorize these trust steps. `$memtomem-setup project`
+The plugin does not self-authorize these trust steps. `$memtomem:memtomem-setup project`
 shows the project root and tier that `mm mem init --dry-run` reports, then runs
 the same `mm mem init` command once you confirm. If it cannot run the command,
 it displays it for you to run. After initialization,
-use `$memtomem-setup` with an explicit path; it performs a one-shot index
+use `$memtomem:memtomem-setup` with an explicit path; it performs a one-shot index
 without silently registering a watched source.
 
-Use `$memtomem-handoff` explicitly with `save` or `resume` to exchange a
+Use `$memtomem:memtomem-handoff` explicitly with `save` or `resume` to exchange a
 compact project-local checkpoint with Claude Code or Kimi Code. It does not
 capture a conversation or coordinate concurrent workers.
 

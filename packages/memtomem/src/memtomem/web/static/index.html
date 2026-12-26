@@ -6,13 +6,27 @@
   <title>memtomem</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="apple-touch-icon" href="/favicon.svg" />
-  <link rel="stylesheet" href="/style.css?v=166" />
+  <link rel="stylesheet" href="/style.css?v=182" />
   <link rel="stylesheet" href="/vendor/prism-tomorrow.min.css?v=1" />
 </head>
 <body>
   <a class="skip-link" href="#main" data-i18n="nav.skip_to_main">Skip to main content</a>
-  <header>
+  <div class="app-shell">
+  <header class="app-sidebar">
     <h1>memtomem</h1>
+    <button id="cmd-palette-trigger" class="btn-ghost cmd-trigger-btn" type="button" data-i18n-title="header.cmd_trigger_title" title="Open Command Palette (⌘K)"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><span class="cmd-trigger-label" data-i18n="header.cmd_trigger">Jump…</span><kbd class="cmd-trigger-kbd">⌘K</kbd></button>
+    <nav class="tab-nav-landmark" data-i18n-aria-label="nav.landmark_aria" aria-label="Main navigation">
+    <div class="tab-nav" role="tablist" aria-orientation="vertical" aria-label="Navigation">
+      <button id="tabbtn-home" class="tab-btn" role="tab" aria-controls="tab-home" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="home" data-i18n="nav.home">Home</button>
+      <button id="tabbtn-search" class="tab-btn active" role="tab" aria-controls="tab-search" aria-selected="true" tabindex="0" data-ui-tier="prod" data-tab="search" data-i18n="nav.search">Search</button>
+      <button id="tabbtn-sources" class="tab-btn" role="tab" aria-controls="tab-sources" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="sources" data-i18n="nav.sources">Sources</button>
+      <button id="tabbtn-context-gateway" class="tab-btn" role="tab" aria-controls="tab-context-gateway" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="context-gateway" data-i18n="nav.context_gateway">Connections</button>
+      <button id="tabbtn-index" class="tab-btn" role="tab" aria-controls="tab-index" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="index" data-i18n="nav.index">Index</button>
+      <button id="tabbtn-tags" class="tab-btn" role="tab" aria-controls="tab-tags" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="tags" data-i18n="nav.tags">Tags</button>
+      <button id="tabbtn-timeline" class="tab-btn" role="tab" aria-controls="tab-timeline" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="timeline" data-i18n="nav.timeline">Timeline</button>
+      <button id="tabbtn-settings" class="tab-btn" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="settings" data-i18n="nav.more">Settings</button>
+    </div>
+    </nav>
     <div class="header-info-bar">
       <span class="header-sys-info clickable" id="header-sys-info" role="button" tabindex="0"></span>
       <span class="header-sep" id="header-sep" hidden></span>
@@ -22,7 +36,6 @@
       <span class="help-tip" data-help-i18n="glossary.units" tabindex="0" role="img" aria-label="Sources are the files you add. Each file is split into searchable chunks. Together, they form your memory collection.">i</span>
     </div>
     <div class="header-actions">
-      <button id="cmd-palette-trigger" class="btn-ghost cmd-trigger-btn" type="button" data-i18n-title="header.cmd_trigger_title" title="Open Command Palette (⌘K)"><svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><span class="cmd-trigger-label" data-i18n="header.cmd_trigger">Jump…</span><kbd class="cmd-trigger-kbd">⌘K</kbd></button>
       <button id="app-mode-toggle" class="btn-ghost app-mode-toggle" type="button" aria-pressed="false" data-i18n-title="nav.app_mode_tip" data-i18n-aria-label="nav.app_mode_aria" title="Switch Simple / Advanced view" aria-label="Toggle Simple / Advanced view"><span class="app-mode-label" data-i18n="nav.mode_simple">Simple</span></button>
       <button id="settings-btn" class="btn-ghost btn-icon" data-i18n-title="header.settings_title" data-i18n-aria-label="header.settings_title" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Zm8.2 4.8v-2.8l-2.1-.7a7 7 0 0 0-.7-1.6l1-2-2-2-2 1a7 7 0 0 0-1.6-.7L12 1.5H9.2l-.7 2.1a7 7 0 0 0-1.6.7l-2-1-2 2 1 2a7 7 0 0 0-.7 1.6l-2.1.7v2.8l2.1.7a7 7 0 0 0 .7 1.6l-1 2 2 2 2-1a7 7 0 0 0 1.6.7l.7 2.1H12l.7-2.1a7 7 0 0 0 1.6-.7l2 1 2-2-1-2a7 7 0 0 0 .7-1.6l2.2-.7Z"/></svg></button>
       <button id="lang-toggle" class="btn-ghost btn-icon" data-i18n-title="header.lang_toggle_aria" title="Switch language" aria-label="EN, Switch language">EN</button>
@@ -30,6 +43,8 @@
       <button id="help-toggle" class="btn-ghost btn-icon" data-i18n-title="header.help_title" data-i18n-aria-label="header.help_title" title="Toggle help hints (h)" aria-label="Toggle help hints (h)" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.8 9a2.3 2.3 0 1 1 3.7 1.8c-.9.6-1.5 1-1.5 2.2M12 17h.01"/></svg></button>
     </div>
   </header>
+
+  <div class="app-main">
 
   <div id="embedding-mismatch-banner" class="embedding-mismatch-banner" hidden>
     <span class="emb-banner-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18.5a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/></svg></span>
@@ -50,18 +65,6 @@
     <span id="model-readiness-msg" class="model-readiness-msg" data-i18n="banner.model_loading">Loading model…</span>
   </div>
 
-  <nav class="tab-nav-landmark" data-i18n-aria-label="nav.landmark_aria" aria-label="Main navigation">
-  <div class="tab-nav" role="tablist" aria-label="Navigation">
-    <button id="tabbtn-home" class="tab-btn" role="tab" aria-controls="tab-home" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="home" data-i18n="nav.home">Home</button>
-    <button id="tabbtn-search" class="tab-btn active" role="tab" aria-controls="tab-search" aria-selected="true" tabindex="0" data-ui-tier="prod" data-tab="search" data-i18n="nav.search">Search</button>
-    <button id="tabbtn-sources" class="tab-btn" role="tab" aria-controls="tab-sources" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="sources" data-i18n="nav.sources">Sources</button>
-    <button id="tabbtn-context-gateway" class="tab-btn" role="tab" aria-controls="tab-context-gateway" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="context-gateway" data-i18n="nav.context_gateway">Connections</button>
-    <button id="tabbtn-index" class="tab-btn" role="tab" aria-controls="tab-index" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="index" data-i18n="nav.index">Index</button>
-    <button id="tabbtn-tags" class="tab-btn" role="tab" aria-controls="tab-tags" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="tags" data-i18n="nav.tags">Tags</button>
-    <button id="tabbtn-timeline" class="tab-btn" role="tab" aria-controls="tab-timeline" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-ui-adv="advanced" data-tab="timeline" data-i18n="nav.timeline">Timeline</button>
-    <button id="tabbtn-settings" class="tab-btn" role="tab" aria-controls="tab-settings" aria-selected="false" tabindex="-1" data-ui-tier="prod" data-tab="settings" data-i18n="nav.more">Settings</button>
-  </div>
-  </nav>
 
   <main id="main" tabindex="-1">
   <!-- ===== HOME TAB ===== -->
@@ -120,33 +123,6 @@
         </div>
       </details>
 
-      <!-- Recent Sources -->
-      <div class="home-recent card">
-        <div class="home-section-title" data-i18n="home.section.recent_sources">Recent Sources</div>
-        <div id="home-recent-list" class="home-recent-list">
-          <div class="loading-panel"><div class="spinner-panel"></div></div>
-        </div>
-      </div>
-
-      <!-- Quick Actions + Pinned Chunks -->
-      <div class="home-bottom-row">
-        <div class="home-quick card">
-          <div class="home-section-title" data-i18n="home.section.quick_actions">Quick Actions</div>
-          <div class="home-quick-actions">
-            <button id="home-search-btn" class="btn-ghost" data-i18n="home.action.search" data-i18n-title="home.action.search_title" title="Open the Search tab">Open Search</button>
-            <button id="home-index-btn" class="btn-ghost" data-i18n="home.action.index" data-i18n-title="home.action.index_title" title="Open the Index tab">Open Index</button>
-            <button id="home-reindex-btn" class="btn-ghost" data-i18n="home.action.reindex" data-i18n-title="home.action.reindex_title" title="Open Index and enable Force re-index. Indexing does not start until you run it.">Prepare Full Re-index</button>
-            <button id="home-export-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.export" data-i18n-title="home.action.export_title" title="Open Settings to the Export / Import section">Open Export</button>
-            <button id="home-dedup-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.dedup" data-i18n-title="home.action.dedup_title" title="Open Settings to the Deduplicate section. The scan does not start automatically.">Open Dedup Scan</button>
-            <button id="home-tags-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.tags" data-i18n-title="home.action.tags_title" title="Open the Tags tab">Open Tags</button>
-          </div>
-        </div>
-        <div class="home-pinned card">
-          <div class="home-section-title" data-i18n="home.section.pinned_chunks">Pinned Chunks</div>
-          <div id="home-pinned-list" class="home-pinned-list"></div>
-        </div>
-      </div>
-
       <!-- Stats Cards -->
       <div class="home-stats-row">
         <div class="stat-card card">
@@ -172,6 +148,33 @@
         <div class="stat-card card" data-ui-tier="dev" hidden>
           <div class="stat-value" id="home-scratch">—</div>
           <div class="stat-label" data-i18n="home.stat.working_memory">Working Memory</div>
+        </div>
+      </div>
+
+      <!-- Recent Sources -->
+      <div class="home-recent card">
+        <div class="home-section-title" data-i18n="home.section.recent_sources">Recent Sources</div>
+        <div id="home-recent-list" class="home-recent-list">
+          <div class="loading-panel"><div class="spinner-panel"></div></div>
+        </div>
+      </div>
+
+      <!-- Quick Actions + Pinned Chunks -->
+      <div class="home-bottom-row">
+        <div class="home-quick card">
+          <div class="home-section-title" data-i18n="home.section.quick_actions">Quick Actions</div>
+          <div class="home-quick-actions">
+            <button id="home-search-btn" class="btn-ghost" data-i18n="home.action.search" data-i18n-title="home.action.search_title" title="Open the Search tab">Open Search</button>
+            <button id="home-index-btn" class="btn-ghost" data-i18n="home.action.index" data-i18n-title="home.action.index_title" title="Open the Index tab">Open Index</button>
+            <button id="home-reindex-btn" class="btn-ghost" data-i18n="home.action.reindex" data-i18n-title="home.action.reindex_title" title="Open Index and enable Force re-index. Indexing does not start until you run it.">Prepare Full Re-index</button>
+            <button id="home-export-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.export" data-i18n-title="home.action.export_title" title="Open Settings to the Export / Import section">Open Export</button>
+            <button id="home-dedup-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.dedup" data-i18n-title="home.action.dedup_title" title="Open Settings to the Deduplicate section. The scan does not start automatically.">Open Dedup Scan</button>
+            <button id="home-tags-btn" class="btn-ghost" data-ui-adv="advanced" data-i18n="home.action.tags" data-i18n-title="home.action.tags_title" title="Open the Tags tab">Open Tags</button>
+          </div>
+        </div>
+        <div class="home-pinned card">
+          <div class="home-section-title" data-i18n="home.section.pinned_chunks">Pinned Chunks</div>
+          <div id="home-pinned-list" class="home-pinned-list"></div>
         </div>
       </div>
 
@@ -685,7 +688,6 @@
 
         <!-- Context Gateway: Overview -->
         <div class="settings-section active" id="settings-ctx-overview">
-          <p class="settings-section-desc" data-i18n="settings.ctx.overview_desc">Pick a section in the sidebar to pull what you already have, or create something new — then push it out to Claude Code, Codex, and your other detected runtimes.</p>
           <div class="tab-help-bar" id="help-ctx-overview" role="status" hidden>
             <span class="tab-help-bar-text" data-i18n="settings.ctx.primer">Edit skills, commands, and subagents in the Store (.memtomem/). Use Push to copy them to Runtimes such as Claude Code, Codex, and Kimi. Use Pull to bring a runtime’s copy back into the Store. Each operation copies changes in one direction.</span>
             <button class="tab-help-bar-dismiss" data-help-tab="ctx-overview" data-i18n-title="common.dismiss_help" data-i18n-aria-label="common.dismiss_help" title="Dismiss help" aria-label="Dismiss help">✕</button>
@@ -710,6 +712,7 @@
                       data-i18n-aria-label="settings.ctx.sync_all_aria">Push All</button>
             </div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.overview_desc">Pick a section in the sidebar to pull what you already have, or create something new — then push it out to Claude Code, Codex, and your other detected runtimes.</p>
           <!-- Sync All per-phase progress + result summary (ADR-0021 §C).
                Sibling of #ctx-overview-content so the post-sync overview
                reload doesn't wipe the summary. Populated by context-gateway.js
@@ -724,7 +727,6 @@
              global inventory + a READ-ONLY pull-direction drift summary; Pull is
              a leaf action into the shared #ctx-pull-modal. -->
         <div class="settings-section" id="settings-ctx-global">
-          <p class="settings-section-desc" data-i18n="settings.ctx.global_desc">Your user-tier Store (~/.memtomem) — the skills, subagents, and commands shared across every project. Detection is automatic; Pull to bring a tool's copy back into the Store.</p>
           <div class="ctx-header">
             <div class="ctx-header-title">
               <h2 data-i18n="settings.ctx.global_title">Global library</h2>
@@ -735,12 +737,12 @@
                     data-i18n-title="settings.ctx.refresh_tooltip"
                     data-i18n-aria-label="settings.ctx.refresh_aria">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.global_desc">Your user-tier Store (~/.memtomem) — the skills, subagents, and commands shared across every project. Detection is automatic; Pull to bring a tool's copy back into the Store.</p>
           <div id="ctx-global-content"></div>
         </div>
 
         <!-- Context Gateway: Projects (Portal) -->
         <div class="settings-section" id="settings-ctx-projects">
-          <p class="settings-section-desc" data-i18n="settings.ctx.portal_desc">Browse, switch, rename, and unregister the projects memtomem tracks. Health shows which roots are missing or not yet initialized.</p>
           <div class="ctx-header">
             <h2 data-i18n="settings.ctx.portal_title">Projects</h2>
             <div>
@@ -754,13 +756,13 @@
                       data-i18n-aria-label="settings.ctx.portal_add_project_aria">Add Project</button>
             </div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.portal_desc">Browse, switch, rename, and unregister the projects memtomem tracks. Health shows which roots are missing or not yet initialized.</p>
           <div id="ctx-portal-heading-chips" class="ctx-portal-heading-chips"></div>
           <div id="ctx-projects-list"></div>
         </div>
 
         <!-- Context Gateway: Skills -->
         <div class="settings-section" id="settings-ctx-skills">
-          <p class="settings-section-desc" data-i18n="settings.ctx.skills_desc">Reusable workflows stored in .memtomem/skills/ and pushed to each runtime's skills folder (.claude/skills/ etc.).</p>
           <div class="ctx-header">
             <h2 data-i18n="settings.ctx.skills_title">Skills</h2>
             <!-- rank 21: artifact-section toolbars render from one source
@@ -772,6 +774,7 @@
                  write-block sweep, and i18n applyDOM are unchanged. -->
             <div class="ctx-toolbar" data-type="skills"></div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.skills_desc">Reusable workflows stored in .memtomem/skills/ and pushed to each runtime's skills folder (.claude/skills/ etc.).</p>
           <div id="ctx-skills-status"></div>
           <div id="ctx-skills-list"></div>
           <div id="ctx-skills-detail" hidden></div>
@@ -779,11 +782,11 @@
 
         <!-- Context Gateway: Commands -->
         <div class="settings-section" id="settings-ctx-commands">
-          <p class="settings-section-desc" data-i18n="settings.ctx.commands_desc">Project slash commands stored in .memtomem/commands/ and pushed to each runtime's commands folder (.claude/commands/ etc.).</p>
           <div class="ctx-header">
             <h2 data-i18n="settings.ctx.commands_title">Commands</h2>
             <div class="ctx-toolbar" data-type="commands"></div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.commands_desc">Project slash commands stored in .memtomem/commands/ and pushed to each runtime's commands folder (.claude/commands/ etc.).</p>
           <div id="ctx-commands-status"></div>
           <div id="ctx-commands-list"></div>
           <div id="ctx-commands-detail" hidden></div>
@@ -791,11 +794,11 @@
 
         <!-- Context Gateway: Agents -->
         <div class="settings-section" id="settings-ctx-agents">
-          <p class="settings-section-desc" data-i18n="settings.ctx.agents_desc">Specialized subagents stored in .memtomem/agents/ and pushed to each runtime's agents folder (.claude/agents/ etc.).</p>
           <div class="ctx-header">
             <h2 data-i18n="settings.ctx.agents_title">Subagents</h2>
             <div class="ctx-toolbar" data-type="agents"></div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.agents_desc">Specialized subagents stored in .memtomem/agents/ and pushed to each runtime's agents folder (.claude/agents/ etc.).</p>
           <div id="ctx-agents-status"></div>
           <div id="ctx-agents-list"></div>
           <div id="ctx-agents-detail" hidden></div>
@@ -803,11 +806,11 @@
 
         <!-- Context Gateway: MCP Servers -->
         <div class="settings-section" id="settings-ctx-mcp-servers">
-          <p class="settings-section-desc" data-i18n="settings.ctx.mcp_servers_desc">MCP server definitions stored in .memtomem/mcp-servers/ and pushed to the project's .mcp.json. Project-scoped only — a single store, with no user-level copy.</p>
           <div class="ctx-header">
             <h2><span data-i18n="settings.ctx.mcp_servers_title">MCP Servers</span> <span class="help-tip" data-help-i18n="glossary.mcp" tabindex="0" role="img" aria-label="MCP (Model Context Protocol) is the open standard memtomem uses to expose memory tools to AI assistants.">i</span></h2>
             <div class="ctx-toolbar" data-type="mcp-servers"></div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.mcp_servers_desc">MCP server definitions stored in .memtomem/mcp-servers/ and pushed to the project's .mcp.json. Project-scoped only — a single store, with no user-level copy.</p>
           <div id="ctx-mcp-servers-status"></div>
           <div id="ctx-mcp-servers-list"></div>
           <div id="ctx-mcp-servers-detail" hidden></div>
@@ -817,7 +820,6 @@
              GLOBAL ~/.memtomem-wiki repo. No ctx-toolbar / project-tier bar:
              this surface is host-global, not project-scoped. -->
         <div class="settings-section" id="settings-ctx-wiki">
-          <p class="settings-section-desc" data-i18n="settings.ctx.wiki_desc">Browse skills, subagents, and commands in the global wiki (~/.memtomem-wiki). The wiki is a separate Git repository from your ~/.memtomem store and configuration. Select Install to copy a snapshot into the current project's .memtomem/ store.</p>
           <div class="ctx-header">
             <div class="ctx-header-title">
               <h2 data-i18n="settings.ctx.wiki_title">Wiki</h2>
@@ -830,6 +832,7 @@
               <button type="button" id="wiki-refresh-btn" class="btn-ghost btn-sm" data-i18n="common.refresh">Refresh</button>
             </div>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.ctx.wiki_desc">Browse skills, subagents, and commands in the global wiki (~/.memtomem-wiki). The wiki is a separate Git repository from your ~/.memtomem store and configuration. Select Install to copy a snapshot into the current project's .memtomem/ store.</p>
           <div id="wiki-status"></div>
           <div id="wiki-list"></div>
           <div id="wiki-detail" hidden></div>
@@ -837,7 +840,6 @@
 
         <!-- Hooks Sync section -->
         <div class="settings-section" id="settings-hooks-sync">
-          <p class="settings-section-desc" data-i18n="settings.hooks.desc">Lifecycle hooks run a command on events like a tool call or session end, stored in .memtomem/settings.json and applied to the active runtime only.</p>
           <div class="hooks-sync-header">
             <h2 data-i18n="settings.hooks.title">Hooks</h2>
             <button id="hooks-sync-btn" class="btn-primary"
@@ -845,6 +847,7 @@
                     data-i18n-title="settings.hooks.sync_now_tooltip"
                     data-i18n-aria-label="settings.hooks.sync_now_aria">Sync Now</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.hooks.desc">Lifecycle hooks run a command on events like a tool call or session end, stored in .memtomem/settings.json and applied to the active runtime only.</p>
           <div id="hooks-sync-status"></div>
           <!-- ADR-0010 §3 read-only signal: memtomem-managed hooks duplicated
                across tiers (filled from the GET /api/settings-sync payload's
@@ -1159,13 +1162,13 @@
 
         <!-- Namespaces section -->
         <div class="settings-section" id="settings-namespaces">
+          <div class="ns-header">
+            <h2 data-i18n="settings.ns.title">Namespaces</h2>
+            <button id="ns-refresh-btn" class="btn-ghost" data-i18n="settings.ns.refresh">Refresh</button>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.ns.desc">Organize memories by namespace and review chunk counts per group.</p>
           <div class="ns-layout">
             <div id="ns-config-info" class="config-hint" hidden></div>
-            <div class="ns-header">
-              <h2 data-i18n="settings.ns.title">Namespaces</h2>
-              <button id="ns-refresh-btn" class="btn-ghost" data-i18n="settings.ns.refresh">Refresh</button>
-            </div>
             <!-- Collapsed-by-default reference for the provider namespace labels
                  a user sees in the list below. The labels are literal code, so the
                  <dt><code> cells carry no data-i18n; only the <dd> descriptions are
@@ -1203,6 +1206,9 @@
 
         <!-- Dedup section -->
         <div class="settings-section" id="settings-dedup">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.nav.dedup">Deduplicate</h2>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.dedup.desc">Find near-duplicate chunks by similarity threshold and merge or skip them.</p>
           <p class="settings-preflight-note" data-i18n="settings.dedup.preflight">Scan previews candidates only. Merge buttons appear on reviewed pairs and delete only the duplicate chunk you choose.</p>
           <div class="dedup-controls">
@@ -1235,6 +1241,9 @@
 
         <!-- Decay section -->
         <div class="settings-section" id="settings-decay">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.nav.decay">Age-out</h2>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.decay.desc">Expire chunks older than a cutoff date, optionally filtered by source path.</p>
           <p class="settings-preflight-note" data-i18n="settings.decay.preflight">Run Scan first. Expire stays disabled until the current filters have a reviewed candidate count.</p>
           <div id="decay-config-status" class="config-status" hidden></div>
@@ -1266,6 +1275,9 @@
 
         <!-- Reset section -->
         <div class="settings-section" id="settings-reset">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.nav.reset">Reset Database</h2>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.reset.desc">Permanently delete all memory data and reinitialize the database. Embedding config is kept.</p>
           <div class="reset-panel">
             <div class="reset-warning">
@@ -1287,11 +1299,11 @@
 
         <!-- Harness: Sessions -->
         <div class="settings-section" id="settings-harness-sessions">
-          <p class="settings-section-desc" data-i18n="settings.sessions.desc">Browse episodic session history and per-session event timelines.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.sessions.title">Episodic Sessions</h2>
             <button id="sessions-refresh-btn" class="btn-ghost" data-i18n="settings.sessions.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.sessions.desc">Browse episodic session history and per-session event timelines.</p>
           <div id="sessions-list" class="harness-list">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1306,11 +1318,11 @@
 
         <!-- Harness: Search Runs (Quality Lab #1801) -->
         <div class="settings-section" id="settings-harness-search-runs">
-          <p class="settings-section-desc" data-i18n="settings.search_runs.desc">Inspect observed search runs and attach relevance judgments for the Quality Lab.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.search_runs.title">Search Runs</h2>
             <button id="search-runs-refresh-btn" class="btn-ghost" data-i18n="settings.search_runs.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.search_runs.desc">Inspect observed search runs and attach relevance judgments for the Quality Lab.</p>
           <div id="search-runs-list" class="harness-list">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1325,12 +1337,12 @@
 
         <!-- Harness: Quality Lab (#1802 PR-5) -->
         <div class="settings-section" id="settings-harness-quality">
-          <p class="settings-section-desc" data-i18n="settings.quality.desc">Durable evaluation cases promoted from labeled search runs; replay them into a deterministic retrieval-quality report.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.quality.title">Quality Lab</h2>
             <button id="quality-refresh-btn" class="btn-ghost" data-i18n="settings.quality.refresh">Refresh</button>
             <button id="quality-replay-btn" class="btn-ghost" data-i18n="settings.quality.replay">Run replay</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.quality.desc">Durable evaluation cases promoted from labeled search runs; replay them into a deterministic retrieval-quality report.</p>
           <div id="quality-cases-list" class="harness-list">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1345,11 +1357,11 @@
 
         <!-- Harness: Working Memory -->
         <div class="settings-section" id="settings-harness-scratch">
-          <p class="settings-section-desc" data-i18n="settings.scratch.desc">Ephemeral key-value scratch pad with optional TTL, promotable to long-term memory.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.scratch.title">Working Memory</h2>
             <button id="scratch-refresh-btn" class="btn-ghost" data-i18n="settings.scratch.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.scratch.desc">Ephemeral key-value scratch pad with optional TTL, promotable to long-term memory.</p>
           <div class="scratch-add-row">
             <input id="scratch-key" type="text" data-i18n-placeholder="settings.scratch.key_placeholder" placeholder="Key" class="w-120" />
             <input id="scratch-value" type="text" data-i18n-placeholder="settings.scratch.value_placeholder" placeholder="Value" />
@@ -1364,11 +1376,11 @@
 
         <!-- Harness: Procedures -->
         <div class="settings-section" id="settings-harness-procedures">
-          <p class="settings-section-desc" data-i18n="settings.procedures.desc">Saved procedures (recipes) available for recall.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.procedures.title">Procedures</h2>
             <button id="procedures-refresh-btn" class="btn-ghost" data-i18n="settings.procedures.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.procedures.desc">Saved procedures (recipes) available for recall.</p>
           <div id="procedures-list" class="harness-list">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1376,11 +1388,11 @@
 
         <!-- Harness: Health -->
         <div class="settings-section" id="settings-harness-health">
-          <p class="settings-section-desc" data-i18n="settings.health.desc">Memory health report — coverage, dead chunks, session stats. Includes watchdog run.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.health.title">Memory Health</h2>
             <button id="health-refresh-btn" class="btn-ghost" data-i18n="settings.health.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.health.desc">Memory health report — coverage, dead chunks, session stats. Includes watchdog run.</p>
           <div id="health-report" class="harness-health">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1402,11 +1414,11 @@
 
         <!-- Redaction stats section (ADR-0006 Axis E.1 audit surface) -->
         <div class="settings-section" id="settings-redaction">
-          <p class="settings-section-desc" data-i18n="settings.redaction.desc">Process-lifetime counts from the secret-redaction gate — how many writes were passed, blocked, or bypassed (Index without privacy gate), per surface. Resets on restart.</p>
           <div class="harness-header">
             <h2 data-i18n="settings.redaction.title">Redaction Stats</h2>
             <button id="redaction-stats-refresh-btn" class="btn-ghost" data-i18n="settings.redaction.refresh">Refresh</button>
           </div>
+          <p class="settings-section-desc" data-i18n="settings.redaction.desc">Process-lifetime counts from the secret-redaction gate — how many writes were passed, blocked, or bypassed (Index without privacy gate), per surface. Resets on restart.</p>
           <div id="redaction-stats-report" class="harness-health">
             <div class="loading-panel"><div class="spinner-panel"></div></div>
           </div>
@@ -1414,10 +1426,13 @@
 
         <!-- Export/Import section -->
         <div class="settings-section" id="settings-export">
+          <div class="settings-page-header">
+            <h2 data-i18n="settings.nav.export_import">Export / Import</h2>
+          </div>
           <p class="settings-section-desc" data-i18n="settings.export.desc">Export filtered chunks to a JSON bundle or import a bundle to re-index.</p>
           <div class="export-layout">
             <div class="export-card card">
-              <h2 data-i18n="settings.export.title">Export</h2>
+              <h3 data-i18n="settings.export.title">Export</h3>
               <p class="export-hint" data-i18n="settings.export.preflight">Preview the filters before downloading so the bundle size is explicit.</p>
               <div class="export-filters">
                 <label class="field-label" for="exp-source" data-i18n="settings.export.source_label">Source Filter</label>
@@ -1442,7 +1457,7 @@
               <div id="exp-msg" class="status-msg" hidden></div>
             </div>
             <div class="export-card card">
-              <h2 data-i18n="settings.import.title">Import</h2>
+              <h3 data-i18n="settings.import.title">Import</h3>
               <p class="export-hint" data-i18n="settings.import.hint">Upload a memtomem_export.json bundle to re-index its chunks.</p>
               <label class="field-label" data-i18n="settings.import.file_label">Bundle File (.json)</label>
               <div class="custom-file-input">
@@ -1496,10 +1511,12 @@
         </div>
         <input id="tags-search" type="text" data-i18n-placeholder="tags.filter_placeholder" placeholder="Filter tags..." autocomplete="off" />
         <div class="tags-sort-row">
+          <div class="tags-sort-seg">
           <button class="tags-sort-btn btn-ghost btn-xs btn-active" data-sort="count-desc" data-i18n-title="tags.sort_count_desc_title" data-i18n-aria-label="tags.sort_count_desc_title" title="Sort by count descending" aria-label="Sort by count descending" data-i18n="tags.sort_count_desc">Count&#8595;</button>
           <button class="tags-sort-btn btn-ghost btn-xs" data-sort="count-asc" data-i18n-title="tags.sort_count_asc_title" data-i18n-aria-label="tags.sort_count_asc_title" title="Sort by count ascending" aria-label="Sort by count ascending" data-i18n="tags.sort_count_asc">Count&#8593;</button>
           <button class="tags-sort-btn btn-ghost btn-xs" data-sort="az" data-i18n-title="tags.sort_az_title" data-i18n-aria-label="tags.sort_az_title" title="Sort alphabetically A-Z" aria-label="Sort alphabetically A-Z" data-i18n="tags.sort_az">A-Z</button>
           <button class="tags-sort-btn btn-ghost btn-xs" data-sort="za" data-i18n-title="tags.sort_za_title" data-i18n-aria-label="tags.sort_za_title" title="Sort alphabetically Z-A" aria-label="Sort alphabetically Z-A" data-i18n="tags.sort_za">Z-A</button>
+          </div>
           <button type="button" id="tags-hide-system-btn" class="btn-ghost btn-xs tags-system-toggle btn-active" aria-pressed="true" hidden></button>
         </div>
         <div id="tags-stats" class="tags-stats" hidden></div>
@@ -1608,6 +1625,8 @@
     <div id="tl-msg" class="status-msg" hidden></div>
   </div>
   </main>
+  </div>
+  </div>
 
 
   <!-- Expand Modal (I2) -->
@@ -1997,13 +2016,13 @@
   <script src="/vendor/prism-yaml.min.js?v=1"></script>
   <script src="/i18n.js?v=8"></script>
   <script src="/icons.js?v=1"></script>
-  <script src="/app.js?v=257"></script>
+  <script src="/app.js?v=265"></script>
   <script src="/chunk-progress.js?v=1"></script>
-  <script src="/settings-config.js?v=40"></script>
+  <script src="/settings-config.js?v=41"></script>
   <script src="/sources-memory-dirs.js?v=25"></script>
   <script src="/settings-maintenance.js?v=14"></script>
-  <script src="/settings-namespaces.js?v=30"></script>
-  <script src="/settings-harness.js?v=17"></script>
+  <script src="/settings-namespaces.js?v=31"></script>
+  <script src="/settings-harness.js?v=18"></script>
   <script src="/settings-hooks-watchdog.js?v=33"></script>
   <script src="/timeline.js?v=6"></script>
   <script src="/context-gateway-core.js?v=8"></script>

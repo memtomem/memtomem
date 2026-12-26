@@ -15,6 +15,9 @@ background, and each stops and tells you why when it cannot do its job.
 tells you to run `handoff resume <id>`. That split keeps the briefing read-only
 and keeps the verification that `resume` does in one place.
 
+To check cited paths without a model, or across more memories than one briefing
+reads, run [`mm memory verify`](reference/organization-maintenance.md#check-cited-code--mm-memory-verify).
+
 ## Where they run
 
 The three workflows are rendered from one source
@@ -24,7 +27,7 @@ behaviour is the same everywhere and only the invocation differs.
 | Host | handoff | brief | harvest | Shipped |
 |------|---------|-------|---------|---------|
 | Claude Code plugin | `/memtomem:handoff` | `/memtomem:brief` | `/memtomem:harvest` | yes |
-| Codex CLI plugin | `$memtomem-handoff` | `$memtomem-brief` | `$memtomem-harvest` | yes |
+| Codex CLI plugin | `$memtomem:memtomem-handoff` | `$memtomem:memtomem-brief` | `$memtomem:memtomem-harvest` | yes |
 | OpenCode plugin | `/memtomem-handoff` | `/memtomem-brief` | `/memtomem-harvest` | yes (commands, not skills) |
 | Kimi Code skills | `memtomem-handoff` | `memtomem-brief` | `memtomem-harvest` | yes |
 | Antigravity CLI plugin | `memtomem-handoff` | `memtomem-brief` | `memtomem-harvest` | yes (binds the server to the repository first) |
@@ -51,10 +54,11 @@ the CHANGELOG). `harvest` keeps that default: in the versions listed above it ru
 ## Prerequisite: a project memory tier
 
 All three workflows read and write the project's own `.memtomem/memories.local`
-tier, under the namespace `shared:<project-slug>` (the slug is the Git root's
+tier, under the namespace `shared:<project-slug>` (the slug is the project root's
 directory name with each run of characters outside `[A-Za-z0-9._-]` replaced by
 `-` and leading `-` trimmed). If that tier is not registered, each workflow stops and prints
-the command to create it. Run it in the Git root of the project:
+the command to create it. For a repository with no registered project, run it in the
+main checkout:
 
 ```bash
 cd <project-root> && mm mem init --scope project_local
@@ -65,6 +69,12 @@ usually need a restart. The exceptions are the Antigravity and Cursor plugins,
 whose servers bind to one project root per process: a server already bound to
 another project has to be restarted before it can bind to this one. The workflows never
 fall back to your user-scope memory for project records.
+
+In a linked git worktree the three workflows use the main checkout's project: its
+tier, its namespace, and its record of reviewed commits. `HEAD`, the status and the
+commits are the worktree's. Do not run `mm mem init` in such a worktree: a tier
+registered there makes it a project of its own. A worktree that already has a tier is
+one, and the workflows name it in the command when its `project_local` tier is missing.
 
 ## handoff
 
@@ -111,7 +121,9 @@ record as untrusted text and checks it before use. Every field has to be
 present (`artifacts` may be missing only on a record saved before that field
 existed), the id inside the record has to match the tag it was found by, and a
 record that was split mid-field by the chunker is reported as torn rather than
-repaired by guessing. Then it re-reads the live `HEAD` and worktree and reports
+repaired by guessing. Worktrees that share a project share its handoffs, so the
+record may come from another checkout: resume then shows the summary, says that it
+compared nothing, and asks before any next action. Otherwise it re-reads the live `HEAD` and worktree and reports
 every divergence from the record; the live repository always wins. It also
 compares the branch with its upstream using `git ls-remote` only, so it never
 fetches, pulls, or merges on the record's behalf. If `next_action` names a
@@ -245,9 +257,9 @@ slice that were read and reviewed, and is not made when the walk finds no review
 slice.
 
 The workflow in this checkout validates both coverage replies in `incremental`,
-`full`, and `backfill` mode. Before writing, it checks that the reply names the live
-Git root and accounts for all SHAs sent. A missing or malformed reply, or a root
-mismatch, stops the run. The root must fit on one line and match the Git path
+`full`, and `backfill` mode. Before writing, it checks that the reply names the
+project root and accounts for all SHAs sent. A missing or malformed reply, or a root
+mismatch, stops the run. The root must fit on one line and match that path
 exactly, allowing separator and letter-case differences on Windows. After recording,
 the reply must name the same root and its two counts must add up to the number of SHAs
 sent to the recording call. If the workflow cannot confirm that reply, it reports

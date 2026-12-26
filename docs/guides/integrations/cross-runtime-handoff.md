@@ -66,13 +66,17 @@ In Claude Code:
 In Codex CLI:
 
 ```text
-Use $memtomem-handoff to resume the newest handoff for codex-cli.
+Use $memtomem:memtomem-handoff to resume the newest handoff for codex-cli.
 ```
+
+`memtomem:` is the plugin's name, which Codex CLI puts in front of every skill a
+plugin ships. If you copied the skill to `~/.agents/skills` instead, call it
+without that prefix: `$memtomem-handoff`.
 
 After the intended Codex work, save for Kimi:
 
 ```text
-Use $memtomem-handoff to save this work for kimi-code.
+Use $memtomem:memtomem-handoff to save this work for kimi-code.
 ```
 
 In Kimi Code:
@@ -97,7 +101,9 @@ report one), and, for a record over the 850-character size target, its weighted 
 with each Korean, Japanese, or Chinese character counted as two. A save that `mem_add` refuses, or that ends in an error, must
 report that result unchanged, with no file or chunk count added. Each
 resume must report whether the stored project root, Git commit, and worktree
-summary agree with the live repository. Resolve divergence from Git before
+summary agree with the live repository. For a record saved in another checkout it names
+that checkout instead, says that the commit and summary were not compared, and asks where
+to continue. Resolve divergence from Git before
 continuing.
 
 ## 4. Pilot acceptance checklist

@@ -229,7 +229,8 @@ def nested():
 #: ``update_chunks_scope_for_source``, ``_carry_policy_summary``, ``_run`` (the
 #: worker of ``rebuild_fts``), ``_rewrite_fts_source_text`` and ``_move`` (pinned
 #: in ``test_legacy_source_keys_reopen.py``). The rest read the table, delete
-#: from it, or create it.
+#: from it, or create it. ``_run`` also drops it before creating it again; the
+#: statement that creates it is the module-level ``CREATE_CHUNKS_FTS_SQL``.
 _KNOWN_MENTIONS = Counter(
     {
         ("indexing/source_receipt.py", "state_as_stored"): 1,
@@ -239,6 +240,7 @@ _KNOWN_MENTIONS = Counter(
         ("storage/sqlite_backend.py", "_carry_policy_summary"): 1,
         ("storage/sqlite_backend.py", "_delete_policy_summaries_for_source"): 1,
         ("storage/sqlite_backend.py", "_run"): 2,
+        ("storage/sqlite_backend.py", "_stored_statement"): 1,
         ("storage/sqlite_backend.py", "delete_by_source"): 1,
         ("storage/sqlite_backend.py", "delete_chunks"): 1,
         ("storage/sqlite_backend.py", "reset_all"): 6,
@@ -246,8 +248,8 @@ _KNOWN_MENTIONS = Counter(
         ("storage/sqlite_backend.py", "upsert_chunks"): 3,
         ("storage/sqlite_namespace.py", "_delete_chunk_rows"): 1,
         ("storage/sqlite_schema.py", "_migrate_chunks_uniqueness"): 1,
+        ("storage/sqlite_schema.py", "<module>"): 2,
         ("storage/sqlite_schema.py", "_rewrite_fts_source_text"): 2,
-        ("storage/sqlite_schema.py", "create_tables"): 1,
         ("storage/sqlite_search_ops.py", "_query"): 2,
         ("storage/sqlite_search_ops.py", "_restrict_to_column"): 1,
     }

@@ -212,6 +212,7 @@ describe('detail editor edits source text (#3071)', () => {
     // The saved row is gone: its id may not survive the re-index.
     expect(window.document.querySelector(`.result-item[data-id="${A}"]`)).toBe(null);
     expect(window.STATE.lastResults).toEqual([]);
+    expect(window.document.getElementById('d-similar-btn').disabled).toBe(true);
   });
 
   it('the editor is read-only while its save is in flight', async () => {
@@ -343,6 +344,75 @@ describe('source-browser card editor (#3071)', () => {
     // B, open with a draft in the detail panel, is left alone.
     expect(window.STATE.selectedChunkId).toBe(B);
     expect(window.document.getElementById('d-editor').value).toBe('B draft');
+  });
+
+  it.each(['similar', 'source-chunks'])('a late %s response cannot replace a post-save list (#3079)', async (panel) => {
+    const { window } = await boot({
+      sources: { [A]: () => ok({ text: SOURCE_A, base_hash: HASH_A }) },
+    });
+    const el = id => window.document.getElementById(id);
+    el('source-chunks-panel').scrollIntoView = () => {};
+    const button = el(panel === 'similar' ? 'd-similar-btn' : 'd-source-btn');
+    const response = text => ok(panel === 'similar'
+      ? { results: [result(A, text)] }
+      : { chunks: [result(A, text).chunk] });
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const upstream = window.fetch;
+    let calls = 0;
+    window.fetch = async (input, opts) => {
+      const url = String(input);
+      if (url.includes('/api/chunks?source=') && url.includes('limit=500')) {
+        return ok({ chunks: [result(B, 'B indexed').chunk] });
+      }
+      if (url.includes('/similar?') || url.includes('/api/chunks?source=')) {
+        return ++calls === 1 ? pending : response('fresh');
+      }
+      return upstream(input, opts);
+    };
+    try {
+      window.showDetail(result(B, 'B indexed'));
+      button.click();
+      await settle(window);
+      expect(calls).toBe(1);
+      el(panel + '-close-btn').click();
+      await saveCard(window, A, 'A edited');
+      button.click();
+      await settle(window);
+      expect(el(panel + '-list').textContent).toContain('fresh');
+      release(response('obsolete'));
+      await settle(window);
+      expect(el(panel + '-list').textContent).toContain('fresh');
+    } finally {
+      release(response('obsolete'));
+      window.close();
+    }
+  });
+
+  it('a live selection beyond the source navigation limit can still find neighbours', async () => {
+    const { window } = await boot({
+      sources: { [A]: () => ok({ text: SOURCE_A, base_hash: HASH_A }) },
+    });
+    const upstream = window.fetch;
+    const chunks = Array.from({ length: 500 }, (_, i) => result(String(i), 'other').chunk);
+    let release;
+    const lookup = new Promise(resolve => { release = resolve; });
+    window.fetch = async (input, opts) => {
+      if (String(input).includes('/api/chunks?source=')) return ok({ chunks, total: 501 });
+      if (String(input).endsWith('/api/chunks/' + B)) return lookup;
+      return upstream(input, opts);
+    };
+    try {
+      window.showDetail(result(B, 'B indexed'));
+      const button = window.document.getElementById('d-similar-btn');
+      await saveCard(window, A, 'A edited');
+      expect(button.disabled).toBe(true);
+      release(ok(result(B, 'B indexed').chunk));
+      await settle(window);
+      expect(button.disabled).toBe(false);
+    } finally {
+      window.close();
+    }
   });
 
   it('closes the detail panel showing the saved chunk unless an edit is open there', async () => {

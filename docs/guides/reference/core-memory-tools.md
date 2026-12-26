@@ -273,7 +273,7 @@ Hybrid search combines exact keyword matches with results that match the meaning
 | `output_format` | `"compact"` (default), `"verbose"`, or `"structured"` (JSON with `hints` field) | `"structured"` |
 | `verbose` | Deprecated: use `output_format="verbose"`. A non-default `output_format` overrides it | `true` |
 | `scope` | Memory tier filter: one value, comma list, or glob; omitted uses user plus current-project tiers | `"user,project_local"`, `"project_*"` |
-| `rerank` | Per-call rerank control: `false` skips the cross-encoder rerank stage (fast path for latency-bounded callers); omitted/`true` follows server config — `true` cannot enable reranking the server has disabled | `false` |
+| `rerank` | Per-call rerank control: `false` skips the cross-encoder rerank stage (fast path for latency-bounded callers); omitted/`true` follows server config — `true` cannot enable reranking the server has disabled, or make an English-only model rerank a query in another script | `false` |
 | `record` | Per-call replay control (default `true`): `false` makes the search a background read for fan-out callers — no access-count increments, no query history, and caches neither read nor filled, so results can differ from a cached answer. Retrieval itself is unchanged | `false` |
 
 ```
@@ -286,12 +286,12 @@ mem_search(query="deploy pipeline", as_of="2025-Q3")    # historical query
 > Increase `top_k` when one call needs more results. When reranking is enabled,
 > the candidate pool is automatically computed from `rerank.oversample`,
 > `rerank.min_pool`, and `rerank.max_pool`, and is never smaller than `top_k`;
-> passing `rerank=false` skips reranking for the call and collapses that pool
-> to `top_k`. Post-rank filters can still reduce the final count.
+> passing `rerank=false`, or sending an English-only model a query in another
+> script, skips reranking for the call and collapses that pool to `top_k`. Post-rank filters can still reduce the final count.
 
 > **source_filter tip**: Use substrings like `"docs/adr"` or `".py"` for filtering. Glob patterns (`*`, `?`) are matched against the **full absolute path** via `fnmatch`, so `"*.py"` won't work as expected — use `".py"` instead.
 
-> **Search hints**: When you don’t specify a namespace (or pass `"!system"`), results are followed by a parenthesized hint if chunks were hidden in system namespaces (e.g. `archive:*`) or if the configured embedding dimension disagrees with what's in the database. A third hint — independent of namespace selection — appears when you pass `rerank=true` but the server has reranking disabled (`rerank.enabled=false`), since the parameter cannot force-enable it. A fourth, `semantic search failed for this query — results may be incomplete`, appears when the primary vector search fails (for example, if the embedding service is unreachable) and the search still returns results. Check the cause in the server log and the `output_format="verbose"` pipeline line. In `output_format="structured"` those hints are emitted as a `hints` array instead.
+> **Search hints**: When you don’t specify a namespace (or pass `"!system"`), results are followed by a parenthesized hint if chunks were hidden in system namespaces (e.g. `archive:*`) or if the configured embedding dimension disagrees with what's in the database. A third hint — independent of namespace selection — appears when you pass `rerank=true` but the results are un-reranked, because the server has reranking disabled (`rerank.enabled=false`) or its model reads English only and the query is in another script. The parameter cannot override either. A fourth, `semantic search failed for this query — results may be incomplete`, appears when the primary vector search fails (for example, if the embedding service is unreachable) and the search still returns results. Check the cause in the server log and the `output_format="verbose"` pipeline line. In `output_format="structured"` those hints are emitted as a `hints` array instead.
 
 > **Structured result fields**: each result in `output_format="structured"`
 > (from `mem_search` and `mem_recall`) carries where it came from:
@@ -414,7 +414,7 @@ This comparison predates `multilingual-e5-small`, which is now the ONNX default 
    {"embedding": {"model": "bge-m3", "dimension": 1024}}
    ```
    Defaults the E5 profile generated are released on the switch; E5 budgets or a `chunk_input_prefix` you set explicitly stay until you remove them.
-2. **Stop any running `mm web` / MCP server / `mm index` first** — resetting a live DB can leave old- and new-model vectors mixed (see [Switching Models on an Existing Index](../embeddings.md#switching-models-on-an-existing-index)).
+2. **Stop any running `mm web` / MCP server / `mm index` first** — one left running keeps the old model: it cannot index, searches by keyword only, and can make `mm index --force` skip a file it is embedding (see [Switching Models on an Existing Index](../embeddings.md#switching-models-on-an-existing-index)).
 3. Drop the old vectors and re-embed:
    ```
    mm embedding-reset --mode apply-current   # deletes all vectors

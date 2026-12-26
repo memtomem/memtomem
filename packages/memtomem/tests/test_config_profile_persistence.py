@@ -119,8 +119,9 @@ def test_editable_embedding_pin_is_not_its_own_baseline(
     assert baseline.embedding.onnx_batch_size == (4 if source == "override" else 12)
     save_config_overrides(cfg)
     assert (cfg.embedding.model_dump(), cfg.embedding.model_fields_set) == context_before
+    # A save that does not name the field leaves a pin the environment hides (#4415).
     assert ("onnx_batch_size" in json.loads(path.read_text())["embedding"]) == (
-        source == "override"
+        source != "fragment"
     )
     assert build_fresh_config(migrate=False).embedding.onnx_batch_size == 12
 
@@ -371,6 +372,24 @@ def test_show_can_inspect_a_profile_that_cannot_run(invalid_profile) -> None:
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
+def test_status_refuses_a_profile_that_show_accepts(
+    invalid_profile, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model-switch steps in docs/guides/embeddings.md rely on this before the reset."""
+    path, field, _ = invalid_profile
+    # Computed from HOME at import; without this, a missing real config is also exit 1.
+    monkeypatch.setattr("memtomem.cli._bootstrap._CONFIG_PATH", path)
+    reason = {
+        "chunk_input_prefix": "E5 chunk_input_prefix must be",
+        "chunk_model_tokens": "chunk_model_tokens <= 512",
+        "chunk_tokenizer_path": "E5 requires its pinned model tokenizer",
+        "chunk_context_tokens": "chunk model budget must exceed body plus context budgets",
+    }[field]
+    result = CliRunner().invoke(cli, ["status"])
+    assert result.exit_code == 1, result.output
+    assert reason in result.output
+
+
 def test_set_reports_profile_error_without_a_traceback(invalid_profile) -> None:
     path, _, _ = invalid_profile
     before = (path.read_bytes(), path.stat().st_mtime_ns)
@@ -470,7 +489,7 @@ async def test_mcp_persist_rollback_keeps_profile_budgets(
     monkeypatch.setattr(status_config, "_get_app_initialized", AsyncMock(return_value=app))
     real_save = config_mod.save_config_overrides
 
-    def locked(_config, _fields=None):
+    def locked(_config, _fields=None, **_kwargs):
         raise TimeoutError
 
     monkeypatch.setattr(config_mod, "save_config_overrides", locked)

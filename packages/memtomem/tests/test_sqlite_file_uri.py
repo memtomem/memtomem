@@ -181,8 +181,9 @@ async def test_all_uri_callers_pass_authority_free_uri(
     ro = memory_doctor_cmd._open_readonly_db(db_path)
     assert ro is not None
     ro.close()
+    memory_doctor_cmd._read_copy_groups(db_path)
 
-    assert len(seen_uris) == 4
+    assert len(seen_uris) == 5
     for uri in seen_uris:
         assert uri.startswith("file:")
         assert not uri.startswith("file://")

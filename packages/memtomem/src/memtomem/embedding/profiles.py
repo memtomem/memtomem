@@ -9,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from memtomem._file_access import expand_setting_path
 from memtomem.embedding.aliases import resolve_embedder_id
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
 
@@ -117,7 +118,7 @@ def is_tokenizer_identifier(value: str) -> bool:
 
 def resolve_tokenizer(path: str) -> Path:
     if not is_tokenizer_identifier(path):
-        return Path(path).expanduser().resolve()
+        return expand_setting_path("indexing.chunk_tokenizer_path", path).resolve()
     try:
         from huggingface_hub import hf_hub_download
     except ModuleNotFoundError as exc:
@@ -226,9 +227,10 @@ def minilm_snapshot() -> Path:
 def _e5_tokenizer_path(config: Mem2MemConfig) -> str:
     if config.embedding.onnx_variant == "fp32":
         return E5_TOKENIZER
-    return str(
-        (Path(config.embedding.onnx_artifact_path).expanduser() / "tokenizer.json").resolve()
+    artifact = expand_setting_path(
+        "embedding.onnx_artifact_path", config.embedding.onnx_artifact_path
     )
+    return str((artifact / "tokenizer.json").resolve())
 
 
 # The indexing fields a model profile derives. ``fill_e5_defaults`` sets them
@@ -325,10 +327,22 @@ def apply_e5_defaults(config: Mem2MemConfig) -> None:
     type(config.indexing).model_validate(config.indexing.model_dump())
 
 
-def artifact_manifest(directory: str, model: str, variant: str) -> dict[str, object]:
-    """Validate a locally exported artifact before trusting its identity."""
-    root = Path(directory).expanduser().resolve()
-    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+class ArtifactChangedError(ValueError):
+    """The artifact's manifest is not the one the caller took its identity from."""
+
+
+def artifact_manifest(
+    directory: str, model: str, variant: str, *, expected_digest: str | None = None
+) -> dict[str, object]:
+    """Validate a locally exported artifact before trusting its identity.
+
+    *expected_digest* is a :func:`variant_identity` result the manifest must still have.
+    """
+    root = expand_setting_path("embedding.onnx_artifact_path", directory).resolve()
+    raw = (root / "manifest.json").read_bytes()
+    if expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ArtifactChangedError("ONNX artifact manifest changed")
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("ONNX artifact manifest must be a JSON object")
     if data.get("model") != model or data.get("variant") != variant:
@@ -369,7 +383,9 @@ def variant_identity(directory: str) -> str:
     ``.resolve()`` matches ``artifact_manifest``, so the two agree on which file
     a given configured path names.
     """
-    manifest = (Path(directory).expanduser().resolve()) / "manifest.json"
+    manifest = (
+        expand_setting_path("embedding.onnx_artifact_path", directory).resolve() / "manifest.json"
+    )
     try:
         return hashlib.sha256(manifest.read_bytes()).hexdigest()
     except OSError as exc:
