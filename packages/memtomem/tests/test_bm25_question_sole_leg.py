@@ -6,12 +6,21 @@ returned alone, without the notes that each hold part of the answer.
 
 from __future__ import annotations
 
+import time
+from types import SimpleNamespace
+
 import pytest
 
 from helpers import isolate_memtomem_env, make_chunk
-from memtomem.config import Mem2MemConfig, SearchConfig
+from memtomem.config import (
+    Mem2MemConfig,
+    QueryExpansionConfig,
+    SearchConfig,
+    SessionSummaryConfig,
+)
 from memtomem.runtime import close_components, create_components
 from memtomem.search.pipeline import SearchPipeline
+from memtomem.storage import fts_tokenizer
 from memtomem.storage.fts_tokenizer import is_question
 
 CHANCE = "What pets does Nate have? They asked, then talked about the weather."
@@ -57,6 +66,7 @@ def test_questions(query):
         "container images host",
         "예산 결정",
         'what does "exact phrase" mean?',
+        "WHAT PLAN",
         "",
     ],
 )
@@ -68,44 +78,138 @@ async def _seed(storage) -> None:
     await storage.upsert_chunks([make_chunk(t, source=f"{i}.md") for i, t in enumerate(NOTES)])
 
 
-async def test_storage_skips_the_all_words_pass_only_for_a_sole_question(storage):
+def test_a_long_run_of_punctuation_takes_linear_time():
+    """Stripping it with ``[^\\w]+$`` tried every start: 9,000 took 0.3 s."""
+    word = "x" + "-" * 50_000 + "y"
+    start = time.process_time()
+    assert not is_question(f"{word} test")
+    assert time.process_time() - start < 2
+
+
+async def _found(storage, query, **kwargs) -> set[str]:
+    return {r.chunk.content for r in await storage.bm25_search(query, top_k=10, **kwargs)}
+
+
+async def test_any_word_skips_the_all_words_pass(storage):
     await _seed(storage)
-
-    async def found(query, **kwargs):
-        return {r.chunk.content for r in await storage.bm25_search(query, top_k=10, **kwargs)}
-
-    assert await found(QUESTION) == {CHANCE}
-    assert await found(QUESTION, sole_leg=True) == set(NOTES)
-    # Keywords still require every word first.
-    assert await found("nate pets", sole_leg=True) == {CHANCE, PART_2}
+    assert await _found(storage, QUESTION) == {CHANCE}
+    assert await _found(storage, QUESTION, any_word=True) == set(NOTES)
 
 
 @pytest.mark.parametrize(
-    "config, weights, sole",
+    "query, whole, part",
     [
-        (SearchConfig(), None, False),
-        (SearchConfig(enable_dense=False), None, True),
-        (SearchConfig(), [1.0, 0.0], True),
+        ("設定方法 一覧？", "設定方法の話、一覧", "設定だけ"),
+        ("数据库 备份？", "数据库的备份", "数据库迁移"),
     ],
-    ids=["hybrid", "dense-off", "dense-weight-0"],
 )
-async def test_the_pipeline_says_when_no_dense_search_runs(
-    storage, monkeypatch, config, weights, sole
+async def test_a_japanese_or_chinese_question(storage, query, whole, part):
+    await storage.upsert_chunks([make_chunk(whole, source="a.md"), make_chunk(part, source="b.md")])
+    assert is_question(query)
+    assert await _found(storage, query) == {whole}
+    assert await _found(storage, query, any_word=True) == {whole, part}
+
+
+async def test_a_file_name_still_needs_every_word(storage):
+    chunks = [make_chunk("unrelated", source="my-plan.md"), make_chunk("x", source="my-other.md")]
+    await storage.upsert_chunks(chunks)
+    assert await _found(storage, "my plan", any_word=True) == {"unrelated"}
+
+
+@pytest.mark.parametrize("installed", [True, False])
+async def test_a_kiwipiepy_store_keeps_the_all_words_pass(storage, monkeypatch, installed):
+    if installed:
+        kiwi = SimpleNamespace(
+            tokenize=lambda text: [SimpleNamespace(form=form) for form in text.split()]
+        )
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", kiwi)
+    monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", not installed)
+    storage.set_fts_tokenizer("kiwipiepy")
+    await storage.upsert_chunks(
+        [make_chunk("my plan", source="a.md"), make_chunk("my dog", source="b.md")]
+    )
+    assert await _found(storage, "my plan", any_word=True) == {"my plan"}
+
+
+@pytest.mark.parametrize(
+    "config, weights, query, expected",
+    [
+        (SearchConfig(), None, QUESTION, None),
+        (SearchConfig(enable_dense=False), None, QUESTION, True),
+        (SearchConfig(), [1.0, 0.0], QUESTION, True),
+        (SearchConfig(enable_dense=False), None, "nate pets", None),
+    ],
+    ids=["hybrid", "dense-off", "dense-weight-0", "keywords"],
+)
+async def test_the_pipeline_decides_for_every_bm25_call(
+    storage, monkeypatch, config, weights, query, expected
 ):
+    """The organic call, the session-summary lookup and the rescue agree."""
     await _seed(storage)
+    summary = make_chunk(CHANCE, namespace="archive:session:1", source="s.md")
+    target = make_chunk("unrelated", source="t.md")
+    await storage.upsert_chunks([summary, target])
+    await storage.add_chunk_link(
+        source_id=summary.id,
+        target_id=target.id,
+        link_type="summarizes",
+        namespace_target="default",
+    )
     calls = []
     real = storage.bm25_search
 
     async def spy(query, **kwargs):
-        calls.append(kwargs)
+        calls.append(kwargs.get("any_word"))
         return await real(query, **kwargs)
 
     monkeypatch.setattr(storage, "bm25_search", spy)
-    pipeline = SearchPipeline(storage=storage, embedder=_Embedder(), config=config)
-    await pipeline.search(QUESTION, top_k=10, rrf_weights=weights)
+    pipeline = SearchPipeline(
+        storage=storage,
+        embedder=_Embedder(),
+        config=config,
+        session_summary_config=SessionSummaryConfig(expansion_score_threshold=0.0),
+    )
+    await pipeline.search(query, top_k=10, rrf_weights=weights)
 
-    # A hybrid search makes the call it made before, without the argument.
-    assert [kwargs.get("sole_leg") for kwargs in calls] == [True if sole else None]
+    # Without the argument, not with False: a hybrid search calls as before.
+    assert calls == [expected] * 3
+
+
+async def test_expansion_does_not_change_the_decision(storage, monkeypatch):
+    await _seed(storage)
+    calls = []
+
+    async def spy(query, **kwargs):
+        calls.append((query, kwargs.get("any_word")))
+        return []
+
+    async def expand(query, *args, **kwargs):
+        return f"{query} turtle"
+
+    monkeypatch.setattr(storage, "bm25_search", spy)
+    monkeypatch.setattr("memtomem.search.expansion.expand_query_tags", expand)
+    pipeline = SearchPipeline(
+        storage=storage,
+        embedder=_Embedder(),
+        config=SearchConfig(enable_dense=False),
+        expansion_config=QueryExpansionConfig(enabled=True, strategy="tags"),
+    )
+    await pipeline.search("설정 방법?", top_k=10)
+    assert calls == [("설정 방법? turtle", True)]
+
+
+async def test_a_dense_search_that_fails_keeps_the_all_words_pass(storage):
+    """The limit ``docs/guides/embeddings.md`` states: no second BM25 query on this path."""
+    await _seed(storage)
+
+    class _Broken(_Embedder):
+        async def embed_query(self, query: str) -> list[float]:
+            raise RuntimeError("model gone")
+
+    pipeline = SearchPipeline(storage=storage, embedder=_Broken(), config=SearchConfig())
+    results, stats = await pipeline.search(QUESTION, top_k=10)
+    assert stats.dense_error
+    assert {r.chunk.content for r in results} == {CHANCE}
 
 
 async def test_the_default_install_is_searched_by_keywords_alone(tmp_path, monkeypatch):

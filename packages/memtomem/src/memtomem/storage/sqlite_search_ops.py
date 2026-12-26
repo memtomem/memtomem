@@ -234,17 +234,17 @@ class SearchOpsMixin:
         source_filter: str | None = None,
         *,
         probe_namespace: bool = False,
-        sole_leg: bool = False,
+        any_word: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """``deadline`` bounds only the wait for a read connection (``_lease_read_db``).
 
-        ``sole_leg`` says that no dense search runs beside this one, so nothing
-        else can bring in a chunk this one leaves out. A question
-        (``fts_tokenizer.is_question``) then skips the all-words pass: one
-        chunk that holds all of its words by chance would be returned alone,
-        without the others that each hold part of the answer. With a dense
-        leg the extra rows cost more than they add, so it is off there.
+        ``any_word`` skips the all-words pass over content in a ``unicode61``
+        store. The pipeline asks for it when the query is a question
+        (``fts_tokenizer.is_question``) and no dense search runs: one chunk that
+        holds all of its words by chance would be returned alone, without the
+        others that each hold part of the answer. With a dense leg the extra
+        rows cost more than they add.
 
         ``probe_namespace`` first asks whether the namespace *namespace_filter*
         names holds any row this caller can see, and returns ``[]`` without
@@ -337,29 +337,22 @@ class SearchOpsMixin:
             tokenizer = self._fts_tokenizer
 
             def _ladder(**kwargs: bool) -> list[str]:
-                and_body, or_body = (
+                forms = (
                     _fts.tokenize_for_fts(
-                        query,
-                        for_query=True,
-                        use_or=use_or,
-                        tokenizer=tokenizer,
-                        **kwargs,
+                        query, for_query=True, use_or=use_or, tokenizer=tokenizer, **kwargs
                     )
                     for use_or in (False, True)
                 )
-                if or_body == and_body:
-                    return [and_body]
-                if sole_leg and _fts.is_question(query):
-                    return [or_body]
-                return [and_body, or_body]
+                return list(dict.fromkeys(forms))
 
-            bodies = _ladder()
-            # File names are stored as written, so the path column gets the
-            # query as typed: a pair of ``設定方法`` would return ``方法.md``.
-            # Only a query that splits differs; the others reuse the analysis.
-            path_bodies = bodies
-            if self._bm25_path_fallback and _fts.splits_han_kana(query, tokenizer=tokenizer):
-                path_bodies = _ladder(split_han_kana=False)
+            bodies = path_bodies = _ladder()
+            if tokenizer == "unicode61":
+                # File names are stored as written, so the path column gets the
+                # query as typed: a pair of ``設定方法`` would return ``方法.md``.
+                if self._bm25_path_fallback and _fts.holds_han_kana(query):
+                    path_bodies = _ladder(split_han_kana=False)
+                if any_word:
+                    bodies = bodies[-1:]
             # A backend built with ``bm25_path_fallback=False`` never reaches
             # the path column. Its rows' file names are the owner's
             # bookkeeping, not names a user types, but one can still spell a

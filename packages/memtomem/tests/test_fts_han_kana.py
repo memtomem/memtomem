@@ -190,17 +190,27 @@ async def test_a_word_of_punctuation_is_not_a_required_term(store, query):
     assert await _found(store, query) == {whole}
 
 
-@pytest.mark.parametrize("query", ["이순신(李舜臣)", "이순신 李舜臣 장군", "예산案 검토"])
-@pytest.mark.parametrize("use_or", [False, True])
-def test_a_korean_query_quoting_han_is_unchanged(query, use_or):
-    assert tokenize_for_fts(query, for_query=True, use_or=use_or) == tokenize_for_fts(
-        query, for_query=True, use_or=use_or, split_han_kana=False
-    )
+@pytest.mark.parametrize(
+    "query, text",
+    [
+        # The chunk is split and the query alone would not be, by its Hangul.
+        ("이순신(李舜臣)", "이순신(李舜臣) 日本語"),
+        ("설정方法", "설정方法があります"),
+        # The other way round: the chunk is not split.
+        ("李舜臣", KO),
+    ],
+)
+async def test_a_query_finds_its_own_text_on_both_sides_of_the_hangul_rule(store, query, text):
+    await store.upsert_chunks([make_chunk(text)])
+    assert await _found(store, query) == {text}
 
 
-async def test_a_korean_query_quoting_han_finds_what_it_found(store):
-    await store.upsert_chunks([make_chunk("이순신 장군의 기록")])
-    assert await _found(store, "이순신(李舜臣)") == set()
+async def test_an_emoji_beside_a_run_is_still_required(store):
+    """``unicode61`` indexes this one, so FTS5 decides, not a list here."""
+    marked, bare = "設定方法 🤖", "設定方法"
+    await store.upsert_chunks([make_chunk(marked, source="a.md"), make_chunk(bare, source="b.md")])
+    assert await _found(store, "設定方法 🤖") == {marked}
+    assert await _found(store, "設定方法🤖") == {marked}
 
 
 async def test_a_new_row_with_every_word_can_replace_an_old_partial_match(store):
@@ -231,12 +241,15 @@ def test_the_transition_review_tool_finds_split_rows(tmp_path):
         db.execute(
             "INSERT INTO chunks_fts(rowid, content) VALUES (1, ?)", (tokenize_for_fts(MIXED),)
         )
+        # A file name holding one pair is not a match for the text.
+        db.execute("INSERT INTO chunks VALUES ('c2', 'b.md', 1, 1)")
+        db.execute("INSERT INTO chunks_fts(rowid, content, source_file) VALUES (2, 'x', '設定')")
         db.commit()
     (tmp_path / "manifest.json").write_text(
-        json.dumps({"sources": [{"source": "a.md", "copy": "copy/a.md"}]})
+        json.dumps({"sources": [{"source": f, "copy": f"copy/{f}"} for f in ("a.md", "b.md")]})
     )
     (tmp_path / "preflight.json").write_text(
-        json.dumps({"sources": [{"source": "a.md", "status": "ready"}]})
+        json.dumps({"sources": [{"source": f, "status": "ready"} for f in ("a.md", "b.md")]})
     )
     umask = os.umask(0o077)
     try:

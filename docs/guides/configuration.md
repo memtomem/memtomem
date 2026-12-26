@@ -836,9 +836,8 @@ as one word. The keyword index therefore stores such a run as overlapping pairs 
 `東京都の人口` is found by `人口`, by `東京都` and by a whole question that shares pairs with it.
 Latin words written against such a run, as in `Redis設定`, are indexed as words of their own.
 
-- A chunk or a query with at least as many Hangul characters as Japanese and Chinese ones is handled
-  as before. A longer Japanese or Chinese phrase inside such a chunk is found only from its first
-  character, and one inside such a query is matched only as typed.
+- A chunk with at least as many Hangul characters as Japanese and Chinese ones is indexed as before.
+  A longer Japanese or Chinese phrase inside it is found only from its first character.
 - File names are matched as before: a query has to start the way the name, or a word of it, starts.
 - A query adds at most 256 such terms. A pasted page matches on its beginning.
 - A store set to `kiwipiepy` is not affected.

@@ -202,6 +202,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   a dead pointer then named an earlier line, so that line was removed and the dead one stayed. The
   `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
   LF, CRLF or CR, as the parser counts it.
+
 - **Keyword search finds words inside Japanese and Chinese text.** `unicode61` reads a run of
   Japanese or Chinese characters as one word, so a query found it only from its first character:
   with keyword search alone, 577 of 600 Japanese and 587 of 600 Chinese questions from two public

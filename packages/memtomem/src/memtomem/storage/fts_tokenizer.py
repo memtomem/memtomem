@@ -49,7 +49,8 @@ _QUESTION_MARKERS = frozenset(
     "what which who whom whose when where why how do does did is are was were can could should "
     "would have has had i me my we us our you your".split()
 )
-_EDGE_PUNCTUATION_RE = re.compile(r"^[^\w]+|[^\w]+$")
+# From the first word character to the last, in one pass each way.
+_WITHOUT_EDGES_RE = re.compile(r"\w(?:.*\w)?")
 
 TOKENIZERS = ("unicode61", "kiwipiepy")
 
@@ -164,23 +165,15 @@ def tokenize_for_fts(
         return " ".join(tokens)
 
     # unicode61: near pass-through for insertion, prefix-wildcard for query
-    split = split_han_kana and splits_han_kana(text, tokenizer=tokenizer)
+    split = split_han_kana and tokenizer == "unicode61"
     if for_query:
         return _apply_prefix_wildcard(text, use_or=use_or, split_han_kana=split)
     return _index_han_kana(text) if split else text
 
 
-def splits_han_kana(text: str, *, tokenizer: str) -> bool:
-    """Whether the Han and kana runs of *text*, a chunk or a query, become pairs.
-
-    Text with at least as much Hangul as Han and kana does not: Korean
-    separates words with spaces, and splitting the Han it quotes would change
-    which chunks its other words find, and their scores.
-    """
-    if tokenizer != "unicode61":
-        return False
-    han_kana = sum(len(run) for run in _HAN_KANA_RUN_RE.findall(text))
-    return han_kana > len(_HANGUL_RE.findall(text))
+def holds_han_kana(text: str) -> bool:
+    """Whether *text* holds a run that ``unicode61`` stores index as pairs."""
+    return _HAN_KANA_RUN_RE.search(text) is not None
 
 
 def _character_pairs(run: str) -> list[str]:
@@ -198,7 +191,14 @@ def _index_han_kana(text: str) -> str:
     or more findable, and set the run apart from Latin next to it
     (``Redis設定``). The last character is written once more alone, so that
     every character starts a term and a one-character query finds it.
+
+    Text with at least as much Hangul as Han and kana is returned as it is:
+    Korean separates words with spaces, and splitting the Han it quotes would
+    change the scores of its other words.
     """
+    han_kana = sum(len(run) for run in _HAN_KANA_RUN_RE.findall(text))
+    if len(_HANGUL_RE.findall(text)) >= han_kana:
+        return text
 
     def split(match: re.Match[str]) -> str:
         run = match[0]
@@ -210,23 +210,13 @@ def _index_han_kana(text: str) -> str:
     return _HAN_KANA_RUN_RE.sub(split, text)
 
 
-def _is_searchable(piece: str) -> bool:
-    """Whether ``unicode61`` finds a word in *piece*; ``_`` and ``*`` hold none.
-
-    FTS5 skips such a piece between plain words, but as an operand of a
-    written ``AND`` it matches nothing.
-    """
-    return any(char.isalnum() for char in piece) or bool(_HAN_KANA_RUN_RE.search(piece))
-
-
 def _han_kana_query_terms(word: str) -> list[str]:
     """The distinct FTS5 terms matching *word* in rows written by ``_index_han_kana``."""
     terms: list[str] = []
     for piece in re.split(f"([{_HAN_KANA}]+)", word):
-        if not _is_searchable(piece):
-            continue
-        if not _HAN_KANA_RUN_RE.match(piece):
-            terms.append(_format_query_token(piece))
+        if not holds_han_kana(piece):
+            if piece:
+                terms.append(_format_query_token(piece))
             continue
         pairs = _character_pairs(piece)
         # One or two characters keep the prefix match every plain word gets;
@@ -246,28 +236,34 @@ def _apply_prefix_wildcard(text: str, *, use_or: bool = False, split_han_kana: b
     split, or by its character pairs.
     """
     parts: list[str] = []
-    grouped = False
+    plain: list[str] = []
+    symbols = ""
+    groups: list[tuple[str, list[str]]] = []
     budget = _MAX_HAN_KANA_TERMS if split_han_kana else 0
-    words = text.split()
-    if split_han_kana:
-        words = [word for word in words if _is_searchable(word)]
-    for word in words:
+    for word in text.split():
         typed = _format_query_token(word)
         terms = [typed]
-        if budget and _HAN_KANA_RUN_RE.search(word):
+        if budget and holds_han_kana(word):
             terms = _han_kana_query_terms(word)[:budget]
             budget -= len(terms)
-        if terms == [typed]:
-            parts.append(typed)
-        elif use_or:
-            parts.extend(dict.fromkeys([typed, *terms]))
+        parts.extend(dict.fromkeys([typed, *terms]))
+        if terms != [typed]:
+            groups.append((typed, terms))
+        elif any(char.isalnum() for char in word):
+            plain.append(typed)
         else:
-            parts.append(f"({typed} OR ({' AND '.join(terms)}))")
-            grouped = True
+            symbols += f" {typed}"
     if use_or:
         return " OR ".join(parts)
-    # FTS5 has no implicit AND next to a parenthesis.
-    return (" AND " if grouped else " ").join(parts)
+    if not groups:
+        return " ".join(parts)
+    # A parenthesis needs a written AND, which a word without a token (``*``)
+    # makes unmatchable. Beside a term FTS5 skips such a word and still
+    # requires one it indexes, like an emoji, so both alternatives carry them.
+    for typed, terms in groups:
+        plain.append(f"({typed}{symbols} OR ({' '.join(terms)}{symbols}))")
+        symbols = ""
+    return " AND ".join(plain)
 
 
 def _format_query_token(word: str) -> str:
@@ -286,15 +282,16 @@ def is_question(query: str) -> bool:
     """Whether *query* reads as a question or a sentence rather than keywords.
 
     True when it ends in a question mark, in any language, or holds an English
-    word only such a query has. A query that quotes a phrase asks for that
-    phrase, so it is not one. ``US`` and ``IT`` are acronyms, not words.
+    word only such a query has. A query holding ``"`` asks for a phrase, so it
+    is not one. A word in capitals does not count: ``US`` is an acronym.
     """
     if '"' in query:
         return False
     if query.rstrip().endswith(("?", "\uff1f")):
         return True
     for word in query.split():
-        bare = _EDGE_PUNCTUATION_RE.sub("", word)
+        match = _WITHOUT_EDGES_RE.search(word)
+        bare = match[0] if match else ""
         if len(bare) > 1 and bare.isupper():
             continue
         if bare.lower().replace("\u2019", "'").split("'", 1)[0] in _QUESTION_MARKERS:
