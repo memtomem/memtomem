@@ -12,7 +12,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from fnmatch import fnmatch
-from functools import lru_cache
+from functools import cache, lru_cache
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePath
@@ -224,11 +224,15 @@ def norm_path(p: Path) -> str:
     equality check used by the web routes (see issue #235). Elsewhere the two
     forms are two paths and are kept apart — see :func:`fold_path_form`.
     """
+    return fold_path_form(resolved_spelling(p))
+
+
+def resolved_spelling(p: Path) -> str:
+    """Resolve a path with norm_path's fallback, keeping its filesystem spelling."""
     try:
-        resolved = str(resolve_path(p))
+        return str(resolve_path(p))
     except OSError:
-        resolved = str(p)
-    return fold_path_form(resolved)
+        return str(p)
 
 
 def fts_source_text(stored_source: str) -> str:
@@ -435,6 +439,77 @@ def norm_dir_prefix(d: str | Path) -> str:
     if not base.endswith(os.sep):
         base += os.sep
     return base
+
+
+def _path_parts(spelling: str) -> tuple[str, ...]:
+    return Path(spelling).parts
+
+
+class RootMatchCache:
+    """Share directory lookups within a single listing, disk walk or remove sweep."""
+
+    def __init__(self) -> None:
+        self.root_parts = cache(_path_parts)
+        # One source is compared with many roots before the caller advances.
+        self.target_parts = lru_cache(maxsize=1)(_path_parts)
+        # A string key keeps WindowsPath equality from conflating two spellings.
+        self.identity = cache(_source_identity)
+
+
+def root_relative_path(
+    target: str,
+    root: str,
+    *,
+    memo: RootMatchCache | None = None,
+    allow_unknown: bool = False,
+) -> str | None:
+    """Return the suffix of a normalized path under a root, or '' for the root itself.
+
+    Keep the target's spelling, including for stored keys whose leaf may now
+    be missing or relinked. A caseless prefix only identifies a candidate.
+    Each differently spelled directory component must name the same entry on
+    disk. Using lstat prevents a new symlink at an old spelling from claiming
+    another root's rows. Equal components need no lookup, so a missing child
+    can still be attributed to its existing parent. A surviving root in a remove
+    sweep uses ``allow_unknown`` to keep a row when identity is unavailable.
+    A verified mismatch in any component still rules out that root.
+    """
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    if target.startswith(prefix):
+        return target[len(prefix) :]
+    directory = target + os.sep
+    if directory == prefix:
+        return ""
+    if (
+        directory.isascii()
+        and prefix.isascii()
+        and not directory.lower().startswith(prefix.lower())
+    ):
+        return None
+
+    root_parts = memo.root_parts(root) if memo else _path_parts(root)
+    target_parts = memo.target_parts(target) if memo else _path_parts(target)
+    if not root_parts or len(target_parts) < len(root_parts):
+        return None
+    differences = []
+    for depth, (left, right) in enumerate(zip(root_parts, target_parts), 1):
+        if left != right:
+            if _caseless(left) != _caseless(right) and _uppercased(left) != _uppercased(right):
+                return None
+            differences.append(depth)
+
+    # Reject unrelated roots above before touching the filesystem at a shared
+    # ancestor such as Users/users.
+    identity = memo.identity if memo else _source_identity
+    for depth in differences:
+        root_id = identity(str(Path(*root_parts[:depth])))
+        target_id = identity(str(Path(*target_parts[:depth])))
+        if root_id is None or target_id is None:
+            if not allow_unknown:
+                return None
+        elif root_id != target_id:
+            return None
+    return os.sep.join(target_parts[len(root_parts) :])
 
 
 def _identity_match(

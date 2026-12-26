@@ -28,7 +28,7 @@ from watchdog.events import FileModifiedEvent
 from memtomem.errors import NamespaceResolutionError, ProjectDirUnavailable
 from memtomem.indexing import engine as engine_module
 from memtomem.indexing import watcher as watcher_module
-from memtomem.indexing.engine import SourceRelinkedError
+from memtomem.indexing.engine import IndexingStats, SourceRelinkedError
 from memtomem.indexing.watcher import FileWatcher
 from memtomem.storage import sqlite_helpers
 
@@ -100,7 +100,7 @@ async def _indexed(comp, path: Path, marker: str, timeout: float = _WAIT_S) -> b
 
 async def _deferred(watcher: FileWatcher, path: Path) -> None:
     """Wait until the live watcher holds *path* for a later retry."""
-    assert await _until(lambda: watcher._retry_after.get(path, 0) > 0), "never deferred"
+    assert await _until(lambda: watcher._retry_after.get(str(path), 0) > 0), "never deferred"
 
 
 async def _restarted_index_has(comp, path: Path, marker: str) -> bool:
@@ -424,7 +424,7 @@ async def test_an_indexed_edit_leaves_no_row(stack):
         _edit(watcher, note, "new-marker")
         await _deferred(watcher, note)
         assert await _rows(comp) == [note]
-        watcher._retry_after[note] = 0.0
+        watcher._retry_after[str(note)] = 0.0
         watcher._queue.put_nowait(note)
         assert await _indexed(comp, note, "new-marker")
         assert await _until(lambda: not watcher._deferred_tokens)
@@ -466,9 +466,9 @@ async def test_settling_keeps_a_row_another_watcher_recorded_later(stack):
     other = await create_components(comp.config, load_ambient_config=False)
     try:
         watcher = _watcher(comp)
-        watcher._deferred_tokens[note] = await comp.storage.defer_reindexes([note])
+        watcher._deferred_tokens[str(note)] = await comp.storage.defer_reindexes([note])
         newer = await other.storage.defer_reindexes([note])
-        assert await watcher._flush_batch({note}) == set()
+        assert await watcher._flush_batch({str(note)}) == set()
         assert await _indexed(comp, note, "first", timeout=0.1)
         assert await other.storage.get_deferred_reindexes() == [(note, newer)]
     finally:
@@ -577,7 +577,7 @@ async def test_a_stop_cancelled_before_its_cleanup_has_recorded_the_edit(stack):
     slow = watcher._held_recheck_task = asyncio.create_task(slow_to_end())
     await asyncio.sleep(0)
     _edit(watcher, note, "new-marker")
-    assert await _until(lambda: note in watcher._pending)
+    assert await _until(lambda: str(note) in watcher._pending)
 
     stopping = asyncio.create_task(watcher.stop())
     await asyncio.wait_for(cancelled.wait(), _WAIT_S)
@@ -689,7 +689,7 @@ async def test_a_store_that_cannot_record_still_retries_in_memory(stack, caplog)
             await watcher.start()
             _edit(watcher, note, "new-marker")
             await _deferred(watcher, note)
-        watcher._retry_after[note] = 0.0
+        watcher._retry_after[str(note)] = 0.0
         watcher._queue.put_nowait(note)
         assert await _indexed(comp, note, "new-marker")
         await watcher.stop()
@@ -818,6 +818,43 @@ async def test_dotdot_after_a_link_does_not_admit_the_directory_it_reads_like(st
     await watcher._replay_deferred_edits(watcher._present_root_prefixes())
     assert watcher._queue.get_nowait() == own
     assert watcher._queue.empty()
+
+
+async def test_case_only_paths_settle_independently_after_restart(stack):
+    """A successful replay must not clear the other spelling's retry token."""
+    comp, mem_dir = stack
+    upper, lower = mem_dir / "Vault" / "note.md", mem_dir / "vault" / "note.md"
+    watcher = _watcher(comp)
+    watcher._pending.add(str(upper))
+    watcher._queue.put_nowait(lower)
+    await watcher._record_unsettled()
+
+    restarted = _watcher(comp)
+    restarted._watch_root_ids = watcher_module._watch_root_identities([mem_dir])
+    await restarted._replay_deferred_edits(restarted._present_root_prefixes())
+    pending = {str(restarted._queue.get_nowait()) for _ in range(2)}
+    assert pending == {str(upper), str(lower)}
+    assert set(restarted._deferred_tokens) == pending
+    original = restarted._deferred_tokens[str(lower)]
+    success = IndexingStats(1, 1, 0, 1, 0, 0.0, current_files=1)
+
+    async def index_file(path):
+        if str(path) == str(lower):
+            raise TimeoutError("sidecar held")
+        return success
+
+    with mock.patch.object(comp.index_engine, "index_file", side_effect=index_file):
+        retry = await restarted._flush_batch(pending)
+    assert retry == {str(lower)}
+    [(path, token)] = await comp.storage.get_deferred_reindexes()
+    assert str(path) == str(lower)
+    assert token != original
+    assert restarted._deferred_tokens == {str(lower): token}
+
+    with mock.patch.object(comp.index_engine, "index_file", return_value=success):
+        assert await restarted._flush_batch(retry) == set()
+    assert await comp.storage.get_deferred_reindexes() == []
+    assert restarted._deferred_tokens == {}
 
 
 async def test_replay_does_not_wait_for_a_busy_writer(stack):
