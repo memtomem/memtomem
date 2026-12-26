@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import tomllib
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -45,7 +44,7 @@ def _record_runs(
 # ── MCP files ─────────────────────────────────────────────────────────
 
 
-def test_a_new_file_is_created_and_undo_removes_it(home: Path) -> None:
+def test_a_new_file_is_created_and_undo_keeps_it_with_an_empty_section(home: Path) -> None:
     outcome = _agent_connect._connect_cursor()
 
     path = home / ".cursor/mcp.json"
@@ -54,11 +53,12 @@ def test_a_new_file_is_created_and_undo_removes_it(home: Path) -> None:
     assert entry["args"] == ["-m", "memtomem.server"]
     assert Path(entry["command"]).is_absolute()
     assert outcome.undo is not None
-    assert _agent_connect.undo(outcome.undo) is None
-    assert not path.exists()
+    done, text = _agent_connect.undo(outcome.undo)
+    assert done and str(path) in text
+    assert json.loads(path.read_text(encoding="utf-8")) == {"mcpServers": {}}
 
 
-def test_an_existing_file_keeps_its_content_and_undo_restores_its_bytes(home: Path) -> None:
+def test_an_existing_file_keeps_its_content_and_setup_names_the_copy(home: Path) -> None:
     path = home / ".cursor/mcp.json"
     path.parent.mkdir()
     original = '{"mcpServers":{"other":{"command":"x"}},   "keep": "한글"}'.encode()
@@ -69,14 +69,17 @@ def test_an_existing_file_keeps_its_content_and_undo_restores_its_bytes(home: Pa
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["mcpServers"]["other"] == {"command": "x"}
     assert data["keep"] == "한글"
-    assert outcome.undo is not None
-    backup = Path(outcome.undo["backup"])
+    [backup] = path.parent.glob("*.mm-backup-*")
+    assert str(backup) in outcome.detail
     assert backup.read_bytes() == original
     if os.name == "posix":
         assert backup.stat().st_mode & 0o777 == 0o600
-    assert _agent_connect.undo(outcome.undo) is None
-    assert path.read_bytes() == original
-    assert not backup.exists()
+    # A copy that is damaged since is no concern of undo.
+    backup.write_bytes(b"")
+    assert outcome.undo is not None
+    assert _agent_connect.undo(outcome.undo)[0]
+    assert json.loads(path.read_text(encoding="utf-8")) == json.loads(original)
+    assert backup.read_bytes() == b""
 
 
 def test_undo_after_the_user_edited_the_file_removes_only_the_entry(home: Path) -> None:
@@ -89,7 +92,7 @@ def test_undo_after_the_user_edited_the_file_removes_only_the_entry(home: Path) 
     path.write_text(json.dumps(data), encoding="utf-8")
 
     assert outcome.undo is not None
-    assert _agent_connect.undo(outcome.undo) is None
+    assert _agent_connect.undo(outcome.undo)[0]
 
     servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
     assert set(servers) == {"other", "added-later"}
@@ -103,44 +106,44 @@ def test_undo_leaves_an_entry_the_user_changed(home: Path) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
     assert outcome.undo is not None
-    problem = _agent_connect.undo(outcome.undo)
+    done, problem = _agent_connect.undo(outcome.undo)
 
-    assert problem is not None and "edited since" in problem
+    assert not done and "edited since" in problem
     assert "MINE" in path.read_text(encoding="utf-8")
 
 
-def test_undo_without_its_backup_removes_only_the_entry(home: Path) -> None:
+@pytest.mark.parametrize("after", ["entry removed", "file removed"])
+def test_undo_of_an_entry_removed_by_hand_is_done(home: Path, after: str) -> None:
     path = home / ".cursor/mcp.json"
-    path.parent.mkdir()
-    path.write_text('{"mcpServers": {"other": {"command": "x"}}}', encoding="utf-8")
     outcome = _agent_connect._connect_cursor()
+    if after == "file removed":
+        path.unlink()
+    else:
+        path.write_text("{}", encoding="utf-8")
+
     assert outcome.undo is not None
-    Path(outcome.undo["backup"]).unlink()
+    done, text = _agent_connect.undo(outcome.undo)
 
-    assert _agent_connect.undo(outcome.undo) is None
-
-    assert json.loads(path.read_text(encoding="utf-8")) == {
-        "mcpServers": {"other": {"command": "x"}}
-    }
+    assert done and "nothing was changed" in text
+    assert path.exists() is (after == "entry removed")
 
 
 @pytest.mark.requires_symlinks
-def test_undo_leaves_a_link_the_user_put_in_place_of_the_file(home: Path) -> None:
+def test_undo_edits_a_file_that_is_a_link_now_and_keeps_the_link(home: Path) -> None:
     path = home / ".cursor/mcp.json"
     outcome = _agent_connect._connect_cursor()
     dotfile = home / "dotfile.json"
     path.rename(dotfile)
     path.symlink_to(dotfile)
-    before = dotfile.read_bytes()
 
     assert outcome.undo is not None
-    problem = _agent_connect.undo(outcome.undo)
+    assert _agent_connect.undo(outcome.undo)[0]
 
-    assert problem is not None and "is a link now" in problem
-    assert path.is_symlink() and dotfile.read_bytes() == before
+    assert path.is_symlink()
+    assert json.loads(dotfile.read_text(encoding="utf-8")) == {"mcpServers": {}}
 
 
-@pytest.mark.parametrize("step", ["connect", "undo", "undo after an edit"])
+@pytest.mark.parametrize("step", ["connect", "undo"])
 def test_an_edit_saved_meanwhile_is_not_lost(
     home: Path, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
@@ -153,8 +156,6 @@ def test_an_edit_saved_meanwhile_is_not_lost(
     record = None
     if step != "connect":
         record = _agent_connect._connect_cursor().undo
-    if step == "undo after an edit":
-        path.write_bytes(path.read_bytes() + b"\n")
     theirs = b'{"mcpServers": {"theirs": {"command": "y"}}}'
     real = _atomic.atomic_write_bytes
 
@@ -169,7 +170,8 @@ def test_an_edit_saved_meanwhile_is_not_lost(
         assert _agent_connect._connect_cursor().status == "failed"
         assert [p.name for p in path.parent.iterdir()] == ["mcp.json"]
     else:
-        assert "at the same time" in (_agent_connect.undo(record) or "")
+        done, problem = _agent_connect.undo(record)
+        assert not done and "at the same time" in problem
     assert path.read_bytes() == theirs
 
 
@@ -206,6 +208,18 @@ def test_an_existing_registration_is_kept_under_any_name(home: Path, servers: di
     assert path.read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize("switch", [{"enabled": False}, {"disabled": True}])
+def test_a_registration_that_is_switched_off_is_not_a_connection(home: Path, switch: dict) -> None:
+    path = home / "mcp.json"
+    before = json.dumps({"mcpServers": {"memtomem": {"command": "memtomem-server", **switch}}})
+    path.write_text(before, encoding="utf-8")
+
+    outcome = _agent_connect._add_json_entry(path, "mcpServers", {"command": "new"})
+
+    assert outcome.status == "failed" and "switched off" in outcome.detail
+    assert path.read_text(encoding="utf-8") == before
+
+
 @pytest.mark.requires_symlinks
 def test_a_linked_file_is_written_through_the_link(home: Path) -> None:
     real = home / "dotfiles.json"
@@ -236,6 +250,31 @@ def test_opencode_already_connected_by_plugin_or_commented_file(
 
     assert _agent_connect._connect_opencode() == Outcome("already")
     assert [p.name for p in config.iterdir()] == [name]
+
+
+def test_an_opencode_server_switched_off_in_a_later_file_is_not_a_connection(home: Path) -> None:
+    config = home / ".config/opencode"
+    config.mkdir(parents=True)
+    (config / "opencode.json").write_text(
+        '{"mcp": {"memtomem": {"command": ["memtomem-server"]}}}', encoding="utf-8"
+    )
+    assert _agent_connect._connect_opencode() == Outcome("already")
+    (config / "opencode.jsonc").write_text(
+        '{"mcp": {"memtomem": {"enabled": false}}}', encoding="utf-8"
+    )
+
+    outcome = _agent_connect._connect_opencode()
+
+    assert outcome.status == "failed" and "switched off" in outcome.detail
+
+
+@pytest.mark.parametrize("plugin", ["opencode-memtomem-disabled", "my-opencode-memtomem@1"])
+def test_an_unrelated_opencode_plugin_is_not_a_connection(home: Path, plugin: str) -> None:
+    config = home / ".config/opencode"
+    config.mkdir(parents=True)
+    (config / "opencode.json").write_text(json.dumps({"plugin": [plugin]}), encoding="utf-8")
+
+    assert _agent_connect._connect_opencode().status == "connected"
 
 
 def test_a_removed_opencode_server_in_a_comment_is_not_a_connection(home: Path) -> None:
@@ -293,35 +332,15 @@ def test_claude_gets_the_plugin(home: Path, monkeypatch: pytest.MonkeyPatch, sta
         ["claude", "plugin", "marketplace", "add", "memtomem/memtomem"],
         ["claude", "plugin", "install", "memtomem@memtomem"],
     ]
-    files = [str(home / ".claude/settings.json"), str(home / ".claude.json")]
-    assert outcome == Outcome(
-        "connected", undo={"kind": "claude-plugin", "files": files, "marketplace": True}
-    )
-
-
-def test_a_marketplace_that_was_there_is_not_removed_by_undo(
-    home: Path, monkeypatch: pytest.MonkeyPatch, states
-) -> None:
-    known = home / ".claude/plugins/known_marketplaces.json"
-    known.parent.mkdir(parents=True)
-    known.write_text('{"memtomem": {}}', encoding="utf-8")
-    states += [None, Outcome("already")]
-    calls = _record_runs(monkeypatch, lambda _argv: _Ran(True))
-    outcome = _agent_connect.connect_claude()
-    calls.clear()
-
-    assert outcome.undo is not None
-    assert _agent_connect.undo(outcome.undo) is None
-
-    assert calls == [["claude", "plugin", "uninstall", "memtomem@memtomem"]]
+    assert outcome == Outcome("connected", undo={"kind": "claude-plugin"})
 
 
 def test_a_successful_command_without_a_registration_is_not_called_connected(
     home: Path, monkeypatch: pytest.MonkeyPatch, states
 ) -> None:
     """Exit 0 is not the evidence; the inventory afterwards is."""
-    states += [None, None]
-    _record_runs(monkeypatch, lambda argv: _Ran("mcp" not in argv, "blocked by policy"))
+    states += [None, None, None]
+    _record_runs(monkeypatch, lambda _argv: _Ran(True))
 
     outcome = _agent_connect.connect_claude()
 
@@ -334,7 +353,7 @@ def test_without_the_plugin_the_fallback_passes_the_doctor(
 ) -> None:
     from memtomem.cli import _claude_mcp
 
-    states += [None, None]
+    states += [None, None, Outcome("already")]
     calls = _record_runs(monkeypatch, lambda argv: _Ran(argv[1] == "mcp", "no network"))
 
     outcome = _agent_connect.connect_claude()
@@ -370,13 +389,11 @@ def test_the_wizards_mcp_choice_1_is_what_the_doctor_flags(
 
 def test_every_kind_of_record_can_be_undone() -> None:
     source = Path(_agent_connect.__file__).read_text(encoding="utf-8")
-    kinds = set(re.findall(r'_undo_record\(f?"([^"]+)"', source))
-    expanded = {
-        kind.replace("{client}", client)
-        for kind in kinds
-        for client in (("claude", "codex", "agy") if "{client}" in kind else ("",))
-    }
-    assert expanded == set(_agent_connect._UNDO_COMMANDS)
+    kinds = set(re.findall(r'"kind": "([^"]+)"', source))
+    plugins = set(re.findall(r'_install_plugin\(\s*"(\w+)"', source))
+    assert plugins == {"claude", "codex", "agy"}
+    kinds |= {f"{client}-{kind}" for client in plugins for kind in ("plugin", "mcp")}
+    assert kinds == {"json", *_agent_connect.UNDO_COMMANDS}
 
 
 # ── One agent among several ───────────────────────────────────────────
@@ -399,175 +416,49 @@ def test_an_unexpected_error_belongs_to_that_agent() -> None:
     assert "boom" in outcome.detail
 
 
-# ── Agents connected through their own CLI ────────────────────────────
+# ── OpenClaw ──────────────────────────────────────────────────────────
 
 
-class _Clis:
-    """The MCP commands of the agent CLIs, acting on files under the test's home."""
+class _OpenClaw:
+    def __init__(self, servers: dict, *, registers: bool = True) -> None:
+        self.servers = servers
+        self.registers = registers
 
-    def __init__(self, home: Path) -> None:
-        self.home = home
-        self.broken: set[str] = set()
-        self.calls: list[list[str]] = []
-
-    def path(self, client: str) -> Path:
-        name = {
-            "claude": ".claude.json",
-            "codex": ".codex/config.toml",
-            "agy": ".gemini/config/mcp_config.json",
-            "openclaw": ".openclaw/openclaw.json",
-        }[client]
-        return self.home / name
-
-    def servers(self, client: str) -> dict:
-        path = self.path(client)
-        if not path.exists():
-            return {}
-        text = path.read_text(encoding="utf-8")
-        if client == "codex":
-            return tomllib.loads(text).get("mcp_servers", {})
-        return json.loads(text)["mcpServers"]
-
-    def save(self, client: str, servers: dict) -> None:
-        path = self.path(client)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if client == "codex":
-            text = "".join(
-                f"[mcp_servers.{name}]\ncommand = {json.dumps(entry['command'])}\n"
-                for name, entry in servers.items()
-            )
-        else:
-            text = json.dumps({"mcpServers": servers})
-        path.write_text(text, encoding="utf-8")
-
-    def run(self, argv: Sequence[str], **_kwargs: object) -> _Ran:
-        client, area, verb = argv[0], argv[1], argv[2]
-        self.calls.append(list(argv))
-        if area != "mcp" or verb in self.broken:
-            return _Ran(False, "no network")
-        servers = self.servers(client)
-        if verb == "list":
-            return _Ran(True, stdout=json.dumps(servers))
-        if verb in ("add", "set"):
-            servers["memtomem"] = {"command": "uvx"}
-        elif servers.pop("memtomem", None) is None:
-            return _Ran(False, "no such server")
-        self.save(client, servers)
+    def __call__(self, argv: Sequence[str]) -> _Ran:
+        if argv[2] == "list":
+            return _Ran(True, stdout=json.dumps(self.servers))
+        if self.registers:
+            self.servers[argv[3]] = json.loads(argv[4])
         return _Ran(True)
 
 
-@pytest.fixture
-def clis(home: Path, monkeypatch: pytest.MonkeyPatch) -> _Clis:
-    clis = _Clis(home)
-    monkeypatch.setattr(_agent_connect, "_run", clis.run)
-    monkeypatch.setattr(_agent_connect, "_registration_state", lambda _client: None)
-    return clis
-
-
-_CONNECT = {
-    "claude": _agent_connect.connect_claude,
-    "codex": _agent_connect._connect_codex,
-    "agy": _agent_connect._connect_agy,
-    "openclaw": _agent_connect._connect_openclaw,
-}
-every_client = pytest.mark.parametrize("client", list(_CONNECT))
-
-
-@every_client
-def test_undo_removes_the_server_it_added(clis: _Clis, client: str) -> None:
-    clis.save(client, {"other": {"command": "x"}})
-    before = clis.path(client).read_bytes()
-    outcome = _CONNECT[client]()
-    assert outcome.status == "connected" and outcome.undo is not None
-    assert "memtomem" in clis.servers(client)
-    [saved] = outcome.undo["config_backups"]
-    assert Path(saved["backup"]).read_bytes() == before
-
-    assert _agent_connect.undo(outcome.undo) is None
-
-    assert clis.servers(client) == {"other": {"command": "x"}}
-    assert _agent_connect.kept_backup(outcome.undo) is None
-    assert not Path(saved["backup"]).exists()
-
-
-@every_client
-def test_undo_leaves_a_server_the_user_put_under_the_name(clis: _Clis, client: str) -> None:
-    outcome = _CONNECT[client]()
-    clis.save(client, {"memtomem": {"command": "mine"}})
-
-    assert outcome.undo is not None
-    problem = _agent_connect.undo(outcome.undo)
-
-    assert problem is not None and "edited since" in problem
-    assert f"run: {client} mcp " in problem
-    assert clis.servers(client) == {"memtomem": {"command": "mine"}}
-
-
-@every_client
-def test_undo_of_a_server_removed_by_hand_is_done(clis: _Clis, client: str) -> None:
-    outcome = _CONNECT[client]()
-    clis.save(client, {})
-
-    assert outcome.undo is not None
-    assert _agent_connect.undo(outcome.undo) is None
-
-
-@pytest.mark.parametrize(
-    ("client", "variable"), [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")]
-)
-def test_undo_does_not_act_on_another_settings_folder(
-    clis: _Clis, monkeypatch: pytest.MonkeyPatch, client: str, variable: str
-) -> None:
-    outcome = _CONNECT[client]()
-    clis.calls.clear()
-    monkeypatch.setenv(variable, str(clis.home / "second"))
-
-    assert outcome.undo is not None
-    assert "not in the folder" in (_agent_connect.undo(outcome.undo) or "")
-    assert clis.calls == []
-
-
-def test_an_openclaw_that_cannot_list_its_servers_is_not_changed(clis: _Clis) -> None:
-    clis.save("openclaw", {"memtomem": {"command": "mine"}})
-    clis.broken.add("list")
-
-    assert _agent_connect._connect_openclaw().status == "failed"
-    assert clis.servers("openclaw") == {"memtomem": {"command": "mine"}}
-
-
-def test_nothing_is_run_when_the_settings_cannot_be_backed_up(
-    clis: _Clis, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clis.save("codex", {"other": {"command": "x"}})
-
-    def full(_path: Path, _raw: bytes) -> Path:
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(_agent_connect, "_back_up", full)
-
-    outcome = _agent_connect._connect_codex()
-
-    assert outcome.status == "failed"
-    assert "nothing was changed" in outcome.detail and "No space left" in outcome.detail
-    assert clis.calls == []
-
-
-def test_a_failed_command_that_rewrote_the_settings_leaves_a_backup(
+def test_openclaw_is_connected_once_its_own_list_says_so(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = home / ".codex/config.toml"
-    config.parent.mkdir()
-    config.write_text("# mine\n", encoding="utf-8")
-    monkeypatch.setattr(_agent_connect, "_registration_state", lambda _client: None)
+    _record_runs(monkeypatch, _OpenClaw({"other": {"command": "x"}}))
 
-    def half_done(_argv: Sequence[str]) -> _Ran:
-        config.write_text("", encoding="utf-8")
-        return _Ran(False, "crashed")
+    outcome = _agent_connect._connect_openclaw()
 
-    _record_runs(monkeypatch, half_done)
+    assert outcome.status == "connected"
+    assert outcome.undo == {"kind": "openclaw-mcp"}
+    assert _agent_connect._connect_openclaw() == Outcome("already")
 
-    outcome = _agent_connect._connect_codex()
 
-    [backup] = config.parent.glob("*.mm-backup-*")
-    assert backup.read_text(encoding="utf-8") == "# mine\n"
-    assert outcome.status == "failed" and str(backup) in outcome.detail
+def test_an_openclaw_command_that_registers_nothing_is_a_failure(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _record_runs(monkeypatch, _OpenClaw({}, registers=False))
+
+    outcome = _agent_connect._connect_openclaw()
+
+    assert outcome.status == "failed" and "registered nothing" in outcome.detail
+
+
+@pytest.mark.parametrize("answer", [_Ran(False, "no gateway"), _Ran(True, stdout="[]")])
+def test_an_openclaw_that_cannot_list_its_servers_is_not_changed(
+    home: Path, monkeypatch: pytest.MonkeyPatch, answer: _Ran
+) -> None:
+    calls = _record_runs(monkeypatch, lambda _argv: answer)
+
+    assert _agent_connect._connect_openclaw().status == "failed"
+    assert calls == [["openclaw", "mcp", "list", "--json"]]

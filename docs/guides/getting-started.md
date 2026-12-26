@@ -184,9 +184,11 @@ keeps its settings, and an agent that already has memtomem is left alone.
 | OpenClaw | `openclaw mcp set memtomem` |
 | Cursor, OpenCode, Kimi Code | Adds one `memtomem` entry to the agent's MCP file |
 
-A settings file it changes is first copied beside itself as `<name>.mm-backup-<time>`.
-`mm setup --undo` disconnects the agents it connected and keeps your memories and
-settings. `--preset minimal` skips the model download, and `--no-agents` leaves every
+Before it edits an MCP file (Cursor, OpenCode, Kimi Code), it copies the file beside itself
+as `<name>.mm-backup-<time>`. `mm setup --undo` removes the `memtomem` entry from those
+files, unless you changed the entry since. For the other agents it prints the command to
+run, for example `claude plugin uninstall memtomem@memtomem`. It keeps your memories and
+settings, and the copies. `--preset minimal` skips the model download, and `--no-agents` leaves every
 agent alone.
 
 When the model for semantic search cannot be downloaded, `mm setup` and `mm init` say

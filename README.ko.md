@@ -38,7 +38,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/mem
 - Claude Code와 Codex CLI가 남긴 기억 파일을 색인하고, 없으면 첫 메모 하나를 씁니다.
 - 설치된 에이전트를 찾아 연결합니다. Claude Code, Codex CLI, Cursor, Antigravity CLI, OpenCode, Kimi Code, Hermes Agent, OpenClaw를 지원합니다.
 
-처음 실행할 때 약 580MB를 내려받으며(Linux arm64 기준), 그중 의미 검색 모델이 약 330MB입니다. 모델을 받지 못하면 키워드 검색으로 설정하고, 나중에 `mm setup`을 다시 실행하면 의미 검색이 켜집니다. 모델 없이 쓰려면 `sh` 뒤에 `-s -- --preset minimal`을 붙이세요. 에이전트 연결은 `mm setup --undo`로 되돌립니다. Alpine Linux는 지원하지 않습니다.
+처음 실행할 때 약 580MB를 내려받으며(Linux arm64 기준), 그중 의미 검색 모델이 약 330MB입니다. 모델을 받지 못하면 키워드 검색으로 설정하고, 나중에 `mm setup`을 다시 실행하면 의미 검색이 켜집니다. 모델 없이 쓰려면 `sh` 뒤에 `-s -- --preset minimal`을 붙이세요. 에이전트 연결을 해제하려면 `mm setup --undo`를 실행하세요. 일부 에이전트는 직접 실행할 명령을 출력합니다. Alpine Linux는 지원하지 않습니다.
 
 한국어 형태소 분석(`kiwipiepy`)이 필요하면 `mm setup` 대신 `mm init`에서 **Korean-optimized**를 고르세요. 먼저 [한국어 메모와 검색](#한국어-메모와-검색)을 읽어 보세요.
 

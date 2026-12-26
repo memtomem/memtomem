@@ -349,24 +349,42 @@ def test_one_line_per_agent_and_a_failure_does_not_fail_the_setup(
     assert read_setup_state()["agents"] == {"one": {"kind": "claude-plugin"}}
 
 
-def test_undo_keeps_the_records_it_could_not_undo(
+def test_undo_says_what_it_removed_and_what_is_left_to_run(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    agents = tuple(_agent(key, Outcome("connected", undo={"kind": key})) for key in ("a", "b"))
+    (home / ".cursor").mkdir()
+    agents = (
+        Agent("cursor", "Cursor", lambda: True, _agent_connect._connect_cursor),
+        _agent("claude", Outcome("connected", undo={"kind": "claude-plugin"})),
+    )
     monkeypatch.setattr(_agent_connect, "AGENTS", agents)
     _setup()
     notes = _files(home / "memories")
-    monkeypatch.setattr(
-        _agent_connect, "undo", lambda record: "no network" if record["kind"] == "b" else None
-    )
+    monkeypatch.setattr(_agent_connect, "_run", lambda *_a, **_k: pytest.fail("ran a command"))
+
+    result = _mm("setup", "--undo")
+
+    assert result.exit_code == 0, result.output
+    assert 'Cursor: removed the "memtomem" entry from' in result.output
+    assert "Claude: claude plugin uninstall memtomem@memtomem" in result.output
+    assert read_setup_state()["agents"] == {"claude": {"kind": "claude-plugin"}}
+    assert _files(home / "memories") == notes
+
+
+def test_undo_that_leaves_an_entry_fails_and_keeps_its_record(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cursor = Agent("cursor", "Cursor", lambda: True, _agent_connect._connect_cursor)
+    monkeypatch.setattr(_agent_connect, "AGENTS", (cursor,))
+    _setup()
+    path = home / ".cursor/mcp.json"
+    path.write_text(path.read_text(encoding="utf-8").replace("-m", "-X"), encoding="utf-8")
 
     result = _mm("setup", "--undo")
 
     assert result.exit_code == 1
-    assert "A: disconnected" in result.output
-    assert "B: failed: no network" in result.output
-    assert read_setup_state()["agents"] == {"b": {"kind": "b"}}
-    assert _files(home / "memories") == notes
+    assert "edited since" in result.output
+    assert set(read_setup_state()["agents"]) == {"cursor"}
 
 
 def test_undo_with_nothing_recorded(home: Path) -> None:

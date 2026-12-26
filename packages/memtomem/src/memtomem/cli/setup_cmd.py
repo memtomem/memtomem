@@ -4,7 +4,8 @@ It asks nothing: it creates the store with the wizard's defaults, indexes the
 agent memory files ``mm init`` would offer (or writes one first note), connects
 every coding agent it finds, and ends with a real search. Every step checks
 what is there first, so running it again repairs what is missing and changes
-nothing else. ``--undo`` takes back the agent connections it made.
+nothing else. ``--undo`` takes its entries out of the agents' MCP files and prints
+the command for each agent it connected through that agent's own CLI.
 
 ``mm init`` stays the place to choose: settings are only ever written here when
 there are none.
@@ -36,7 +37,7 @@ Examples:
 \b
   mm setup                    # store, memories, agents, check
   mm setup --preset minimal   # keyword search, no model download
-  mm setup --undo             # disconnect the agents it connected
+  mm setup --undo             # remove its entries from agent settings
 """
 
 
@@ -62,7 +63,11 @@ Examples:
     "--undo",
     "undo_changes",
     is_flag=True,
-    help="Disconnect the agents mm setup connected. Memories and settings are kept.",
+    help=(
+        "Remove the memtomem entry mm setup added to an agent's settings file. For an agent "
+        "it connected through that agent's own command, print the command for you to run. "
+        "Memories and settings are kept."
+    ),
 )
 def setup(
     preset: str | None, memory_dir: str | None, with_agents: bool, undo_changes: bool
@@ -402,19 +407,26 @@ def _undo() -> None:
         click.echo("Nothing to undo: mm setup has no agent connection on record.")
         return
     labels = {agent.key: agent.label for agent in _agent_connect.AGENTS}
-    left: dict[str, Any] = {}
+    commands: dict[str, str] = {}
+    failed: dict[str, Any] = {}
     for key, record in records.items():
-        problem = _agent_connect.undo(record)
-        if problem is None:
-            click.echo(f"  {labels.get(key, key)}: disconnected")
-            if backup := _agent_connect.kept_backup(record):
-                click.echo(f"    Its settings from before mm setup: {scrub_text(backup)}")
-        else:
-            left[key] = record
-            click.secho(f"  {labels.get(key, key)}: failed: {scrub_text(problem)}.", fg="red")
-    update_setup_state(agents=left or None)
+        label = labels.get(key, key)
+        if command := _agent_connect.UNDO_COMMANDS.get(str(record.get("kind"))):
+            commands[label] = command
+            continue
+        done, text = _agent_connect.undo(record)
+        click.secho(f"  {label}: {text}.", fg=None if done else "red")
+        if not done:
+            failed[key] = record
+    if commands:
+        click.echo("These agents keep memtomem until you run their own command (skip any you ran):")
+        for label, command in commands.items():
+            click.echo(f"  {label}: {command}")
+    # The commands stay on record, so that running this again shows them again.
+    kept = {key: r for key, r in records.items() if r.get("kind") in _agent_connect.UNDO_COMMANDS}
+    update_setup_state(agents={**kept, **failed} or None)
     click.echo("Your memories and settings were kept. `mm uninstall` removes them.")
-    if left:
+    if failed:
         raise click.exceptions.Exit(1)
 
 

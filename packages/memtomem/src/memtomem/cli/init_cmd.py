@@ -4751,7 +4751,7 @@ def _write_config_and_summary(
         wrote_registration = True
         click.echo(f"  Kimi Code MCP config: wrote {scrub_text(str(kimi_path))}")
     elif mcp_choice == 5:
-        from memtomem.cli._agent_connect import connect_claude, kept_backup
+        from memtomem.cli._agent_connect import connect_claude
 
         click.echo("  Installing the Claude Code plugin...")
         outcome = connect_claude()
@@ -4760,8 +4760,6 @@ def _write_config_and_summary(
         else:
             note = f" ({outcome.detail})" if outcome.detail else ""
             click.secho(f"  Claude Code: connected{note}", fg="green")
-            if backup := kept_backup(outcome.undo or {}):
-                click.echo(f"    Its settings from before: {scrub_text(backup)}")
 
     # Summary
     click.echo()
