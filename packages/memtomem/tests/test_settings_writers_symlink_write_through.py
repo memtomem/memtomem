@@ -1156,3 +1156,283 @@ def test_the_alias_check_reads_no_home(tmp_path, monkeypatch):
     shared = root / ".claude" / "settings.json"
     settings_mod.check_settings_alias(shared, shared, root, "project_shared")
     settings_mod.check_settings_alias(shared, shared, root, "user")
+
+
+# ── #3997: directory-entry alias check, parent links, and lock keys ──
+
+
+def _is_case_insensitive_fs(path: Path) -> bool:
+    return settings_mod._directory_is_case_insensitive(path)
+
+
+@pytest.mark.anyio
+async def test_case_variant_symlink_to_canonical_is_refused(home, tmp_path):
+    """On a case-insensitive volume, a tier linked to ``.memtomem/Settings.json``
+    addresses the canonical entry and is refused across all writers and sync."""
+    if not _is_case_insensitive_fs(tmp_path):
+        pytest.skip("requires a case-insensitive filesystem")
+    root = _project(tmp_path, "proj")
+    canonical = root / CANONICAL_SETTINGS_FILE
+    case_variant = root / ".memtomem" / "Settings.json"
+    before = _text(canonical)
+
+    _link(root / ".claude" / "settings.json", case_variant)
+
+    with pytest.raises(settings_mod.SettingsAliasError, match="canonical"):
+        _migrate_plan(root)
+
+    src = _project(tmp_path, "src")
+    with pytest.raises(settings_mod.SettingsAliasError, match="project_shared"):
+        _copy_plan(src, root, "project_shared")
+
+    status, body = _answer(await _resolve(root))
+    assert status == 409, body
+    assert body["reason_code"] == "settings_link_aliases_settings"
+
+    sync_res = settings_mod.generate_all_settings(root, scope="project_shared")
+    assert sync_res["claude_settings"].status == "error"
+    assert sync_res["claude_settings"].reason_code == "settings_link_aliases_settings"
+    assert _text(canonical) == before
+
+
+@pytest.mark.anyio
+async def test_parent_dir_symlink_to_canonical_is_refused(home, tmp_path):
+    """With ``.claude -> .memtomem`` (or ``.Memtomem`` on a case-insensitive
+    volume), ``.claude/settings.json`` replaces the canonical entry even when
+    configured and canonical share no file-level symlink."""
+    root = _project(tmp_path, "proj")
+    canonical = root / CANONICAL_SETTINGS_FILE
+    before = _text(canonical)
+    (root / ".claude").rmdir()
+    (root / ".claude").symlink_to(root / ".memtomem", target_is_directory=True)
+
+    with pytest.raises(settings_mod.SettingsAliasError, match="canonical"):
+        _migrate_plan(root)
+
+    src = _project(tmp_path, "src")
+    with pytest.raises(settings_mod.SettingsAliasError, match="project_shared"):
+        _copy_plan(src, root, "project_shared")
+
+    status, body = _answer(await _resolve(root))
+    assert status == 409, body
+    assert body["reason_code"] == "settings_link_aliases_settings"
+
+    sync_res = settings_mod.generate_all_settings(root, scope="project_shared")
+    assert sync_res["claude_settings"].status == "error"
+    assert sync_res["claude_settings"].reason_code == "settings_link_aliases_settings"
+    assert _text(canonical) == before
+
+    # Even when canonical does not exist yet, .claude -> .memtomem is still an alias.
+    no_canon = _project(tmp_path, "no_canon", canonical=False)
+    (no_canon / ".claude").rmdir()
+    (no_canon / ".claude").symlink_to(no_canon / ".memtomem", target_is_directory=True)
+    with pytest.raises(settings_mod.SettingsAliasError, match="project_shared"):
+        _copy_plan(src, no_canon, "project_shared")
+
+    # Non-Claude generators whose parent links to .memtomem are also refused by sync.
+    gem_proj = _project(tmp_path, "gem_proj")
+    (gem_proj / ".gemini").symlink_to(gem_proj / ".memtomem", target_is_directory=True)
+    gem_sync = settings_mod.generate_all_settings(gem_proj, scope="project_shared")
+    assert gem_sync["gemini_settings"].status == "error"
+    assert gem_sync["gemini_settings"].reason_code == "settings_link_aliases_settings"
+    assert _text(gem_proj / CANONICAL_SETTINGS_FILE) == before
+
+    if _is_case_insensitive_fs(tmp_path):
+        ci_proj = _project(tmp_path, "ci_proj")
+        (ci_proj / ".claude").rmdir()
+        (ci_proj / ".claude").symlink_to(ci_proj / ".Memtomem", target_is_directory=True)
+        with pytest.raises(settings_mod.SettingsAliasError, match="project_shared"):
+            _copy_plan(src, ci_proj, "project_shared")
+
+
+def test_missing_destination_alias_respects_directory_case_rules(home, tmp_path):
+    """If ``project_shared`` links to missing ``Settings.local.json``, creating
+    ``settings.local.json`` is refused on a case-insensitive directory and
+    allowed on a case-sensitive directory."""
+    root = _project(tmp_path, "proj")
+    shared_link = _link(
+        root / ".claude" / "settings.json", root / ".claude" / "Settings.local.json"
+    )
+    src = _project(tmp_path, "src")
+
+    if _is_case_insensitive_fs(tmp_path):
+        with pytest.raises(settings_mod.SettingsAliasError, match="project_shared tier"):
+            _copy_plan(src, root, "project_local")
+        with pytest.raises(settings_mod.SettingsAliasError, match="project_shared tier"):
+            plan_migration(root, source_scope="user", target_scope="project_local")
+        sync_res = settings_mod.generate_all_settings(root, scope="project_local")
+        assert sync_res["claude_settings"].status == "error"
+        assert sync_res["claude_settings"].reason_code == "settings_link_aliases_settings"
+        assert not (root / ".claude" / "settings.local.json").exists()
+        assert shared_link.is_symlink()
+    else:
+        plan = _copy_plan(src, root, "project_local")
+        result = apply_hook_copy(plan, surface="test")
+        assert result.target_written
+        assert (root / ".claude" / "settings.local.json").exists()
+
+
+def test_missing_destination_case_insensitive_branch_unit(tmp_path, monkeypatch):
+    """Exercises the case-insensitive missing-destination decision directly
+    regardless of the host filesystem's own case rule."""
+    root = _project(tmp_path, "proj")
+    _link(root / ".claude" / "settings.json", root / ".claude" / "Settings.local.json")
+    local = root / ".claude" / "settings.local.json"
+
+    monkeypatch.setattr(settings_mod, "_directory_is_case_insensitive", lambda _d: True)
+    with pytest.raises(settings_mod.SettingsAliasError, match="project_shared tier"):
+        settings_mod.check_settings_alias(local, local, root, "project_local")
+
+    monkeypatch.setattr(settings_mod, "_directory_is_case_insensitive", lambda _d: False)
+    settings_mod.check_settings_alias(local, local, root, "project_local")
+
+
+@pytest.mark.anyio
+async def test_symlink_to_distinct_hard_link_of_canonical_is_allowed(home, tmp_path):
+    """An atomic write replaces only the hard-link directory entry and leaves
+    the canonical file intact, so a tier linked to a hard link is not an alias."""
+    root = _project(tmp_path, "proj", canonical=False)
+    canonical = root / CANONICAL_SETTINGS_FILE
+    _write(canonical, {"hooks": {"PreToolUse": [_DRIFTED]}})
+    before = _text(canonical)
+    hardlink = root / "config" / "canon_hardlink.json"
+    hardlink.parent.mkdir()
+    try:
+        os.link(canonical, hardlink)
+    except OSError as exc:
+        pytest.skip(f"hard links unsupported: {exc}")
+
+    link = _link(root / ".claude" / "settings.json", hardlink)
+
+    status, body = _answer(await _delete(root, link, "project_shared"))
+    assert status == 200, body
+    assert "echo drifted" not in _text(hardlink)
+    assert _text(canonical) == before
+    assert link.is_symlink()
+
+    # Sync also writes through the symlinked hard link without touching canonical:
+    # atomic replace breaks the hard link onto a new inode and stamps statusMessage
+    # on hardlink only.
+    os.unlink(hardlink)
+    _write(canonical, {"hooks": {"PreToolUse": [_RULE]}})
+    canon_before = _text(canonical)
+    os.link(canonical, hardlink)
+    canon_ino = canonical.stat().st_ino
+    sync_res = settings_mod.generate_all_settings(root, scope="project_shared")
+    assert sync_res["claude_settings"].status == "ok"
+    assert hardlink.stat().st_ino != canon_ino
+    assert _text(canonical) == canon_before
+
+
+@pytest.mark.anyio
+async def test_case_different_home_with_relative_symlink_is_not_an_alias(tmp_path, monkeypatch):
+    """When ``HOME`` and ``project_root`` differ only in case on a
+    case-insensitive volume and ``.claude/settings.json`` is a relative symlink,
+    a user-tier write still succeeds while ``user -> project_shared`` refuses."""
+    if not _is_case_insensitive_fs(tmp_path):
+        pytest.skip("requires a case-insensitive filesystem")
+    real_home = tmp_path / "CaseHome"
+    (real_home / ".claude").mkdir(parents=True)
+    dotfiles = _file(real_home / "dotfiles" / "claude.json", json.dumps(_drifted()))
+    set_home(monkeypatch, real_home)
+    _write(real_home / CANONICAL_SETTINGS_FILE, {"hooks": {"PreToolUse": [_RULE]}})
+    shared = real_home / ".claude" / "settings.json"
+    shared.symlink_to(os.path.join("..", "dotfiles", "claude.json"))
+    case_root = tmp_path / "casehome"
+
+    status, body = _answer(await _delete(case_root, shared, "user"))
+    assert status == 200, body
+    assert "echo drifted" not in _text(dotfiles)
+
+    with pytest.raises(ValueError, match="refusing to migrate in-place"):
+        plan_migration(case_root, source_scope="user", target_scope="project_shared")
+
+
+@pytest.mark.anyio
+async def test_dangling_canonical_link_through_regular_file_dotdot_does_not_block(home, tmp_path):
+    """A dangling canonical link through ``regular-file/../settings.json`` fails
+    kernel traversal and must not block writes to ``project_shared``."""
+    root = _project(tmp_path, "proj", canonical=False)
+    (root / ".claude" / "regular").write_text("", encoding="utf-8")
+    target = _file(root / ".claude" / "settings.json", json.dumps(_drifted()))
+    _link(
+        root / CANONICAL_SETTINGS_FILE,
+        Path("..") / ".claude" / "regular" / ".." / "settings.json",
+    )
+
+    # Alias check and rule delete pass for project_shared when canonical is the dangling link.
+    settings_mod.check_settings_alias(target, target, root, "project_shared")
+    status, body = _answer(await _delete(root, target, "project_shared"))
+    assert status == 200, body
+    assert "echo drifted" not in _text(target)
+
+    # When project_local is the dangling regular-file/.. link, copy and sync to
+    # project_shared both succeed cleanly without being blocked by realpath folding.
+    proj2 = _project(tmp_path, "proj2")
+    (proj2 / ".claude" / "regular").write_text("", encoding="utf-8")
+    _link(proj2 / ".claude" / "settings.local.json", Path("regular") / ".." / "settings.json")
+    src = _project(tmp_path, "src")
+    _write(src / CANONICAL_SETTINGS_FILE, {"hooks": {"Stop": [_RULE]}})
+    copy_res = apply_hook_copy(
+        plan_hook_copy(
+            src, event="Stop", matcher="Bash", dst_project_root=proj2, dst_scope="project_shared"
+        ),
+        surface="test",
+    )
+    assert copy_res.target_written
+    sync_res = settings_mod.generate_all_settings(proj2, scope="project_shared")
+    assert sync_res["claude_settings"].status == "ok"
+
+
+def test_lock_keys_normalize_across_parent_links_and_case_variants(tmp_path, monkeypatch):
+    """``settings_lock_paths`` collapses parent-symlink and case spellings to one
+    canonical lock path so a single writer never self-deadlocks and separate
+    spellings exclude each other."""
+    real_root = _project(tmp_path, "MyProj")
+    alias_root = tmp_path / "alias_proj"
+    alias_root.symlink_to(real_root, target_is_directory=True)
+    shared = real_root / ".claude" / "settings.json"
+    _file(shared, json.dumps({"hooks": {}}))
+
+    via_alias = alias_root / ".claude" / "settings.json"
+    locks = settings_mod.settings_lock_paths((shared, shared), (via_alias, via_alias))
+    assert len(locks) == 1
+
+    # Sync with a parent-linked project root holding the real-root lock must contend,
+    # not acquire a second sidecar.
+    _write(real_root / CANONICAL_SETTINGS_FILE, {"hooks": {"PreToolUse": [_RULE]}})
+    monkeypatch.setattr(settings_mod, "_SETTINGS_LOCK_BUDGET_S", 0.2)
+    with _file_lock(locks[0], timeout=1.0):
+        held = settings_mod.generate_all_settings(alias_root, scope="project_shared")
+    assert held["claude_settings"].status == "aborted"
+
+    if _is_case_insensitive_fs(tmp_path):
+        ci_existing = tmp_path / "myproj" / ".Claude" / "Settings.json"
+        ci_locks = settings_mod.settings_lock_paths((shared, shared), (ci_existing, ci_existing))
+        assert ci_locks == locks
+
+        missing_a = real_root / ".claude" / "Missing.local.json"
+        missing_b = tmp_path / "myproj" / ".Claude" / "missing.local.json"
+        missing_locks = settings_mod.settings_lock_paths(
+            (missing_a, missing_a), (missing_b, missing_b)
+        )
+        assert len(missing_locks) == 1
+
+
+def test_sync_rechecks_alias_under_lock(home, tmp_path):
+    """If ``canonical`` is repointed onto the sync target while waiting on its
+    lock, the under-lock alias recheck refuses with nothing written."""
+    root = _project(tmp_path, "proj", canonical=False)
+    canon_file = _file(
+        root / "config" / "canon.json", json.dumps({"hooks": {"PreToolUse": [_RULE]}})
+    )
+    canonical = _link(root / CANONICAL_SETTINGS_FILE, canon_file)
+    target = _file(root / ".claude" / "settings.json", json.dumps(_drifted()))
+    before = _text(target)
+
+    with _at_lock(settings_mod, _lock_path_for(target), _break(canonical, target)):
+        results = settings_mod.generate_all_settings(root, scope="project_shared")
+
+    assert results["claude_settings"].status == "error"
+    assert results["claude_settings"].reason_code == "settings_link_aliases_settings"
+    assert _text(target) == before

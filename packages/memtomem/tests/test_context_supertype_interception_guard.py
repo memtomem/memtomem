@@ -1770,11 +1770,6 @@ INTERCEPT_SITES: dict[tuple[str, str, tuple[str, ...], int], _Row] = {
         "no_recovery_callee",
         "settings json read; " + _NONSKILL,
     ),
-    ("context/settings_migrate.py", "plan_migration", ("OSError",), 0): (
-        _U,
-        "no_recovery_callee",
-        "settings resolve; " + _NONSKILL,
-    ),
     ("context/settings_migrate.py", "apply_migration", ("OSError",), 0): (
         _U,
         "no_recovery_callee",
