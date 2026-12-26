@@ -67,9 +67,9 @@ async def mem_watchdog(
                     "watchdog starts as part of that recovery."
                 )
             return (
-                f'{suppressed}Run mem_embedding_reset(mode="apply_current") '
-                'or mem_embedding_reset(mode="revert_to_stored") to recover — the '
-                "watchdog starts as part of that recovery."
+                f'{suppressed}Run mem_embedding_reset(mode="revert_to_stored"), which keeps the '
+                'vectors, or mem_embedding_reset(mode="apply_current"), which deletes all '
+                "vectors, to recover — the watchdog starts as part of that recovery."
             )
         # Name the mode: ``mem_embedding_reset`` defaults to ``mode="status"``,
         # which only prints a report and would never retry the start. The

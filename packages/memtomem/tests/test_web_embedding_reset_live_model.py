@@ -495,7 +495,12 @@ NO_REASON = {"missing_setting": None, "rejected_config": [], "restart_required":
 def _fragment(site, content: dict) -> None:
     folder = site._config.parent / "config.d"
     folder.mkdir(exist_ok=True)
-    (folder / "20.json").write_text(json.dumps(content), encoding="utf-8")
+    path = folder / "20.json"
+    path.write_text(json.dumps(content), encoding="utf-8")
+    # As in ``configure``: two writes inside one clock tick must look like an edit.
+    site._writes += 1
+    stamp = 1_700_000_000_000_000_000 + site._writes * 1_000_000_000
+    os.utime(path, ns=(stamp, stamp))
 
 
 async def _index_error(server, site) -> str:

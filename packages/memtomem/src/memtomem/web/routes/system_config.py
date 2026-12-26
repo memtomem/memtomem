@@ -1906,8 +1906,8 @@ def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: Embedding
             f"The configuration now selects {configured}, but this server still embeds with {live}."
         )
     return (
-        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`;"
-        " if it then reports an embedding mismatch, run the reset there."
+        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`,"
+        " then compare the configuration with the stored settings."
     )
 
 

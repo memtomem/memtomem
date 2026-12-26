@@ -662,9 +662,9 @@ FROM_OPEN = {
     ],
     "watchdog": (
         "Health watchdog is enabled but suppressed: the server started in degraded "
-        'embedding mode. Run mem_embedding_reset(mode="apply_current") or '
-        'mem_embedding_reset(mode="revert_to_stored") to recover — the watchdog starts '
-        "as part of that recovery."
+        'embedding mode. Run mem_embedding_reset(mode="revert_to_stored"), which keeps the '
+        'vectors, or mem_embedding_reset(mode="apply_current"), which deletes all vectors, '
+        "to recover — the watchdog starts as part of that recovery."
     ),
     "search": (
         "dense retrieval did not contribute to this query — the stored embeddings do not "

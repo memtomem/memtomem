@@ -178,7 +178,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   text deleted valid vectors. The banner in `mm web` judges the configuration as it is after a
   reload, says when a restart is needed, and no longer opens the confirmation for a reset that
   would be refused. `mem_watchdog` offers `revert_to_stored` only when the store records which
-  model it was built with, and otherwise says that the reset deletes all vectors.
+  model it was built with, and says that the reset deletes all vectors.
 
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
