@@ -54,10 +54,7 @@ async def own_appended_chunk_id(
         allow_merged and stats.appended_attribution == "merged"
     ):
         return None
-    if isinstance(boundary, _UnresolvedBoundary):
-        chunk = await resolve_chunk(app, stats.appended_chunk_ids[0])
-    else:
-        chunk = await resolve_chunk(app, stats.appended_chunk_ids[0], boundary=boundary)
+    chunk = await resolve_chunk(app, stats.appended_chunk_ids[0], boundary=boundary)
     if chunk is None:
         return None
     # The re-index reads the file with universal newlines; project what it read.
