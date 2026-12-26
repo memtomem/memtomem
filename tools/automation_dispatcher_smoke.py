@@ -102,7 +102,7 @@ class Scenario:
             cwd=self.cwd,
             capture_output=True,
             check=False,
-            text=True,
+            encoding="utf-8",  # what quiet memory writes, whatever the locale
             timeout=30,
         )
         assert completed.returncode == 0 and completed.stderr == "", (
