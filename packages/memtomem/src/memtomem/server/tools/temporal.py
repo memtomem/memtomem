@@ -12,7 +12,7 @@ from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.server.helpers import _names_a_whole_day, _parse_recall_date
-from memtomem.services.search_service import validate_scope_vocabulary
+from memtomem.services.search_service import dense_degraded_hint, validate_scope_vocabulary
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +97,7 @@ async def mem_timeline(
     # filtering afterwards let out-of-window matches fill the slots and drop
     # an in-window memory ranked below them (#3005). One extra slot lets a
     # returned surplus confirm that more matched than ``limit``.
-    results, _stats = await app.search_pipeline.search(
+    results, stats = await app.search_pipeline.search(
         query=topic,
         top_k=limit + 1,
         namespace=namespace,
@@ -154,6 +154,9 @@ async def mem_timeline(
                 f"\n\nMore memories in this period match; showing the top {limit}. "
                 "Try a narrower topic or since/until; the timeline may still be incomplete."
             )
+    if getattr(stats, "dense_suppressed_mismatch", False) is True:
+        detail = getattr(stats, "mismatch_detail", None)
+        out += f"\n\n({dense_degraded_hint(detail if isinstance(detail, dict) else None)})"
     return out
 
 

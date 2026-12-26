@@ -95,6 +95,18 @@ def _show_help() -> None:
     click.secho("Tip: type anything without a command to search.", fg="bright_black")
 
 
+def _echo_dense_degraded_hint(stats: object) -> None:
+    """Print the dense-degradation notice when an embedding mismatch suppressed dense search."""
+    if getattr(stats, "dense_suppressed_mismatch", False) is not True:
+        return
+    from memtomem.services.search_service import dense_degraded_hint
+
+    detail = getattr(stats, "mismatch_detail", None)
+    click.secho(
+        f"({dense_degraded_hint(detail if isinstance(detail, dict) else None)})", fg="yellow"
+    )
+
+
 async def _cmd_search(comp, args: list[str]) -> None:
     if not args:
         click.secho("Usage: search <query>", fg="yellow")
@@ -115,6 +127,7 @@ async def _cmd_search(comp, args: list[str]) -> None:
 
     if not results:
         click.secho("No results found.", fg="yellow")
+        _echo_dense_degraded_hint(stats)
         return
 
     for r in results:
@@ -134,9 +147,16 @@ async def _cmd_search(comp, args: list[str]) -> None:
         )
         click.echo(f"      {snippet}")
 
-    click.echo(
-        f"\n  {stats.final_total} results ({stats.bm25_candidates} BM25 + {stats.dense_candidates} dense)"
+    dense_note = (
+        " (suppressed: embedding mismatch)"
+        if getattr(stats, "dense_suppressed_mismatch", False) is True
+        else ""
     )
+    click.echo(
+        f"\n  {stats.final_total} results "
+        f"({stats.bm25_candidates} BM25 + {stats.dense_candidates} dense{dense_note})"
+    )
+    _echo_dense_degraded_hint(stats)
 
 
 async def _cmd_ask(comp, args: list[str]) -> None:
@@ -151,12 +171,13 @@ async def _cmd_ask(comp, args: list[str]) -> None:
     from memtomem.server.tools.search import _resolve_project_context_root
 
     project_context_root = _resolve_project_context_root(comp)
-    results, _ = await comp.search_pipeline.search(
+    results, stats = await comp.search_pipeline.search(
         question, top_k=5, project_context_root=project_context_root, origin="shell"
     )
 
     if not results:
         click.secho("No relevant memories found.", fg="yellow")
+        _echo_dense_degraded_hint(stats)
         return
 
     click.secho(f"\nQuestion: {question}", fg="cyan", bold=True)
@@ -181,6 +202,7 @@ async def _cmd_ask(comp, args: list[str]) -> None:
         click.echo()
 
     click.secho("Answer based on the context above.", fg="bright_black")
+    _echo_dense_degraded_hint(stats)
 
 
 async def _cmd_add(comp, args: list[str]) -> None:
