@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -20,11 +22,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from memtomem.config import Mem2MemConfig, StorageConfig
+from memtomem.errors import StorageError
 from memtomem.models import Chunk, ChunkMetadata
 from memtomem.server.context import AppContext
 from memtomem.server.tools import status_config
 from memtomem.server.tools.status_config import collect_status_report, render_status_report
-from memtomem.storage import fts_tokenizer
+from memtomem.storage import fts_tokenizer, sqlite_backend
 from memtomem.storage.sqlite_backend import SqliteBackend
 
 _KIND = "keyword_index_tokenizer_mismatch"
@@ -243,6 +246,18 @@ class TestOnlyWrittenRowsCount:
         await store.upsert_chunks([_chunk("a.md")])  # same row under another id
         assert await store.keyword_index_tokenizers() == _KIWI
 
+    async def test_a_call_that_writes_no_row_does_not_load_kiwi(
+        self, open_store, monkeypatch
+    ) -> None:
+        """Loading it can turn the whole process to the fallback."""
+        store = await open_store("unicode61")
+        await store.upsert_chunks([_chunk("a.md")])
+        store.set_fts_tokenizer("kiwipiepy")
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        monkeypatch.setitem(sys.modules, "kiwipiepy", None)
+        await store.upsert_chunks([_chunk("a.md")])
+        assert store.fts_tokenizer_effective == "kiwipiepy"
+
     async def test_an_update_without_a_keyword_row_records_nothing(self, open_store) -> None:
         store = await open_store("kiwipiepy")
         lost = _chunk("a.md")
@@ -288,13 +303,34 @@ class TestTheRecordSharesTheTransaction:
         store = await open_store("kiwipiepy")
         await store.upsert_chunks([_chunk("a.md")])
 
-        def _fail(*args, **kwargs):
-            raise RuntimeError("tokenizer broke")
+        real = sqlite_backend.replace_fts_tokenizers
 
-        monkeypatch.setattr(fts_tokenizer, "tokenize_for_fts", _fail)
-        with pytest.raises(RuntimeError, match="tokenizer broke"):
+        def _fail_after_writing(conn, tokenizer):
+            real(conn, tokenizer)
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(sqlite_backend, "replace_fts_tokenizers", _fail_after_writing)
+        with pytest.raises(RuntimeError, match="disk full"):
             await store.rebuild_fts(tokenizer="unicode61")
         assert await store.keyword_index_tokenizers() == _KIWI
+
+    @pytest.mark.parametrize("existing", [True, False], ids=["update", "insert"])
+    async def test_rows_kept_after_a_caught_failure_are_recorded(
+        self, open_store, existing
+    ) -> None:
+        """The vectors fail after the keyword rows; the caller commits anyway."""
+        store = await open_store("kiwipiepy")
+        note = _chunk("a.md")
+        await store.upsert_chunks([note])
+        store.set_fts_tokenizer("unicode61")
+        broken = note if existing else _chunk("b.md")
+        broken.embedding = [0.1, 0.2, 0.3]
+        async with store.transaction():
+            with pytest.raises(StorageError):
+                await store.upsert_chunks([broken])
+        rows = store._get_db().execute("SELECT count(*) FROM chunks_fts").fetchone()[0]
+        assert rows == (1 if existing else 2)
+        assert await store.keyword_index_tokenizers() == _UNI | _KIWI
 
     async def test_a_redone_pass_records_the_tokenizer_that_won(
         self, open_store, monkeypatch
@@ -318,8 +354,6 @@ class TestWithoutKiwi:
     @pytest.mark.parametrize("text", ["the harbour note", ""], ids=["text", "empty-text"])
     async def test_the_tokenizer_that_ran_is_recorded(self, open_store, monkeypatch, text) -> None:
         """Settled before the first call, so an empty text cannot claim kiwipiepy."""
-        import sys
-
         monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
         monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
         monkeypatch.setitem(sys.modules, "kiwipiepy", None)
@@ -328,6 +362,7 @@ class TestWithoutKiwi:
         assert await store.keyword_index_tokenizers() == _UNI
 
         monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+        _sql(store, "UPDATE _memtomem_meta SET value='kiwipiepy' WHERE key='fts_tokenizers'")
         await store.rebuild_fts()
         assert await store.keyword_index_tokenizers() == _UNI
 
@@ -397,6 +432,22 @@ class TestTheWarning:
         for part in (_KIND, warning["detail"], warning["fix"], warning["doc"]):
             assert part in text
 
+    async def test_a_switch_during_the_read_leaves_one_consistent_report(
+        self, open_store, monkeypatch
+    ) -> None:
+        store = await open_store("unicode61")
+        await store.upsert_chunks([_chunk("a.md")])
+        store.set_fts_tokenizer("kiwipiepy")
+        real = store.keyword_index_tokenizers
+
+        async def _switched_meanwhile():
+            recorded = await real()
+            store.set_fts_tokenizer("unicode61")
+            return recorded
+
+        monkeypatch.setattr(store, "keyword_index_tokenizers", _switched_meanwhile)
+        assert _kinds(await _report(store, "unicode61")) == []
+
     async def test_a_failed_read_reports_nothing(self, open_store, monkeypatch) -> None:
         store = await open_store()
         await store.upsert_chunks([_chunk("a.md")])
@@ -406,9 +457,42 @@ class TestTheWarning:
         failing.assert_awaited_once()
 
 
-async def test_two_backends_writing_at_once_record_both(open_store) -> None:
-    korean, other = await open_store("kiwipiepy"), await open_store("unicode61")
-    await asyncio.gather(
-        korean.upsert_chunks([_chunk("a.md")]), other.upsert_chunks([_chunk("b.md")])
-    )
+async def test_a_writer_that_waited_for_the_lock_sees_the_other_writers_rows(
+    open_store, tmp_path
+) -> None:
+    """The emptiness check belongs under the write lock.
+
+    The second writer reaches its first write while the first one's rows are
+    uncommitted. Looked at before that point, the index is still empty.
+    """
+    korean = await open_store("kiwipiepy")
+    ready, go, at_the_lock = threading.Event(), threading.Event(), threading.Event()
+
+    async def _second_writer() -> None:
+        backend = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "s.db"), dimension=2, fts_tokenizer="unicode61"
+        )
+        await backend.initialize()
+        try:
+            ready.set()
+            assert go.wait(30)
+            backend._get_db().set_trace_callback(
+                lambda sql: at_the_lock.set() if "INTO chunks\n" in sql else None
+            )
+            await backend.upsert_chunks([_chunk("b.md")])
+        finally:
+            await backend.close()
+
+    second = asyncio.create_task(asyncio.to_thread(asyncio.run, _second_writer()))
+    try:
+        assert await asyncio.to_thread(ready.wait, 30)
+        async with korean.transaction():
+            await korean.upsert_chunks([_chunk("a.md")])
+            go.set()
+            assert await asyncio.to_thread(at_the_lock.wait, 30)
+    finally:
+        go.set()
+        await second
+    db = korean._get_db()
+    assert db.execute("SELECT count(*) FROM chunks_fts").fetchone()[0] == 2
     assert await korean.keyword_index_tokenizers() == _UNI | _KIWI

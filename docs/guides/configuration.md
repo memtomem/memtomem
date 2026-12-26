@@ -779,10 +779,12 @@ store with different tokenizers, each can miss the notes the other one indexed.
 
 From the release after 0.8.0, the store records which tokenizers have written to its keyword index
 since it was last empty or rebuilt. Status reports `keyword_index_tokenizer_mismatch` when they are
-not exactly the one the reporting process uses. No warning does not prove that the index is
-consistent:
+not exactly the one the reporting process uses. Beside a `tokenizer_fallback` warning it is left
+out, because that warning's remedy already ends in a rebuild. No warning does not prove that the
+index is consistent:
 
-- A store that already held notes when it was upgraded has no record until its next rebuild.
+- A store that already held notes when it was upgraded has no record until its index is rebuilt, or
+  is emptied and written again.
 - memtomem 0.8.0 and earlier do not update the record. After one of them writes to the store or
   rebuilds its index, the warning can be missing or wrong until a rebuild on a later release.
 - `mm web` has no status report. What it writes shows up in the status of your MCP servers, but one
@@ -826,9 +828,9 @@ To rebuild:
    | Shell | `mm config set search.tokenizer unicode61` | `mm config set search.tokenizer kiwipiepy` |
 
 5. Read the reply. It must say `FTS index rebuilt with` the tokenizer from step 1, with no
-   fallback warning. Then check `mem_status` on each MCP server again: if
-   `keyword_index_tokenizer_mismatch` is still shown, a process with another tokenizer has written
-   since. Go back to step 2.
+   fallback warning. Then check `mem_status` on each MCP server again. If one still shows
+   `keyword_index_tokenizer_mismatch`, first repeat step 3 for that server. If it passes, a process
+   with another tokenizer has written since: go back to step 2.
 
 A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured there,
 and returns the outcome in `tokenizer` and `warning`. It accepts requests from this machine only,

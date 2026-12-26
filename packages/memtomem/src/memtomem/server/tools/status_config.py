@@ -446,7 +446,9 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
     }
 
 
-async def _keyword_index_tokenizer_warning(configured: str, storage: SqliteBackend) -> dict | None:
+def _keyword_index_tokenizer_warning(
+    configured: str, storage: SqliteBackend, recorded: frozenset[str] | None
+) -> dict | None:
     """The store's record names a tokenizer other than this backend's (#3404).
 
     Compared with what the backend tokenizes with, not with *configured*: while
@@ -456,7 +458,6 @@ async def _keyword_index_tokenizer_warning(configured: str, storage: SqliteBacke
     mismatch. The ``fix`` names the guide and no command, because every process
     that uses the store has to agree before one of them rebuilds.
     """
-    recorded = await storage.keyword_index_tokenizers()
     active = storage.fts_tokenizer_effective
     tokenizes_with = active
     if active == "kiwipiepy" and not _dependency_state("kiwipiepy")["available"]:
@@ -770,6 +771,13 @@ async def collect_status_report(app: AppContext) -> dict:
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
         )
+    # Awaited before the backend's tokenizer is looked at, so both warnings
+    # below describe one moment. An advisory: a failed read reports nothing.
+    recorded_tokenizers = None
+    try:
+        recorded_tokenizers = await app.storage.keyword_index_tokenizers()
+    except Exception:
+        logger.debug("keyword index tokenizer read failed", exc_info=True)
     # Read once: the report shows this value below, after awaits a config
     # edit could land in, and the warning must describe the same setting.
     configured_tokenizer = config.search.tokenizer
@@ -778,15 +786,12 @@ async def collect_status_report(app: AppContext) -> dict:
         warnings.append(tokenizer_warning)
     # Not beside a fallback, whose fix already covers every process and ends in
     # a rebuild. Beside a pending switch it is shown: that fix is about this
-    # server only. An advisory, so a failed read reports nothing.
+    # server only.
     index_warning = None
     if tokenizer_warning is None or tokenizer_warning["kind"] == "tokenizer_switch_pending":
-        try:
-            index_warning = await _keyword_index_tokenizer_warning(
-                configured_tokenizer, app.storage
-            )
-        except Exception:
-            logger.debug("keyword index tokenizer probe failed", exc_info=True)
+        index_warning = _keyword_index_tokenizer_warning(
+            configured_tokenizer, app.storage, recorded_tokenizers
+        )
     if index_warning is not None:
         warnings.append(index_warning)
     if tokenizer_warning is None and index_warning is None:

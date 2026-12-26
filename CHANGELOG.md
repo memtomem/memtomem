@@ -63,9 +63,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   keyword rows, and each can miss the other's notes without any warning. The store now records which
   tokenizers have written to its keyword index since it was last empty or rebuilt, and `mem_status`
   and `mm status` report `keyword_index_tokenizer_mismatch` when they are not exactly the one the
-  process uses. Nothing is refused or rebuilt on its own; the warning points to
+  process uses. It is not shown beside `tokenizer_fallback`, whose remedy already ends in a
+  rebuild. Nothing is refused or rebuilt on its own; the warning points to
   [the rebuild steps](docs/guides/configuration.md#rebuild-the-keyword-index). A store that already
-  holds notes has no record until its next rebuild, and earlier releases do not update it.
+  holds notes has no record until its index is rebuilt, or is emptied and written again, and
+  earlier releases do not update the record.
 
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
   and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more

@@ -2239,8 +2239,6 @@ class SqliteBackend(
 
         # One tokenizer for the whole call, so a switch cannot split its rows.
         tokenizer = self._fts_tokenizer
-        # What the rows will really be written with, for the store's record.
-        written_with = _fts.usable_tokenizer(tokenizer)
         db = self._get_db()
         try:
             chunk_ids = [str(c.id) for c in chunks]
@@ -2349,8 +2347,6 @@ class SqliteBackend(
             ]
             to_insert = [c for c in chunks if str(c.id) not in existing_rowid_map]
 
-            fts_was_empty = False
-            fts_rows_written = False
             if to_update:
                 db.executemany(
                     """UPDATE chunks SET content=?, content_hash=?, source_file=?,
@@ -2399,8 +2395,13 @@ class SqliteBackend(
                         for c, rowid in to_update
                     ],
                 )
-                # A chunk without its sidecar row matches nothing here.
-                fts_rows_written = fts_updates.rowcount > 0
+                # Recorded before anything else can fail: inside a borrowed
+                # transaction the caller may catch a later error and commit
+                # these rows. A chunk without its sidecar row matched nothing.
+                if fts_updates.rowcount > 0:
+                    note_fts_rows_written(
+                        db, _fts.usable_tokenizer(tokenizer), index_was_empty=False
+                    )
                 vec_updates = [(c, rowid) for c, rowid in to_update if c.embedding]
                 if vec_updates and self._has_vec_table:
                     self._fence_vector_write(db)
@@ -2523,7 +2524,6 @@ class SqliteBackend(
 
                     # After the scrub above, which can remove the last row.
                     fts_was_empty = fts_index_is_empty(db)
-                    fts_rows_written = True
                     db.executemany(
                         "INSERT INTO chunks_fts(rowid, content, source_file) VALUES (?,?,?)",
                         [
@@ -2536,14 +2536,15 @@ class SqliteBackend(
                             if str(c.id) in new_rowid_map
                         ],
                     )
+                    # Before the vectors, for the reason given at the update.
+                    note_fts_rows_written(
+                        db, _fts.usable_tokenizer(tokenizer), index_was_empty=fts_was_empty
+                    )
                     if vec_inserts and self._has_vec_table:
                         db.executemany(
                             "INSERT INTO chunks_vec(rowid, embedding) VALUES (?,?)",
                             vec_inserts,
                         )
-
-            if fts_rows_written:
-                note_fts_rows_written(db, written_with, index_was_empty=fts_was_empty)
 
             if not self._in_transaction:
                 db.commit()
