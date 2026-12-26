@@ -178,12 +178,23 @@ def agent_settings(setup: Setup, workspace: Path, scratch: Path, data: Path) -> 
     return settings
 
 
+def shield_servers(servers: dict, test_env: dict) -> None:
+    """Blank the repository's test variables for MCP servers, which inherit the agent's environment.
+
+    A PYTHONPATH into the workspace made memtomem's server import the task's old copy of itself.
+    """
+    for server in servers.values():
+        for key in test_env:
+            server.setdefault("env", {}).setdefault(key, "")
+
+
 def run_agent(repo: Repo, task: dict, setup: Setup, ws: Path, state: Path, opt) -> dict:
     scratch = state / "tmp"
     scratch.mkdir()
     settings = state / "settings.json"
     settings.write_text(json.dumps(agent_settings(setup, ws, scratch, opt.data)))
     mcp = state / "mcp.json"
+    shield_servers(setup.mcp, repo.meta.get("env", {}))
     mcp.write_text(json.dumps({"mcpServers": setup.mcp}))
     cmd = [opt.claude, "-p", setup.prompt_prefix + task["prompt"], "--model", opt.model]
     cmd += ["--setting-sources", "project", "--settings", str(settings)]

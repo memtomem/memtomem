@@ -94,6 +94,20 @@ def test_agent_settings_deny_home_data_and_network(bench, tmp_path):
     assert {"WebFetch", "WebSearch"} <= set(settings["permissions"]["deny"])
 
 
+def test_servers_do_not_inherit_the_workspace_import_path(bench, tmp_path):
+    (tmp_path / "memtomem.py").write_text("raise SystemExit('the workspace copy was imported')")
+    servers = {"mem": {"command": sys.executable, "env": {"KEEP": "1", "RT": "own"}}}
+    test_env = {"PYTHONPATH": str(tmp_path), "RT": "{home}/rt"}
+    bench.shield_servers(servers, test_env)
+    assert servers["mem"]["env"] == {"KEEP": "1", "RT": "own", "PYTHONPATH": ""}
+    child = {**test_env, **servers["mem"]["env"]}
+    code = "import importlib.util as u; s = u.find_spec('memtomem'); print(s and s.origin)"
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=child, capture_output=True, text=True, check=True
+    )
+    assert str(tmp_path) not in out.stdout
+
+
 def test_junit_ids_match_pytest_node_ids(bench, tmp_path):
     tests = tmp_path / "pkg" / "test_x.py"
     tests.parent.mkdir()
