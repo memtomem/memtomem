@@ -4781,7 +4781,9 @@ def test_sync_examples_with_artifact_options_name_the_kinds() -> None:
         if path != _REPO_ROOT / "CHANGELOG.md"
         for example in _sync_examples_missing_include(_read(path))
     }
-    # A table cell that names the option, not a command to run.
-    assert found == {
+    # A table cell that names the option, not a command to run. Subtracted, not expected:
+    # without Git metadata ``_tracked_markdown()`` leaves the ADRs out.
+    found.discard(
         ("docs/adr/0011-canonical-artifact-scope-hierarchy.md", "mm context sync --scope=...")
-    }
+    )
+    assert not found
