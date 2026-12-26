@@ -805,7 +805,7 @@ function _ctxRenderConflictBanner(detailEl, userBuffer, freshContent) {
   // ``role="alert"`` lives on the short heading only — the assertive region must
   // not wrap the scrolling diff body, or the screen reader would read the whole
   // diff. The conflict is an error-class interrupt the user must act on.
-  banner.innerHTML = `<div class="text-muted" style="margin-bottom:6px;font-size:0.78rem" role="alert">${heading}</div>`
+  banner.innerHTML = `<div class="text-muted" style="margin-bottom:6px;font-size:var(--text-xs)" role="alert">${heading}</div>`
     + `<div class="diff-view" style="max-height:200px;overflow:auto;margin-bottom:8px">${renderDiff(ops)}</div>`;
   banner.hidden = false;
 }

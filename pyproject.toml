@@ -56,6 +56,9 @@ dev = [
     # first release whose browser registry lists ubuntu26.04-x64, the image
     # ubuntu-latest resolves to; older ones refuse to install chromium there.
     "playwright>=1.61",
+    # Parses style.css for test_web_css_tokens. A pattern of our own missed
+    # literals in strings, nested functions and var() fallbacks.
+    "tinycss2>=1.5",
     "ruff>=0.15.17,<0.16",
     "mypy>=2.1.0",
     "types-PyYAML>=6.0",

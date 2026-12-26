@@ -830,7 +830,7 @@ async function loadHooksSync() {
     if (targetConfigured.length) {
       const targetOnlyCount = targetConfigured.filter(row => targetOnlyKeys.has(_targetRuleKey(row))).length;
       html += '<div class="hooks-section-header">';
-      html += '<h3>' + t('settings.hooks.configured') + '</h3>';
+      html += '<h3 class="hooks-section-title">' + t('settings.hooks.configured') + '</h3>';
       if (targetOnlyCount) {
         html += `<button class="btn-sm btn-primary hooks-promote-all-btn">${escapeHtml(t('settings.hooks.promote_all_btn'))} (${targetOnlyCount})</button>`;
       }
