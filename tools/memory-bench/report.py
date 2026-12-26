@@ -44,7 +44,9 @@ def summarize(rows: list[dict], baseline: str, seed: int = 0) -> dict:
     for row in rows:
         cells[row["arm"]][f"{row['repo']}/{row['task']}"].append(row)
     shared = sorted(set.intersection(*(set(c) for c in cells.values()))) if cells else []
-    summary: dict = {"tasks": len(shared), "baseline": baseline, "arms": {}}
+    every = {task for by_task in cells.values() for task in by_task}
+    missing = {arm: sorted(every - set(c)) for arm, c in cells.items() if every - set(c)}
+    summary: dict = {"tasks": len(shared), "baseline": baseline, "arms": {}, "missing": missing}
     if not shared:
         return summary
     rng = random.Random(seed)
@@ -65,7 +67,7 @@ def summarize(rows: list[dict], baseline: str, seed: int = 0) -> dict:
                 boot = [sum(diff[i] for i in d) / len(d) for d in draws]
                 entry[metric + "_diff_ci"] = interval(boot)
         used = [r for t in shared for r in by_task[t]]
-        entry["used_memory"] = sum(
+        entry["used_mcp"] = sum(
             any(name.startswith("mcp__") for name in r.get("tool_calls", {})) for r in used
         ) / len(used)
         summary["arms"][arm] = entry
@@ -75,20 +77,37 @@ def summarize(rows: list[dict], baseline: str, seed: int = 0) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path)
-    parser.add_argument("--baseline", default="none")
+    parser.add_argument("--baseline", nargs="+", default=["none", "claude-md"])
     parser.add_argument("--json", type=Path)
     opt = parser.parse_args()
     rows = load(opt.runs)
     if not rows:
         raise SystemExit(f"no results under {opt.runs}")
     groups = {"all": rows}
-    for cls in ("decision", "plain"):
-        groups[cls] = [r for r in rows if r["class"] == cls]
+    for split in sorted({r.get("split", "tuning") for r in rows}):
+        for cls in ("decision", "plain"):
+            groups[f"{split} {cls}"] = [
+                r for r in rows if r["class"] == cls and r.get("split", "tuning") == split
+            ]
     for era in sorted({r.get("era") or "unknown" for r in rows}):
         groups[f"era:{era}"] = [r for r in rows if (r.get("era") or "unknown") == era]
-    result = {name: summarize(part, opt.baseline) for name, part in groups.items() if part}
+    prints = {
+        json.dumps(r["fingerprint"].get(k))
+        for r in rows
+        for k in ("model", "claude")
+        if k in r.get("fingerprint", {})
+    }
+    if len(prints) > 2:
+        raise SystemExit(f"runs of different models or Claude Code versions: {sorted(prints)}")
+    result = {}
+    for baseline in opt.baseline:
+        for name, part in groups.items():
+            if part:
+                result[f"{name} vs {baseline}"] = summarize(part, baseline)
     for name, part in result.items():
-        print(f"\n{name}: {part['tasks']} tasks, difference against {opt.baseline}")
+        print(f"\n{name}: {part['tasks']} tasks that every arm finished")
+        for arm, tasks in part["missing"].items():
+            print(f"  INCOMPLETE {arm}: {len(tasks)} tasks missing, left out for every arm")
         for arm, e in part["arms"].items():
             low, high = e["pass_rate_ci"]
             text = f"  {arm:18}{e['pass_rate']:6.1%} [{low:.1%}, {high:.1%}]"
@@ -96,7 +115,7 @@ def main() -> int:
                 low, high = e["pass_rate_diff_ci"]
                 text += f"  diff {e['pass_rate_diff']:+.1%} [{low:+.1%}, {high:+.1%}]"
             text += f"  {e['tokens'] / 1000:.0f}k tok  {e['wall_s']:.0f}s  ${e['cost_usd']:.3f}"
-            print(text + f"  memory used {e['used_memory']:.0%}  n={e['runs']}")
+            print(text + f"  used MCP {e['used_mcp']:.0%}  n={e['runs']}")
     if opt.json:
         opt.json.write_text(json.dumps(result, indent=1))
     return 0

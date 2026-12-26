@@ -46,6 +46,7 @@ class Setup:
     readable: list[Path] = field(default_factory=list)
     prompt_prefix: str = ""
     system_append: str = ""
+    server_reads: list[Path] = field(default_factory=list)  # what the server needs under HOME
     info: dict = field(default_factory=dict)
 
 
@@ -72,6 +73,10 @@ class Arm:
 
     def prepare(self, ctx: Context) -> Setup:
         return Setup()
+
+    def revision(self) -> str:
+        """Identifies the version under test, so that runs of two versions are never mixed."""
+        return self.name
 
     def cleanup(self, ctx: Context) -> None:
         """Stop what ``prepare`` started. Called after the agent, and again if anything raised."""
@@ -147,6 +152,19 @@ class Memtomem(RepoInstructions):
         self.checkout = checkout
         if label:
             self.name = f"{self.name}@{label}"
+
+    def revision(self) -> str:
+        paths = ["packages/memtomem/src", "packages/memtomem-claude-plugin"]
+        git = ["git", "-C", str(self.checkout)]
+        trees = [f"HEAD:{path}" for path in paths]
+        head = subprocess.run(
+            [*git, "rev-parse", *trees], check=True, capture_output=True, text=True
+        ).stdout.split()
+        dirty = subprocess.run(
+            [*git, "diff", "HEAD", "--", *paths], check=True, capture_output=True
+        )
+        edits = hashlib.sha256(dirty.stdout).hexdigest()[:8] if dirty.stdout else "clean"
+        return "-".join([*(tree[:10] for tree in head), edits])
 
     def python(self, ctx: Context) -> Path:
         tag = hashlib.sha256(str(self.checkout).encode()).hexdigest()[:8]
@@ -229,7 +247,11 @@ class Memtomem(RepoInstructions):
             keep = store / "keep.json"
             keep.write_text(json.dumps([doc_name(r) for r in records]))
             kept = self.run(ctx, store, str(HERE / "memtomem_prune.py"), str(keep))
-            (store / "kept.txt").write_text(f"{kept.strip().splitlines()[-1]}/{len(records)}")
+            count = int(kept.strip().splitlines()[-1])
+            # The redaction guard refuses a few records. More than that is a failed import.
+            if count < 0.98 * len(records):
+                raise RuntimeError(f"only {count} of {len(records)} records were indexed")
+            (store / "kept.txt").write_text(f"{count}/{len(records)}")
             (store / ".ready").touch()
         return store
 
@@ -258,10 +280,12 @@ class Memtomem(RepoInstructions):
         # them. So the server is passed directly, under the name the plugin would give it.
         (plugin / ".mcp.json").unlink()
         name = "plugin_memtomem_memtomem"
+        hub = Path(self.env(home)["HF_HOME"])
         return Setup(
             mcp={name: server},
             plugin_dirs=[plugin],
             allowed=[f"mcp__{name}__*", "Skill"],
+            server_reads=[python.resolve().parents[1], self.checkout / "packages", hub],
             info={"records": (store / "kept.txt").read_text()},
         )
 

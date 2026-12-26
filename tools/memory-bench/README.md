@@ -28,12 +28,14 @@ layout and the task rules are in `FORMAT.md`; `mine.py` builds the data from a G
 
 | arm | what the agent gets besides the repository |
 |---|---|
-| `none` | nothing; the repository's own agent files are removed |
+| `none` | nothing; the repository's own agent files are removed (the git history still has them) |
 | `claude-md` | the repository's own `CLAUDE.md` / `AGENTS.md`, as committed |
 | `notes-folder` | the records as Markdown files, and one system-prompt line saying where |
 | `auto-memory` | the records as Claude Code auto memory (one topic file each, newest-first index) |
 | `memtomem`, `memtomem-bm25` | the records in memtomem, through its Claude Code plugin and server |
 | `memtomem-foreign` | control: memtomem holding another project's records |
+| `claude-mem` | the records in claude-mem 17.20.8, with its own hooks and server; needs Node and `npx` |
+| `mempalace` | the records in MemPalace 3.12.1, with its own hooks and server |
 | `oracle` | upper bound: only the deciding records, placed in the prompt |
 
 Every memory arm also keeps the repository's own agent files. The *records* are the project's pull
@@ -47,6 +49,10 @@ gets the same ones through its own import path. The task's own issue and pull re
 - The agent's shell has no network, and cannot read HOME, the task data or other runs. Web tools
   are off. The user's own settings, memory and connectors are not loaded.
 - Hidden tests are added after the agent has finished, in a separate copy, and run without network.
+- Test files, fixtures and `conftest.py` that the agent wrote are put back before grading.
+- An arm's MCP server cannot read HOME, the answers or the unpruned stores either.
+- Each result records the bench version, model, Claude Code version, arm revision and task hash. A
+  run directory made with other settings is refused, not mixed in.
 - An arm whose server did not connect is an error and is run again. It never counts as a failure.
 - One task's arms run next to each other in random order, so a slow hour does not fall on one arm.
 
@@ -67,5 +73,7 @@ gets the same ones through its own import path. The task's own issue and pull re
 - The memory is made of project records, not of an agent's own past sessions.
 - A `decision` task is underspecified on purpose for an arm without memory. `oracle` shows how much
   of the missing part the records can supply.
-- memtomem's server runs outside the agent's sandbox, as MCP servers do.
+- `HOME` stays the real one, because the sign-in lives there. Reading it is denied.
+- claude-mem and MemPalace run with automatic saving and their background model calls turned off, so
+  they are measured on retrieval, not on what they would learn during a task.
 - Wall time depends on the load of the machine. Compare arms within one batch only.

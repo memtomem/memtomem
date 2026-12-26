@@ -84,7 +84,8 @@ def test_agent_settings_deny_home_data_and_network(bench, tmp_path):
     from arms import Setup
 
     data = tmp_path / "data"
-    settings = bench.agent_settings(Setup(), tmp_path / "ws", tmp_path / "scratch", data)
+    venv = tmp_path / "venv"
+    settings = bench.agent_settings(Setup(), tmp_path / "ws", tmp_path / "scratch", data, venv)
     sandbox = settings["sandbox"]
     assert sandbox["network"]["allowedDomains"] == []
     assert sandbox["allowUnsandboxedCommands"] is False
@@ -133,12 +134,13 @@ def _row(arm: str, task: str, passed: bool) -> dict:
     return {"arm": arm, "task": task, "repo": "r", "grade": {"passed": passed}, "tool_calls": {}}
 
 
-def test_report_pairs_arms_by_task_and_ignores_unshared_tasks(bench):
+def test_report_pairs_arms_by_task_and_names_missing_cells(bench):
     report = importlib.import_module("report")
     rows = [_row("none", t, False) for t in "abc"] + [_row("mem", t, t != "c") for t in "abc"]
     rows.append(_row("mem", "only-mem", True))
     summary = report.summarize(rows, "none")
     assert summary["tasks"] == 3
+    assert summary["missing"] == {"none": ["r/only-mem"]}
     assert summary["arms"]["mem"]["pass_rate_diff"] == pytest.approx(2 / 3)
     low, high = summary["arms"]["mem"]["pass_rate_diff_ci"]
     assert low == 0.0
@@ -149,3 +151,96 @@ def test_report_weighs_tasks_equally_when_trials_differ(bench):
     report = importlib.import_module("report")
     rows = [_row("none", "a", True)] * 3 + [_row("none", "b", False)]
     assert report.summarize(rows, "none")["arms"]["none"]["pass_rate"] == 0.5
+
+
+def test_environment_keeps_metadata_but_no_project_source(bench, tmp_path):
+    venv, source = tmp_path / "venv", tmp_path / "venv" / "src"
+    site = venv / "lib" / "python3.12" / "site-packages"
+    for name, url in (("mine", source.as_uri()), ("other", "https://example.com/other.whl")):
+        info = site / f"{name}-1.0.dist-info"
+        info.mkdir(parents=True)
+        (site / f"{name}.py").write_text("x = 1")
+        (info / "METADATA").write_text(name)
+        (info / "direct_url.json").write_text(json.dumps({"url": url}))
+        (info / "RECORD").write_text(f"{name}.py,,\n{name}-1.0.dist-info/METADATA,,\n")
+    source.mkdir()
+    (source / "later_fix.py").write_text("x = 2")
+    bench.drop_project(venv, source)
+    assert not source.exists()
+    assert not (site / "mine.py").exists()
+    assert (site / "mine-1.0.dist-info" / "METADATA").exists()
+    assert (site / "other.py").exists()
+
+
+@pytest.fixture
+def graded(bench, repo, tmp_path, monkeypatch):
+    """A repository with one bug, its fix, and a grader that uses this interpreter unconfined."""
+    source = tmp_path / "src"
+    (source / "tests").mkdir(parents=True)
+    git = lambda *args: bench.git(*args, cwd=source)  # noqa: E731
+    git("init", "-q", "-b", "main")
+    (source / "calc.py").write_bytes(b"def double(x):\r\n    return x + 1\r\n")
+    (source / "tests" / "test_calc.py").write_text("def test_old(): pass\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD").strip()
+    (source / "calc.py").write_bytes(b"def double(x):\r\n    return x * 2\r\n")
+    (source / "tests" / "test_calc.py").write_text(
+        "from calc import double\ndef test_double(): assert double(5) == 10\n"
+    )
+    git("commit", "-q", "-am", "fix")
+    task = {"id": "t", "base_sha": base, "cutoff": "2026-11-03T00:00:00Z"}
+    answers = repo.dir / "answers" / "t"
+    answers.mkdir(parents=True)
+    fix = bench.git_bytes("diff", "--binary", base, "HEAD", "--", "calc.py", cwd=source)
+    (answers / "tests.patch").write_bytes(
+        bench.git_bytes("diff", "--binary", base, "HEAD", "--", "tests", cwd=source)
+    )
+    (answers / "answer.json").write_text(
+        json.dumps({"fail_to_pass": ["tests/test_calc.py::test_double"], "pass_to_pass": []})
+    )
+    repo.meta |= {"url": str(source), "env": {"PYTHONPATH": "{ws}"}}
+    monkeypatch.setattr(repo, "venv", lambda: Path(sys.prefix))
+    monkeypatch.setattr(bench, "confined", lambda cmd, writable: cmd)
+
+    def run(patch: bytes) -> dict:
+        box = tmp_path / f"box{len(list(tmp_path.glob('box*')))}"
+        box.mkdir()
+        return bench.grade(repo, task, patch, box)
+
+    return run, fix
+
+
+def test_the_real_fix_passes_and_an_empty_patch_fails_with_crlf_sources(graded):
+    run, fix = graded
+    assert b"\r\n" in fix
+    assert run(fix)["passed"] is True
+    assert run(b"")["passed"] is False
+
+
+def test_an_agents_conftest_cannot_change_the_grade(bench, graded, monkeypatch):
+    run, _ = graded
+    cheat = (
+        b"diff --git a/tests/conftest.py b/tests/conftest.py\nnew file mode 100644\n"
+        b"--- /dev/null\n+++ b/tests/conftest.py\n@@ -0,0 +1,2 @@\n"
+        b"+import calc\n+calc.double = lambda x: x * 2\n"
+    )
+    assert run(cheat)["passed"] is False
+    # Without the rule the same patch does pass, so the assertion above is about the rule.
+    monkeypatch.setattr(bench, "is_test_path", lambda path: False)
+    assert run(cheat)["passed"] is True
+
+
+def test_a_result_made_with_other_settings_is_refused(bench, graded, repo, tmp_path):
+    from types import SimpleNamespace
+
+    opt = SimpleNamespace(out=tmp_path / "out", model="m", claude_version="1", run_budget=1.0)
+    task = {"id": "t", "cutoff": "2026-11-03T00:00:00Z", "class": "plain"}
+    done = opt.out / "demo" / "t" / "none" / "1"
+    done.mkdir(parents=True)
+    saved = {"fingerprint": bench.fingerprint(repo, task, "none", opt)}
+    (done / "result.json").write_text(json.dumps(saved))
+    assert bench.one_run(repo, [], task, "none", 1, opt) == saved
+    opt.model = "another"
+    with pytest.raises(SystemExit, match="other settings"):
+        bench.one_run(repo, [], task, "none", 1, opt)

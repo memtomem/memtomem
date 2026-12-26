@@ -11,6 +11,7 @@ separate copy. Standard library only; needs ``git``, ``uv`` and a signed-in ``cl
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -34,7 +35,11 @@ ARMS |= {arm.name: arm for arm in (ClaudeMem(), MemPalace())}
 
 BUILTIN_TOOLS = "Bash,Read,Edit,Write,ToolSearch,Skill"
 TIMEOUT_S = 3600  # a stuck run, not a slow machine; --run-budget is the real limit
-TEST_TIMEOUT_S = 900
+TEST_TIMEOUT_S = 1800
+# Raise this when a change can move a result: runs of different versions are never mixed.
+BENCH_VERSION = 2
+PASSED_ENV = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "TERM")
+PASSED_ENV += ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN")
 # Outside HOME, because the agent's sandbox denies all of HOME.
 ROOT = Path(os.environ.get("MEMBENCH_ROOT", Path(tempfile.gettempdir()).anchor + "tmp/membench"))
 ROOT = ROOT.resolve()
@@ -42,14 +47,17 @@ GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=bench"]
 GIT += ["-c", "user.email=bench@localhost", "-c", "commit.gpgsign=false"]
 
 
-def git(*args: str, cwd: Path, **kwargs) -> str:
+def git_bytes(*args: str, cwd: Path) -> bytes:
     env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
-    done = subprocess.run(
-        [*GIT, *args], cwd=cwd, env=env, capture_output=True, text=True, errors="replace", **kwargs
-    )
+    done = subprocess.run([*GIT, *args], cwd=cwd, env=env, capture_output=True, check=False)
     if done.returncode:
-        raise RuntimeError(f"git {' '.join(args)}: {done.stderr.strip()[-800:]}")
+        error = done.stderr.decode(errors="replace").strip()[-800:]
+        raise RuntimeError(f"git {' '.join(args)}: {error}")
     return done.stdout
+
+
+def git(*args: str, cwd: Path) -> str:
+    return git_bytes(*args, cwd=cwd).decode(errors="replace")
 
 
 # ── data ──────────────────────────────────────────────────────────────
@@ -62,6 +70,24 @@ def load_json(path: Path) -> dict:
 def load_jsonl(path: Path) -> list[dict]:
     # Not splitlines(): it also breaks on U+2028, which a JSON string may hold raw.
     return [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()]
+
+
+def drop_project(venv: Path, source: Path) -> None:
+    """Leave the dependencies and the project's metadata, and remove the project itself.
+
+    The environment is built from the newest task's commit. Left in place, that source would show
+    older tasks their own fix, and could be imported in place of the workspace.
+    """
+    for direct in venv.glob("lib/python*/site-packages/*.dist-info/direct_url.json"):
+        url = json.loads(direct.read_text(encoding="utf-8")).get("url", "")
+        if not url.startswith(source.as_uri()):
+            continue
+        info = direct.parent
+        for line in (info / "RECORD").read_text(encoding="utf-8").splitlines():
+            file = (info.parent / next(csv.reader([line]))[0]).resolve()
+            if file.is_relative_to(info.parent) and not file.is_relative_to(info):
+                file.unlink(missing_ok=True)
+    shutil.rmtree(source)
 
 
 class Repo:
@@ -95,7 +121,7 @@ class Repo:
 
     def venv(self) -> Path:
         """One test environment per repository, built from repo.json ``setup``."""
-        text = json.dumps([self.meta["python"], self.meta["setup"]])
+        text = json.dumps([self.meta["python"], self.meta["setup"], "no project source"])
         key = hashlib.sha256(text.encode()).hexdigest()[:10]
         path = ROOT / "envs" / f"{self.name}-{key}"
         with self.lock:
@@ -112,6 +138,7 @@ class Repo:
                 env |= {"VIRTUAL_ENV": str(path), "PATH": f"{path}/bin:{os.environ['PATH']}"}
                 for command in self.meta["setup"]:
                     subprocess.run(command, shell=True, check=True, cwd=source, env=env)
+                drop_project(path, source)
                 (path / ".ready").touch()
         return path
 
@@ -137,9 +164,10 @@ class Repo:
         git("reset", "-q", "--hard", "FETCH_HEAD", cwd=target)
         (target / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
         if not agent_files:
-            tracked = git("ls-files", "--", *AGENT_FILES, cwd=target).split("\n")
-            if any(tracked):
-                git("rm", "-r", "-q", "--ignore-unmatch", "--", *AGENT_FILES, cwd=target)
+            names = [f":(glob)**/{n}" for n in AGENT_FILES]
+            names += [f":(glob)**/{n}/**" for n in AGENT_FILES if n.startswith(".")]
+            if git("ls-files", "--", *names, cwd=target).strip():
+                git("rm", "-r", "-q", "--ignore-unmatch", "--", *names, cwd=target)
                 git("commit", "-q", "-m", "chore: drop agent files", cwd=target)
         return git("rev-parse", "HEAD", cwd=target).strip()
 
@@ -147,13 +175,13 @@ class Repo:
 # ── agent ─────────────────────────────────────────────────────────────
 
 
-def agent_settings(setup: Setup, workspace: Path, scratch: Path, data: Path) -> dict:
+def agent_settings(setup: Setup, workspace: Path, scratch: Path, data: Path, venv: Path) -> dict:
     home = str(Path.home())
     shared_tmp = str(Path(tempfile.gettempdir()).resolve())
     # Real paths only: denying the /tmp symlink also blocks a file the shell tool itself writes,
     # and every command then reports exit code 1.
     deny = {home, str(data.resolve()), str(ROOT), shared_tmp, str(Path("/tmp").resolve())}
-    allow = [workspace, scratch, ROOT / "envs", ROOT / "python", *setup.readable]
+    allow = [workspace, scratch, venv, ROOT / "python", *setup.readable]
     settings = {
         "autoMemoryEnabled": False,
         "sandbox": {
@@ -192,9 +220,13 @@ def run_agent(repo: Repo, task: dict, setup: Setup, ws: Path, state: Path, opt) 
     scratch = state / "tmp"
     scratch.mkdir()
     settings = state / "settings.json"
-    settings.write_text(json.dumps(agent_settings(setup, ws, scratch, opt.data)))
+    settings.write_text(json.dumps(agent_settings(setup, ws, scratch, opt.data, repo.venv())))
     mcp = state / "mcp.json"
     shield_servers(setup.mcp, repo.meta.get("env", {}))
+    for server in setup.mcp.values():
+        full = [server["command"], *server.get("args", [])]
+        full = confined_server(full, [ws, state, *setup.server_reads], opt.data)
+        server["command"], server["args"] = full[0], full[1:]
     mcp.write_text(json.dumps({"mcpServers": setup.mcp}))
     cmd = [opt.claude, "-p", setup.prompt_prefix + task["prompt"], "--model", opt.model]
     cmd += ["--setting-sources", "project", "--settings", str(settings)]
@@ -205,10 +237,8 @@ def run_agent(repo: Repo, task: dict, setup: Setup, ws: Path, state: Path, opt) 
         cmd += ["--append-system-prompt", note]
     for plugin in setup.plugin_dirs:
         cmd += ["--plugin-dir", str(plugin)]
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "MEMTOMEM"))}
-    for key in ("CLAUDE_CODE_OAUTH_TOKEN",):
-        if key in os.environ:
-            env[key] = os.environ[key]
+    # HOME stays real because the sign-in lives there; the sandbox denies reading it.
+    env = {key: os.environ[key] for key in PASSED_ENV if key in os.environ}
     tests = repo.test_env(ws, scratch)
     env |= {k: v for k, v in tests.items() if k not in ("HOME", "PATH")}
     env["TMPDIR"] = env["CLAUDE_CODE_TMPDIR"] = str(scratch)
@@ -221,29 +251,36 @@ def run_agent(repo: Repo, task: dict, setup: Setup, ws: Path, state: Path, opt) 
     trace = state / "trace.jsonl"
     started = time.monotonic()
     with trace.open("wb") as out, (state / "stderr.txt").open("wb") as err:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=ws,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-            start_new_session=True,
-        )
-        family: dict[int, str] = {}
-        timed_out = False
-        try:
-            while proc.poll() is None:
-                family |= descendants(proc.pid)
-                if time.monotonic() - started > opt.timeout:
-                    timed_out = True
-                    break
-                time.sleep(1)
-        finally:
-            stop(proc, family)
+        _, timed_out = supervise(cmd, ws, env, out, err, opt.timeout)
     result = read_trace(trace)
     result |= {"wall_s": round(time.monotonic() - started, 1), "timed_out": timed_out}
     return result
+
+
+def supervise(cmd: list[str], cwd: Path, env: dict, out, err, timeout: float) -> tuple[int, bool]:
+    """Run a command and leave nothing of it behind. Returns its exit code and "timed out"."""
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=out,
+        stderr=err,
+        start_new_session=True,
+    )
+    family: dict[int, str] = {}
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            family |= descendants(proc.pid)
+            if time.monotonic() - started > timeout:
+                timed_out = True
+                break
+            time.sleep(1)
+    finally:
+        stop(proc, family)
+    return proc.returncode, timed_out
 
 
 def processes() -> dict[int, tuple[int, str]]:
@@ -344,64 +381,83 @@ def confined(cmd: list[str], writable: list[Path]) -> list[str]:
     return [*args, *cmd]
 
 
-def grade(repo: Repo, task: dict, patch: str, box: Path) -> dict:
-    """Apply the agent's diff, lay the real fix's test files over it, run the named tests."""
+def confined_server(cmd: list[str], visible: list[Path], data: Path) -> list[str]:
+    """An arm's MCP server, unable to read HOME, the answers, other runs or the full stores.
+
+    MCP servers run outside the agent's sandbox. A tool that takes a path, such as mem_index,
+    would otherwise reach records after the task's cutoff.
+    """
+    hidden = [Path.home(), data.resolve(), ROOT]
+    shown = [*visible, ROOT / "cache" / "tools", ROOT / "python"]
+    if sys.platform == "darwin":
+        rules = "(version 1)(allow default)(deny network-outbound (remote ip))"
+        rules += '(allow network-outbound (remote ip "localhost:*"))(deny file-read-data'
+        rules += "".join(f' (subpath "{p}")' for p in hidden) + ")(allow file-read-data"
+        rules += "".join(f' (subpath "{p.resolve()}")' for p in shown) + ")"
+        return ["/usr/bin/sandbox-exec", "-p", rules, *cmd]
+    args = ["bwrap", "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    for path in hidden:
+        args += ["--tmpfs", str(path)]
+    for path in shown:
+        args += ["--bind", str(path.resolve()), str(path)]
+    return [*args, *cmd]
+
+
+def is_test_path(path: str) -> bool:
+    *folders, name = path.lower().split("/")
+    if {"test", "tests", "testing", "tests-js", "__tests__"} & set(folders):
+        return True
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
+def grade(repo: Repo, task: dict, patch: bytes, box: Path) -> dict:
+    """Take the agent's source changes, put the real fix's test tree beside them, run its tests."""
     answer = repo.answer(task["id"])
     ws = box / "grade"
     repo.checkout(task["base_sha"], ws, agent_files=True)
     if patch.strip():
         file = box / "agent.patch"
-        file.write_text(patch, encoding="utf-8", errors="surrogateescape")
+        file.write_bytes(patch)
         try:
             git("apply", "--whitespace=nowarn", str(file), cwd=ws)
         except RuntimeError as exc:
             return {"passed": False, "why": f"patch did not apply: {exc}"}
-    git("fetch", "-q", "--no-tags", str(repo.mirror()), answer["fix_sha"], cwd=ws)
-    git("checkout", "-q", "FETCH_HEAD", "--", *answer["test_files"], cwd=ws)
+        # The agent's own tests, fixtures and conftest.py do not take part in the grade.
+        git("add", "-A", cwd=ws)
+        names = git("diff", "--cached", "--name-only", "-z", "HEAD", cwd=ws).split("\0")
+        for name in filter(is_test_path, names):
+            git("rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", name, cwd=ws)
+            (ws / name).unlink(missing_ok=True)
+            if git("ls-tree", "HEAD", "--", name, cwd=ws):
+                git("checkout", "-q", "HEAD", "--", name, cwd=ws)
+    tests = repo.dir / "answers" / task["id"] / "tests.patch"
+    git("apply", "--whitespace=nowarn", str(tests), cwd=ws)
     wanted = [*answer["fail_to_pass"], *answer["pass_to_pass"]]
-    home = box / "grade-home"
-    home.mkdir()
-    env = repo.test_env(ws, home)
     log = box / "tests.log"
-
-    def pytest(targets: list[str]) -> dict[str, str] | str:
-        """Status by node id, or why there is none."""
-        report = home / "junit.xml"
-        report.unlink(missing_ok=True)
-        cmd = [str(Path(env["VIRTUAL_ENV"]) / "bin" / "python"), "-m", "pytest", "-q"]
-        cmd += ["-p", "no:cacheprovider", "-o", "junit_family=xunit1", f"--junitxml={report}"]
-        cmd += [*repo.meta.get("pytest_args", []), *targets]
-        try:
-            done = subprocess.run(
-                confined(cmd, [ws, home]),
-                cwd=ws,
-                env=env,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=TEST_TIMEOUT_S,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return "tests timed out"
-        with log.open("a", encoding="utf-8") as out:
-            out.write(done.stdout[-60000:] + done.stderr[-5000:])
-        if not report.exists():
-            return f"no test report: {done.stdout[-400:]}{done.stderr[-400:]}"
-        return read_junit(report)
-
-    # Whole files are run and the named tests looked up: a node id that no longer exists
-    # must count as a failure, not stop the session.
-    status = pytest(sorted({node.split("::")[0] for node in wanted}))
-    if isinstance(status, str):
-        return {"passed": False, "why": status}
-    # A loaded machine fails tests that wait on a clock. Every arm gets the same two retries.
-    retried = 0
-    while retried < 2 and (again := [n for n in wanted if status.get(n) == "failed"]):
-        second = pytest(again)
-        retried += 1
-        if isinstance(second, dict):
-            status |= {n: s for n, s in second.items() if s == "passed" and n in again}
+    files = sorted({node.split("::")[0] for node in wanted})
+    status: dict[str, str] = {}
+    why = ""
+    # A loaded machine fails tests that wait on a clock. Tests that fail are run once more alone;
+    # if they pass there, the whole set gets another try, and one try has to pass by itself.
+    # The rule is the same for every arm.
+    for attempt in range(3):
+        home = box / f"grade-home-{attempt}"
+        home.mkdir()
+        got = run_tests(repo, ws, home, files, log)
+        if isinstance(got, str):
+            why = got
+            continue
+        status = got
+        lost = [n for n in wanted if status.get(n) != "passed"]
+        if not lost or any(n not in status for n in lost):
+            break
+        home = box / f"grade-alone-{attempt}"
+        home.mkdir()
+        alone = run_tests(repo, ws, home, lost, log)
+        if isinstance(alone, dict) and any(alone.get(n) != "passed" for n in lost):
+            break
+    if not status:
+        return {"passed": False, "why": why}
     f2p = {n: status.get(n, "missing") for n in answer["fail_to_pass"]}
     p2p = {n: status.get(n, "missing") for n in answer["pass_to_pass"]}
     broken = [n for n, s in p2p.items() if s != "passed"]
@@ -410,10 +466,33 @@ def grade(repo: Repo, task: dict, patch: str, box: Path) -> dict:
         "passed": not broken and not failed,
         "f2p_total": len(f2p),
         "f2p_passed": len(f2p) - len(failed),
-        "retries": retried,
+        "attempts": attempt + 1,
         "failed": failed[:20],
         "broken": broken[:20],
     }
+
+
+def run_tests(
+    repo: Repo, ws: Path, home: Path, files: list[str], log: Path
+) -> dict[str, str] | str:
+    """Status by node id, or why there is none.
+
+    Whole files are run and the named tests looked up afterwards: a node id that no longer exists
+    must count as a failure, not stop the session.
+    """
+    env = repo.test_env(ws, home)
+    report = home / "junit.xml"
+    cmd = [str(Path(env["VIRTUAL_ENV"]) / "bin" / "python"), "-m", "pytest", "-q"]
+    cmd += ["-p", "no:cacheprovider", "-o", "junit_family=xunit1", f"--junitxml={report}"]
+    cmd += [*repo.meta.get("pytest_args", []), *files]
+    with log.open("ab") as out:
+        start = out.tell()
+        _, timed_out = supervise(confined(cmd, [ws, home]), ws, env, out, out, TEST_TIMEOUT_S)
+    if timed_out:
+        return "tests timed out"
+    if not report.exists():
+        return f"no test report: {log.read_bytes()[start:].decode(errors='replace')[-600:]}"
+    return read_junit(report)
 
 
 def read_junit(path: Path) -> dict[str, str]:
@@ -439,11 +518,32 @@ def read_junit(path: Path) -> dict[str, str]:
 # ── one run ───────────────────────────────────────────────────────────
 
 
+def digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:10]
+
+
+def fingerprint(repo: Repo, task: dict, arm_name: str, opt) -> dict:
+    """Everything that can move a result. A run is reused only when all of it is the same."""
+    meta = {k: v for k, v in repo.meta.items() if k not in ("license", "split")}
+    found = {"bench": BENCH_VERSION, "task": digest([task, repo.answer(task["id"]), meta])}
+    if arm_name in ARMS:
+        found |= {"model": opt.model, "claude": opt.claude_version}
+        found |= {"arm": ARMS[arm_name].revision(), "run_budget": opt.run_budget}
+    return found
+
+
 def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: int, opt) -> dict:
     out = opt.out / repo.name / task["id"] / arm_name / str(trial)
     done = out / "result.json"
+    print_ = fingerprint(repo, task, arm_name, opt)
     if done.exists():
-        return load_json(done)
+        record = load_json(done)
+        if record.get("fingerprint") != print_:
+            raise SystemExit(
+                f"{done} was made with other settings:\n  {record.get('fingerprint')}\n  {print_}\n"
+                "Use another --out; results of different versions are not mixed."
+            )
+        return record
     out.mkdir(parents=True, exist_ok=True)
     (ROOT / "work").mkdir(parents=True, exist_ok=True)
     # A neutral name: tool output can print this path.
@@ -453,13 +553,14 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
     ws = box / repo.name
     record = {"repo": repo.name, "era": repo.meta.get("era"), "task": task["id"]}
     record |= {"class": task["class"], "arm": arm_name, "trial": trial, "model": opt.model}
+    record |= {"split": repo.meta.get("split", "tuning"), "fingerprint": print_}
     cleanup = lambda: None  # noqa: E731
     try:
         if arm_name in ("fix", "noop"):  # harness checks; no model is called
             repo.checkout(task["base_sha"], ws, agent_files=True)
-            patch = ""
+            patch = b""
             if arm_name == "fix":
-                patch = (repo.dir / "answers" / task["id"] / "fix.patch").read_text("utf-8")
+                patch = (repo.dir / "answers" / task["id"] / "fix.patch").read_bytes()
         else:
             arm = ARMS[arm_name]
             start = repo.checkout(task["base_sha"], ws, agent_files=arm.keep_agent_files)
@@ -467,14 +568,14 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
             wanted = set(repo.answer(task["id"]).get("evidence", []))
             ctx = Context(
                 records=records,
-                foreign=foreign[-len(records) :],
+                foreign=[r for r in foreign if r["date"] < task["cutoff"]][: len(records)],
                 records_all=repo.corpus,
                 foreign_all=foreign,
                 evidence=[r for r in records if r["id"] in wanted],
                 workspace=ws,
                 state=state,
                 cache=ROOT / "cache",
-                store_key=f"{repo.name}-{task['id']}",
+                store_key=f"{repo.name}-{task['id']}-{digest([r['id'] for r in records])}",
             )
             with STORE_LOCK:
                 began = time.monotonic()
@@ -485,7 +586,7 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
             record |= run_agent(repo, task, setup, ws, state, opt)
             cleanup()
             git("add", "-A", cwd=ws)
-            patch = git("diff", "--cached", "--binary", start, cwd=ws)
+            patch = git_bytes("diff", "--cached", "--binary", start, cwd=ws)
             shutil.copy2(state / "trace.jsonl", out / "trace.jsonl")
             shutil.copy2(state / "stderr.txt", out / "stderr.txt")
             if record["ended"] is None and not record["timed_out"]:
@@ -495,7 +596,7 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
             up = {s["name"] for s in record["servers"] if s.get("status") == "connected"}
             if missing := set(setup.mcp) - up:
                 raise RuntimeError(f"the arm's server never connected: {sorted(missing)}")
-        (out / "agent.patch").write_text(patch, encoding="utf-8", errors="surrogateescape")
+        (out / "agent.patch").write_bytes(patch)
         record["grade"] = grade(repo, task, patch, box)
         log = box / "tests.log"
         if log.exists():
@@ -521,6 +622,8 @@ def cmd_run(opt) -> int:
     repos = {name: Repo(opt.data, name) for name in names}
     if not repos:
         raise SystemExit(f"no repositories under {opt.data}")
+    version = subprocess.run([opt.claude, "--version"], capture_output=True, text=True, check=True)
+    opt.claude_version = version.stdout.split()[0]
     for spec in opt.variant:
         add_variant(spec)
     arms = opt.arms.split(",")
@@ -552,6 +655,7 @@ def cmd_run(opt) -> int:
         repo.venv()
     spent = 0.0
     counts = {"passed": 0, "failed": 0, "error": 0, "not run": 0}
+    broken: set[str] = set()
     lock = threading.Lock()
 
     def work(job) -> None:
@@ -570,8 +674,12 @@ def cmd_run(opt) -> int:
             verdict = "passed"
         with lock:
             counts[verdict] += 1
-            if not cached:
-                spent += record.get("cost_usd") or 0
+            if (arm, verdict) in (("fix", "failed"), ("noop", "passed")):
+                broken.add(task["id"])
+            if not cached and arm in ARMS:
+                # An unknown cost is charged in full, so the total cannot pass the budget unseen.
+                cost = record.get("cost_usd")
+                spent += opt.run_budget if cost is None else cost
             cost = record.get("cost_usd") or 0
             note = record.get("error", "")[:200]
             print(f"{verdict:7}{arm:18}{task['id']:28}#{trial} ${cost:.3f} {note}", flush=True)
@@ -579,7 +687,9 @@ def cmd_run(opt) -> int:
     with ThreadPoolExecutor(opt.jobs) as pool:
         list(pool.map(work, jobs))
     print(json.dumps({"spent_usd": round(spent, 3), **counts}))
-    return 1 if counts["error"] or counts["not run"] else 0
+    if broken:
+        print("unusable tasks (fix must pass, noop must fail): " + ", ".join(sorted(broken)))
+    return 1 if counts["error"] or counts["not run"] or broken else 0
 
 
 def main() -> int:

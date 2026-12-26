@@ -48,14 +48,21 @@ def wrap_hooks(plugin: Path, env: dict[str, str]) -> None:
 
 
 def kill_under(path: Path) -> None:
-    """Kill every process whose command line names ``path``, a directory only this run uses."""
+    """Kill this run's leftovers: processes of a benched tool whose command line names ``path``.
+
+    ``path`` is a directory only this run uses. The program itself must also live there or in the
+    cache of benched tools, so that somebody's ``tail`` or editor on the directory survives.
+    """
+    tools = str(path.parents[2] / "cache" / "tools")
     for _ in range(20):
-        rows = subprocess.run(["ps", "-Awwo", "pid=,command="], capture_output=True, text=True)
-        found = [
-            int(row.split(None, 1)[0])
-            for row in rows.stdout.splitlines()
-            if f"{path}/" in row and int(row.split(None, 1)[0]) != os.getpid()
-        ]
+        rows = subprocess.run(
+            ["ps", "-Awwo", "pid=,command="], capture_output=True, text=True, check=True
+        )
+        found = []
+        for row in rows.stdout.splitlines():
+            pid, _, command = row.strip().partition(" ")
+            if f"{path}/" in command and command.lstrip().startswith((tools, str(path))):
+                found.append(int(pid))
         if not found:
             return
         for pid in found:
