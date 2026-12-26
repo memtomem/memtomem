@@ -437,6 +437,26 @@ async def test_without_any_name_the_write_lands_and_says_so(opted_in, monkeypatc
     assert "no author tag" in result + captured.out + captured.err
 
 
+async def test_git_is_asked_once_for_many_writes(opted_in, monkeypatch):
+    import memtomem.shared_entry as shared_entry
+
+    asked = []
+    names = iter(["", "Jay", "Kim"])
+    monkeypatch.setattr(
+        shared_entry, "_git_user_name", lambda root: asked.append(root) or next(names)
+    )
+    opted_in.comp.config.memory.author = ""
+    assert "no author tag" in await _mcp_add(opted_in, "before the name was set")
+    for n in range(3):
+        assert "no author tag" not in await _mcp_add(opted_in, f"write {n}")
+    assert len(asked) == 2
+    monkeypatch.setattr(shared_entry, "_GIT_NAME_TTL_S", 0.0)
+    shared_entry._git_names.clear()
+    await _mcp_add(opted_in, "a minute later")
+    assert len(asked) == 3
+    assert "author:Kim" in "".join(p.read_text(encoding="utf-8") for p in _memories(opted_in.tier))
+
+
 @every_surface
 async def test_the_callers_own_author_tag_is_kept_alone(opted_in, surface):
     await SURFACES[surface](opted_in, "quoted", tags=["author:Someone Else"])

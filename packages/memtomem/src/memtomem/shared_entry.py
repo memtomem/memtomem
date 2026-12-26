@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess  # nosec B404
+import time
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -37,6 +38,9 @@ NO_AUTHOR_NOTICE = (
 )
 
 _GIT_TIMEOUT_S = 3.0
+_GIT_NAME_TTL_S = 60.0
+#: Project root -> when its ``user.name`` is asked for again, and the name.
+_git_names: dict[Path, tuple[float, str]] = {}
 # A caller inside a Git hook has the hook's repository in these; the question is
 # about the project the entry is written to.
 _GIT_REPOSITORY_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
@@ -83,6 +87,23 @@ def _git_user_name(project_root: Path) -> str:
         return ""
     name = result.stdout.decode("utf-8", errors="replace").strip()
     return "" if _EMAIL_RE.search(name) else name
+
+
+def _author_from_git(project_root: Path) -> str:
+    """The bounded ``user.name`` of ``project_root``, asked of git at most once a minute.
+
+    Many agents can save through one server, and a git process for each write
+    would be the slowest part of it. Only a name is kept: a repository without
+    one is asked again, so setting it takes effect on the next write.
+    """
+    now = time.monotonic()
+    known = _git_names.get(project_root)
+    if known is not None and now < known[0]:
+        return known[1]
+    name = bounded_handle(_git_user_name(project_root))
+    if name:
+        _git_names[project_root] = (now + _GIT_NAME_TTL_S, name)
+    return name
 
 
 def _names_author(tags: Iterable[object] | None) -> bool:
@@ -147,5 +168,5 @@ async def shared_entry_rules(
     if not handle:
         # ``uses_entry_files`` found ``path`` under ``<root>/.memtomem/memories``.
         root = next(p for p in (path, *path.parents) if p.name == ".memtomem").parent
-        handle = bounded_handle(await asyncio.to_thread(_git_user_name, root))
+        handle = await asyncio.to_thread(_author_from_git, root)
     return SharedEntryRules(True, f"{AUTHOR_TAG_PREFIX}{handle}" if handle else None)
