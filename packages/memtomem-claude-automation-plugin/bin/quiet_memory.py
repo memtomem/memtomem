@@ -968,6 +968,13 @@ _LOCK_FILE = (
 )
 
 
+# "e.g. '1.5'" is one sentence: an abbreviation does not end it.
+_SENTENCE_END = (
+    r"(?<=[.!?。])(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bvs\.)(?<!\bcf\.)"
+    r"\s+(?=[\"'`(A-Z가-힣0-9])"
+)
+
+
 def _sentences(text: str) -> List[str]:
     """Plain sentences, with code blocks, quotes, tables and headings left out."""
     text = re.sub(r"(?s)```.*?(?:```|\Z)", "\n\n", text)
@@ -984,7 +991,7 @@ def _sentences(text: str) -> List[str]:
             continue
         joined = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", _one_line(" ".join(lines)))
         joined = re.sub(r"\*\*(.+?)\*\*", r"\1", joined)
-        for part in re.split(r"(?<=[.!?。])\s+(?=[\"'`(A-Z가-힣0-9])", joined):
+        for part in re.split(_SENTENCE_END, joined):
             if part.strip():
                 out.append(part.strip())
     return out

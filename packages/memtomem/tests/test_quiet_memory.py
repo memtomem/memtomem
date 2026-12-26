@@ -1290,3 +1290,21 @@ def test_the_commands_run_the_bundled_script_and_only_the_user_starts_them() -> 
         assert command and re.search(rf'quiet_memory\.py" .*\b{action}\b', command.group(1))
         assert f"/memtomem-automation:{name}" in readme
     assert qm.UNDO_COMMAND == "/memtomem-automation:undo"
+
+
+def test_an_abbreviation_does_not_cut_a_sentence(tmp_path: Path) -> None:
+    [memory] = qm.capture_commit(
+        qm.open_store(tmp_path / "notes"),
+        {
+            "sha": "a" * 40,
+            "time": 1,
+            "subject": "Accept decimal waits by rounding up",
+            "body": "The gateway sends the wait in seconds (e.g. '1.5'), which failed because "
+            "int() raised. Whole numbers are unchanged.",
+            "files": [{"path": "retry.py", "added": ["x = 1"], "removed": []}],
+        },
+    )
+    assert memory.text == (
+        "Accept decimal waits by rounding up. The gateway sends the wait in seconds "
+        "(e.g. '1.5'), which failed because int() raised."
+    )
