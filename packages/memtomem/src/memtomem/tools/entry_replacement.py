@@ -209,6 +209,8 @@ class EntryReplacement:
                 preflight.replay()
             preflight.rejection.mutation_outcome = "not_written"
             raise preflight.rejection
+        if preflight.relinked:
+            await self._engine.hold_relinked_mutation(target, preflight)
         blocker = preflight.blocker("edit", target.name, needs_valve=False)
         if blocker is not None:
             raise RewriteRefusedError(blocker.removeprefix("Error: "))

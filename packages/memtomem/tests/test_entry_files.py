@@ -610,3 +610,32 @@ def test_a_teammate_registers_the_clone_and_is_told_how_to_index_it(repo, tmp_pa
     found = mm("home2", clone, "recall", "--tag-filter", "author:Jay", "--format", "json")
     assert "we deploy on tuesdays" in found.stdout
     assert "indexing" not in mm("home2", clone, "mem", "init", *shared).stdout
+
+
+async def test_a_linked_worktree_follows_the_registered_checkouts_marker(
+    opted_in, tmp_path, monkeypatch
+):
+    """Its writes land in the main checkout (ADR-0050), so that checkout's marker decides."""
+    _git_repo(opted_in.root, name="Jay")
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(opted_in.root), *args], check=True, capture_output=True)
+
+    git("commit", "-q", "--allow-empty", "-m", "start")
+    worktree = tmp_path / "elsewhere"
+    git("worktree", "add", "-q", str(worktree))
+    assert not shared_memory_marker_path(worktree).exists()
+    monkeypatch.chdir(worktree)
+    result = await _mcp_add(opted_in, "from the worktree")
+    assert not result.startswith("Error"), result
+    (path,) = _memories(opted_in.tier)
+    assert is_entry_file(path)
+    assert not (worktree / ".memtomem").exists()
+
+
+def test_the_author_setting_is_unset_by_default_and_reads_the_environment():
+    from memtomem.config import Mem2MemConfig
+
+    assert Mem2MemConfig.from_environment({}).memory.author == ""
+    config = Mem2MemConfig.from_environment({"MEMTOMEM_MEMORY__AUTHOR": "Jay"})
+    assert config.memory.author == "Jay"
