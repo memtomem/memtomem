@@ -99,6 +99,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Accepting the defaults of `mm init` now leaves something to find.** The wizard asked whether to
+  index the notes it found with No as the default, and asked nothing on a machine without notes, so
+  pressing Enter ended in an empty store. The prompt now defaults to Yes, for large folders too, with
+  the size, a progress bar and Ctrl-C to stop. With nothing to index, the wizard offers to write a
+  first note, `memtomem-installed.md`, saying when memtomem was installed. `--non-interactive` still
+  indexes nothing.
+
 - **A git worktree outside its main checkout shares the main checkout's project memory
   (#3948).** A linked worktree placed beside a repository, as tools that run one agent per
   worktree place them, had no project: `mem_add(scope="project_local")` was refused there and a

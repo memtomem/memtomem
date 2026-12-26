@@ -3459,8 +3459,34 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     return True
 
 
+def _offer_first_note(memory_dirs: list[Path]) -> bool:
+    """Offer one first note when no memory directory holds anything to index.
+
+    Without it a run accepted with Enter ended in an empty store, where the
+    search the summary suggests finds nothing (and looks like a broken setup).
+    """
+    from memtomem.cli._first_note import write_first_note
+
+    click.echo()
+    try:
+        wanted = click.confirm(
+            f"  Nothing to index yet. Write a first note in {scrub_text(str(memory_dirs[0]))}, "
+            "so a search finds something?",
+            default=True,
+        )
+    except click.Abort:
+        return False
+    if not wanted:
+        return False
+    note = write_first_note(memory_dirs[0])
+    if note is None:
+        click.secho("  The note could not be written there.", fg="yellow")
+        return False
+    return _seed_with_progress([memory_dirs[0]])
+
+
 def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
-    """Offer an opt-in seed of the wizard's memory dirs.
+    """Offer to seed the index with what the wizard's memory dirs hold.
 
     ``paths`` is the union of ``state["memory_dir"]`` and any
     ``provider_dirs`` accepted during the wizard, dedup-preserving order
@@ -3472,29 +3498,25 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
 
     Policy:
 
-    1. No existing paths / empty union → silent skip. The wizard already
-       printed ``Memory: <dir>``; adding "no files found" noise would
-       confuse.
+    1. No existing paths → silent skip.
     2. Non-TTY (CI, piped ``mm init --non-interactive``) → silent skip. ``click.confirm``
        with no TTY raises ``Abort``, so we gate explicitly
        (``feedback_click_prompt_needs_isatty_gate.md``).
-    3. Small (both axes under threshold) → short confirm, default No.
-       Enter preserves the legacy "wizard writes config, user runs step
-       1 manually" behavior; explicit ``y`` runs the seed inline.
-    4. Large (either axis over) → advisory + confirm, default No. Advisory
+    3. Nothing to index in any of them → offer a first note
+       (:func:`_offer_first_note`).
+    4. Small (both axes under threshold) → short confirm, default Yes.
+    5. Large (either axis over) → advisory + confirm, default Yes. Advisory
        surfaces the file count, total size, and a provider-specific time
        expectation (``_provider_seed_hint``). ``y`` runs the seed inline
        with a visible progress bar so minutes-long runs don't look
        hung; Ctrl-C cancels and is resumable via ``mm index`` (single
        path) or the Web UI Reindex All button (multi).
 
-    PR #295 lesson: the *default* for both prompts is No because a user
-    blindly pressing Enter through the wizard should not accidentally
-    trigger a multi-minute CPU embedder job. The visible progress bar
-    (when they opt in) is the mitigation for the "is it hung?" failure
-    mode that killed the earlier startup-scan attempt. Note that the
-    wizard seed is confirmation-gated and progress-bar instrumented; it
-    does not re-introduce the silent background scan PR #295 removed.
+    The defaults were No, so that Enter could not start a multi-minute
+    embedding job (PR #295). It ended every such run with an empty store
+    instead. What PR #295 removed was a silent background scan that looked
+    hung; this one is announced with its size, shows a progress bar, and can
+    be cancelled and resumed.
 
     Returns ``True`` iff the seed actually ran (informs whether the
     Next-steps step 1 can be annotated as already-done)."""
@@ -3507,10 +3529,10 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
         c, b = _collect_seed_scale(p, existing)
         file_count += c
         total_bytes += b
-    if file_count == 0:
-        return False
     if not sys.stdin.isatty():
         return False
+    if file_count == 0:
+        return _offer_first_note(existing)
 
     is_small = file_count <= _SEED_MAX_FILES and total_bytes <= _SEED_MAX_BYTES
     click.echo()
@@ -3557,7 +3579,7 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
         prompt = "  Start seeding now?"
 
     try:
-        do_seed = click.confirm(prompt, default=False)
+        do_seed = click.confirm(prompt, default=True)
     except click.Abort:
         return False
     if not do_seed:
@@ -4883,13 +4905,9 @@ def _write_config_and_summary(
     # shows up too.
     _emit_remote_inference_summary(config_path, to_stderr=bool(state.get("non_interactive")))
 
-    # Offer to seed the initial index inline. Both small and large cases
-    # now prompt (TTY-only, default No), with a visible progress bar and
-    # Ctrl-C resume hint so long runs don't look hung. Large-case adds a
-    # provider-specific advisory ("bge-m3 CPU → several minutes"). See
-    # _maybe_seed_initial_index for the full policy and
-    # `feedback_pullbased_vs_startup_scan.md` for the PR #295 lesson
-    # that shapes the default-No + progress-bar design.
+    # Offer to seed the initial index inline (TTY-only, default Yes), with a
+    # visible progress bar and Ctrl-C resume hint so long runs don't look
+    # hung. See _maybe_seed_initial_index for the full policy.
     #
     # Seed scope = union of primary memory_dir + provider_dirs, deduped
     # while preserving order. Mirrors the combined_dirs construction
