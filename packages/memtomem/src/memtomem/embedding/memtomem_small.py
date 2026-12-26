@@ -25,9 +25,12 @@ MEMTOMEM_SMALL_HUB_REVISION: str | None = None
 # SHA-256 of both files. They are part of the embedding policy, so new weights never
 # share an index with vectors of the old ones.
 MEMTOMEM_SMALL_SHA256 = {
-    "model.onnx": "f47e6c033c8c03302cdb3a12529032ccc358f2172749c36e2e015062ae726ca6",
+    "model.onnx": "2765f88ba438ca8f26af7c6be371306e2c132197fcac03039dd88f4bbaae8a5e",
     "tokenizer.json": "9fb762c62954d937fcdaf57b659ba188c7a8a55073b91792f42b82d2821e5cbe",  # gitleaks:allow
 }
+# The graph uses 8-bit ``MatMulNBits``. Measured on arm64: 1.21 and older cannot open
+# it, and 1.22 opens it but fails on the first run. FastEmbed allows both.
+MEMTOMEM_SMALL_MIN_ORT = (1, 23)
 
 MEMTOMEM_SMALL_DIMENSION = 384
 MEMTOMEM_SMALL_MAX_TOKENS = 512
@@ -61,7 +64,7 @@ def memtomem_small_contract_error(
         return f"{MEMTOMEM_SMALL_MODEL} requires max_sequence_tokens={MEMTOMEM_SMALL_MAX_TOKENS}"
     if variant != "fp32":
         return (
-            f"{MEMTOMEM_SMALL_MODEL} has one set of weights, already int8; "
+            f"{MEMTOMEM_SMALL_MODEL} has one set of weights, already quantized; "
             "leave onnx_variant at its default"
         )
     return None
@@ -134,6 +137,21 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
     return root
 
 
+def onnxruntime_error() -> str | None:
+    """Why the installed ONNX Runtime cannot run this model, or ``None``."""
+    import onnxruntime  # type: ignore[import-untyped]
+
+    installed = tuple(int(part) for part in onnxruntime.__version__.split(".")[:2])
+    if installed >= MEMTOMEM_SMALL_MIN_ORT:
+        return None
+    needed = ".".join(map(str, MEMTOMEM_SMALL_MIN_ORT))
+    return (
+        f"{MEMTOMEM_SMALL_MODEL} needs onnxruntime {needed} or later, and "
+        f"{onnxruntime.__version__} is installed. Upgrade onnxruntime, or choose another "
+        "embedding.model."
+    )
+
+
 @lru_cache(maxsize=1)
 def _text_embedding_class() -> Any:
     """Build the FastEmbed subclass on first load; FastEmbed is an optional extra."""
@@ -172,7 +190,7 @@ def _text_embedding_class() -> Any:
             model_file="model.onnx",
             description="memtomem small multilingual embedder",
             license="",
-            size_in_GB=0.047,
+            size_in_GB=0.048,
         ),
         pooling=PoolingType.MEAN,
         normalization=True,
@@ -188,7 +206,7 @@ class MemtomemSmall:
             model_name=MEMTOMEM_SMALL_MODEL,
             cache_dir=str(cache_dir),
             specific_model_path=str(snapshot),
-            # Dynamic int8 weights are a CPU format.
+            # The quantized weights are a CPU format.
             providers=["CPUExecutionProvider"],
             **options,
         )
@@ -196,9 +214,9 @@ class MemtomemSmall:
     def embed(self, documents: list[str], batch_size: int = 1) -> Iterable[Any]:
         """One text per run, whatever *batch_size* asks for.
 
-        Dynamic int8 picks one activation scale per run, so in a larger batch a
-        text's vector would depend on the texts beside it. Measured on 280 mixed texts,
-        batches of 4 to 32 moved vectors by 0.003 cosine on average and changed 15% of
-        the five nearest neighbours; one per run was not slower.
+        In a larger batch, shorter texts are padded, and padding moves the quantized
+        model's vectors a little: over 280 texts of mixed length, batches of 4 to 32
+        moved them by 0.0003 cosine on average (0.001 at most) and changed about 2% of
+        the five nearest neighbours. One per run was also the fastest.
         """
         yield from self.model.embed(documents, batch_size=1)

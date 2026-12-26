@@ -38,7 +38,7 @@ ONNX_EMBEDDER_MODELS: dict[str, tuple[str, int, int]] = {
     "embeddinggemma-2": ("onnx-community/embeddinggemma-2-ONNX", 768, 1120),
     # memtomem's own model, loaded by ``embedding/memtomem_small.py``. It has no
     # published repository yet, so its name is its id.
-    "memtomem-embed-small": ("memtomem-embed-small", 384, 47),
+    "memtomem-embed-small": ("memtomem-embed-small", 384, 48),
 }
 
 

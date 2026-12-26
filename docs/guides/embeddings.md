@@ -28,7 +28,7 @@ Choose the model for a new store with `mm init`. To change the model of a store 
 | `bge-small-en-v1.5` | ONNX | 384 | Better English accuracy (~67 MB) |
 | `bge-m3` | ONNX / Ollama | 1024 | Multilingual (KR/EN/JP/CN), highest accuracy |
 | `embeddinggemma-2` | ONNX | 768 | Multilingual (100+ languages); about half the download of `bge-m3` (~1.1 GB) |
-| `memtomem-embed-small` | ONNX | 384 | Under evaluation; multilingual, ~47 MB. Not published for download yet: loads from a local directory |
+| `memtomem-embed-small` | ONNX | 384 | Under evaluation; multilingual, ~48 MB. Not published for download yet: loads from a local directory |
 | `nomic-embed-text` | Ollama | 768 | General English, lightweight, no GPU |
 | `text-embedding-3-small` | OpenAI | 1536 | Cloud-based, no GPU needed |
 | `text-embedding-3-large` | OpenAI | 3072 | Best accuracy |
@@ -149,7 +149,7 @@ export MEMTOMEM_EMBEDDING__DIMENSION=768
   forced re-index then builds new ones: see
   [Switching Models on an Existing Index](#switching-models-on-an-existing-index).
 
-`memtomem-embed-small` is memtomem's own small multilingual model (~47 MB). It is opt-in and has
+`memtomem-embed-small` is memtomem's own small multilingual model (~48 MB). It is opt-in and has
 no download location yet, so you need its two files, `model.onnx` and `tokenizer.json`, in a
 local directory:
 
@@ -165,11 +165,13 @@ export MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH=/absolute/path/to/the/directory
 - memtomem checks both files against the checksums in this version and refuses any others.
   Without usable files, startup and an embedding reset stop and name this setting.
 - The dimension must be `384` and `MAX_SEQUENCE_TOKENS` must be `512`; both are set when you
-  leave them unset. Leave `ONNX_VARIANT` unset too: the weights are already int8.
+  leave them unset. Leave `ONNX_VARIANT` unset too: the weights are already quantized.
+- It needs `onnxruntime` 1.23 or later, which `memtomem[onnx]` does not guarantee. With an older one,
+  loading the model fails and names the version it needs; `mm warmup` checks this.
 - It uses the same chunk budget and `query: ` / `passage: ` prefixes as
   `multilingual-e5-small`, with its own tokenizer.
-- Texts are embedded one at a time, and `ONNX_BATCH_SIZE` is ignored. In a larger batch, the
-  vector of a text would depend on the texts beside it.
+- Texts are embedded one at a time, and `ONNX_BATCH_SIZE` is ignored. In a larger batch,
+  padding to the longest text would shift the vectors of the others slightly.
 - The recorded embedding policy contains the checksums. A memtomem version with new weights
   therefore reports a mismatch on an existing index until you reset it and re-index: see
   [Switching Models on an Existing Index](#switching-models-on-an-existing-index).

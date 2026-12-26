@@ -33,6 +33,7 @@ from memtomem.embedding.memtomem_small import (
     is_memtomem_small,
     memtomem_small_contract_error,
     memtomem_small_snapshot,
+    onnxruntime_error,
 )
 from memtomem.embedding.ort_telemetry import disable_ort_telemetry
 from memtomem.errors import EmbeddingError, Mem2MemError, SearchDeadlineExceeded
@@ -559,6 +560,8 @@ class OnnxEmbedder:
                         enable_cpu_mem_arena=self._config.onnx_cpu_mem_arena,
                     )
                 elif is_memtomem_small(self._config.model):
+                    if runtime_error := onnxruntime_error():
+                        raise EmbeddingError.vetted(runtime_error)
                     try:
                         snapshot = memtomem_small_snapshot(self._config.onnx_artifact_path)
                     except ValueError as exc:

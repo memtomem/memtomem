@@ -63,7 +63,7 @@ def test_every_spelling_gets_the_limits_and_policy(model: str) -> None:
     assert (config.dimension, config.max_sequence_tokens, config.threads) == (384, 512, 4)
     assert embedding_policy_fingerprint(config) == embedding_policy_fingerprint(_config())
     assert resolve_embedder_id(model) == small.MEMTOMEM_SMALL_MODEL == _NAME
-    assert approx_size_mb(_NAME) == 47
+    assert approx_size_mb(_NAME) == 48
 
 
 def test_another_provider_with_the_same_name_is_left_alone() -> None:
@@ -76,7 +76,7 @@ def test_another_provider_with_the_same_name_is_left_alone() -> None:
     [
         ({"dimension": 768}, "dimension=384"),
         ({"max_sequence_tokens": 1024}, "max_sequence_tokens=512"),
-        ({"onnx_variant": "int8-arm64", "onnx_artifact_path": "/x"}, "already int8"),
+        ({"onnx_variant": "int8-arm64", "onnx_artifact_path": "/x"}, "already quantized"),
     ],
 )
 def test_a_setting_it_cannot_run_with_is_refused(fields: dict[str, Any], message: str) -> None:
@@ -293,7 +293,7 @@ def test_init_checks_the_directory(model_dir: Path) -> None:
 
 
 class _Session:
-    """Token states that also depend on the whole run, as dynamic int8's do."""
+    """Token states that also depend on the whole run, as the real model's do slightly."""
 
     def __init__(self, path: str, providers: Any = None, sess_options: Any = None) -> None:
         assert Path(path).is_file()
@@ -443,6 +443,23 @@ async def _index_one_note(root: Path, tmp_path: Path) -> dict[Any, list[float]]:
         return vectors
     finally:
         await close_components(components)
+
+
+@pytest.mark.parametrize(
+    ("installed", "works"), [("1.22.1", False), ("1.23.0", True), ("1.24.4", True), ("2.0.0", True)]
+)
+async def test_an_old_onnxruntime_is_refused_by_version(
+    session, monkeypatch, installed: str, works: bool
+) -> None:
+    monkeypatch.setattr("onnxruntime.__version__", installed)
+    embedder = _embedder(session)
+    if works:
+        assert len(await embedder.embed_query("alpha")) == 384
+    else:
+        with pytest.raises(EmbeddingError, match="needs onnxruntime 1.23 or later") as refused:
+            await embedder.embed_query("alpha")
+        assert installed in (refused.value.public_message or "")
+    await embedder.close()
 
 
 async def test_new_weights_are_not_mixed_into_an_existing_index(

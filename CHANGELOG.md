@@ -98,7 +98,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reset, which deletes its vectors, and then force re-indexed.
 
 - **`memtomem-embed-small`, memtomem's own small multilingual embedding model, can be selected
-  on ONNX.** It is about 47 MB with 384 dimensions and is not published for download yet: set
+  on ONNX.** It is about 48 MB with 384 dimensions and is not published for download yet: set
   `embedding.model=memtomem-embed-small` and point `embedding.onnx_artifact_path` at a local
   directory with its `model.onnx` and `tokenizer.json`, which are checked against pinned
   checksums. The default stays `multilingual-e5-small`. An existing index has to be reset, which
