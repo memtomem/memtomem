@@ -368,15 +368,128 @@ async def test_web_answers_409_to_a_refused_edit(
     assert path.read_bytes() == before
 
 
-def test_cli_names_the_reason_and_saves_nothing(path: Path) -> None:
-    """The legacy ``top_k`` takes over once the default ``min_pool`` is not stored (#4452)."""
-    rerank = {"top_k": 100, "min_pool": 10, "max_pool": 50}
-    _write(path, {"rerank": rerank, "indexing": MIGRATED})
-    before = path.read_bytes()
-    result = CliRunner().invoke(cli, ["config", "set", "rerank.min_pool", "20"])
+def test_cli_names_the_reason_and_saves_nothing(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process pins a higher ``min_pool`` before the CLI saves ``max_pool``."""
+    _write(path, {"indexing": MIGRATED})
+    real_save = save_config_overrides
+    before: bytes | None = None
+
+    def _race_then_save(*args: Any, **kwargs: Any):
+        nonlocal before
+        _write(path, POOLS)
+        before = path.read_bytes()
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr("memtomem.config.save_config_overrides", _race_then_save)
+    result = CliRunner().invoke(cli, ["config", "set", "rerank.max_pool", "50"])
 
     assert result.exit_code == 1, result.output
     assert "was not saved" in result.output
     reason = "with it: rerank.max_pool (50) must be >= rerank.min_pool (100)"
     assert reason in " ".join(result.output.split())
-    assert path.read_bytes() == before
+    assert before is not None and path.read_bytes() == before
+
+
+# ── Legacy rerank.top_k (#4452) ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("max_pool", [200, 50])
+def test_setting_min_pool_to_default_retires_legacy_top_k_cli(path: Path, max_pool: int) -> None:
+    """``mm config set rerank.min_pool 20`` takes effect even with ``rerank.top_k`` (#4452)."""
+    rerank = {"top_k": 100, "min_pool": 10, "max_pool": max_pool}
+    _write(path, {"rerank": rerank, "indexing": MIGRATED})
+
+    result = CliRunner().invoke(cli, ["config", "set", "rerank.min_pool", "20"])
+
+    assert result.exit_code == 0, result.output
+    assert _disk(path)["rerank"] == {"max_pool": max_pool}
+    loaded = _load()
+    assert loaded.rerank.min_pool == 20
+    assert loaded.rerank.max_pool == max_pool
+
+
+def test_setting_min_pool_to_default_when_only_top_k_was_saved(path: Path) -> None:
+    _write(path, {"rerank": {"top_k": 100}, "indexing": MIGRATED})
+
+    result = CliRunner().invoke(cli, ["config", "set", "rerank.min_pool", "20"])
+
+    assert result.exit_code == 0, result.output
+    assert _disk(path) == {"indexing": MIGRATED}
+    assert _load().rerank.min_pool == 20
+
+
+def test_unnamed_save_retires_top_k_when_min_pool_resets_to_default(path: Path) -> None:
+    _write(path, {"rerank": {"top_k": 100, "min_pool": 10, "max_pool": 50}, "indexing": MIGRATED})
+    config = _load()
+    config.rerank.min_pool = Mem2MemConfig().rerank.min_pool
+    save_config_overrides(config)
+
+    assert _disk(path)["rerank"] == {"max_pool": 50}
+    loaded = _load()
+    assert (loaded.rerank.min_pool, loaded.rerank.max_pool) == (20, 50)
+
+
+async def test_web_patch_retires_legacy_top_k_when_min_pool_resets_to_default(
+    path: Path, app, client
+) -> None:
+    _write(path, {"rerank": {"top_k": 100, "min_pool": 10, "max_pool": 50}, "indexing": MIGRATED})
+    app.state.config = hot_reload._build_fresh_config()
+    hot_reload.initialize_reload_state(app)
+
+    response = await client.patch("/api/config?persist=true", json={"rerank": {"min_pool": 20}})
+
+    assert response.status_code == 200, response.text
+    assert _disk(path)["rerank"] == {"max_pool": 50}
+    loaded = _load()
+    assert (loaded.rerank.min_pool, loaded.rerank.max_pool) == (20, 50)
+
+
+async def test_mcp_config_retires_legacy_top_k_when_min_pool_resets_to_default(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(path, {"rerank": {"top_k": 100, "min_pool": 10, "max_pool": 50}, "indexing": MIGRATED})
+    app = install_app(monkeypatch, _load())
+
+    answer = await status_config.mem_config("rerank.min_pool", "20", persist=True)
+
+    assert "Error" not in answer, answer
+    assert _disk(path)["rerank"] == {"max_pool": 50}
+    loaded = _load()
+    assert (loaded.rerank.min_pool, loaded.rerank.max_pool) == (20, 50)
+    assert app.config.rerank.min_pool == 20
+
+
+def test_setting_min_pool_to_fragment_value_retires_legacy_top_k(path: Path) -> None:
+    _write(path, {"rerank": {"top_k": 100, "min_pool": 10}, "indexing": MIGRATED})
+    write_new_revision(
+        path.parent / "config.d" / "a.json", json.dumps({"rerank": {"min_pool": 40}})
+    )
+
+    result = CliRunner().invoke(cli, ["config", "set", "rerank.min_pool", "40"])
+
+    assert result.exit_code == 0, result.output
+    assert _disk(path) == {"indexing": MIGRATED}
+    assert _load().rerank.min_pool == 40
+
+
+def test_unrelated_save_leaves_legacy_top_k_alone(path: Path) -> None:
+    _write(path, {"rerank": {"top_k": 100, "max_pool": 200}, "indexing": MIGRATED})
+    config = _load()
+    config.rerank.enabled = True
+    save_config_overrides(config, changed={"rerank.enabled"})
+
+    assert _disk(path)["rerank"] == {"top_k": 100, "max_pool": 200, "enabled": True}
+    assert _load().rerank.min_pool == 100
+
+
+def test_unnamed_save_keeps_legacy_top_k_hidden_by_env_var(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(path, {"rerank": {"top_k": 100}, "indexing": MIGRATED})
+    monkeypatch.setenv("MEMTOMEM_RERANK__MIN_POOL", "50")
+    config = _load()
+    save_config_overrides(config)
+
+    assert _disk(path)["rerank"] == {"top_k": 100}

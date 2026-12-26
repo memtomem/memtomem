@@ -4747,6 +4747,11 @@ def save_config_overrides(
                     section_data.pop(key, None)
                 else:
                     section_data[key] = live_val
+                # ``rerank.top_k`` migrates to ``min_pool`` when ``min_pool`` is
+                # absent on load, so pruning or saving ``min_pool`` must also
+                # retire the deprecated alias (#4452).
+                if section_name == "rerank" and key == "min_pool":
+                    section_data.pop("top_k", None)
 
             if section_data:
                 existing[section_name] = section_data
