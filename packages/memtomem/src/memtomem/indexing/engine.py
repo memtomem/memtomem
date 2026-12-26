@@ -2713,7 +2713,10 @@ class IndexEngine:
                 resolved_roots = frozenset(
                     resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
                 )
-            if parent not in resolved_roots:
+            # A walk may reach a root under another case spelling (#2499).
+            if parent not in resolved_roots and not any(
+                root_relative_path(str(parent), str(root)) == "" for root in resolved_roots
+            ):
                 name = parent.name
                 if name and name not in (".", "") and self._addressable(name, "enable_auto_ns"):
                     return name, True

@@ -47,10 +47,12 @@ from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import (
     RootMatchCache,
     fold_path_form,
+    norm_dir_prefix,
     norm_path,
     resolve_path,
     resolved_spelling,
     resolves_under_any_root,
+    root_relative_path,
 )
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
@@ -1036,16 +1038,30 @@ def _refuse_if_env_sets_memory_dirs() -> None:
     )
 
 
+def _roots_overlap(one: Path, other: Path) -> bool:
+    """Whether either directory contains the other, or both are the same one.
+
+    A directory that does not exist yet has no identity to compare, so the
+    comparison of ``check_read_only_roots_disjoint`` is asked too. It still
+    knows an existing parent under another case (#2499).
+    """
+    if resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one]):
+        return True
+    a, b = norm_dir_prefix(one), norm_dir_prefix(other)
+    return root_relative_path(a, b) is not None or root_relative_path(b, a) is not None
+
+
 def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
     """Refuse a new writable root that overlaps a ``read_only_memory_dirs`` entry.
 
     ``IndexingConfig.check_read_only_roots_disjoint`` refuses the two lists
     together on the next load, which can keep memtomem from starting (#4451).
     Here it is asked before the caller creates the directory. Both checks know
-    an existing directory under another case.
+    an existing directory, or an existing parent of a missing one, under another
+    case.
     """
     for entry in protected:
-        if resolves_under_any_root(resolved, [entry]) or resolves_under_any_root(entry, [resolved]):
+        if _roots_overlap(resolved, entry):
             raise HTTPException(
                 status_code=409,
                 detail=(

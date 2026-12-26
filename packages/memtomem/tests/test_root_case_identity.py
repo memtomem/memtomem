@@ -109,6 +109,25 @@ async def test_configured_walk_through_another_spelling(roots, bm25_only_compone
     assert watcher._rescan_due == ({str(named.resolve()): 1} if same else {})
 
 
+@pytest.mark.parametrize("captured", [False, True])
+def test_auto_namespace_skips_the_root_under_another_spelling(
+    roots, bm25_only_components, captured
+):
+    named, other, same = roots
+    comp, _ = bm25_only_components
+    engine = comp.index_engine
+    engine._config.memory_dirs = [named]
+    engine._ns_config.enable_auto_ns = True
+    resolved = frozenset({named.resolve()}) if captured else None
+
+    def namespace(path):
+        return engine._resolve_namespace_directed(path, None, resolved_roots=resolved)[0]
+
+    assert namespace(named / "note.md") is None
+    assert namespace(other / "note.md") == (None if same else other.name)
+    assert namespace(other / "topic" / "note.md") == "topic"
+
+
 def test_unicode_alias_keeps_the_original_suffix(tmp_path):
     named, other = tmp_path / "Straße", tmp_path / "STRASSE"
     named.mkdir()
