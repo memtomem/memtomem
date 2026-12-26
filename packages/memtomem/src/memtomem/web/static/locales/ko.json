@@ -856,7 +856,7 @@
   "settings.ctx.create_name_placeholder": "my-{type}",
   "settings.ctx.import_skipped": "건너뜀",
   "settings.ctx.empty_hint": "{canonical}/<이름>/ 아래에 {type} 항목을 두고 ‘내보내기’를 누르세요. 이 프로젝트의 {scan_dirs}에 이미 {type} 항목이 있다면 ‘가져오기’를 누르세요.",
-  "settings.ctx.empty_hint_user": "{canonical}/<이름>/ 아래에 {type} 항목을 두고 `mm context sync --scope user`를 실행하세요. 사용자 저장소에 있는 {type} 항목은 모든 프로젝트에서 공유합니다.",
+  "settings.ctx.empty_hint_user": "{canonical}/<이름>/ 아래에 {type} 항목을 두고 `mm context sync --include={kind} --scope user`를 실행하세요. 사용자 저장소에 있는 {type} 항목은 모든 프로젝트에서 공유합니다.",
   "settings.ctx.empty_hint_mcp": "{canonical}/<이름>/ 아래에 {type} 항목을 두고 ‘내보내기’를 누르세요. MCP 서버 설정은 이 프로젝트의 .mcp.json으로 내보낼 수만 있습니다. 가져오기는 지원하지 않습니다.",
   "settings.ctx.empty_hint_mcp_project_only": "MCP 서버 정의는 프로젝트(공유) 저장소에만 있습니다 — 저장 위치를 프로젝트(공유)로 바꿔 관리하세요.",
   "settings.ctx.import_no_runtimes": "{root}에서 도구에 등록된 {type} 항목을 찾지 못했습니다. 확인한 경로는 {scan_dirs}입니다.",

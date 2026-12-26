@@ -856,7 +856,7 @@
   "settings.ctx.create_name_placeholder": "my-{type}",
   "settings.ctx.import_skipped": "Skipped",
   "settings.ctx.empty_hint": "Place {type} under {canonical}/<name>/ then click Push, or click Pull to bring existing {type} from {scan_dirs} within this project.",
-  "settings.ctx.empty_hint_user": "Place {type} under {canonical}/<name>/ and run `mm context sync --scope user`. User {type} are shared across all projects.",
+  "settings.ctx.empty_hint_user": "Place {type} under {canonical}/<name>/ and run `mm context sync --include={kind} --scope user`. User {type} are shared across all projects.",
   "settings.ctx.empty_hint_mcp": "Place {type} under {canonical}/<name>/ then click Push. MCP servers push to this project's .mcp.json — there is no Pull step.",
   "settings.ctx.empty_hint_mcp_project_only": "MCP server definitions exist only in the Project (shared) store — switch the Stored-in filter to Project (shared) to manage them.",
   "settings.ctx.import_no_runtimes": "No runtime {type} found in {root}. Scanned: {scan_dirs}.",

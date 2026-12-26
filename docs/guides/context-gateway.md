@@ -128,7 +128,7 @@ default, `--apply` to execute. If the candidates diverge, `--apply` refuses
 until you name one with `--from <runtime>`, so a stale copy can never silently
 win. (Section-level batch Pull keeps its existing first-wins behavior; `pull`
 is the single-artifact, choose-your-source path.) The complementary
-`mm context sync --runtime <name>` restricts a Push's fan-out to specific
+`mm context sync --include=<kind> --runtime <name>` restricts a Push's fan-out to specific
 runtimes.
 
 An `--apply` that lands in the git-tracked `project_shared` tier needs the
@@ -458,7 +458,7 @@ memtomem's version refuses the same way when the rule it would write has one.
 Remove the secret from `.memtomem/settings.json`, then sync again.
 
 The override flag has two spellings, one per direction: `mm context sync
---force-unsafe` (Store → runtimes) and `mm context init --force-unsafe-import`
+--include=<kind> --force-unsafe` (Store → runtimes) and `mm context init --force-unsafe-import`
 (existing runtime files being pulled into the Store). Both follow the tier
 rules above — a `project_shared` destination always hard-refuses.
 

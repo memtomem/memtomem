@@ -180,6 +180,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
+  `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
+  --help` and the guides advised `mm context sync` without `--include`. Run as printed, it pushed
+  none of the artifacts, and in a project with a `.memtomem/context.md` it replaced `CLAUDE.md`,
+  `AGENTS.md` and the other instruction files. They now print, for example,
+  `mm context sync --include=agents --scope user`. `mm context migrate … --to project_local` no
+  longer advises a sync, because that tier has no runtime fan-out.
+
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
   the earlier artifact's identity; the load now fails with an error that says to restart the process. After the

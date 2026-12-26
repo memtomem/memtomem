@@ -1586,6 +1586,7 @@ def test_q956_empty_hint_user_tier_paths_to_user_canonical(page, mm_web_url: str
     assert "~/.memtomem/skills" in hint, (
         f"user-tier empty hint should reference ~/.memtomem/skills: {hint!r}"
     )
+    assert "`mm context sync --include=skills --scope user`" in hint, hint
     assert "within this project" not in hint, (
         f"user-tier empty hint must not say 'within this project': {hint!r}"
     )
@@ -1647,6 +1648,7 @@ def test_q956_empty_hint_user_tier_ko_locale(page, mm_web_url: str) -> None:
     assert "사용자 저장소" in hint, (
         f"KO user-store empty hint should contain '사용자 저장소': {hint!r}"
     )
+    assert "`mm context sync --include=skills --scope user`" in hint, hint
     assert "이 프로젝트의" not in hint, (
         f"KO user-tier empty hint must not say '이 프로젝트의': {hint!r}"
     )

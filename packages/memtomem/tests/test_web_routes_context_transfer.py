@@ -221,7 +221,7 @@ async def test_cross_project_move_ok(client, cwd_root: Path, tmp_path: Path) -> 
     assert data["dst_project_scope_id"] == scope_b
     assert data["needs_sync"] is True
     assert data["sync_command"].startswith("cd ")
-    assert "mm context sync --scope project_shared" in data["sync_command"]
+    assert "mm context sync --include=agents --scope project_shared" in data["sync_command"]
     # Provenance triple is on the wire even in the quiet case.
     assert data["provenance"] == "not_applicable"
     assert data["provenance_reason"] is None

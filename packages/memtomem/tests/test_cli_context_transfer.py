@@ -31,6 +31,7 @@ monkeypatched so ``--to-project`` discovery reads a tmp
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from pathlib import Path
 
@@ -123,7 +124,8 @@ def test_acceptance_move_cross_project_shared_round_trip(cli_projects) -> None:
     assert "✓ moved agents/foo: project_shared → project_shared" in result.output
     # Exact destination-project sync command (cd-prefixed until A-9).
     expected_sync = (
-        f"cd {shlex.quote(str(cli_projects['b']))} && mm context sync --scope project_shared"
+        f"cd {shlex.quote(str(cli_projects['b']))} "
+        "&& mm context sync --include=agents --scope project_shared"
     )
     assert expected_sync in result.output
 
@@ -145,7 +147,7 @@ def test_dry_run_is_default_and_mutates_nothing(cli_projects) -> None:
     assert (src / "agent.md").is_file()
     assert not (cli_projects["b"] / ".memtomem" / "agents" / "foo").exists()
     assert "Run with --apply --confirm-project-shared to execute." in result.output
-    assert "mm context sync --scope project_shared" in result.output
+    assert "mm context sync --include=agents --scope project_shared" in result.output
 
 
 # ── Gate B parity with migrate ───────────────────────────────────────
@@ -375,7 +377,54 @@ def test_copy_project_local_to_user_prints_plain_sync_command(cli_projects) -> N
     assert (src / "agent.md").is_file()
     assert (cli_projects["home"] / ".memtomem" / "agents" / "foo" / "agent.md").is_file()
     # User-tier sync is project-independent — exact command, no cd prefix.
-    assert "Next: run `mm context sync --scope user`" in result.output
+    assert "Next: run `mm context sync --include=agents --scope user`" in result.output
+
+
+@pytest.mark.parametrize("verb", ["copy", "migrate"])
+@pytest.mark.parametrize(
+    ("kind", "manifest", "runtime_file"),
+    [
+        ("agents", "agent.md", ".claude/agents/foo.md"),
+        ("commands", "command.md", ".claude/commands/foo.md"),
+        ("skills", "SKILL.md", ".claude/skills/foo/SKILL.md"),
+    ],
+)
+def test_printed_sync_command_pushes_the_artifact_and_leaves_claude_md(
+    cli_projects, verb, kind, manifest, runtime_file
+) -> None:
+    """Run the advice as printed. Without ``--include`` it pushed nothing and
+    replaced CLAUDE.md from ``context.md`` (#4499)."""
+    artifact = cli_projects["a"] / ".memtomem" / kind / "foo"
+    artifact.mkdir(parents=True)
+    (artifact / manifest).write_text(
+        "---\nname: foo\ndescription: t\n---\n\nhello\n", encoding="utf-8"
+    )
+    (cli_projects["a"] / ".memtomem" / "context.md").write_text(
+        "# P\n\n## Overview\nfrom the store\n", encoding="utf-8"
+    )
+    claude_md = cli_projects["a"] / "CLAUDE.md"
+    claude_md.write_text("written by hand\n", encoding="utf-8")
+    (cli_projects["home"] / ".claude").mkdir()
+
+    moved = _invoke([verb, kind, "foo", "--to", "user", "--apply"])
+    assert moved.exit_code == 0, moved.output
+    command = re.search(r"Next: run `mm context ([^`]+)`", moved.output)
+    assert command, moved.output
+
+    pushed = _invoke(shlex.split(command.group(1)))
+    assert pushed.exit_code == 0, pushed.output
+    assert (cli_projects["home"] / runtime_file).is_file(), pushed.output
+    assert claude_md.read_text(encoding="utf-8") == "written by hand\n"
+
+
+@pytest.mark.parametrize("apply_args", [[], ["--apply"]])
+def test_migrate_to_project_local_advises_no_sync(cli_projects, apply_args) -> None:
+    """``project_local`` has no runtime fan-out, so there is nothing to sync."""
+    _seed_agent(cli_projects, "project_shared")
+    result = _invoke(["migrate", "agents", "foo", "--to", "project_local", *apply_args])
+    assert result.exit_code == 0, result.output
+    assert "to   project_local" in result.output
+    assert "context sync" not in result.output
 
 
 # ── Gate A translation + help text ───────────────────────────────────

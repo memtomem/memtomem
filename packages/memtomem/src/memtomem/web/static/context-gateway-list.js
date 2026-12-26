@@ -318,9 +318,11 @@ function _ctxRenderItemsHtml(items, type, projectRoot, scannedDirs, { clickable 
       hintKey = 'settings.ctx.empty_hint';
     }
     // ``{canonical}`` stays the raw-slug path (``.memtomem/skills``) — it
-    // names a real directory; only the prose ``{type}`` is localized.
+    // names a real directory, and ``{kind}`` the raw slug ``--include`` takes;
+    // only the prose ``{type}`` is localized.
     let hint = t(hintKey)
       .replace(/\{type\}/g, _ctxTypeName(type))
+      .replace('{kind}', type)
       .replace('{canonical}', canonical);
     if (!isUser) {
       // Same fallback as the runtime-only banner so the hint stays

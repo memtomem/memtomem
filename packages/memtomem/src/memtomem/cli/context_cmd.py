@@ -1924,7 +1924,8 @@ def version_group() -> None:
 
     A version is an immutable snapshot of an artifact's working canonical;
     a label (e.g. 'production') is a movable pointer over versions. Use
-    `mm context sync --label <name>` to fan out a labeled version.
+    `mm context sync --include=agents,commands --label <name>` to fan out
+    labeled versions.
 
     Writable for agents and commands. For skills this group is READ-ONLY
     (`list` only, ADR-0030 §10): a skill version is a directory-tree snapshot

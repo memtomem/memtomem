@@ -702,7 +702,7 @@ mm context status                      # installed wiki assets + their drift sta
 mm context status --all-projects       # aggregated drift across enrolled on-disk projects (read-only; same data as GET /api/context/status-all)
 mm context sync                        # push context.md → agent files (project_shared default); no artifact kind
 mm context sync --include=skills       # push skills only; CLAUDE.md / AGENTS.md etc. are left as they are
-mm context sync --scope user           # fan out from ~/.memtomem/... → ~/.{claude,gemini,codex,kimi}/... (Codex: skills → ~/.agents/skills, commands → ~/.codex/prompts)
+mm context sync --include=agents,commands,skills --scope user   # fan out from ~/.memtomem/... → ~/.{claude,gemini,codex,kimi}/... (Codex: skills → ~/.agents/skills, commands → ~/.codex/prompts)
 mm context sync --include=skills --scope user --force-unsafe   # bypass Gate A on a reviewed false positive (user/project_local only; project_shared hard-refuses)
 mm context sync --include=skills --scope project_local   # NO_FANOUT skip (no runtime per ADR §3)
 mm context sync --include=agents,commands --label production # push using the 'production' labeled version (agents/commands only)
@@ -925,7 +925,7 @@ mm context copy agents reviewer --to-project p-1a2b3c4d5e6f
 mm context copy agents reviewer --to-project p-1a2b3c4d5e6f --apply --confirm-project-shared
 
 # The result names the follow-up — destination fan-out is push's job:
-cd ~/work/other-proj && mm context sync --scope project_shared
+cd ~/work/other-proj && mm context sync --include=agents --scope project_shared
 ```
 
 A paused destination refuses (`mm context projects resume <scope_id>`
@@ -936,8 +936,8 @@ memtomem project (`mm context init` there first).
 
 `move` and `copy` run from the CLI or the web transfer route, and `migrate`
 from the CLI; none has an MCP tool. A transfer can land in the user tier, from
-which a user-scope `mm context sync` copies it into the agents' own
-configuration, and a consent flag an agent passes as a tool argument is not the
+which a user-scope `mm context sync` that names its kind in `--include` copies it
+into the agents' own configuration, and a consent flag an agent passes as a tool argument is not the
 person's consent. An agent with a shell runs the `mm context` command instead,
 which goes through the client's own command approval.
 
