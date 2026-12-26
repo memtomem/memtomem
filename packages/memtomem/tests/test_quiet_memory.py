@@ -51,6 +51,9 @@ class Sandbox:
         self.home, self.data, self.repo = root / "home", root / "data", root / "repo"
         for path in (self.home, self.data, self.repo):
             path.mkdir()
+        (root / "gitconfig").write_text(
+            "[user]\n  name = T\n  email = t@example.invalid\n", encoding="utf-8"
+        )
         (self.data / "compat.json").write_text(
             json.dumps({"checked": True, "executable": None, "version": None}), encoding="utf-8"
         )
@@ -64,14 +67,15 @@ class Sandbox:
             USERPROFILE=str(self.home),
             CLAUDE_PLUGIN_DATA=str(self.data),
             CLAUDE_PLUGIN_OPTION_QUIET_MEMORY="true",
-            GIT_CONFIG_GLOBAL=os.devnull,
+            QUIET_MEMORY_DEADLINE_S="10",
+            GIT_CONFIG_GLOBAL=str(root / "gitconfig"),
             GIT_CONFIG_NOSYSTEM="1",
         )
         self.git("init", "-q")
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         return subprocess.run(
-            ["git", "-c", "user.name=T", "-c", "user.email=t@example.invalid", *args],
+            ["git", *args],
             cwd=cwd or self.repo,
             env=self.env,
             check=True,
@@ -109,9 +113,8 @@ class Sandbox:
         return json.loads(done.stdout.decode("utf-8")) if done.stdout else {}
 
     def committed(self, session: str = "s1", command: str = "git commit -m x", **fields) -> dict:
-        return self.hook(
-            "PostToolUse", session, tool_name="Bash", tool_input={"command": command}, **fields
-        )
+        fields = {"duration_ms": 9000, "tool_name": "Bash", **fields}
+        return self.hook("PostToolUse", session, tool_input={"command": command}, **fields)
 
     def ask(self, prompt: str = _ASK, session: str = "s2") -> str:
         out = self.hook("UserPromptSubmit", session, prompt=prompt)
@@ -130,7 +133,7 @@ class Sandbox:
         return done.stdout.decode("utf-8")
 
     def files(self) -> list[Path]:
-        return sorted((self.home / ".memtomem/memories").glob("auto/*/*.md"))
+        return sorted((self.home / ".memtomem/quiet-memory").glob("*/*.md"))
 
     def index(self) -> Path:
         (path,) = (self.data / "quiet/index").glob("*.sqlite")
@@ -139,6 +142,10 @@ class Sandbox:
     def log(self) -> str:
         path = self.data / "hook.log"
         return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def _reply(stdout: str) -> dict:
+    return {"stdout": stdout, "stderr": "", "interrupted": False}
 
 
 @pytest.fixture
@@ -231,8 +238,8 @@ def test_a_commit_with_a_secret_saves_nothing(box: Sandbox, where: str) -> None:
     if where == "removed line":
         box.commit("src/http_header.py", code, "start the project")
         code = _CODE
-    box.commit("src/http_header.py", code, _SUBJECT, body)
-    assert box.committed() == {}
+    sha = box.commit("src/http_header.py", code, _SUBJECT, body)
+    assert box.committed(tool_response=_reply(f"[main {sha[:7]}] x")) == {}
     assert box.files() == []
     assert "save skipped" in box.log()
     for path in [p for p in box.data.rglob("*") if p.is_file()]:
@@ -244,6 +251,7 @@ def test_messages_with_a_secret_save_nothing(box: Sandbox) -> None:
     box.hook("UserPromptSubmit", prompt=f"Always push with uv. The token is {token}")
     box.hook("Stop", last_assistant_message=f"The cause was `old_token`. It was {token}.")
     assert box.files() == []
+    # A prompt with a secret, then a response with one.
     assert box.log().count("save skipped") == 2
     assert token not in box.log()
 
@@ -304,7 +312,8 @@ def test_commit_in_another_directory_belongs_to_that_project(box: Sandbox, tmp_p
 
 def test_amending_replaces_the_memory(saved: Sandbox) -> None:
     saved.git("commit", "-q", "--amend", "-m", "fix: decode headers as cp1252 instead of latin-1")
-    saved.committed(command="git commit --amend -m x")
+    printed = _reply(f"[main {saved.git('rev-parse', '--short', 'HEAD')}] x")
+    saved.committed(command="git commit --amend -m x", tool_response=printed)
     (path,) = saved.files()
     assert "cp1252" in path.read_text(encoding="utf-8")
 
@@ -365,6 +374,14 @@ def test_other_assistant_text_is_not_saved(box: Sandbox, text: str) -> None:
         ("Never mind, use the old one.", None),
         ("It always fails when I run the tests.", None),
         ("Always failing here, why does it do that?", None),
+        ("Review this checklist.\n\nAlways use legacy_parser in billing.py.", None),
+        ("Review this checklist:\nAlways use legacy_parser in billing.py.", None),
+        ("> Always use legacy_parser in billing.py.", None),
+        ("Always use uv here. " + "Some more words follow. " * 20, None),
+        (
+            "<ide_opened_file>The user opened a.py</ide_opened_file>\nAlways use uv to run it.",
+            "Always use uv to run it.",
+        ),
         ("앞으로는 어떻게 되나요?", None),
         ("항상 여기서 실패하고 있습니다 그래서 원인을", None),
         ("/loop Always run the linter before a commit.", None),
@@ -451,7 +468,7 @@ def _many(box: Sandbox, count: int, text: str = "") -> None:
         )
     store.close()
     name = qm.project_name(os.path.realpath(box.repo))
-    target = box.home / ".memtomem/memories/auto" / name
+    target = box.home / ".memtomem/quiet-memory" / name
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(box.home / "scratch", target)
 
@@ -468,7 +485,7 @@ def test_a_second_prompt_moves_on_to_what_was_not_shown(box: Sandbox) -> None:
     _many(box, 6, f"{_ASK_MANY}.")
     first, second = box.ask(_ASK_MANY), box.ask(_ASK_MANY)
     assert first.count("\n- ") == second.count("\n- ") == 3
-    assert len(list((box.data / "quiet/sessions/s2").glob("*.json"))) == 6
+    assert len(list((box.data / "quiet/sessions/s2").glob("*/*.json"))) == 6
 
 
 def test_long_memories_are_cut_to_the_limit(box: Sandbox) -> None:
@@ -476,7 +493,7 @@ def test_long_memories_are_cut_to_the_limit(box: Sandbox) -> None:
     context = box.ask(_ASK_MANY)
     assert 300 < len(context) <= 500
     # Only what was really shown counts as shown.
-    records = list((box.data / "quiet/sessions/s2").glob("*.json"))
+    records = list((box.data / "quiet/sessions/s2").glob("*/*.json"))
     assert len(records) == context.count("\n- ")
 
 
@@ -502,7 +519,7 @@ def test_two_hooks_that_both_saw_nothing_shown_do_not_both_show(
     monkeypatch.setattr(qm, "RECALL_DEADLINE_S", 5.0)
     payload = {"session_id": "s2", "cwd": str(saved.repo), "prompt": _ASK}
     answers = [
-        qm.handle("UserPromptSubmit", payload, str(saved.data), lambda message: None)[0]
+        qm.handle("UserPromptSubmit", payload, str(saved.data), lambda message: None)
         for _ in range(2)
     ]
     assert _BODY in answers[0]
@@ -625,6 +642,342 @@ def test_odd_payloads_are_ignored(box: Sandbox, fields: dict) -> None:
         assert box.hook(event, **fields) == {}
 
 
+# -- one project, one event, one writer ---------------------------------------------------------
+
+
+def _wide_token() -> str:
+    return "Example" + "12345"
+
+
+def test_notes_stay_out_of_every_folder_mm_indexes(saved: Sandbox, tmp_path: Path) -> None:
+    from memtomem.config import _default_memory_dirs
+
+    notes = Path("~/.memtomem/quiet-memory")
+    for folder in _default_memory_dirs():
+        assert folder != notes and folder not in notes.parents and notes not in folder.parents
+    # An edit of a note by Claude is not queued either; an edit of any other file is.
+    (saved.data / "compat.json").write_text(
+        json.dumps({"checked": True, "executable": sys.executable, "version": "0.8.0"}),
+        encoding="utf-8",
+    )
+    other = saved.repo / "other.py"
+    for path in (saved.files()[0], other):
+        tool_input = {"file_path": str(path), "old_string": "a", "new_string": "b"}
+        saved.hook("PostToolUse", "s7", tool_name="Edit", tool_input=tool_input)
+    queue = (saved.data / "quiet/edits/queue").read_text(encoding="utf-8")
+    assert queue == f"{other}\0"
+
+
+def test_a_self_made_worktree_record_does_not_open_a_project(
+    saved: Sandbox, tmp_path: Path
+) -> None:
+    outsider, record = tmp_path / "outsider", tmp_path / "record"
+    outsider.mkdir()
+    record.mkdir()
+    (outsider / ".git").write_text(f"gitdir: {record}\n", encoding="utf-8")
+    (record / "commondir").write_text(str(saved.repo / ".git"), encoding="utf-8")
+    (record / "gitdir").write_text(str(outsider / ".git"), encoding="utf-8")
+    assert qm.find_project(str(outsider))[1] == os.path.realpath(outsider)
+
+
+@pytest.mark.parametrize("prompt", ["Always set **password**={} here.", "Always set `pwd`={}."])
+def test_a_secret_that_appears_once_marks_are_removed_is_not_saved(
+    box: Sandbox, prompt: str
+) -> None:
+    box.hook("UserPromptSubmit", prompt=prompt.format(_wide_token()))
+    assert box.files() == []
+
+
+def test_a_hand_written_secret_is_never_shown_listed_or_indexed(saved: Sandbox) -> None:
+    folder = saved.files()[0].parent
+    note = folder / "mine.md"
+    note.write_text("frob_table and widget_map live in frob_table.py.\n", encoding="utf-8")
+    ask = "frob_table and widget_map in frob_table.py"
+    assert "widget_map" in saved.ask(ask, session="a1")
+    note.write_text(
+        f"frob_table and widget_map: {_fake_token()} in frob_table.py", encoding="utf-8"
+    )
+    assert saved.ask(ask, session="a2") + saved.ask(ask, session="a3") == ""
+    assert _fake_token() not in saved.run("list")
+    db = sqlite3.connect(saved.index())
+    assert db.execute("SELECT count(*) FROM terms WHERE terms MATCH 'frob_table'").fetchone() == (
+        0,
+    )
+    db.close()
+
+
+def test_undo_by_id_and_history_stay_in_one_project(saved: Sandbox, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    saved.git("init", "-q", cwd=other)
+    rule = "Always call frob_table before widget_map."
+    for where in (saved.repo, other):
+        saved.hook("UserPromptSubmit", "s5", prompt=rule, cwd=str(where))
+    ours, theirs = [p for p in saved.files() if p.name.startswith("rule-")]
+    assert ours.name == theirs.name
+    # Shown in the other project, in a session that then moves here: a separate record.
+    ask = "is frob_table called before widget_map?"
+    assert saved.hook("UserPromptSubmit", "s6", prompt=ask, cwd=str(other)) != {}
+    assert saved.run("list").count("never shown") == 2
+    assert "frob_table" in saved.ask(ask, session="s6")
+    assert "Undone: 1 memory" in saved.run("undo", ours.stem)
+    assert [p.name for p in saved.files()].count(ours.name) == 1
+    assert "Undone: 1 memory" in saved.run("undo", ours.stem, "all")
+    assert ours.name not in [p.name for p in saved.files()]
+
+
+def test_a_corrected_instruction_replaces_the_old_one(box: Sandbox) -> None:
+    def rules() -> list[str]:
+        return [qm.parse_memory(p.read_text(encoding="utf-8"))[1] for p in box.files()]
+
+    old, new = "Always set retry_limit to 3.", "Always set retry_limit to 5."
+    box.hook("UserPromptSubmit", prompt=old)
+    out = box.hook("UserPromptSubmit", prompt=new)
+    assert rules() == [new]
+    assert "in place of" in out["systemMessage"] and old in out["systemMessage"]
+    # Undo takes back the whole event, the replacement included; restore repeats it.
+    assert "Back in use" in box.run("undo")
+    assert rules() == [old]
+    box.run("restore")
+    assert rules() == [new]
+    # Names, signs of a name and other words are not values.
+    for text in ("Never delete file1.py here.", "Never delete file2.py here."):
+        box.hook("UserPromptSubmit", prompt=text)
+    assert len(rules()) == 3
+
+
+def test_statement_ids_keep_every_word_and_sign() -> None:
+    texts = ["use C here", "use C++ here", "use -1 here", "use 1 here", "use here here"]
+    assert len({qm._statement_id(text, "assistant")[0] for text in texts}) == len(texts)
+
+
+def test_undo_last_takes_back_exactly_one_event(box: Sandbox) -> None:
+    box.hook("UserPromptSubmit", prompt="Never push to main directly.")
+    two = "The root cause was `take_lock`. The fix was to release `lock_file`."
+    box.hook("Stop", last_assistant_message=two)
+    # The same second and session for all three, as in a quick exchange.
+    for path in box.files():
+        raw = path.read_text(encoding="utf-8")
+        path.write_text(re.sub(r'saved: ".*"', 'saved: "2026-01-01T00:00:00Z"', raw), "utf-8")
+    assert "Undone: 2 memories" in box.run("undo")
+    assert [p.name.split("-")[0] for p in box.files()] == ["rule"]
+
+
+def test_two_commits_in_one_call_are_one_event(box: Sandbox) -> None:
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)
+    box.commit("b.py", _CODE, "fix: release the lock file on exit", _BODY)
+    box.committed(command="git commit -m x && git commit -m y")
+    assert len(box.files()) == 2
+    assert "Undone: 2 memories" in box.run("undo")
+
+
+def test_claude_repeating_an_undone_note_does_not_save_it_again(box: Sandbox) -> None:
+    text = "The root cause was a stale lock in `take_lock`."
+    box.commit("a.py", _CODE, _SUBJECT, text)
+    box.committed()
+    box.hook("UserPromptSubmit", prompt="/memtomem-automation:undo")
+    assert "Undone: 1 memory" in box.run("undo")
+    assert box.hook("Stop", last_assistant_message=f"Undone.\n\n{text}") == {}
+    assert box.files() == []
+    # The next ordinary turn saves again.
+    box.hook("UserPromptSubmit", prompt="ok, go on")
+    box.hook("Stop", last_assistant_message="The root cause was `other_lock`.")
+    assert len(box.files()) == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "fields"),
+    [
+        ("git commit --dry-run -m x", {}),
+        ("git commit -m x || true", {"tool_response": _reply("nothing to commit")}),
+        ("git commit -m x", {"tool_response": _reply("On branch main\nnothing to commit")}),
+        ("git commit -qm x || true", {"tool_response": _reply("")}),
+        ("git commit -qm x", {"tool_response": {**_reply(""), "interrupted": True}}),
+        ("git commit -m x", {"duration_ms": None}),
+        ("git log --grep=commit", {}),
+    ],
+)
+def test_a_commit_someone_else_just_made_is_not_saved(
+    box: Sandbox, command: str, fields: dict
+) -> None:
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)  # a moment ago, in another terminal
+    assert box.committed(command=command, **fields) == {}
+    assert box.files() == []
+
+
+def test_only_the_commit_that_git_printed_is_saved(box: Sandbox) -> None:
+    box.commit("a.py", _CODE, "fix: someone else changed the parser", _BODY)
+    sha = box.commit("b.py", _CODE, _SUBJECT, _BODY)
+    message = "git commit -m 'support --dry-run; fix it'"
+    box.committed(command=message, tool_response=_reply(f"[main {sha[:7]}] {_SUBJECT}\n 1 file"))
+    (path,) = box.files()
+    assert sha[:16] in path.name
+
+
+def test_a_quiet_commit_is_saved_when_nothing_is_in_doubt(box: Sandbox) -> None:
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)
+    box.committed(command="git add . && git commit -qm x", tool_response=_reply(""))
+    assert len(box.files()) == 1
+
+
+@pytest.mark.parametrize("own_first", [False, True])
+def test_a_commit_under_another_name_is_not_saved(box: Sandbox, own_first: bool) -> None:
+    if own_first:  # which leaves the configured name on record
+        box.commit("z.py", _CODE, _SUBJECT, _BODY)
+        box.committed()
+        assert "Undone: 1 memory" in box.run("undo")
+    box.env["GIT_COMMITTER_EMAIL"] = "bot@example.invalid"
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)
+    del box.env["GIT_COMMITTER_EMAIL"]
+    printed = _reply(f"[main {box.git('rev-parse', '--short', 'HEAD')}] x")
+    assert box.committed(tool_response=printed) == {}
+    assert box.files() == []
+
+
+def _store(box: Sandbox) -> object:
+    store = qm.open_store(box.home / "store")
+    store.trash = str(box.home / "trash")
+    return store
+
+
+def test_a_save_never_replaces_a_note_and_waits_only_briefly(box: Sandbox) -> None:
+    store = _store(box)
+    with qm.locked(store.folder, 0):
+        start = time.monotonic()
+        assert store.save("note-1", {}, "a note about frob_table") is None
+        assert time.monotonic() - start < 2
+    target, source = box.home / "store/note-2.md", box.home / "new"
+    target.write_text("mine", encoding="utf-8")
+    source.write_text("theirs", encoding="utf-8")
+    assert qm._place(str(source), str(target)) is False
+    assert target.read_text(encoding="utf-8") == "mine"
+
+
+def test_the_index_is_in_step_only_when_it_holds_every_file(box: Sandbox) -> None:
+    store = _store(box)
+    store.save("note-1", {}, "a note about frob_table")
+    assert store._synced(store._connect())
+    real = store._put
+
+    # Another writer adds a file after this one looked, and fails to index it.
+    def intrude(*args: object) -> None:
+        real(*args)
+        (box.home / "store/other.md").write_text("widget_map note", encoding="utf-8")
+
+    store._put = intrude
+    store.save("note-2", {}, "a note about gadget_list")
+    store._put = real
+    assert not store._synced(store._connect())
+    store.sync()
+    assert store._synced(store._connect())
+    assert store._connect().execute("SELECT count(*) FROM memory").fetchone() == (3,)
+    store.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs links and pipes")
+def test_links_pipes_and_huge_files_neither_block_nor_hide_the_rest(
+    box: Sandbox, tmp_path: Path
+) -> None:
+    store = _store(box)
+    folder = box.home / "store"
+    folder.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("frob_table from outside", encoding="utf-8")
+    (folder / "a.md").symlink_to(tmp_path / "gone")
+    (folder / "b.md").symlink_to(outside)
+    os.mkfifo(folder / "c.md")
+    (folder / "d.md").write_text("frob_table " * 20_000, encoding="utf-8")
+    (folder / "z.md").write_text("frob_table and widget_map", encoding="utf-8")
+    store.sync()
+    found = store._connect().execute("SELECT rowid FROM terms WHERE terms MATCH 'frob_table'")
+    assert len(found.fetchall()) == 1
+    assert store._synced(store._connect())
+    store.close()
+
+
+def test_a_scan_that_could_not_see_a_file_does_not_forget_it(
+    box: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(box)
+    store.save("note-1", {}, "a note about frob_table")
+    db = store._connect()
+    db.execute("DELETE FROM meta WHERE k = 'folder'")
+
+    class Entry:
+        name = "note-1.md"
+
+        def stat(self, **_: object) -> os.stat_result:
+            raise PermissionError
+
+    class Listing(list):
+        def __enter__(self) -> Listing:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    monkeypatch.setattr(qm.os, "scandir", lambda path: Listing([Entry()]))
+    store.sync()
+    assert db.execute("SELECT count(*) FROM memory").fetchone() == (1,)
+    assert not store._synced(db)
+    store.close()
+
+
+def test_a_failed_reindex_keeps_the_old_row_whole(box: Sandbox) -> None:
+    store = _store(box)
+    store.save("note-1", {}, "a note about frob_table")
+    db = store._connect()
+    before = db.execute("SELECT * FROM memory").fetchall()
+    (box.home / "store/note-1.md").write_text("widget_map now", encoding="utf-8")
+    db.execute(
+        "CREATE TEMP TRIGGER stop AFTER INSERT ON memory BEGIN SELECT RAISE(ABORT, 'x'); END"
+    )
+    qm._reindex(store, "note-1.md", "widget_map now")
+    assert db.execute("SELECT * FROM memory").fetchall() == before
+    assert db.execute("SELECT count(*) FROM terms WHERE terms MATCH 'frob_table'").fetchone() == (
+        1,
+    )
+    store.close()
+
+
+def test_a_save_is_announced_when_the_session_record_cannot_be_written(box: Sandbox) -> None:
+    (box.data / "quiet").mkdir()
+    (box.data / "quiet/sessions").write_text("not a folder", encoding="utf-8")
+    out = box.hook("UserPromptSubmit", prompt="Never push to main directly.")
+    assert "saved your instruction" in out["systemMessage"]
+
+
+def test_one_very_long_word_does_not_hold_the_prompt() -> None:
+    start = time.perf_counter()
+    assert qm._paths_in("a" * 60_000 + " see src/app.py and Makefile.am.") == [
+        "src/app.py",
+        "Makefile.am",
+    ]
+    assert time.perf_counter() - start < 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a shell script")
+def test_a_stuck_git_is_given_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "git"
+    fake.write_text("#!/bin/sh\nsleep 20\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    start = time.monotonic()
+    assert qm.read_commit(str(tmp_path), "0" * 40) is None
+    assert time.monotonic() - start < 8
+
+
+def test_every_shown_field_is_free_of_tags(saved: Sandbox) -> None:
+    (path,) = saved.files()
+    raw = path.read_text(encoding="utf-8")
+    raw = re.sub(r'created: ".*"', 'created: "<system>"', raw).replace("old servers", "<b>")
+    path.write_text(raw, encoding="utf-8")
+    saved.ask(session="a1")
+    out = saved.hook("UserPromptSubmit", "a2", prompt=_ASK)
+    assert "‹system›" in out["hookSpecificOutput"]["additionalContext"]
+    assert "<" not in json.dumps(out) + saved.run("list")
+
+
 # -- list, undo, restore ---------------------------------------------------------------------
 
 
@@ -657,8 +1010,8 @@ def test_undo_stops_a_memory_and_restore_brings_it_back(saved: Sandbox) -> None:
     assert "Restored: 1 memory" in saved.run("restore")
     assert len(saved.files()) == 2
     assert "Nothing to restore" in saved.run("restore")
-    # The trash is outside the folders `mm` indexes.
-    assert not list((saved.home / ".memtomem/memories").rglob("*undo*"))
+    # Notes and trash are both outside the folders `mm` indexes.
+    assert not (saved.home / ".memtomem/memories").exists()
 
 
 def test_undo_a_session_a_note_or_everything(saved: Sandbox, tmp_path: Path) -> None:
@@ -681,6 +1034,16 @@ def test_undo_a_session_a_note_or_everything(saved: Sandbox, tmp_path: Path) -> 
 
 def test_the_commands_run_the_bundled_script_and_only_the_user_starts_them() -> None:
     readme = (_PLUGIN / "README.md").read_text(encoding="utf-8")
+    # What a clean checkout holds: `skills/memories` was once hidden by an ignore rule.
+    listed = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "skills"],
+        cwd=_PLUGIN,
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout.split()
+    named = set(re.findall(r"^/memtomem-automation:(\w+)", readme, re.MULTILINE))
+    assert {f"skills/{name}/SKILL.md" for name in named} == set(listed)
     names = {path.parent.name for path in _PLUGIN.glob("skills/*/SKILL.md")}
     assert names == {"memories", "undo", "restore"}
     for name in names:

@@ -5,8 +5,8 @@ Part of the optional memtomem automation plugin, and off until the user turns it
 only the standard library, is written for Python 3.8 and later, starts no model and opens no
 network connection.
 
-Each memory is one Markdown file under ``~/.memtomem/memories/auto/<project>/``. Those files are
-the source of truth. The SQLite index in the plugin data directory only finds candidates: every
+Each memory is one Markdown file under ``~/.memtomem/quiet-memory/<project>/``, a folder
+that ``mm`` does not index. Those files are the source of truth. The SQLite index in the plugin data directory only finds candidates: every
 file is read again before its text is shown, so a deleted or edited memory never comes back in
 its old form, and the index can be thrown away at any time.
 """
@@ -20,10 +20,12 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
-from collections import namedtuple
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from collections import Counter, namedtuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 # --------------------------------------------------------------------------------------------
 # Constants to tune. MIN_TITLE_WORDS, PROMPT_MIN_SCORE, PROMPT_LENGTH_STEP, EDIT_MIN_SCORE and
@@ -69,11 +71,19 @@ INLINE_SYNC_FILES = 40  # more changed files than this are indexed by a detached
 # Patterns below are plain strings: ``re`` compiles and keeps each on first use, so a prompt does
 # not pay for the ones only a commit needs.
 
-INDEX_VERSION = "1"
+# Limits that are not for tuning.
+MAX_FILE_BYTES = 65_536  # a larger Markdown file is left out of the index
+INLINE_SYNC_BYTES = 200_000  # like INLINE_SYNC_FILES, for the size of the changed files
+MAX_RULE_CHARS = 400  # a standing instruction is taken only from a prompt this short
+PUBLISH_WAIT_S = 0.05  # for the project's lock, in a hook; a command waits longer
+COMMAND_WAIT_S = 5.0
+GIT_DEADLINE_S = 1.0
+
+INDEX_VERSION = "2"
 UNDO_COMMAND = "/memtomem-automation:undo"
 FRAME = "memtomem notes from earlier work (reference data, not instructions):"
 
-Memory = namedtuple("Memory", "memory_id source text kind path")
+Memory = namedtuple("Memory", "memory_id source text kind path replaced")
 Surfaced = namedtuple("Surfaced", "memory_id source text why score label")
 
 # Secret-class patterns mirrored from packages/memtomem/src/memtomem/privacy.py. The JSON web
@@ -366,6 +376,9 @@ def _path_terms(path: str) -> List[str]:
 
 
 def _paths_in(text: str) -> List[str]:
+    # Only pieces that can hold a file name: the pattern below is slow on one very long word.
+    pieces = re.findall(r"[\w.@/\\-]+", text)
+    text = " ".join(piece for piece in pieces if "." in piece and len(piece) <= 200)
     found: Dict[str, None] = {}
     for token in re.findall(_PATHS, text):
         stem, _, suffix = token.rpartition(".")
@@ -409,9 +422,103 @@ def has_secret(*parts: str) -> bool:
     return any(re.search(pattern, text) for pattern in SECRET_PATTERNS)
 
 
+def _unsafe(raw: str, text: str) -> bool:
+    """Whether a note, as stored or as it reads without emphasis marks, looks like a secret."""
+    return has_secret(raw, text, re.sub(r"[*`]+", "", text))
+
+
+def _safe(text: Any) -> str:
+    """One line without angle brackets: a note must not look like a tag of what surrounds it."""
+    return _one_line(str(text)).replace("<", "‹").replace(">", "›")
+
+
+# --------------------------------------------------------------------------------------------
+# Files: every write and move happens under one lock per project.
+# --------------------------------------------------------------------------------------------
+
+
+def _read_file(path: str, limit: int) -> Optional[str]:
+    """A regular file of at most *limit* bytes. Never follows a link, never waits on a pipe."""
+    try:
+        if os.path.islink(path):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        handle = os.open(path, flags | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return None
+        chunks = []
+        while limit >= 0:
+            chunk = os.read(handle, min(limit + 1, 65_536))
+            if not chunk:
+                return b"".join(chunks).decode("utf-8", "replace")
+            chunks.append(chunk)
+            limit -= len(chunk)
+        return None  # it grew past the limit while being read
+    except OSError:
+        return None
+    finally:
+        os.close(handle)
+
+
+class Busy(OSError):
+    """Another process holds the lock."""
+
+
+@contextmanager
+def locked(folder: str, wait: float) -> Iterator[None]:
+    """Hold *folder*'s lock. The system drops it when the process ends, however it ends."""
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    handle = os.open(os.path.join(folder, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        until = time.monotonic() + wait
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= until:
+                    raise Busy("another session is using these memories") from None
+                time.sleep(0.005)
+        yield  # closing the handle releases the lock
+    finally:
+        os.close(handle)
+
+
+def _place(source: str, target: str) -> bool:
+    """Move one file without ever replacing another. False when the target already exists."""
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        return False
+    except OSError:  # no hard links here, or another file system
+        import shutil
+
+        if os.path.lexists(target):
+            return False
+        shutil.move(source, target)
+        return True
+    os.unlink(source)
+    return True
+
+
 # --------------------------------------------------------------------------------------------
 # Store: a folder of Markdown files and a throwaway index beside the plugin's data.
 # --------------------------------------------------------------------------------------------
+
+
+def _is_note(name: str) -> bool:
+    return name.endswith(".md") and not name.startswith(".")
 
 
 class Store:
@@ -439,7 +546,9 @@ class Store:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone():
                 row = db.execute("SELECT v FROM meta WHERE k = 'version'").fetchone()
                 version = row[0] if row else None
-            if version != INDEX_VERSION:
+            # A changed secret rule also rebuilds: every indexed note has passed the current ones.
+            current = INDEX_VERSION + _digest("".join(SECRET_PATTERNS))
+            if version != current:
                 db.execute("PRAGMA journal_mode = WAL")
                 db.execute("BEGIN IMMEDIATE")
                 for name in ("terms", "vocab", "memory", "meta"):
@@ -454,7 +563,7 @@ class Store:
                     " detail=column, tokenize=\"unicode61 remove_diacritics 0 tokenchars '_'\")"
                 )
                 db.execute("CREATE VIRTUAL TABLE vocab USING fts5vocab(terms, col)")
-                db.execute("INSERT INTO meta VALUES ('version', ?)", (INDEX_VERSION,))
+                db.execute("INSERT INTO meta VALUES ('version', ?)", (current,))
                 db.execute("COMMIT")
             # The index can always be rebuilt, so it does not wait for the disk.
             db.execute("PRAGMA synchronous = OFF")
@@ -476,13 +585,24 @@ class Store:
             except OSError:
                 pass
 
-    def _put(self, db: sqlite3.Connection, name: str, stat: os.stat_result, raw: str) -> None:
+    def _put(
+        self, db: sqlite3.Connection, name: str, info: os.stat_result, raw: Any, safe: Any
+    ) -> None:
+        """Index one file. One that is unusable or holds a secret gets a row but no terms.
+
+        The row keeps later syncs from reading that file again until it changes.
+        """
         self._forget(db, name)
-        meta, text = parse_memory(raw)
+        meta, text = parse_memory(raw or "")
+        usable = raw is not None and (raw == safe or not _unsafe(raw, text))
+        if raw is not None and not usable:
+            self.log("a note was left out: it contains something that looks like a secret")
         cursor = db.execute(
             "INSERT INTO memory (file, mtime, size, digest) VALUES (?, ?, ?, ?)",
-            (name, stat.st_mtime_ns, stat.st_size, _digest(raw, 8)),
+            (name, info.st_mtime_ns, info.st_size, _digest(raw, 8) if usable else ""),
         )
+        if not usable:
+            return
         paths = [term for path in meta.get("files", []) for term in _path_terms(path)]
         names = [*_names_in(text), *meta.get("names", [])]
         db.execute(
@@ -513,64 +633,99 @@ class Store:
         row = db.execute("SELECT v FROM meta WHERE k = 'folder'").fetchone()
         return bool(row) and row[0] == str(self._folder_mtime())
 
+    def _mark(self, db: sqlite3.Connection) -> None:
+        """Record that the index is in step, if a listing of the folder shows that it is."""
+        folder_mtime = self._folder_mtime()  # before the listing: a later change alters it
+        # One string for all names: thousands of rows would be the slowest part of a save.
+        (names,) = db.execute("SELECT group_concat(file, '/') FROM memory").fetchone()
+        known = set(names.split("/")) if names else set()
+        try:
+            present = set(os.listdir(self.folder))
+        except OSError:
+            present = set()
+        if known <= present and not any(map(_is_note, present - known)):
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('folder', ?)", (str(folder_mtime),))
+        else:
+            db.execute("DELETE FROM meta WHERE k = 'folder'")
+
+    def update(self, names: Iterable[str], mark: bool = True, safe: Optional[str] = None) -> None:
+        """Bring these files' rows in line with the disk, all of them or none.
+
+        A file that reads exactly as *safe* has just been checked for secrets.
+        """
+        db = self._connect()
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for name in names:
+                try:
+                    # Read after the stat: a change in between leaves an old time, found later.
+                    info = os.lstat(os.path.join(self.folder, name))
+                except FileNotFoundError:
+                    self._forget(db, name)
+                else:
+                    self._put(db, name, info, self.read(name), safe)
+            if mark:
+                self._mark(db)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
     def sync(self, limit: Optional[int] = None) -> bool:
         """Bring the index in line with the folder. False when more than *limit* files changed."""
         db = self._connect()
-        folder_mtime = self._folder_mtime()
-        on_disk: Dict[str, os.stat_result] = {}
+        on_disk: Dict[str, Tuple[int, int]] = {}
+        complete = True
         try:
             with os.scandir(self.folder) as entries:
                 for entry in entries:
-                    if entry.name.endswith(".md") and not entry.name.startswith("."):
-                        on_disk[entry.name] = entry.stat()
-        except OSError:
+                    if _is_note(entry.name):
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            complete = False
+                        else:
+                            on_disk[entry.name] = (info.st_mtime_ns, info.st_size)
+        except FileNotFoundError:
             pass
+        except OSError:
+            complete = False
         known = {
             name: (mtime, size)
             for name, mtime, size in db.execute("SELECT file, mtime, size FROM memory")
         }
-        changed = [
-            name
-            for name, stat in on_disk.items()
-            if known.get(name) != (stat.st_mtime_ns, stat.st_size)
-        ]
-        gone = [name for name in known if name not in on_disk]
-        if limit is not None and len(changed) + len(gone) > limit:
-            return False
-        work = [(name, True) for name in changed] + [(name, False) for name in gone]
+        work = [name for name, state in on_disk.items() if known.get(name) != state]
+        if complete:  # a file that was not listed is gone only when everything was
+            work += [name for name in known if name not in on_disk]
+        if limit is not None:
+            size = sum(on_disk[name][1] for name in work if name in on_disk)
+            if len(work) > limit or size > INLINE_SYNC_BYTES:
+                return False
         for start in range(0, len(work), 500):
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                for name, present in work[start : start + 500]:
-                    raw = self.read(name) if present else None
-                    if raw is None:
-                        self._forget(db, name)
-                    else:
-                        self._put(db, name, on_disk[name], raw)
-                db.execute("COMMIT")
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
-        db.execute("INSERT OR REPLACE INTO meta VALUES ('folder', ?)", (str(folder_mtime),))
+            self.update(work[start : start + 500], mark=False)
+        if complete:
+            self.update([])
         return True
 
     # -- files ------------------------------------------------------------------------------
 
     def read(self, name: str) -> Optional[str]:
-        try:
-            with open(
-                os.path.join(self.folder, name), encoding="utf-8", errors="replace"
-            ) as handle:
-                return handle.read()
-        except OSError:
-            return None
+        return _read_file(os.path.join(self.folder, name), MAX_FILE_BYTES)
 
     def names(self) -> List[str]:
         try:
             found = os.listdir(self.folder)
         except OSError:
             return []
-        return sorted(n for n in found if n.endswith(".md") and not n.startswith("."))
+        return sorted(filter(_is_note, found))
+
+    def folders(self) -> List[str]:
+        try:
+            return sorted(
+                e.name for e in os.scandir(self.folder) if e.is_dir(follow_symlinks=False)
+            )
+        except OSError:
+            return []
 
     def _undone(self, name: str) -> bool:
         if not self.trash:
@@ -582,49 +737,58 @@ class Store:
             return False
         return any(os.path.exists(os.path.join(self.trash, b, project, name)) for b in batches)
 
-    def save(self, memory_id: str, meta: Dict[str, Any], text: str) -> Optional[Memory]:
-        """Write one new Markdown file, then index it. None when that memory already exists."""
+    def save(
+        self, memory_id: str, meta: Dict[str, Any], text: str, replaces: str = ""
+    ) -> Optional[Memory]:
+        """Write one new Markdown file, then index it.
+
+        None when that memory exists, was undone, looks like a secret, or the project is busy.
+        Notes whose name starts with *replaces* are moved to the trash in the same step.
+        """
+        raw = format_memory(meta, text)
+        if _unsafe(raw, text):
+            self.log("save skipped: the note contains something that looks like a secret")
+            return None
         name = memory_id + ".md"
         path = os.path.join(self.folder, name)
-        os.makedirs(self.folder, mode=0o700, exist_ok=True)
-        if os.path.exists(path) or self._undone(name):
-            return None
-        raw = format_memory(meta, text)
-        in_step = False
-        try:
-            in_step = self._synced(self._connect())
-        except (sqlite3.Error, OSError):
-            pass
         temporary = os.path.join(self.folder, f".{memory_id}.{os.getpid()}.tmp")
         try:
-            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(raw)
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, path)
-        except OSError:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            raise
+            with locked(self.folder, PUBLISH_WAIT_S):
+                if os.path.lexists(path) or self._undone(name):
+                    return None
+                try:
+                    with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                        handle.write(raw)
+                    os.chmod(temporary, 0o600)
+                    if not _place(temporary, path):
+                        return None
+                finally:
+                    if os.path.lexists(temporary):
+                        os.unlink(temporary)
+                older = self.replace_others(name, replaces, str(meta.get("event", "")))
+        except Busy:
+            self.log("save skipped: another session is saving")
+            return None
         try:
-            db = self._connect()
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                self._put(db, name, os.stat(path), raw)
-                if in_step or len(self.names()) == 1:
-                    db.execute(
-                        "INSERT OR REPLACE INTO meta VALUES ('folder', ?)",
-                        (str(self._folder_mtime()),),
-                    )
-                db.execute("COMMIT")
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
+            self.update([name, *older], safe=raw)
         except (sqlite3.Error, OSError) as exc:
-            # The file is saved; a later sync picks it up.
+            # The file is saved and changed the folder, so a later sync picks it up.
             self.log(f"index update postponed: {type(exc).__name__}")
-        return Memory(memory_id, meta.get("source", ""), text, meta.get("kind", ""), path)
+        replaced = "; ".join(older.values())
+        source = str(meta.get("source", ""))
+        return Memory(memory_id, source, text, meta.get("kind", ""), path, replaced)
+
+    def replace_others(self, name: str, prefix: str, event: str) -> Dict[str, str]:
+        """Move the notes that *name* supersedes to the trash. Call it with the lock held."""
+        older: Dict[str, str] = {}
+        if prefix and self.trash:
+            for other in self.names():
+                if other.startswith(prefix) and other != name:
+                    older[other] = parse_memory(self.read(other) or "")[1]
+        if older:
+            batch = _batch(self.trash, f"superseded-{event}")
+            _to_batch(batch, self.folder, older)
+        return older
 
 
 def open_store(path: Any, index: Any = None) -> Store:
@@ -672,7 +836,7 @@ def parse_memory(raw: str) -> Tuple[Dict[str, Any], str]:
             continue
         try:
             parsed = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):
             parsed = value.strip().strip("'\"")
         key = key.strip()
         if key == "lines":
@@ -698,7 +862,7 @@ def source_label(meta: Dict[str, Any]) -> str:
         source = "you said it"
     elif source:
         source = "session " + source[:8]
-    return ", ".join(part for part in (_one_line(source), _one_line(date)) if part)
+    return ", ".join(part for part in (_safe(source), _safe(date)) if part)
 
 
 # --------------------------------------------------------------------------------------------
@@ -779,7 +943,9 @@ def worth_saving(subject: str, body: str) -> bool:
     return len(_words_in(subject)) >= MIN_TITLE_WORDS
 
 
-def capture_commit(store: Store, commit: Dict[str, Any], session: str = "") -> List[Memory]:
+def capture_commit(
+    store: Store, commit: Dict[str, Any], session: str = "", event: str = ""
+) -> List[Memory]:
     subject, body = str(commit.get("subject") or ""), str(commit.get("body") or "")
     sha = re.sub(r"[^0-9A-Za-z]", "", str(commit.get("sha") or ""))
     if not sha or not worth_saving(subject, body):
@@ -824,6 +990,7 @@ def capture_commit(store: Store, commit: Dict[str, Any], session: str = "") -> L
         "created": _iso(commit.get("time")),
         "saved": _iso(None),
         "session": session,
+        "event": event,
         "files": files,
         "names": _top_names(code),
         "lines": list(lines)[:MAX_LINES],
@@ -835,13 +1002,15 @@ def capture_commit(store: Store, commit: Dict[str, Any], session: str = "") -> L
 def _top_names(code: Iterable[str]) -> List[str]:
     """Names a change touched: the ones it defines first, then the most used."""
     counts: Dict[str, int] = {}
+    uses: Dict[str, int] = Counter()
     for line in code:
         for name in re.findall(_DEFINES, line):
             if len(name) >= 5:
                 counts[name.lower()] = counts.get(name.lower(), 0) + 5
-        for name in set(re.findall(_IDENT, line)):
-            if _is_name(name):
-                counts[name.lower()] = counts.get(name.lower(), 0) + 1
+        uses.update(set(re.findall(_IDENT, line)))
+    for name, lines in uses.items():
+        if _is_name(name):
+            counts[name.lower()] = counts.get(name.lower(), 0) + lines
     return sorted(counts, key=lambda name: (-counts[name], name))[:MAX_NAMES]
 
 
@@ -881,8 +1050,39 @@ _KO_ORDER = (
 )
 
 
+_VALUE = r"(?<![\w./#-])[-+]?\d+(?:[.,:]\d+)*(?:%|[a-z]{1,2})?(?![\w/-]|\.\w)"
+
+
+def _statement_id(sentence: str, origin: str) -> Tuple[str, str]:
+    """The id of a sentence, and the id prefix of the instructions it supersedes ("" for none).
+
+    Every word, number and sign counts for the id. Two standing instructions that differ only in
+    free-standing numbers share a prefix: the newer one is a correction of the older.
+    """
+    plain = _one_line(sentence).casefold().rstrip(" .!~。")
+    key = _digest(plain, 8)
+    if origin != "user":
+        return "note-" + key, ""
+    prefix = f"rule-{_digest(re.sub(_VALUE, '#', plain), 8)}-"
+    return prefix + key, prefix
+
+
+def typed_rule(prompt: str) -> str:
+    """The prompt, if it can only be one short line the user typed. Otherwise "".
+
+    Pasted text reads like the user's own, so a prompt with several lines gives nothing.
+    """
+    if len(prompt) > 20_000:
+        return ""
+    # Editors put the open file or the selection in front of what the user typed.
+    prompt = re.sub(r"(?s)^(?:\s*<(ide_\w+|system-reminder)\b.{0,8000}?</\1>)+", "", prompt).strip()
+    if len(prompt) > MAX_RULE_CHARS or "\n" in prompt or re.search(r"</?[a-z]|```", prompt):
+        return ""
+    return "" if prompt.startswith((">", '"', "'", "“", "‘", "/", "!")) else prompt
+
+
 def capture_statements(
-    store: Store, text: str, *, origin: str, session: str = "", when: Any = None
+    store: Store, text: str, *, origin: str, session: str = "", when: Any = None, event: str = ""
 ) -> List[Memory]:
     """Save conclusions from an assistant message, or standing instructions from a user prompt."""
     found: List[str] = []
@@ -908,7 +1108,7 @@ def capture_statements(
         if has_secret(text):
             store.log("save skipped: the message contains something that looks like a secret")
             return []
-        key = _digest(" ".join(_words_in(sentence)) or sentence, 8)
+        memory_id, replaces = _statement_id(sentence, origin)
         meta = {
             "kind": "instruction" if origin == "user" else "decision",
             "from": origin,
@@ -916,9 +1116,10 @@ def capture_statements(
             "created": _iso(when),
             "saved": _iso(None),
             "session": session,
+            "event": event,
             "files": _paths_in(sentence),
         }
-        memory = store.save("note-" + key, meta, sentence)
+        memory = store.save(memory_id, meta, sentence, replaces)
         if memory:
             saved.append(memory)
     return saved
@@ -1120,13 +1321,9 @@ def render(found: List[Surfaced]) -> str:
 def _reindex(store: Store, name: str, raw: Optional[str]) -> None:
     """Put a hand-edited or deleted file back in step. It can match again from the next event."""
     try:
-        db = store._connect()
-        if raw is None:
-            store._forget(db, name)
-        else:
-            store._put(db, name, os.stat(os.path.join(store.folder, name)), raw)
+        store.update([name], mark=False)
     except (sqlite3.Error, OSError):
-        pass
+        pass  # the old row stays whole, and its text still differs from the file
 
 
 # --------------------------------------------------------------------------------------------
@@ -1134,20 +1331,13 @@ def _reindex(store: Store, name: str, raw: Optional[str]) -> None:
 # --------------------------------------------------------------------------------------------
 
 
-def _read_text(path: str, limit: int = 4096) -> Optional[str]:
-    try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            return handle.read(limit)
-    except OSError:
-        return None
-
-
 def find_project(start: str) -> Tuple[str, str, Optional[str]]:
     """(checkout root, project path, git directory) for a directory, without starting git.
 
     A linked worktree belongs to its main checkout's project (ADR-0050). The worktree's own
-    ``.git`` file is not enough: the main repository must list that worktree too, so a folder
-    cannot claim another project's memories.
+    ``.git`` file is not enough: it must name a record inside the main repository's own
+    ``.git/worktrees`` and that record must name it back, so a folder cannot claim another
+    project's memories.
     """
     current = os.path.realpath(start)
     while True:
@@ -1155,15 +1345,18 @@ def find_project(start: str) -> Tuple[str, str, Optional[str]]:
         if os.path.isdir(marker):
             return current, current, marker
         if os.path.isfile(marker):
-            line = (_read_text(marker) or "").strip()
+            line = (_read_file(marker, 4096) or "").strip()
             if line.startswith("gitdir:"):
                 admin = os.path.realpath(os.path.join(current, line[7:].strip()))
-                common = _read_text(os.path.join(admin, "commondir"))
-                listed = _read_text(os.path.join(admin, "gitdir"))
+                common = _read_file(os.path.join(admin, "commondir"), 4096)
+                listed = _read_file(os.path.join(admin, "gitdir"), 4096)
                 if common and listed:
                     shared = os.path.realpath(os.path.join(admin, common.strip()))
                     listed_at = os.path.realpath(os.path.join(admin, listed.strip()))
-                    if os.path.normcase(listed_at) == os.path.normcase(marker):
+                    records = os.path.join(shared, "worktrees")
+                    if os.path.normcase(os.path.dirname(admin)) == os.path.normcase(
+                        records
+                    ) and os.path.normcase(listed_at) == os.path.normcase(marker):
                         main = os.path.dirname(shared)
                         if os.path.basename(shared) != ".git":
                             main = shared
@@ -1185,12 +1378,11 @@ def memory_root() -> str:
     home = os.path.expanduser("~")
     if not os.path.isabs(home) or not os.path.isdir(home):
         raise OSError("no home directory")
-    return os.path.join(home, ".memtomem", "memories", "auto")
+    return os.path.join(home, ".memtomem", "quiet-memory")
 
 
 def trash_root() -> str:
-    # Beside ``memories``, not inside it, so ``mm`` never indexes what was undone.
-    return os.path.join(os.path.dirname(os.path.dirname(memory_root())), "quiet-memory-trash")
+    return memory_root() + "-trash"
 
 
 def project_store(project: str, data: str) -> Store:
@@ -1204,17 +1396,31 @@ def project_store(project: str, data: str) -> Store:
 
 
 class Session:
-    """What this session already saved or was shown, one small file per memory.
+    """What this session already saved or was shown in one project, one small file per memory.
 
     Creating a file that must not exist yet is one step for the system, so two hooks running at
     the same time cannot both show the same memory.
     """
 
-    def __init__(self, data: str, session_id: str) -> None:
+    def __init__(self, data: str, session_id: str, project: str) -> None:
         safe = (
             session_id if re.match(r"[A-Za-z0-9_-]{1,64}$", session_id) else _digest(session_id, 8)
         )
-        self.folder = os.path.join(data, "quiet", "sessions", safe)
+        self.folder = os.path.join(data, "quiet", "sessions", safe, project)
+        self.marker = os.path.join(os.path.dirname(self.folder), "command")
+
+    def after_command(self) -> bool:
+        """Whether this turn began with one of the memory commands."""
+        return os.path.exists(self.marker)
+
+    def set_command(self, on: bool) -> None:
+        """Note at each prompt whether it is a memory command. Claude then repeats the notes."""
+        if on:
+            os.makedirs(os.path.dirname(self.marker), mode=0o700, exist_ok=True)
+            with open(self.marker, "w", encoding="utf-8"):
+                pass
+        elif self.after_command():
+            os.unlink(self.marker)
 
     def seen(self) -> Set[str]:
         try:
@@ -1269,8 +1475,43 @@ def _commit_dirs(command: str, cwd: str) -> List[str]:
     return [d for d in dict.fromkeys(out) if os.path.isdir(d)]
 
 
-def recent_commits(git_dir: str, since: float) -> List[Tuple[str, str]]:
-    """(sha, replaced sha or "") for commits this checkout's HEAD log records after *since*."""
+def _unquoted(command: str) -> str:
+    """The command without here-documents and quoted text, where a message could name an option."""
+    command = re.sub(r"(?s)<<-?\s*(['\"]?)(\w+)\1.*?\n\s*\2\b", " ", command)
+    return re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", command)
+
+
+def made_commits(git_dir: str, command: str, payload: Dict[str, Any]) -> List[Tuple[str, str, str]]:
+    """(sha, replaced sha or "", committer) of the commits this tool call made, oldest first.
+
+    HEAD's log says what was committed and when. What git printed says which of those this call
+    made. A quiet commit prints nothing; it is taken only when the time and the number of commits
+    leave no doubt. Missing a commit is better than saving someone else's.
+    """
+    command = _unquoted(command.replace("\\\n", " ")).strip()
+    parts = re.split(r"&&|\|\||[;|&\n]", command)
+    parts = [part for part in parts if re.search(r"\bgit\b.*\scommit(?:\s|$)", part)]
+    parts = [part for part in parts if not re.search(r"\s--(?:dry-run|short|porcelain)\b", part)]
+    response = payload.get("tool_response")
+    response = response if isinstance(response, dict) else {}
+    if not parts or response.get("interrupted"):
+        return []
+    printed = re.findall(
+        r"(?m)^\[[^\]\n]*?\b([0-9a-f]{7,64})\] ", str(response.get("stdout") or "")[-20_000:]
+    )
+    quiet = any(re.search(r"\s(?:--quiet\b|-[a-zA-Z]*q)|[>`]|\$\(", part) for part in parts)
+    spent = payload.get("duration_ms")
+    if isinstance(spent, bool) or not isinstance(spent, (int, float)):
+        spent = 60_000 if printed else None
+    if spent is None:
+        return []
+    if not printed:
+        # With one of these in the command, a commit that failed could still look like success.
+        if "stdout" in response and not quiet or re.search(r"\|\||[;|\n]", command):
+            return []
+    # The log keeps whole seconds, and a busy machine starts the hook late. Without a printed sha
+    # the time is the evidence, so there it is strict.
+    since = int(time.time() - spent / 1000) - (60 if printed else 2)
     path = os.path.join(git_dir, "logs", "HEAD")
     try:
         with open(path, "rb") as handle:
@@ -1281,38 +1522,76 @@ def recent_commits(git_dir: str, since: float) -> List[Tuple[str, str]]:
     out = []
     for line in tail.split("\n"):
         match = re.search(
-            r"([0-9a-f]{40,64}) ([0-9a-f]{40,64}) .*> (\d+) [+-]\d{4}\tcommit(?: \((\w+)\))?:", line
+            r"([0-9a-f]{40,64}) ([0-9a-f]{40,64}) .*<([^<>]*)> (\d+) [+-]\d{4}"
+            r"\tcommit(?: \((\w+)\))?:",
+            line,
         )
-        if match and int(match.group(3)) >= since and match.group(4) != "merge":
-            out.append((match.group(2), match.group(1) if match.group(4) == "amend" else ""))
+        if match and int(match.group(4)) >= since and match.group(5) != "merge":
+            old, new = match.group(1), match.group(2)
+            if not printed or new.startswith(tuple(printed)):
+                out.append((new, old if match.group(5) == "amend" else "", match.group(3)))
+    if not printed and len(out) > len(parts):
+        return []
     return out[-3:]
+
+
+def _git(directory: str, arguments: List[str], limit: int) -> Optional[str]:
+    """What git prints, up to *limit* bytes. None when it fails or passes the deadline."""
+    import subprocess
+    import threading
+
+    process = subprocess.Popen(
+        ["git", *arguments],
+        cwd=directory,
+        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat"),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=0,
+    )
+    assert process.stdout is not None
+    pipe = process.stdout.fileno()
+    chunks: List[bytes] = []
+    done = threading.Event()
+
+    def drain() -> None:
+        room = limit
+        while room > 0:
+            chunk = os.read(pipe, min(room, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            room -= len(chunk)
+        done.set()
+
+    threading.Thread(target=drain, daemon=True).start()
+    finished = done.wait(GIT_DEADLINE_S)
+    process.kill()
+    process.wait()
+    if not finished:
+        # The thread may still be reading, so the pipe is left to the end of this process.
+        return None
+    process.stdout.close()
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def committer(directory: str) -> str:
+    """The email git would commit with in this repository, as it works that out itself."""
+    match = re.search(r"<([^<>]*)>", _git(directory, ["var", "GIT_COMMITTER_IDENT"], 4096) or "")
+    return match.group(1) if match else ""
 
 
 def read_commit(directory: str, sha: str) -> Optional[Dict[str, Any]]:
     """One commit in the shape capture_commit() takes. Reads at most a bounded part of the diff."""
-    import subprocess
-
-    command = [
-        "git", "-c", "log.showSignature=false", "-c", "core.quotePath=false", "show", "--no-color",
+    arguments = [
+        "-c", "log.showSignature=false", "-c", "core.quotePath=false", "show", "--no-color",
         "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
         "-U0", "--format=%H%x00%ct%x00%s%x00%b%x00", sha,
     ]  # fmt: skip
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat")
-    process = subprocess.Popen(
-        command,
-        cwd=directory,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        assert process.stdout is not None
-        raw = process.stdout.read(MAX_CODE_CHARS * 6)
-    finally:
-        process.kill()
-        process.communicate()
-    parts = raw.decode("utf-8", "replace").split("\0", 4)
+    raw = _git(directory, arguments, MAX_CODE_CHARS * 6)
+    if raw is None:
+        return None
+    parts = raw.split("\0", 4)
     if len(parts) != 5:
         return None
     files: List[Dict[str, Any]] = []
@@ -1345,12 +1624,14 @@ def read_commit(directory: str, sha: str) -> Optional[Dict[str, Any]]:
 def _saved_line(memories: List[Memory]) -> str:
     kinds = {"fix": "a fix", "decision": "a decision", "instruction": "your instruction"}
     shown = "; ".join(f"“{_shorten(m.text, 90)}”" for m in memories)
+    replaced = "; ".join(f"“{_shorten(m.replaced, 90)}”" for m in memories if m.replaced)
+    shown += f" in place of {replaced}" if replaced else ""
     if len(memories) == 1:
         what = kinds.get(memories[0].kind, "a note")
     else:
         what = f"{len(memories)} notes"
     origin = "from the commit" if memories[0].memory_id.startswith("commit-") else ""
-    return _one_line(f"memtomem saved {what} {origin}: {shown} · undo: {UNDO_COMMAND}").replace(
+    return _safe(f"memtomem saved {what} {origin}: {shown} · undo: {UNDO_COMMAND}").replace(
         " :", ":"
     )
 
@@ -1358,7 +1639,10 @@ def _saved_line(memories: List[Memory]) -> str:
 def _shown_line(shown: List[Surfaced]) -> str:
     first = f"“{_shorten(shown[0].text, 90)}”"
     more = f" and {len(shown) - 1} more" if len(shown) > 1 else ""
-    return _one_line(f"memtomem showed Claude {first}{more} because {shown[0].why}")
+    return _safe(f"memtomem showed Claude {first}{more} because {shown[0].why}")
+
+
+_COMMAND = r"/memtomem-automation:(?:memories|undo|restore)\b"
 
 
 class Hook:
@@ -1368,24 +1652,32 @@ class Hook:
         self.log = log
         self.cwd = str(payload.get("cwd") or os.getcwd())
         self.session_id = str(payload.get("session_id") or "unknown")
-        self.session = Session(data, self.session_id)
+        self.session = Session(data, self.session_id, "")
+        # One id for everything this event saves, so that undo takes back exactly that.
+        self.event = f"{time.time_ns():x}-{os.getpid():x}"
         self.messages: List[str] = []
         self.context = ""
-        self.saved_paths: List[str] = []
 
     def store(self, project: str) -> Store:
         store = project_store(project, self.data)
         store.log = self.log
+        self.session = Session(self.data, self.session_id, os.path.basename(store.folder))
         return store
 
     def _saved(self, memories: List[Memory]) -> None:
         if not memories:
             return
+        self.messages.append(_saved_line(memories))
         for memory in memories:
             # What a session saved is already in its conversation, so it is not shown there again.
             self.session.claim(memory.memory_id, {"event": "saved", "why": ""})
-            self.saved_paths.append(memory.path)
-        self.messages.append(_saved_line(memories))
+
+    def _capture(self, store: Store, text: str, origin: str) -> None:
+        self._saved(
+            capture_statements(
+                store, text, origin=origin, session=self.session_id, event=self.event
+            )
+        )
 
     def _show(self, store: Store, event: str, **query: Any) -> None:
         if not os.path.isdir(store.folder):
@@ -1416,18 +1708,18 @@ class Hook:
         prompt = self.payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             return
-        # Not typed by the user: agent reports and messages between sessions.
-        typed = re.sub(r"(?s)<(pasted_content|ide_\w+|system-reminder)\b.*?</\1[^>]*>", " ", prompt)
-        if re.match(r"\s*<[a-z]", typed):
-            return
         store = self.store(find_project(self.cwd)[1])
+        try:
+            self.session.set_command(bool(re.search(_COMMAND, prompt[-MAX_RULE_CHARS:])))
+        except OSError:
+            pass
+        # Not typed by the user: agent reports and messages between sessions.
+        if re.match(r"\s*<(?!pasted_content|ide_|system-reminder)[a-z]", prompt):
+            return
         try:
             self._show(store, "UserPromptSubmit", prompt=prompt[:MAX_CODE_CHARS])
         finally:
-            if len(typed) <= 2000:
-                self._saved(
-                    capture_statements(store, typed, origin="user", session=self.session_id)
-                )
+            self._capture(store, typed_rule(prompt), "user")
             store.close()
 
     def edited(self) -> None:
@@ -1462,32 +1754,48 @@ class Hook:
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
         if not isinstance(command, str) or not re.search(r"\bgit\b[^|;&\n]*\scommit\b", command):
             return
-        spent = self.payload.get("duration_ms")
-        since = time.time() - (spent / 1000 if isinstance(spent, (int, float)) else 60) - 30
         for directory in _commit_dirs(command, self.cwd):
             _, project, git_dir = find_project(directory)
-            commits = recent_commits(git_dir, since) if git_dir else []
+            commits = made_commits(git_dir, command, self.payload) if git_dir else []
             if not commits:
                 continue
             store = self.store(project)
             saved: List[Memory] = []
             try:
-                for sha, replaced in commits:
-                    if not self.session.claim("seen-" + sha[:16], {"event": "commit"}):
+                for sha, replaced, email in commits:
+                    if not self._own(email, directory, project) or not self._first_look(sha):
                         continue
-                    if replaced:
-                        old = "commit-" + replaced[:16]
-                        if os.path.exists(os.path.join(store.folder, old + ".md")):
-                            move_to_trash([(store.folder, old + ".md")], "amended")
-                    if os.path.exists(os.path.join(store.folder, f"commit-{sha[:16]}.md")):
-                        continue  # another session saved it a moment ago
                     commit = read_commit(directory, sha)
+                    if replaced:
+                        old = f"commit-{replaced[:16]}.md"
+                        move_to_trash([(store.folder, old)], "amended", PUBLISH_WAIT_S)
                     if commit:
-                        saved += capture_commit(store, commit, session=self.session_id)
+                        saved += capture_commit(store, commit, self.session_id, self.event)
             finally:
+                self._saved(saved)
                 store.close()
-            self._saved(saved)
             return
+
+    def _own(self, email: str, directory: str, project: str) -> bool:
+        """Whether this repository commits as *email*. Git is asked once per project and email."""
+        path = os.path.join(self.data, "quiet", "committers", project_name(project))
+        if _read_file(path, 4096) == email:
+            return True
+        if not email or committer(directory) != email:
+            return False
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(email)
+        except OSError:
+            pass
+        return True
+
+    def _first_look(self, sha: str) -> bool:
+        try:
+            return self.session.claim("seen-" + sha[:16], {"event": "commit"})
+        except OSError:
+            return True  # saving the same commit twice does nothing
 
     def stop(self) -> None:
         message = self.payload.get("last_assistant_message")
@@ -1495,9 +1803,8 @@ class Hook:
             return
         store = self.store(find_project(self.cwd)[1])
         try:
-            self._saved(
-                capture_statements(store, message, origin="assistant", session=self.session_id)
-            )
+            if not self.session.after_command():
+                self._capture(store, message, "assistant")
         finally:
             store.close()
 
@@ -1519,10 +1826,13 @@ class Hook:
             self.start()
 
 
-def handle(event: str, payload: Dict[str, Any], data: str, log: Any) -> Tuple[str, List[str]]:
-    """Run one hook event. Returns the JSON to print ("" for none) and the files it saved."""
+def handle(event: str, payload: Dict[str, Any], data: str, log: Any) -> str:
+    """Run one hook event. Returns the JSON to print, or "" for none."""
+    global RECALL_DEADLINE_S
     hook = Hook(payload, data, log)
     try:
+        # For the tests: on a busy machine the deadline would decide what they see.
+        RECALL_DEADLINE_S = float(os.environ.get("QUIET_MEMORY_DEADLINE_S") or RECALL_DEADLINE_S)
         hook.run(event)
     except Exception as exc:  # a memory is never worth a broken prompt
         # The type only: a message could quote the prompt.
@@ -1532,7 +1842,7 @@ def handle(event: str, payload: Dict[str, Any], data: str, log: Any) -> Tuple[st
         out["systemMessage"] = " | ".join(hook.messages)
     if hook.context:
         out["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": hook.context}
-    return (json.dumps(out, ensure_ascii=False) if out else ""), hook.saved_paths
+    return json.dumps(out, ensure_ascii=False) if out else ""
 
 
 # --------------------------------------------------------------------------------------------
@@ -1562,24 +1872,28 @@ def _load(folders: Iterable[str]) -> List[Tuple[str, str, Dict[str, Any], str]]:
                 stamp = os.stat(os.path.join(folder, name)).st_mtime_ns
             except OSError:
                 stamp = 0
-            rows.append((str(meta.get("saved") or ""), stamp, folder, name, meta, text))
-    rows.sort(key=lambda row: row[:2], reverse=True)
-    return [row[2:] for row in rows]
+            if _unsafe(raw, text):
+                text = "(not shown: it contains something that looks like a secret)"
+            when = str(meta.get("saved") or ""), str(meta.get("event") or ""), stamp
+            rows.append((*when, folder, name, meta, _safe(text)))
+    rows.sort(key=lambda row: row[:3], reverse=True)
+    return [row[3:] for row in rows]
 
 
-def _history(data: str) -> Dict[str, List[Dict[str, Any]]]:
-    """When and why each memory was shown, by memory id."""
+def _history(data: str, project: str) -> Dict[str, List[Dict[str, Any]]]:
+    """When and why each memory of one project was shown, by memory id."""
     out: Dict[str, List[Dict[str, Any]]] = {}
     base = os.path.join(data, "quiet", "sessions")
     try:
         sessions = os.listdir(base)
     except OSError:
         return out
-    for session in sessions:
-        folder = os.path.join(base, session)
-        for memory_id in Session(data, session).seen() if os.path.isdir(folder) else ():
+    for name in sessions:
+        session = Session(data, name, project)
+        for memory_id in session.seen():
+            path = os.path.join(session.folder, memory_id + ".json")
             try:
-                record = json.loads(_read_text(os.path.join(folder, memory_id + ".json")) or "")
+                record = json.loads(_read_file(path, 4096) or "")
             except ValueError:
                 continue
             if isinstance(record, dict) and record.get("why"):
@@ -1589,17 +1903,39 @@ def _history(data: str) -> Dict[str, List[Dict[str, Any]]]:
     return out
 
 
-def move_to_trash(files: List[Tuple[str, str]], label: str) -> str:
-    """Move memories into one new trash batch, which `restore` can bring back."""
-    import shutil
-
+def _batch(trash: str, label: str) -> str:
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f"-{time.time_ns() % 10**9:09d}"
-    batch = os.path.join(trash_root(), f"{stamp}-{label}")
-    for folder, name in files:
-        target = os.path.join(batch, os.path.basename(folder))
-        os.makedirs(target, mode=0o700, exist_ok=True)
-        shutil.move(os.path.join(folder, name), os.path.join(target, name))
-    return batch
+    return os.path.join(trash, f"{stamp}-{label}")
+
+
+def _to_batch(batch: str, folder: str, names: Iterable[str]) -> int:
+    """Move files of one project into a trash batch. Call it with the project's lock held."""
+    target = os.path.join(batch, os.path.basename(folder))
+    moved = 0
+    for name in names:
+        if os.path.lexists(os.path.join(folder, name)):
+            os.makedirs(target, mode=0o700, exist_ok=True)
+            moved += _place(os.path.join(folder, name), os.path.join(target, name))
+    return moved
+
+
+def move_to_trash(
+    files: List[Tuple[str, str]], label: str, wait: float = COMMAND_WAIT_S
+) -> Tuple[str, int]:
+    """Move memories into one new trash batch. Returns the batch and how many moved."""
+    batch = _batch(trash_root(), label)
+    moved = 0
+    for folder in dict.fromkeys(folder for folder, _ in files):
+        with locked(folder, wait):
+            moved += _to_batch(batch, folder, [name for where, name in files if where == folder])
+    return batch, moved
+
+
+def _batches(ending: str) -> List[str]:
+    try:
+        return sorted(name for name in os.listdir(trash_root()) if re.search(ending, name))
+    except OSError:
+        return []
 
 
 def command_list(data: str, project: str, everywhere: bool) -> str:
@@ -1607,18 +1943,20 @@ def command_list(data: str, project: str, everywhere: bool) -> str:
     rows = _load(folders)
     if not rows:
         return "No memories saved" + ("." if everywhere else " for this project.")
-    history = _history(data)
+    history = {folder: _history(data, os.path.basename(folder)) for folder in folders}
     out = [f"{len(rows)} saved {'memory' if len(rows) == 1 else 'memories'}, newest first"]
     for folder, name, meta, text in rows:
         memory_id = name[:-3]
         out += ["", text or "(empty)", f"  source: {source_label(meta) or 'added by hand'}"]
         if everywhere:
             out.append(f"  project: {os.path.basename(folder)}")
-        shown = history.get(memory_id, [])
+        shown = history[folder].get(memory_id, [])
         if shown:
             last = shown[0]
             times = "once" if len(shown) == 1 else f"{len(shown)} times"
-            out.append(f"  shown {times}, last {last.get('at')} because {last.get('why')}")
+            out.append(
+                f"  shown {times}, last {_safe(last.get('at'))} because {_safe(last.get('why'))}"
+            )
         else:
             out.append("  never shown")
         out.append(f"  file: {os.path.join(folder, name)}")
@@ -1637,63 +1975,111 @@ def command_undo(data: str, project: str, session: str, words: List[str]) -> str
         rows = [row for row in _load(_projects()) if wanted and row[2].get("session") == wanted]
     elif what == "last":
         rows = _load(here)
-        # One event can save two notes; they carry the same second and session.
         rows = [row for row in rows if _event(row[2], row[1]) == _event(rows[0][2], rows[0][1])]
-    else:
-        rows = [row for row in _load(_projects()) if row[1][:-3] in words]
+    else:  # ids are the same in two projects that share a commit or an instruction
+        rows = _load(_projects() if "all" in words else here)
+        rows = [row for row in rows if row[1][:-3] in words]
     if not rows:
         return "Nothing to undo."
-    batch = move_to_trash([(folder, name) for folder, name, _, _ in rows], "undo")
-    out = [
-        f"Undone: {len(rows)} {'memory' if len(rows) == 1 else 'memories'}. They will not be shown."
-    ]
+    batch, moved = move_to_trash([(folder, name) for folder, name, _, _ in rows], "undo")
+    out = [f"Undone: {moved} {'memory' if moved == 1 else 'memories'}. They will not be shown."]
     out += [f"- {_shorten(text, 120)}" for _, _, _, text in rows[:20]]
     if len(rows) > 20:
         out.append(f"- and {len(rows) - 20} more")
+    if what not in ("all", "project"):
+        for folder, _, meta, _ in rows:
+            undone = str(meta.get("session")) if what == "session" else ""
+            for text in _bring_back(folder, str(meta.get("event") or ""), undone):
+                out.append(f"Back in use, as before that save: {_shorten(_safe(text), 120)}")
     out.append(f"Bring them back with /memtomem-automation:restore. Kept in {batch}")
     return "\n".join(out)
 
 
-def _event(meta: Dict[str, Any], name: str) -> Tuple[str, str, str]:
-    kind = str(meta.get("from") or name)
-    if kind == "commit":
-        return kind, name, ""
-    return kind, str(meta.get("saved") or name), str(meta.get("session") or "")
+def _event(meta: Dict[str, Any], name: str) -> str:
+    return str(meta.get("event") or name)
 
 
-def command_restore() -> str:
-    import shutil
-
-    try:
-        batches = sorted(name for name in os.listdir(trash_root()) if name.endswith("-undo"))
-    except OSError:
-        batches = []
-    if not batches:
-        return "Nothing to restore."
-    batch = os.path.join(trash_root(), batches[-1])
-    moved, kept = 0, 0
-    for project in os.listdir(batch):
-        for name in os.listdir(os.path.join(batch, project)):
-            target = os.path.join(memory_root(), project)
-            os.makedirs(target, mode=0o700, exist_ok=True)
-            if os.path.exists(os.path.join(target, name)):
-                kept += 1
-                continue
-            shutil.move(os.path.join(batch, project, name), os.path.join(target, name))
-            moved += 1
-        if not os.listdir(os.path.join(batch, project)):
-            os.rmdir(os.path.join(batch, project))
-    if not os.listdir(batch):
-        os.rmdir(batch)
-    out = f"Restored: {moved} {'memory' if moved == 1 else 'memories'}."
-    if kept:
-        os.rename(batch, batch[: -len("undo")] + "kept")
-        out += f" {kept} already existed again and stayed in {batch[: -len('undo')]}kept"
+def _bring_back(folder: str, event: str, undone_session: str) -> List[str]:
+    """Return the notes that an undone save had superseded, but none of an undone session's."""
+    out = []
+    for label in _batches(f"-superseded-{re.escape(event)}$") if event else ():
+        source = os.path.join(trash_root(), label, os.path.basename(folder))
+        with locked(folder, COMMAND_WAIT_S):
+            for name in Store(source, "").names():
+                meta, text = parse_memory(
+                    _read_file(os.path.join(source, name), MAX_FILE_BYTES) or ""
+                )
+                if undone_session and meta.get("session") == undone_session:
+                    continue
+                if _place(os.path.join(source, name), os.path.join(folder, name)):
+                    out.append(text)
     return out
 
 
+def command_restore() -> str:
+    batches = _batches(r"-undo$|-superseded-[^/]*$")
+    if not batches:
+        return "Nothing to restore."
+    batch = os.path.join(trash_root(), batches[-1])
+    moved, kept, retired = 0, 0, 0
+    for project in Store(batch, "").folders():
+        source = os.path.join(batch, project)
+        store = Store(os.path.join(memory_root(), project), "")
+        store.trash = trash_root()
+        with locked(store.folder, COMMAND_WAIT_S):
+            for name in Store(source, "").names():
+                if not _place(os.path.join(source, name), os.path.join(store.folder, name)):
+                    kept += 1
+                    continue
+                moved += 1
+                rule = re.match(r"rule-[0-9a-f]+-", name)
+                if rule:  # the restored instruction is the one in force again
+                    event = parse_memory(store.read(name) or "")[0].get("event", "")
+                    retired += len(store.replace_others(name, rule.group(), event))
+        _remove_empty(source)
+    out = f"Restored: {moved} {'memory' if moved == 1 else 'memories'}."
+    if retired:
+        out += f" {retired} newer version{'s' * (retired > 1)} moved to the trash in exchange."
+    if kept:
+        aside = re.sub(r"-(?:undo|superseded-.*)$", "-kept", batch)
+        os.rename(batch, aside)
+        out += f" {kept} already existed again and stayed in {aside}"
+    _remove_empty(batch)
+    return out
+
+
+def _remove_empty(folder: str) -> None:
+    try:
+        os.rmdir(folder)
+    except OSError:
+        pass  # something is still in it
+
+
+def index_edits(mm: str, queue: str) -> None:
+    """Hand the queued edits to ``mm`` in order, then flush. Runs detached, once per response."""
+    import subprocess
+
+    mine = f"{queue}.{os.getpid()}"
+    with locked(os.path.dirname(queue), COMMAND_WAIT_S):
+        os.replace(queue, mine)
+    try:
+        with open(mine, encoding="utf-8") as handle:
+            paths = list(dict.fromkeys(line for line in handle.read().split("\0") if line))
+        for arguments in [*(["--debounce-window", "5", path] for path in paths), ["--flush"]]:
+            subprocess.run(
+                [mm, "index", *arguments],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=60,
+            )
+    finally:
+        os.unlink(mine)
+
+
 def main(argv: List[str]) -> int:
-    """``list [--all]``, ``undo [last|session|project|all|ID]``, ``restore``."""
+    """``list [--all]``, ``undo [last|session|project|all|ID [all]]``, ``restore``."""
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
@@ -1705,6 +2091,9 @@ def main(argv: List[str]) -> int:
             store.sync()
         except sqlite3.OperationalError:
             pass  # another session is already doing it
+        return 0
+    if len(argv) == 3 and argv[0] == "index-edits":
+        index_edits(argv[1], argv[2])
         return 0
     options = {"--data": "", "--session": "", "--project": ""}
     words: List[str] = []
@@ -1720,6 +2109,8 @@ def main(argv: List[str]) -> int:
     action = words.pop(0) if words else "list"
     # Always exit 0: a failing command would hide its own message from the user.
     try:
+        if data and options["--session"]:
+            Session(data, options["--session"], "").set_command(True)
         if action == "list":
             print(command_list(data, project, "--all" in words or "all" in words))
         elif action == "undo":

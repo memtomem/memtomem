@@ -223,6 +223,7 @@ def _run_quiet_memory(quiet: Scenario) -> None:
         del quiet.env[name]
     quiet.env.update(HOME=str(home), USERPROFILE=str(home))
     quiet.env["CLAUDE_PLUGIN_OPTION_QUIET_MEMORY"] = "true"
+    quiet.env["QUIET_MEMORY_DEADLINE_S"] = "10"  # a slow runner must still find the note
     here = {"cwd": str(quiet.cwd)}
     assert quiet.event("SessionStart", session_id="a", **here) == ""
     assert quiet.new_calls() == [["--version"]]
@@ -234,7 +235,12 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     message = ["-m", "fix: decode headers as latin-1", "-m", reason]
     for args in (["init", "-q"], ["add", "."], [*identity, "commit", "-q", *message]):
         subprocess.run(["git", *args], cwd=quiet.cwd, env=quiet.env, check=True)
-    commit = {"tool_name": "Bash", "tool_input": {"command": "git commit -m x"}, **here}
+    for key, value in (("name", "T"), ("email", "t@example.invalid")):
+        subprocess.run(
+            ["git", "config", f"user.{key}", value], cwd=quiet.cwd, env=quiet.env, check=True
+        )
+    call = {"tool_name": "Bash", "tool_input": {"command": "git commit -q -m x"}}
+    commit = {**call, "duration_ms": 5000, **here}
     saved = json.loads(quiet.event("PostToolUse", session_id="a", **commit))
     assert "saved a fix from the commit" in saved["systemMessage"], saved
     assert "hookSpecificOutput" not in saved, saved
@@ -244,11 +250,8 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     done = {"last_assistant_message": "The root cause was a stale lock in `take_lock`.", **here}
     saved = json.loads(quiet.event("Stop", session_id="a", **done))
     assert "saved a decision" in saved["systemMessage"], saved
-    files = sorted((home / ".memtomem" / "memories" / "auto").glob("*/*.md"))
+    files = sorted((home / ".memtomem" / "quiet-memory").glob("*/*.md"))
     assert len(files) == 3, files
-    expected = [["index", "--debounce-window", "5", str(path)] for path in files]
-    calls = _wait_for_calls(quiet, 4)
-    assert sorted(calls) == sorted([*expected, ["index", "--flush"]]), calls
 
     ask = {"prompt": "parse_header in http_header.py returns the wrong accents", **here}
     shown = quiet.event("UserPromptSubmit", session_id="b", **ask)
@@ -258,6 +261,11 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     edit = {"file_path": str(quiet.cwd / "http_header.py"), "old_string": code, "new_string": "x"}
     shown = quiet.event("PostToolUse", session_id="c", tool_name="Edit", tool_input=edit, **here)
     assert reason in _context(shown, "PostToolUse"), shown
+    # Only the edited file reaches ``mm``, and it is queued before the flush.
+    assert quiet.event("Stop", session_id="c", **here) == ""
+    calls = _wait_for_calls(quiet, 2)
+    path = os.path.abspath(edit["file_path"])
+    assert calls == [["index", "--debounce-window", "5", path], ["index", "--flush"]], calls
 
     def command(*args: str) -> str:
         script = quiet.dispatcher.with_name("quiet_memory.py")

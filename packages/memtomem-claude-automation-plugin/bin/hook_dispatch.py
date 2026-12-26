@@ -174,16 +174,6 @@ def _run(mm: str, args: list[str], timeout: float) -> subprocess.CompletedProces
     return completed
 
 
-def _run_detached(mm: str, args: list[str], timeout: float) -> None:
-    """Start ``mm`` without waiting for it. Used only while quiet memory is on."""
-    try:
-        import quiet_memory
-
-        quiet_memory.detach([mm, *args])
-    except (OSError, ValueError) as exc:
-        _log(f"command {args[0]} failed to run: {type(exc).__name__}")
-
-
 def _emit_context(event: str, context: str) -> None:
     payload = {
         "hookSpecificOutput": {
@@ -230,11 +220,14 @@ def _post_tool_use(payload: dict[str, Any], mm: str, run: Callable[..., Any] = _
     path = Path(raw_path).expanduser()
     if path.suffix.lower() not in SUPPORTED_SUFFIXES or EXCLUDED_PARTS.intersection(path.parts):
         return
+    # Quiet memory's notes belong to one project; ``mm search`` would show them in every one.
+    if any(a == ".memtomem" and b.startswith("quiet-") for a, b in zip(path.parts, path.parts[1:])):
+        return
     run(mm, ["index", "--debounce-window", "5", str(path)], 8)
 
 
-def _stop(mm: str, run: Callable[..., Any] = _run) -> None:
-    run(mm, ["index", "--flush"], 9)
+def _stop(mm: str) -> None:
+    _run(mm, ["index", "--flush"], 9)
 
 
 def _quiet_on() -> bool:
@@ -244,33 +237,38 @@ def _quiet_on() -> bool:
 
 
 def _quiet(event: str, payload: dict[str, Any]) -> None:
-    """Run quiet memory for *event*, then index without making the hook wait for ``mm``."""
-    saved: list[str] = []
-    try:
-        import quiet_memory
+    """Run quiet memory for *event*, then index edits without making the hook wait for ``mm``."""
+    import quiet_memory
 
-        output, saved = quiet_memory.handle(event, payload, str(_data_dir()), _log)
-        if output:
-            # Bytes, so a Windows console encoding cannot refuse the text.
-            sys.stdout.buffer.write(output.encode("utf-8") + b"\n")
-            sys.stdout.flush()
-    except Exception as exc:
-        _log(f"quiet memory skipped {event}: {type(exc).__name__}")
+    output = quiet_memory.handle(event, payload, str(_data_dir()), _log)
+    if output:
+        # Bytes, so a Windows console encoding cannot refuse the text.
+        sys.stdout.buffer.write(output.encode("utf-8") + b"\n")
+        sys.stdout.flush()
 
     if event == "SessionStart":
         _session_start()
         return
-    if event == "UserPromptSubmit" and not saved:
+    # Edits are noted here and indexed by one process per response, so that each file is queued
+    # before the flush. Saved notes are never among them.
+    edits = _data_dir() / "quiet" / "edits" / "queue"
+
+    def note(mm: str, args: list[str], timeout: float) -> None:
+        with quiet_memory.locked(str(edits.parent), 0.05):
+            with edits.open("a", encoding="utf-8") as handle:
+                handle.write(os.path.abspath(args[-1]) + "\0")
+
+    edited = event == "PostToolUse" and payload.get("tool_name") in {"Write", "Edit"}
+    if not edited and not (event == "Stop" and edits.exists()):
         return
     executable, version = _mm_probe()
     if not executable or version != CORE_VERSION:
         return
-    for path in saved:
-        _run_detached(executable, ["index", "--debounce-window", "5", path], 0)
-    if event == "PostToolUse":
-        _post_tool_use(payload, executable, run=_run_detached)
-    elif event == "Stop":
-        _stop(executable, run=_run_detached)
+    if edited:
+        _post_tool_use(payload, executable, run=note)
+    else:
+        script = str(Path(quiet_memory.__file__).resolve())
+        quiet_memory.detach([sys.executable, script, "index-edits", executable, str(edits)])
 
 
 def main() -> int:

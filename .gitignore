@@ -53,6 +53,8 @@ notebooks/**/.ipynb_checkpoints/
 # Notebooks
 notebooks/__pycache__/
 memories/
+# The automation plugin's /memtomem-automation:memories command
+!packages/memtomem-claude-automation-plugin/skills/memories/
 node_modules/
 
 # Internal development artifacts

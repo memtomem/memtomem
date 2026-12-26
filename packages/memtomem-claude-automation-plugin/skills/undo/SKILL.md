@@ -1,7 +1,7 @@
 ---
 name: undo
 description: Undo quiet memory saves in one step (the last one by default)
-argument-hint: "[last | session | project | all | <note id>]"
+argument-hint: "[last | session | project | all | <note id> [all]]"
 disable-model-invocation: true
 allowed-tools: Bash(uv run --no-project python "${CLAUDE_PLUGIN_ROOT}/bin/quiet_memory.py" *)
 ---
