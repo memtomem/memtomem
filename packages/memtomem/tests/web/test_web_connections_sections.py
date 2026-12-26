@@ -601,3 +601,27 @@ def test_project_choice_gives_way_to_its_label(page: Page, mm_web_url: str) -> N
                       whole: label.scrollWidth <= label.clientWidth + 1}; }"""
         )
     assert seen == {width: {"inside": True, "usable": True, "whole": True} for width in seen}
+
+
+@pytest.mark.parametrize("section", CONNECTIONS)
+def test_help_opens_on_screen_and_widens_nothing(page: Page, mm_web_url: str, section: str) -> None:
+    """A closed bubble still takes room. Wider letters stand in for a wider font."""
+    _start(page, mm_web_url)
+    _show(page, section)
+    page.add_style_tag(content="#tab-context-gateway * { letter-spacing: 1.5px; }")
+    seen = {}
+    for width in (521, 390, 320):
+        page.set_viewport_size({"width": width, "height": 800})
+        seen[width] = page.evaluate(
+            """pane => { const box = document.querySelector(pane);
+              const tips = [...box.querySelectorAll('.help-tip')].filter(el => el.checkVisibility());
+              const off = tips.filter(tip => { const pop = getComputedStyle(tip, '::after');
+                let from = tip; while (getComputedStyle(from).position === 'static') from = from.parentElement;
+                const m = new DOMMatrix(pop.transform === 'none' ? undefined : pop.transform);
+                const left = from.getBoundingClientRect().left + parseFloat(pop.left) + m.e;
+                return left < 0 || left + parseFloat(pop.width) > innerWidth; });
+              return {off: off.map(tip => tip.parentElement.className),
+                      spill: box.scrollWidth - box.clientWidth}; }""",
+            PANE,
+        )
+    assert seen == {width: {"off": [], "spill": 0} for width in seen}
