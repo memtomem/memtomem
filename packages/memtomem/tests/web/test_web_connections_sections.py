@@ -580,3 +580,24 @@ def test_long_names_wrap(page: Page, mm_web_url: str, width: int) -> None:
             )
     assert seen == {name: {"fits": True, "covered": False} for name in seen}
     assert len(seen) == 6
+
+
+def test_project_choice_gives_way_to_its_label(page: Page, mm_web_url: str) -> None:
+    """A select is as wide as its longest option, so a long name shows this with any font."""
+    _start(page, mm_web_url)
+    scopes = copy.deepcopy(SCOPES)
+    scopes["scopes"][1]["label"] = LONG  # type: ignore[index]
+    page.route("**/api/context/projects**", lambda route: route.fulfill(json=scopes))
+    _show(page, "ctx-skills")
+    select = page.locator("#ctx-control-bar .ctx-project-select")
+    expect(select.locator("option", has_text=LONG)).to_have_count(1)
+    seen = {}
+    for width in (1280, 521, 390, 320):
+        page.set_viewport_size({"width": width, "height": 800})
+        seen[width] = select.evaluate(
+            """el => { const bar = el.closest('.ctx-control-bar').getBoundingClientRect();
+              const box = el.getBoundingClientRect(), label = el.previousElementSibling;
+              return {inside: box.right <= bar.right + 0.5, usable: box.width >= 80,
+                      whole: label.scrollWidth <= label.clientWidth + 1}; }"""
+        )
+    assert seen == {width: {"inside": True, "usable": True, "whole": True} for width in seen}

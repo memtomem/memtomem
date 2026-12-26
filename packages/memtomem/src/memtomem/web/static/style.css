@@ -4090,6 +4090,7 @@ body.help-hidden .help-tip { display: none !important; }
 /* Narrow: the label keeps its line and the choices go below it. */
 .ctx-tier-switcher { flex-wrap: wrap; }
 .ctx-project-switcher select {
+  min-width: 0;
   max-width: min(520px, 100%);
 }
 .ctx-tier-filter { flex-wrap: wrap; max-width: 100%; margin: 0 0 10px; }
@@ -4107,6 +4108,7 @@ body.help-hidden .help-tip { display: none !important; }
   padding: var(--space-2) 0; margin-bottom: var(--space-4);
   border-bottom: 1px solid var(--border); background: var(--bg);
 }
+.ctx-control-bar > * { max-width: 100%; }
 .ctx-control-bar .ctx-project-switcher,
 .ctx-control-bar .ctx-tier-switcher,
 .ctx-control-bar .ctx-tier-filter {
@@ -5425,7 +5427,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
   .harness-header { align-items: stretch; flex-wrap: wrap; }
   .harness-table { min-width: 640px; }
   .ctx-control-bar { align-items: stretch; }
-  .ctx-control-bar > * { max-width: 100%; }
 }
 
 
