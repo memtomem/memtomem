@@ -36,6 +36,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 MAX_CONTEXT_CHARS = 500  # per event, framing included
 MAX_SURFACED = 6  # the best note with its reason, the others by their title
 MIN_TITLE_WORDS = 4  # a commit with neither a fix nor an explanation needs a title this long
+REFUSE_TEST_DOCS = "none"  # "none", "no reason" or "all" of the commits typed test: or docs:
 MAX_TEXT_CHARS = 320  # stored text of one memory
 FIRST_TEXT_CHARS = 160  # of the best note when titles follow it
 MAX_TITLE_CHARS = 90
@@ -1055,7 +1056,11 @@ def worth_saving(subject: str, body: str) -> bool:
     subject = _one_line(subject)
     if len(subject) < 12 or re.search(_TRIVIAL, subject):
         return False
-    if re.search(_FIX, subject) or _explanations(body):
+    explanations = _explanations(body)
+    if REFUSE_TEST_DOCS != "none" and re.match(r"(?i)(?:tests?|docs?)(?:\([^)]*\))?!?:", subject):
+        reason = any(re.search(_REASON, sentence) for sentence in explanations)
+        return reason and REFUSE_TEST_DOCS == "no reason"
+    if re.search(_FIX, subject) or explanations:
         return True
     return len(_words_in(subject)) >= MIN_TITLE_WORDS
 

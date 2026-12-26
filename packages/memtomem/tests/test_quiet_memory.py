@@ -448,6 +448,28 @@ def test_a_plain_title_is_enough_from_four_words_on() -> None:
 
 
 @pytest.mark.parametrize(
+    ("refuse", "kept"),
+    [
+        ("none", {"bare", "plain", "reason", "code"}),
+        ("no reason", {"reason", "code"}),
+        ("all", {"code"}),
+    ],
+)
+def test_test_and_docs_commits_can_be_refused(
+    monkeypatch: pytest.MonkeyPatch, refuse: str, kept: set[str]
+) -> None:
+    assert qm.REFUSE_TEST_DOCS == "none"
+    monkeypatch.setattr(qm, "REFUSE_TEST_DOCS", refuse)
+    commits = {
+        "bare": ("test(cli): cover the age helper boundaries", ""),
+        "plain": ("docs: describe the retry limits", "The page now lists every limit there is."),
+        "reason": ("docs(api)!: drop the old limits", "They went, because nobody could set them."),
+        "code": ("fix: test the retry limits before use", ""),
+    }
+    assert {name for name, commit in commits.items() if qm.worth_saving(*commit)} == kept
+
+
+@pytest.mark.parametrize(
     "command",
     ["git commit --dry-run -m x", "git commit -qm x || true", "git log --grep=commit"],
 )
