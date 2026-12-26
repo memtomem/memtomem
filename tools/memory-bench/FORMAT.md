@@ -14,7 +14,7 @@ agent under test except through the workspace and the arm that the runner builds
 Corpus record: `{"id": "pr-123", "kind": "pr"|"issue"|"review"|"commit", "number", "date" (UTC ISO,
 the time the text was final and public), "title", "text", "url"}`.
 
-Task: `{"id", "repo", "base_sha", "cutoff" (UTC ISO), "prompt", "class": "decision"|"plain",
+Task: `{"id", "repo", "base_sha", "cutoff" (UTC ISO), "prompt", "class": "decision"|"thread"|"plain",
 "exclude": [corpus ids that belong to the task's own issue/PR]}`.
 
 Answer: `{"id", "fix_sha", "fix_date", "issue", "pr", "test_files": [...], "fail_to_pass": [node ids],
@@ -27,3 +27,6 @@ Rules
 - `class = decision` needs an evidence record that predates the cutoff, states something the hidden
   tests check, and is not restated in the prompt. Labelled before any model run, never after.
 - Labels, tasks and tests are never edited in response to an arm's score.
+- `class = thread`: a maintainer's comment in the task's own issue, public before the fix PR was
+  opened, settles something the hidden tests check. `cutoff` is the PR's creation time, `exclude`
+  holds the PR only, and the prompt is the issue as first reported.

@@ -703,7 +703,7 @@ def main() -> int:
     run.add_argument("--arms", default="none,claude-md,memtomem")
     run.add_argument("--repos", default="")
     run.add_argument("--tasks", default="")
-    run.add_argument("--class", dest="cls", choices=("decision", "plain"))
+    run.add_argument("--class", dest="cls", choices=("decision", "thread", "plain"))
     run.add_argument("--trials", type=int, default=1)
     run.add_argument("--jobs", type=int, default=4)
     run.add_argument("--model", default="claude-haiku-5-5")

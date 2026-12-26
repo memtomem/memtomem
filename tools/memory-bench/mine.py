@@ -29,14 +29,17 @@ DOC_SUFFIXES = {".md", ".rst", ".txt"}
 MAX_JOBS = 8
 RUN_TIMEOUT_S = 900
 MAX_CAPTURED_ERROR = 600
+ROOT = Path(os.environ.get("MEMBENCH_ROOT", "/tmp/membench")).resolve()  # the same as bench.py's
 
 # Loaded into pytest with ``-p``: one JSON line per finished test phase or collection error.
 RECORDER = """
 import json, os
 
+# Opened once: a test may have replaced open() while its result is written.
+_write_bytes, _file = os.write, os.open(os.environ["MEMBENCH_RECORD"], os.O_WRONLY | os.O_APPEND)
+
 def _write(row):
-    with open(os.environ["MEMBENCH_RECORD"], "a", encoding="utf-8") as f:
-        f.write(json.dumps(row) + "\\n")
+    _write_bytes(_file, json.dumps(row).encode() + b"\\n")
 
 def _error(report):
     crash = getattr(report.longrepr, "reprcrash", None)
@@ -58,18 +61,26 @@ RENAMES = (
 )
 COMMENTS = f"comments(first:100){{pageInfo{{hasNextPage}} nodes{{{COMMENT}}}}}"
 HEAD = "number title url body createdAt lastEditedAt author{login __typename}"
-PR_FIELDS = f"""{HEAD} mergedAt baseRefName mergeCommit{{oid}} {RENAMES} {COMMENTS}
+# Few reviews per PR in the bulk query, because its cost grows with PRs x reviews; the rare PR with
+# more is asked for again on its own by ``refetch_long``.
+PR_FIELDS = f"""{HEAD} mergedAt mergedBy{{login}} closedAt baseRefName mergeCommit{{oid}} {RENAMES} {COMMENTS}
  closingIssuesReferences(first:10){{nodes{{number createdAt repository{{nameWithOwner}}}}}}
- reviews(first:40){{pageInfo{{hasNextPage}} nodes{{{COMMENT}
+ reviews(first:8){{pageInfo{{hasNextPage}} nodes{{{COMMENT}
   comments(first:40){{pageInfo{{hasNextPage}} nodes{{{COMMENT} path}}}}}}}}"""
 ISSUE_FIELDS = f"{HEAD} {RENAMES} {COMMENTS}"
 
 
-def run(cmd: list[str], cwd: Path | None = None, stdin: str | None = None) -> str:
-    done = subprocess.run(cmd, cwd=cwd, input=stdin, capture_output=True, text=True)
+def run_bytes(cmd: list[str], cwd: Path | None = None, env: dict | None = None) -> bytes:
+    done = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, check=False)
     if done.returncode:
-        raise RuntimeError(f"{' '.join(cmd[:6])}: {done.stderr.strip()[-1500:]}")
+        error = done.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"{' '.join(cmd[:6])}: {error[-1500:]}")
     return done.stdout
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None) -> str:
+    # For names and messages. File contents and patches stay bytes.
+    return run_bytes(cmd, cwd, env).decode("utf-8", "replace")
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -88,14 +99,30 @@ class Repo:
         self.dir = Path(args.data).expanduser().resolve() / self.name
         self.work = self.dir / ".work"
         self.clone = self.work / "clone"
-        # Short on purpose: Unix socket paths under TMPDIR are limited to about 100 bytes.
-        self.scratch = self.dir.parent / ".t"
-        self.venv = self.work / "venv"
-        self.packages = args.packages
+        # Outside HOME, which tested code may not read. Short on purpose: Unix socket paths under
+        # TMPDIR are limited to about 100 bytes.
+        self.box = ROOT / "mine" / self.name
+        self.scratch = self.box / "t"
+        self.venv = self.box / "venv"
+        self.plugin = self.box / "plugin"
+        path = self.dir / "repo.json"
+        meta = json.loads(path.read_text("utf-8")) if path.exists() else {}
+        # A hand-written repo.json says how to install and run; without one, uv.lock does.
+        by_lock = all(c.startswith("uv sync") for c in meta.get("setup", []))
+        self.meta = {} if by_lock else meta
+        self.packages = [] if self.meta else args.packages
         self.work.mkdir(parents=True, exist_ok=True)
 
-    def git(self, *args: str, cwd: Path | None = None, stdin: str | None = None) -> str:
-        return run(["git", *args], cwd or self.clone, stdin)
+    def git_bytes(self, *args: str, cwd: Path | None = None) -> bytes:
+        env = os.environ | {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+        return run_bytes(["git", *args], cwd or self.clone, env)
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        return self.git_bytes(*args, cwd=cwd).decode("utf-8", "replace")
+
+    def paths(self, *args: str, cwd: Path | None = None) -> list[str]:
+        """Paths printed by a git command that takes -z: no quoting, any character."""
+        return [p for p in self.git(*args, cwd=cwd).split("\0") if p]
 
 
 # --- clone and corpus -------------------------------------------------------------------------
@@ -136,20 +163,38 @@ def fetch_all(repo: Repo, field: str, fields: str, extra: str, page: int) -> lis
         cursor = got["pageInfo"]["endCursor"]
 
 
+def refetch_long(repo: Repo, prs: list[dict]) -> None:
+    fields = PR_FIELDS.replace("reviews(first:8)", "reviews(first:60)")
+    long = [i for i, p in enumerate(prs) if p["reviews"]["pageInfo"]["hasNextPage"]]
+    for start in range(0, len(long), 5):
+        part = long[start : start + 5]
+        asked = " ".join(f"p{i}:pullRequest(number:{prs[i]['number']}){{{fields}}}" for i in part)
+        query = f'{{repository(owner:"{repo.owner}",name:"{repo.name}"){{{asked}}}}}'
+        got = json.loads(run(["gh", "api", "graphql", "-f", f"query={query}"]))
+        for i in part:
+            prs[i] = got["data"]["repository"][f"p{i}"]
+
+
 def is_bot(node: dict) -> bool:
     author = node.get("author") or {}
     return author.get("__typename") == "Bot" or author.get("login", "").endswith("[bot]")
 
 
 def final_date(node: dict) -> str:
-    """When the text last changed. A title edit is a separate event, not part of lastEditedAt."""
-    dates = [node["createdAt"], node.get("lastEditedAt"), node.get("mergedAt")]
+    """When the text was final. A title edit is a separate event, not part of lastEditedAt."""
+    dates = [node["createdAt"], node.get("lastEditedAt"), node.get("closedAt")]
     dates += [n["createdAt"] for n in node.get("timelineItems", {}).get("nodes", [])]
     return max(d for d in dates if d)
 
 
 def corpus_records(prs: list[dict], issues: list[dict]) -> list[dict]:
     rows: list[dict] = []
+    # A private organization membership shows up as CONTRIBUTOR; who merges PRs is a maintainer too.
+    mergers = {(pr.get("mergedBy") or {}).get("login") for pr in prs} - {None}
+
+    def maintains(node: dict) -> bool:
+        login = (node.get("author") or {}).get("login")
+        return node["authorAssociation"] in MAINTAINER or login in mergers
 
     def add(rid: str, kind: str, parent: dict, node: dict, date: str) -> None:
         text = (node.get("body") or "").strip()
@@ -170,7 +215,7 @@ def corpus_records(prs: list[dict], issues: list[dict]) -> list[dict]:
                 replies.append(("review", review))
                 replies += [("review", c) for c in review["comments"]["nodes"]]
             for sub, node in replies:
-                if node["authorAssociation"] in MAINTAINER:
+                if maintains(node):
                     rid = f"{kind}-{parent['number']}-{sub[0]}{node['databaseId']}"
                     add(rid, sub, parent, node, max([final_date(node), *renamed]))
     return sorted(rows, key=lambda r: (r["date"], r["id"]))
@@ -178,6 +223,13 @@ def corpus_records(prs: list[dict], issues: list[dict]) -> list[dict]:
 
 def cmd_corpus(repo: Repo, args: argparse.Namespace) -> None:
     prs = fetch_all(repo, "pullRequests", PR_FIELDS, ",states:MERGED", 20)
+    if args.closed_prs:  # rejected attempts, and the reviews that say why
+        closed = fetch_all(repo, "pullRequests", PR_FIELDS, ",states:CLOSED", 20)
+        write_jsonl(repo.work / "closed.jsonl", closed)
+    else:
+        closed = []
+    refetch_long(repo, prs)
+    refetch_long(repo, closed)
     issues = fetch_all(repo, "issues", ISSUE_FIELDS, "", 50)
     write_jsonl(repo.work / "prs.jsonl", prs)
     write_jsonl(repo.work / "issues.jsonl", issues)
@@ -186,7 +238,9 @@ def cmd_corpus(repo: Repo, args: argparse.Namespace) -> None:
         pages = [pr["reviews"]["pageInfo"]]
         pages += [r["comments"]["pageInfo"] for r in pr["reviews"]["nodes"]]
         cut += [pr["number"]] if any(p["hasNextPage"] for p in pages) else []
-    rows = corpus_records(prs, issues)
+    for pr in closed:
+        pr["body"] = f"(Closed without a merge.)\n{pr['body']}"
+    rows = corpus_records(prs + closed, issues)
     write_jsonl(repo.dir / "corpus.jsonl", rows)
     kinds = {k: sum(r["kind"] == k for r in rows) for k in ("pr", "issue", "review")}
     print(f"corpus: {len(rows)} records {kinds}; threads cut at the page limit: {cut}")
@@ -198,13 +252,15 @@ def cmd_corpus(repo: Repo, args: argparse.Namespace) -> None:
 def is_test(path: str) -> bool:
     parts = path.split("/")
     name = parts[-1]
-    in_dir = any(p in {"test", "tests", "testing", "tests-js", "__tests__"} for p in parts[:-1])
+    in_dir = any(
+        p.lower() in {"test", "tests", "testing", "tests-js", "__tests__"} for p in parts[:-1]
+    )
     return in_dir or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
 
 
 def is_test_module(path: str) -> bool:
     name = path.rsplit("/", 1)[-1]
-    return is_test(path) and re.fullmatch(r"test_.*\.py|.*_test\.py", name) is not None
+    return is_test(path) and re.fullmatch(r"test_.*\.py|.*_test\.py|tests\.py", name) is not None
 
 
 def candidate(repo: Repo, pr: dict, issues: dict[int, dict], args: argparse.Namespace) -> dict:
@@ -213,11 +269,12 @@ def candidate(repo: Repo, pr: dict, issues: dict[int, dict], args: argparse.Name
         return row | {"skip": "bot, no merge commit or other base branch"}
     fix = pr["mergeCommit"]["oid"]
     parents = repo.git("rev-list", "--parents", "-n1", fix).split()[1:]
-    if len(parents) != 1:
-        return row | {"skip": "not a squash commit"}
+    if len(parents) > 2:
+        return row | {"skip": "octopus merge"}
+    # For a two-parent merge the diff against the first parent is the whole PR, as for a squash.
     tests, sources, size = [], [], 0
-    for line in repo.git("diff", "--no-renames", "--numstat", parents[0], fix).splitlines():
-        added, deleted, path = line.split("\t")
+    for line in repo.paths("diff", "--no-renames", "--numstat", "-z", parents[0], fix):
+        added, deleted, path = line.split("\t", 2)
         if is_test(path):
             tests.append(path)
         elif Path(path).suffix not in DOC_SUFFIXES and added != "-":
@@ -233,7 +290,7 @@ def candidate(repo: Repo, pr: dict, issues: dict[int, dict], args: argparse.Name
     named += re.findall(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?) #(\d+)", pr["body"])
     numbers += [int(n) for n in named if int(n) in issues]
     numbers = list(dict.fromkeys(numbers))
-    if not pr["title"].lower().startswith("fix") and not numbers:
+    if not (args.any_pr or numbers or pr["title"].lower().startswith("fix")):
         return row | {"skip": "neither a fix nor linked to an issue"}
     issue = numbers[0] if numbers else None
     cutoff = min([pr["createdAt"], *(issues[n]["createdAt"] for n in numbers if n in issues)])
@@ -258,44 +315,68 @@ def cmd_candidates(repo: Repo, args: argparse.Namespace) -> None:
 # --- validation -------------------------------------------------------------------------------
 
 
+def managed_python() -> dict[str, str]:
+    """An interpreter outside HOME, shared with bench.py; tested code may not read HOME."""
+    ours = {"UV_PYTHON_INSTALL_DIR": str(ROOT / "python"), "UV_PYTHON_PREFERENCE": "only-managed"}
+    return os.environ | ours
+
+
 def make_venv(repo: Repo, args: argparse.Namespace) -> None:
     """Third-party packages only, from the lock file; the project itself comes via PYTHONPATH."""
     if (repo.venv / ".ready").exists():
         return
+    if repo.meta:
+        return make_venv_from_setup(repo, args)
     project = repo.work / "lock"
     shutil.rmtree(project, ignore_errors=True)
     project.mkdir()
     ref = f"origin/{args.branch}"
-    names = repo.git("ls-tree", "-r", "--name-only", ref).splitlines()
+    names = repo.paths("ls-tree", "-r", "-z", "--name-only", ref)
     for name in names:
         if name.rsplit("/", 1)[-1] in {"pyproject.toml", "uv.lock"}:
             (project / name).parent.mkdir(parents=True, exist_ok=True)
-            (project / name).write_text(repo.git("show", f"{ref}:{name}"), "utf-8")
-    env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(repo.venv)}
+            (project / name).write_bytes(repo.git_bytes("show", f"{ref}:{name}"))
+    env = managed_python() | {"UV_PROJECT_ENVIRONMENT": str(repo.venv)}
     env.pop("VIRTUAL_ENV", None)
     cmd = ["uv", "sync", "--frozen", "--no-install-workspace", "--python", args.python]
     subprocess.run(cmd, cwd=project, env=env, check=True)
     (repo.venv / ".ready").touch()
 
 
-def sandboxed(repo: Repo, cmd: list[str], writable: list[Path]) -> list[str]:
-    """No network except loopback, and (macOS) no writing outside the given directories."""
+def make_venv_from_setup(repo: Repo, args: argparse.Namespace) -> None:
+    """Run repo.json ``setup`` the way bench.py does, so both use the same environment."""
+    shutil.rmtree(repo.venv, ignore_errors=True)
+    env = managed_python()
+    run(["uv", "venv", "-q", "-p", repo.meta["python"], str(repo.venv)], env=env)
+    source = repo.venv / "src"
+    run(["git", "clone", "--quiet", "--shared", "--no-checkout", str(repo.clone), str(source)])
+    repo.git("checkout", "--quiet", "--detach", f"origin/{args.branch}", cwd=source)
+    env |= {"VIRTUAL_ENV": str(repo.venv), "UV_PROJECT_ENVIRONMENT": str(repo.venv)}
+    env["PATH"] = f"{repo.venv}/bin:{env['PATH']}"
+    for command in repo.meta["setup"]:
+        subprocess.run(command, shell=True, check=True, cwd=source, env=env)
+    (repo.venv / ".ready").touch()
+
+
+def sandboxed(cmd: list[str], writable: list[Path]) -> list[str]:
+    """No network except loopback, no reads of HOME, no writes outside ``writable``."""
     if platform.system() == "Darwin":
-        home = Path.home()
-        allow = " ".join(f'(subpath "{p}")' for p in writable)
-        hidden = [".claude", ".claude.json", ".memtomem", ".ssh", ".config", ".codex"]
-        deny_read = " ".join(f'(subpath "{home / p}")' for p in hidden)
+        allow = "".join(f'(subpath "{p.resolve()}")' for p in writable)
         profile = (
-            '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))'
+            "(version 1)(allow default)(deny network-outbound (remote ip))"
             '(allow network-outbound (remote ip "localhost:*"))'
-            f'(deny file-write* (subpath "{home}"))(allow file-write* {allow})'
-            f"(deny file-read* {deny_read})"
+            f'(deny file-write*)(allow file-write* (literal "/dev/null"){allow})'
+            f'(deny file-read-data (subpath "{Path.home()}"))'
         )
-        return ["sandbox-exec", "-p", profile, *cmd]
-    if shutil.which("unshare"):
-        inner = 'ip link set lo up 2>/dev/null; exec "$@"'
-        return ["unshare", "-rn", "sh", "-c", inner, "sh", *cmd]
-    raise SystemExit("need sandbox-exec (macOS) or unshare (Linux) to block the network")
+        return ["/usr/bin/sandbox-exec", "-p", profile, *cmd]
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise SystemExit("bubblewrap (bwrap) is needed to run a project's tests on Linux")
+    args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net"]
+    args += ["--tmpfs", str(Path.home())]
+    for path in writable:
+        args += ["--bind", str(path), str(path)]
+    return [*args, *cmd]
 
 
 def test_env(repo: Repo, tree: Path, box: Path) -> dict[str, str]:
@@ -305,21 +386,32 @@ def test_env(repo: Repo, tree: Path, box: Path) -> dict[str, str]:
     roots = [tree / p for p in repo.packages]
     sources = [str(p / "src" if (p / "src").is_dir() else p) for p in roots if p.is_dir()]
     path = f"{repo.venv / 'bin'}:{box / 'site/bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    return keep | {
-        "HOME": str(box / "h"),
-        "TMPDIR": str(box / "t"),
-        "TMP": str(box / "t"),
-        "TEMP": str(box / "t"),
-        "PATH": path,
-        "PYTHONPATH": os.pathsep.join([*sources, str(box / "site"), str(repo.work / "plugin")]),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "HF_HUB_OFFLINE": "1",
-        "MEMBENCH_RECORD": str(box / "record.jsonl"),
+    given = {
+        k: v.replace("{ws}", str(tree)).replace("{home}", str(box / "h"))
+        for k, v in repo.meta.get("env", {}).items()
     }
+    sources += [given.pop("PYTHONPATH")] if "PYTHONPATH" in given else []
+    return (
+        keep
+        | given
+        | {
+            "HOME": str(box / "h"),
+            "TMPDIR": str(box / "t"),
+            "TMP": str(box / "t"),
+            "TEMP": str(box / "t"),
+            "PATH": path,
+            "PYTHONPATH": os.pathsep.join([*sources, str(box / "site"), str(repo.plugin)]),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HF_HUB_OFFLINE": "1",
+            "MEMBENCH_RECORD": str(box / "record.jsonl"),
+        }
+    )
 
 
 def install_metadata(repo: Repo, tree: Path, box: Path) -> None:
     """Give the project its own version and entry points; its code still comes from the tree."""
+    if not repo.packages:  # repo.json's setup installed the metadata into the venv
+        return
     cmd = ["uv", "pip", "install", "--quiet", "--no-deps", "--target", str(box / "site")]
     cmd += ["--python", str(repo.venv / "bin/python")]
     for package in repo.packages:
@@ -329,17 +421,18 @@ def install_metadata(repo: Repo, tree: Path, box: Path) -> None:
 
 
 def run_tests(repo: Repo, tree: Path, box: Path, files: list[str]) -> dict[str, dict]:
-    """Outcome per node id; a skipped test is neither a pass nor a failure and is left out."""
+    """The recorded outcome per node id: passed, failed, skipped or collect-error."""
     for name in ("h", "t"):
         shutil.rmtree(box / name, ignore_errors=True)
     record = box / "record.jsonl"
     record.write_text("")
     # --continue-on-collection-errors: one unimportable file must not hide the others.
     cmd = [str(repo.venv / "bin/python"), "-m", "pytest", "-q", "-p", "membench_recorder"]
-    cmd += ["-p", "no:cacheprovider", "--continue-on-collection-errors", *files]
+    cmd += ["-p", "no:cacheprovider", "--continue-on-collection-errors"]
+    cmd += [*repo.meta.get("pytest_args", []), *files]
     with (box / "log.txt").open("w") as log:
         proc = subprocess.Popen(
-            sandboxed(repo, cmd, [box, tree]),
+            sandboxed(cmd, [box, tree]),
             cwd=tree,
             env=test_env(repo, tree, box),
             stdin=subprocess.DEVNULL,
@@ -361,8 +454,9 @@ def run_tests(repo: Repo, tree: Path, box: Path, files: list[str]) -> dict[str, 
         raise RuntimeError(f"pytest exit {proc.returncode}: {(box / 'log.txt').read_text()[-500:]}")
     result: dict[str, dict] = {}
     for row in read_jsonl(record):
-        worse = result.get(row["id"], {}).get("outcome") in {"failed", "collect-error"}
-        if not worse and row["outcome"] != "skipped":
+        # A node reports once per phase; an error in its teardown outweighs a pass.
+        old = result.get(row["id"], {}).get("outcome")
+        if old not in {"failed", "collect-error"}:
             result[row["id"]] = row
     return result
 
@@ -385,26 +479,29 @@ def validate(repo: Repo, cand: dict) -> dict:
     started = time.monotonic()
     fix = cand["fix_sha"]
     try:
-        # A plain clone, not `git worktree`: parallel worktree commands contend for one lock.
-        flags = ["--quiet", "--shared", "--no-checkout"]
-        run(["git", "clone", *flags, str(repo.clone), str(tree)])
+        # Self-contained, because the tests cannot read the clone, which is under HOME.
+        tree.mkdir()
+        repo.git("init", "--quiet", cwd=tree)
+        wanted = [cand["base_sha"], fix]
+        repo.git("fetch", "--quiet", "--no-tags", str(repo.clone), *wanted, cwd=tree)
         repo.git("checkout", "--quiet", "--detach", cand["base_sha"], cwd=tree)
 
         def take(paths: list[str]) -> None:
-            present = repo.git("ls-tree", "-r", "--name-only", fix, "--", *paths, cwd=tree)
-            keep = present.splitlines()
+            keep = [p for p in paths if p in at_fix]
             if keep:
-                repo.git("checkout", "--quiet", fix, "--", *keep, cwd=tree)
+                literal = [f":(literal){p}" for p in keep]
+                repo.git("checkout", "--quiet", fix, "--", *literal, cwd=tree)
             for path in set(paths) - set(keep):
                 (tree / path).unlink(missing_ok=True)
 
+        at_fix = set(repo.paths("ls-tree", "-r", "-z", "--name-only", fix, cwd=tree))
         take(cand["tests"])
         files = [p for p in cand["tests"] if is_test_module(p) and (tree / p).exists()]
         if not files:
             return row | {"status": "rejected", "reason": "only deletes tests"}
         install_metadata(repo, tree, box)
         before = [run_tests(repo, tree, box, files) for _ in range(2)]
-        take(repo.git("diff", "--no-renames", "--name-only", cand["base_sha"], fix).splitlines())
+        take(repo.paths("diff", "--no-renames", "--name-only", "-z", cand["base_sha"], fix))
         after = [run_tests(repo, tree, box, files) for _ in range(2)]
     except (RuntimeError, TimeoutError) as exc:
         reason = "timeout" if isinstance(exc, TimeoutError) else "tests could not run"
@@ -415,12 +512,23 @@ def validate(repo: Repo, cand: dict) -> dict:
     def passed(runs: list[dict[str, dict]], node: str) -> list[bool]:
         return [r.get(node, {}).get("outcome") == "passed" for r in runs]
 
-    nodes = sorted(set(after[0]) | set(after[1]))
+    def failed(result: dict[str, dict], node: str) -> bool:
+        """The node was seen to fail, or its file could not be collected."""
+        if node in result:
+            return result[node]["outcome"] == "failed"
+        file = result.get(node.split("::")[0], {})
+        return file.get("outcome") == "collect-error"
+
+    ran = [{n for n, row in r.items() if row["outcome"] != "skipped"} for r in after]
+    nodes = sorted(ran[0] | ran[1])
     good = [n for n in nodes if all(passed(after, n))]
-    f2p = [n for n in good if not any(passed(before, n))]
+    f2p = [n for n in good if all(failed(r, n) for r in before)]
+    # Skipped or missing without the fix: no evidence that the fix is what makes it pass.
+    unexplained = [n for n in good if n not in f2p and not any(passed(before, n))]
     row |= {
         "fail_to_pass": f2p,
         "pass_to_pass": [n for n in good if all(passed(before, n))],
+        "unexplained_before": unexplained,
         "flaky": [n for n in nodes if any(passed(after, n)) and n not in good]
         + [n for n in good if len(set(passed(before, n))) == 2],
         "fail_with_fix": [n for n in nodes if not any(passed(after, n))][:20],
@@ -446,8 +554,8 @@ def validate(repo: Repo, cand: dict) -> dict:
 
 def cmd_validate(repo: Repo, args: argparse.Namespace) -> None:
     make_venv(repo, args)
-    (repo.work / "plugin").mkdir(exist_ok=True)
-    (repo.work / "plugin/membench_recorder.py").write_text(RECORDER)
+    repo.plugin.mkdir(parents=True, exist_ok=True)
+    (repo.plugin / "membench_recorder.py").write_text(RECORDER)
     path = repo.work / "validated.jsonl"
     rows = read_jsonl(path) if path.exists() else []
     if args.prs:
@@ -490,7 +598,9 @@ def squash(text: str) -> str:
 def check_label(repo: Repo, label: dict, cand: dict, exclude: set[str], corpus: dict) -> list[str]:
     """Problems with one hand-written label; empty when every quote and rule holds."""
     bad = []
-    fix_tree = "\n".join(repo.git("show", f"{cand['fix_sha']}:{p}") for p in label["test_files"])
+    at_fix = set(repo.paths("ls-tree", "-r", "-z", "--name-only", cand["fix_sha"]))
+    modules = [p for p in label["test_files"] if p.endswith(".py") and p in at_fix]
+    fix_tree = "\n".join(repo.git("show", f"{cand['fix_sha']}:{p}") for p in modules)
     prompt = label["prompt"]
     if label["class"] == "decision" and not label.get("evidence"):
         bad.append("decision without evidence")
@@ -552,7 +662,8 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
         label["fail_to_pass"] = kept["fail_to_pass"]
         errors = [val["errors"].get(n, "") for n in kept["fail_to_pass"]]
         label["missing_symbols"] = {s for s in map(missing_symbol, errors) if s}
-        label["test_files"] = [p for p in cand["tests"] if is_test_module(p)]
+        # Test data, conftest.py and deleted files too: the whole test side of the change.
+        label["test_files"] = cand["tests"]
         bad = check_label(repo, label, cand, set(exclude), corpus)
         known = {function_name(n) for k in GRADED for n in val[k]}
         bad += [f"unknown drop_tests {n}" for n in dropped - known]
@@ -579,10 +690,12 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
     for cand, task, answer in built:
         out = repo.dir / "answers" / task["id"]
         out.mkdir()
-        diff = ["diff", "--binary", "--no-renames", cand["base_sha"], cand["fix_sha"], "--"]
-        not_tests = [f":(exclude){p}" for p in cand["tests"]]
-        (out / "tests.patch").write_text(repo.git(*diff, *cand["tests"]), "utf-8")
-        (out / "fix.patch").write_text(repo.git(*diff, ".", *not_tests), "utf-8")
+        diff = ["diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv"]
+        diff += [cand["base_sha"], cand["fix_sha"], "--"]
+        tests = [f":(literal){p}" for p in cand["tests"]]
+        not_tests = [f":(exclude,literal){p}" for p in cand["tests"]]
+        (out / "tests.patch").write_bytes(repo.git_bytes(*diff, *tests))
+        (out / "fix.patch").write_bytes(repo.git_bytes(*diff, ".", *not_tests))
         dump = {"ensure_ascii": False, "indent": 2}
         (out / "answer.json").write_text(json.dumps(answer, **dump) + "\n", "utf-8")
         target = repo.dir / "tasks" / f"{task['id']}.json"
@@ -593,6 +706,8 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
 
 
 def write_repo_json(repo: Repo, args: argparse.Namespace) -> None:
+    if repo.meta:
+        return
     lic = json.loads(run(["gh", "api", f"repos/{repo.slug}"])).get("license") or {}
     lock = repo.work / "lock/uv.lock"
     info = {
@@ -629,6 +744,10 @@ def main() -> None:
     default = ["packages/memtomem", "packages/langchain-memtomem"]
     help_text = "directories with a pyproject.toml that make up the project under test"
     parser.add_argument("--packages", nargs="+", default=default, help=help_text)
+    help_text = "corpus: also take pull requests closed without a merge, marked so in the text"
+    parser.add_argument("--closed-prs", action="store_true", help=help_text)
+    help_text = "candidates: also take PRs that are neither named a fix nor linked to an issue"
+    parser.add_argument("--any-pr", action="store_true", help=help_text)
     parser.add_argument("--min-lines", type=int, default=10)
     parser.add_argument("--max-lines", type=int, default=250)
     parser.add_argument("--python", default="3.12")

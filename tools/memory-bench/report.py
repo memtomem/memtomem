@@ -85,7 +85,7 @@ def main() -> int:
         raise SystemExit(f"no results under {opt.runs}")
     groups = {"all": rows}
     for split in sorted({r.get("split", "tuning") for r in rows}):
-        for cls in ("decision", "plain"):
+        for cls in ("decision", "thread", "plain"):
             groups[f"{split} {cls}"] = [
                 r for r in rows if r["class"] == cls and r.get("split", "tuning") == split
             ]

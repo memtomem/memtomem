@@ -68,6 +68,21 @@ gets the same ones through its own import path. The task's own issue and pull re
 - Tasks are never dropped because of an arm's result, only when `fix` fails or `noop` passes.
 - Intervals resample tasks, not runs, because trials of one task are not independent.
 
+### Amendment 1, 2026-12-27, before any model ran on the tasks it concerns
+
+A strict `decision` task needs a fact that is in no code, doc or commit message before the base
+commit. Mining four tuning repositories found 6 of them in 406 candidate fixes (1 in 68). The 26
+held-out repositories have about 815 candidates, so they would give about 12, and 12 tasks cannot
+show a 5-point difference. A second class is added:
+
+- `thread`: a maintainer settled the point in the task's own issue discussion, before the fix was
+  written. The prompt is the issue as first reported, without that discussion. The cutoff is the
+  time the fix PR was opened, and the discussion is one of the records.
+
+This is the common case of work agreed in one session and done in another. It also favours any
+memory tool, because the deciding record names the same problem. So `thread` and `decision` are
+always reported apart, and a claim made from `thread` tasks has to say so.
+
 ## Known limits
 
 - The memory is made of project records, not of an agent's own past sessions.
