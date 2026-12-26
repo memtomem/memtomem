@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import threading
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -65,11 +66,15 @@ async def _twinned(comp, target: Path, second: str) -> None:
     target.write_text(_NOTE, encoding="utf-8")
     stats = await comp.index_engine.index_file(target)
     assert not stats.errors, stats.errors
-    db = comp.storage._get_db()
-    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (second, str(target)))
-    db.commit()
-    stats = await comp.index_engine.index_file(target, force=True)
+    # Seed pre-#3409 rows without asking the indexer to create a twin.
+    staged = target.with_name("staged.md")
+    staged.write_bytes(target.read_bytes())
+    stats = await comp.index_engine.index_file(staged)
     assert not stats.errors, stats.errors
+    staged.unlink()
+    db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (second, str(staged)))
+    db.commit()
     assert _counts(comp) == {str(target): 2, second: 2}
 
 
@@ -377,16 +382,20 @@ async def test_a_key_whose_own_rows_just_went_is_still_refused(
     assert detail is not None and "under two spellings of its path" in detail
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="NFC/NFD keys name one file on macOS only")
 @pytest.mark.asyncio
 async def test_a_legacy_nfd_key_is_a_twin_and_the_tab_removes_only_it(
-    bm25_only_components,
+    bm25_only_components, monkeypatch
 ) -> None:
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
     comp, mem_dir = bm25_only_components
     target = mem_dir / unicodedata.normalize("NFC", "café.md")
     nfd = unicodedata.normalize("NFD", str(target))
     assert nfd != str(target)
     await _twinned(comp, target, nfd)
+    # On a volume that distinguishes the two spellings, give them one inode.
+    if not Path(nfd).exists():
+        Path(nfd).hardlink_to(target)
+    assert _chunk_id(comp, str(target)) != _chunk_id(comp, nfd)
     before = target.read_bytes()
     ctx = StubCtx(AppContext.from_components(comp))
 
@@ -443,3 +452,225 @@ async def test_the_key_list_is_read_before_the_gate_suspends(
     assert _counts(comp) == {str(target): 1, second: 1}
     detail = await comp.index_engine.rewrite_refusal(str(target), op="delete")
     assert detail is not None and "under two spellings of its path" in detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [False, True])
+async def test_reindex_leaves_other_case_rows_untouched(bm25_only_components, monkeypatch, empty):
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
+    comp, root = bm25_only_components
+    target, other = root / "note.md", root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    original = _chunk_id(comp, str(other))
+    target.write_text("" if empty else "## Changed\n\nfresh text\n", encoding="utf-8")
+    stats = await comp.index_engine.index_file(target)
+    assert not stats.errors, stats
+    assert _chunk_id(comp, str(other)) == original
+    assert _counts(comp) == {str(other): 2, **({} if empty else {str(target): 1})}
+    assert not await comp.storage.get_held_sources()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_alias_change_while_diffing_retries(bm25_only_components, monkeypatch, existing):
+    from memtomem.errors import RetryableError
+
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
+    comp, root = bm25_only_components
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    db = comp.storage._get_db()
+    if not existing:
+        db.execute("UPDATE chunks SET source_file='staged' WHERE source_file=?", (str(other),))
+        db.commit()
+    original = comp.storage.get_chunk_index_state
+
+    async def concurrent_write(path, *, as_stored):
+        state = await original(path, as_stored=as_stored)
+        if existing:
+            db.execute("UPDATE chunks SET tags=? WHERE source_file=?", ('["new"]', str(other)))
+        else:
+            db.execute("UPDATE chunks SET source_file=? WHERE source_file='staged'", (str(other),))
+        db.commit()
+        return state
+
+    monkeypatch.setattr(comp.storage, "get_chunk_index_state", concurrent_write)
+    with pytest.raises(RetryableError, match="visibility changed"):
+        await comp.index_engine.index_file(target, force=True)
+    assert _counts(comp) == {str(target): 2, str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_import_refuses_an_alternate_source_spelling(bm25_only_components, tmp_path):
+    from memtomem.tools.export_import import export_chunks, import_chunks
+
+    comp, root = bm25_only_components
+    target = root / "note.md"
+    other = root / "NOTE.md"
+    target.write_text(_NOTE, encoding="utf-8")
+    assert not (await comp.index_engine.index_file(target)).errors
+    bundle = tmp_path / "export.json"
+    await export_chunks(comp.storage, output_path=bundle)
+    if not other.exists():
+        os.link(target, other)
+    db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file=?", (str(other),))
+    db.commit()
+    stats = await import_chunks(comp.storage, comp.embedder, bundle, on_conflict="duplicate")
+    assert stats.failed_chunks == 2
+    assert _counts(comp) == {str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_redaction_block_hides_both_spellings_until_clean_reindex(
+    bm25_only_components, monkeypatch
+):
+    from memtomem.indexing.engine import PrivacyRejection
+
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
+    comp, root = bm25_only_components
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file='staged' WHERE source_file=?", (str(other),))
+    db.commit()
+    hold = comp.index_engine._hold_waiting
+
+    async def late_import(*args, **kwargs):
+        db.execute("UPDATE chunks SET source_file=? WHERE source_file='staged'", (str(other),))
+        db.commit()
+        return await hold(*args, **kwargs)
+
+    monkeypatch.setattr(comp.index_engine, "_hold_waiting", late_import)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    target.write_text(f"## Credentials\n\naws key {secret}\n", encoding="utf-8")
+    with pytest.raises(PrivacyRejection):
+        await comp.index_engine.index_file(target)
+    assert not await comp.storage.bm25_search("heron")
+    target.write_text(_NOTE, encoding="utf-8")
+    assert not (await comp.index_engine.index_file(target)).errors
+    assert not await comp.storage.get_held_sources()
+    assert len(await comp.storage.bm25_search("heron")) == 2
+
+
+@pytest.mark.asyncio
+async def test_batch_cannot_create_both_spellings_together(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    from memtomem.tools.export_import import import_chunks
+    from test_import_provenance_gate import _record, _write_bundle
+
+    comp, root = bm25_only_components
+    target, other = root / "note.md", root / "NOTE.md"
+    target.write_text(_NOTE, encoding="utf-8")
+    if not other.exists():
+        os.link(target, other)
+    if sqlite_helpers.norm_path(target) == sqlite_helpers.norm_path(other):
+        pytest.skip("both inputs normalize to one key")
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
+    # Warm an empty lookup so only the insert triggers can teach it either key.
+    assert not await comp.storage.source_alias_snapshot(str(target))
+    bundle = _write_bundle(
+        tmp_path / "both.json",
+        [
+            _record("first heron", source=str(target)),
+            _record("second heron", source=str(other)),
+        ],
+    )
+    result = await import_chunks(comp.storage, comp.embedder, bundle)
+    assert result.failed_chunks == 2
+    assert not _counts(comp)
+
+
+@pytest.mark.asyncio
+async def test_metadata_write_on_existing_twins_is_not_an_import(bm25_only_components):
+    comp, root = bm25_only_components
+    target, other = root / "note.md", root / "NOTE.md"
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    uid = UUID(_chunk_id(comp, str(target)))
+    chunk = await comp.storage.get_chunk(uid)
+    chunk = replace(chunk, metadata=replace(chunk.metadata, tags=("updated",)))
+    await comp.storage.upsert_chunks([chunk])
+    assert (await comp.storage.get_chunk(uid)).metadata.tags == ("updated",)
+    assert _counts(comp) == {str(target): 2, str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_empty_file_cannot_delete_a_project_alias(bm25_only_components, monkeypatch):
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
+    comp, root = bm25_only_components
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    db = comp.storage._get_db()
+    db.execute(
+        "UPDATE chunks SET scope='project_local', project_root=? WHERE source_file=?",
+        (str(root.parent), str(other)),
+    )
+    db.commit()
+    target.write_text("", encoding="utf-8")
+    stats = await comp.index_engine.index_file(target)
+    assert stats.errors and stats.scope_held
+    assert _counts(comp) == {str(target): 2, str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_rechecks_the_inode_read(bm25_only_components, monkeypatch):
+    from memtomem.errors import RetryableError
+
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
+    comp, root = bm25_only_components
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    state_for_key = comp.storage.get_chunk_index_state
+
+    async def replace_after_read(key, *, as_stored):
+        state = await state_for_key(key, as_stored=as_stored)
+        if str(key) == str(other):
+            replacement = root / "replacement.md"
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+            if not target.samefile(other):
+                other.unlink()
+                os.link(target, other)
+        return state
+
+    monkeypatch.setattr(comp.storage, "get_chunk_index_state", replace_after_read)
+    with pytest.raises(RetryableError):
+        await comp.index_engine.index_file(target, force=True)
+    assert _counts(comp) == {str(target): 2, str(other): 2}
+
+
+@pytest.mark.asyncio
+async def test_refused_mutation_holds_rows_only_under_an_alias(bm25_only_components, monkeypatch):
+    monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", True)
+    comp, root = bm25_only_components
+    target = root / "café.md"
+    other = Path(unicodedata.normalize("NFD", str(target)))
+    await _twinned(comp, target, str(other))
+    if not other.exists():
+        os.link(target, other)
+    await comp.storage.delete_by_source(target, as_stored=True)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    target.write_text(f"## Credentials\n\naws key {secret}\n", encoding="utf-8")
+    preflight = comp.index_engine.preflight_mutation(
+        target, target.read_bytes(), source_path=target
+    )
+    assert preflight.rejection is not None
+    await comp.index_engine.refuse_mutation(target, preflight)
+    assert not await comp.storage.bm25_search("heron")

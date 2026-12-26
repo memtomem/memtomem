@@ -82,6 +82,8 @@ from memtomem.storage.orphan_gc import (
     sweep_orphan_project_root,
 )
 from memtomem.storage.legacy_source_keys import (
+    SourceKeyLookup,
+    StoredSpelling,
     probe_legacy_source_keys,
     rekey_legacy_source_keys,
     use_preprobed_legacy_keys,
@@ -613,6 +615,7 @@ class SqliteBackend(
             preprobed = await probe_legacy_source_keys(self._db)
             with use_preprobed_legacy_keys(preprobed):
                 rekey_legacy_source_keys(self._db)
+            self._source_keys = SourceKeyLookup(self._db)
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
             raise
@@ -2214,7 +2217,9 @@ class SqliteBackend(
             TokenBudget(config)
         self._chunk_budget_config = config.model_copy(deep=True)
 
-    async def upsert_chunks(self, chunks: Sequence[Chunk], *, source_key: str | None = None) -> int:
+    async def upsert_chunks(
+        self, chunks: Sequence[Chunk], *, source_key: str | None = None, importing: bool = False
+    ) -> int:
         """Insert or update ``chunks``; return how many of their ids are stored afterwards.
 
         ``source_key`` is the stored key of the one file the chunks come from, as
@@ -2331,8 +2336,8 @@ class SqliteBackend(
 
             # ``norm_path`` resolves on disk; a batch is usually one file's chunks.
             norm_sources = {
-                source: norm_path(source) if source_key is None else source_key
-                for source in {c.metadata.source_file for c in chunks}
+                source: norm_path(Path(source)) if source_key is None else source_key
+                for source in {str(c.metadata.source_file) for c in chunks}
             }
             to_update = [
                 (c, existing_rowid_map[str(c.id)])
@@ -2353,7 +2358,7 @@ class SqliteBackend(
                         (
                             c.content,
                             c.content_hash,
-                            norm_sources[c.metadata.source_file],
+                            norm_sources[str(c.metadata.source_file)],
                             json.dumps(list(c.metadata.heading_hierarchy)),
                             c.metadata.chunk_type.value,
                             c.metadata.start_line,
@@ -2383,7 +2388,7 @@ class SqliteBackend(
                     [
                         (
                             _fts.tokenize_for_fts(c.retrieval_content, tokenizer=tokenizer),
-                            fts_source_text(norm_sources[c.metadata.source_file]),
+                            fts_source_text(norm_sources[str(c.metadata.source_file)]),
                             rowid,
                         )
                         for c, rowid in to_update
@@ -2439,7 +2444,7 @@ class SqliteBackend(
                             str(c.id),
                             c.content,
                             c.content_hash,
-                            norm_sources[c.metadata.source_file],
+                            norm_sources[str(c.metadata.source_file)],
                             json.dumps(list(c.metadata.heading_hierarchy)),
                             c.metadata.chunk_type.value,
                             c.metadata.start_line,
@@ -2515,7 +2520,7 @@ class SqliteBackend(
                             (
                                 new_rowid_map[str(c.id)],
                                 _fts.tokenize_for_fts(c.retrieval_content, tokenizer=tokenizer),
-                                fts_source_text(norm_sources[c.metadata.source_file]),
+                                fts_source_text(norm_sources[str(c.metadata.source_file)]),
                             )
                             for c in to_insert
                             if str(c.id) in new_rowid_map
@@ -2527,6 +2532,10 @@ class SqliteBackend(
                             vec_inserts,
                         )
 
+            # Only bundle restores must reject twins. Metadata writers can
+            # legitimately update a store that already has both spellings.
+            if importing:
+                self._source_keys.reject_twins(db, set(norm_sources.values()))
             if not self._in_transaction:
                 db.commit()
         except StorageError:
@@ -3608,6 +3617,26 @@ class SqliteBackend(
             (norm_path(source_file),),
         ).fetchall()
         return {row[0]: row[1] for row in rows}
+
+    async def source_alias_snapshot(self, source: str) -> dict[str, StoredSpelling]:
+        """Read committed spellings before stat, without waiting for the writer."""
+        if self._transaction_owner is not None or (
+            self._db is not None and self._db.in_transaction
+        ):
+            async with self._lease_read_db() as reader:
+                return SourceKeyLookup().snapshot(reader, source)
+        # No await between the ownership check and the cached lookup.
+        return self._source_keys.snapshot(self._get_db(), source)
+
+    def legacy_keys_for_hold(self, source: str) -> list[str]:
+        """Discover keys on the writer after acquiring the privacy hold transaction."""
+        return self._source_keys.legacy_keys(self._get_db(), source)
+
+    def check_source_aliases(self, source: str, snapshot: dict[str, StoredSpelling]) -> None:
+        """Recheck even an empty snapshot under the writer lock (#3409)."""
+        from memtomem.storage.legacy_source_keys import validate_source_aliases
+
+        validate_source_aliases(self._source_keys, self._get_db(), source, snapshot)
 
     async def get_chunk_index_state(
         self, source_file: Path, *, as_stored: bool = False

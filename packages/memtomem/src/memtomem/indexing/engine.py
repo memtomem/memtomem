@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     from memtomem.indexing.privacy_projection import IndexProjection
     from memtomem.llm.base import LLMProvider
     from memtomem.storage.base import StorageBackend
+    from memtomem.storage.legacy_source_keys import StoredSpelling
     from memtomem.storage.sqlite_backend import SqliteBackend
 
 logger = logging.getLogger(__name__)
@@ -302,7 +303,9 @@ def _decision_path(file_path: Path) -> Path:
         return file_path
 
 
-def _require_same_source(file_path: Path, source_key: str) -> None:
+def _require_same_source(
+    file_path: Path, source_key: str, *, expected: os.stat_result | None = None
+) -> None:
     """Stop a pass whose path names another source than the one it read (#3173, #3180).
 
     Lookups use the stored key even if a link comes and goes during one
@@ -311,6 +314,28 @@ def _require_same_source(file_path: Path, source_key: str) -> None:
     """
     if norm_path(file_path) != source_key:
         raise SourceRelinkedError("Source path now names another file than the one read; retry")
+    # Two spellings can still agree after both were replaced. Compare to
+    # the inode checked against the opened descriptor before reading.
+    if expected is not None:
+        try:
+            if expected.st_ino and os.path.samestat(expected, file_path.stat()):
+                return
+        except OSError as exc:
+            raise SourceRelinkedError("Source identity unavailable during re-index; retry") from exc
+        raise SourceRelinkedError("Source replaced during re-index; retry")
+
+
+def _check_fold_collision(source_key: str, expected: os.stat_result) -> None:
+    """A folded key need not exist on disk, but must not name a different file."""
+    try:
+        dest = os.lstat(source_key)
+    except FileNotFoundError:
+        # A form-preserving mount may have only the original NFD entry.
+        return
+    except OSError as exc:
+        raise SourceRelinkedError("Cannot check folded source for a collision; retry") from exc
+    if not os.path.samestat(expected, dest):
+        raise SourceRelinkedError("Folded source path names a different file; retry")
 
 
 def _sqlite_busy(exc: BaseException) -> bool:
@@ -1592,6 +1617,13 @@ class IndexEngine:
             # through a link validated that source, not this one (#3180).
             written_key = None if written_source is None else written_source.key
             hold_key = norm_path(path) if written_key is None else written_key
+            from memtomem.storage.sqlite_backend import SqliteBackend
+
+            aliases = (
+                await self._storage.source_alias_snapshot(hold_key)
+                if isinstance(self._storage, SqliteBackend)
+                else {}
+            )
             hold_generation = await self._storage.source_hold_snapshot(
                 Path(hold_key), as_stored=True
             )
@@ -1662,6 +1694,7 @@ class IndexEngine:
                     written_source=written_source,
                     opened=opened,
                     read_key=hold_key,
+                    aliases=aliases,
                     on_mutation=on_mutation,
                     missing_only=missing_only,
                 )
@@ -2329,8 +2362,25 @@ class IndexEngine:
         """
         if key is None:
             key = await asyncio.to_thread(norm_path, file_path)
+        return await self._hold_stored_keys((key,), reason)
+
+    async def _hold_stored_keys(self, keys: Iterable[str], reason: str) -> bool:
+        """Hide every captured spelling together under the same writer wait."""
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        held = False
         async with self._storage.transaction(wait=WRITER_WAIT_S):
-            return await self._storage.hold_source(Path(key), reason, as_stored=True)
+            if reason == REDACTION_BLOCKED_HOLD and isinstance(self._storage, SqliteBackend):
+                # An import can add a legacy key while we wait for the writer.
+                keys = {
+                    spelling
+                    for source in keys
+                    for spelling in (source, *self._storage.legacy_keys_for_hold(source))
+                }
+            for key in keys:
+                if await self._storage.hold_source(Path(key), reason, as_stored=True):
+                    held = True
+        return held
 
     async def is_duplicate(
         self,
@@ -2446,6 +2496,7 @@ class IndexEngine:
         force: bool = False,
         reassign: bool = False,
         new_source_namespace: str | None = None,
+        alias_namespaces: tuple[str, ...] = (),
     ) -> NamespaceDecision:
         """Resolve ``file_path``'s namespace and record why (issue #2061).
 
@@ -2487,6 +2538,8 @@ class IndexEngine:
             stored = tuple(
                 await self._storage.namespaces_for_source(source, as_stored=source_key is not None)
             )
+            if alias_namespaces:
+                stored = tuple(sorted(set(stored).union(alias_namespaces)))
         except Exception as exc:
             raise NamespaceResolutionError(
                 f"could not read the stored namespace for {file_path}: {exc}"
@@ -2954,9 +3007,18 @@ class IndexEngine:
             self._storage, chunks, enabled=self._config.extract_entities
         )
 
+    async def _stored_chunk_state(
+        self, source_keys: tuple[str, ...]
+    ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]:
+        """Read captured spellings verbatim, preferring destination IDs on equal content."""
+        state = {}
+        for key in source_keys:
+            state.update(await self._storage.get_chunk_index_state(Path(key), as_stored=True))
+        return state
+
     async def _summary_coverage_to_carry(
         self,
-        source_key: str,
+        source_keys: tuple[str, ...],
         decision_path: Path,
         existing_state: Mapping[str, object],
         diff_result: DiffResult,
@@ -2990,7 +3052,7 @@ class IndexEngine:
         (only,) = existing_state
         if UUID(only) not in deleted:
             return []
-        current = await self._storage.get_chunk_index_state(Path(source_key), as_stored=True)
+        current = await self._stored_chunk_state(source_keys)
         if set(current) != {only}:
             return []
         sources = await self._storage.get_consolidation_sources(list(deleted))
@@ -3053,6 +3115,7 @@ class IndexEngine:
         written_source: WrittenSource | None = None,
         opened: IO[bytes] | None = None,
         read_key: str | None = None,
+        aliases: dict[str, StoredSpelling] | None = None,
         on_mutation: Callable[[], None] | None = None,
         missing_only: bool = False,
     ) -> IndexFileResult:
@@ -3292,6 +3355,16 @@ class IndexEngine:
             _decision_path(file_path) if written_source is None else written_source.source_path
         )
         source_key = fold_path_form(str(decision_path))
+        folded = source_key != str(decision_path)
+        expected_read = stat_result if aliases or folded else None
+
+        def check_read_source() -> None:
+            _require_same_source(file_path, source_key, expected=expected_read)
+            if folded:
+                _check_fold_collision(source_key, stat_result)
+
+        if expected_read is not None:
+            check_read_source()
         if not _same_resolution(decision_path, guard_path):
             raise SourceRelinkedError("Source path changed after exclusion check; retry")
         # Reuse the roots resolved by exclusion. A root relinked while we
@@ -3408,9 +3481,16 @@ class IndexEngine:
         # ``stats.retryable_errors``. It sits ahead of the receipt gate because
         # ``namespace_target`` is part of the receipt policy: a reuse decision
         # must not be made against a namespace answer it never saw.
+        from memtomem.storage.legacy_source_keys import reconcile_source_aliases
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        alias_namespaces = tuple(
+            row[2] for spelling in (aliases or {}).values() for row in spelling.rows
+        )
         ns_decision = await self._namespace_decision(
             decision_path,
             namespace,
+            alias_namespaces=alias_namespaces,
             source_key=source_key,
             resolved_roots=resolved_roots,
             force=force,
@@ -3421,14 +3501,13 @@ class IndexEngine:
         # Only ordinary, independently guarded indexing can reuse a receipt.
         # Namespace reassignment and trusted/bypassed ingress are never reused.
         from memtomem.indexing.source_receipt import content_hash, digest, reusable
-        from memtomem.storage.sqlite_backend import SqliteBackend
 
         # The source's stored scopes, read once under the lock and judged after
         # the diff below (#2923). Read here because a source held for losing
         # its scope must not take the receipt shortcut: an unchanged pass while
         # the tier was unregistered records a receipt under the new scope, and
         # reusing it would count as the clean pass that lifts the hold.
-        from memtomem.indexing.scope_guard import key_spellings, scope_change, scope_change_detail
+        from memtomem.indexing.scope_guard import ScopeChange, scope_change, scope_change_detail
         from memtomem.storage.source_holds import SCOPE_LOST_HOLD
 
         #
@@ -3451,7 +3530,9 @@ class IndexEngine:
         # A path relinked since the read is refused here, before the receipt
         # shortcut (#3173).
         _require_same_source(file_path, source_key)
-        stored_scopes = self._stored_scope_rows(key_spellings(source_key), db=scope_db)
+        if aliases and source_key != hold_key:
+            raise RetryableError("Source spelling changed during re-index. Retry the current file.")
+        stored_scopes = self._stored_scope_rows(aliases or (source_key,), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
         receipt_policy = ""
@@ -3530,7 +3611,8 @@ class IndexEngine:
                 receipt_policy,
                 self._embedder.dimension,
             )
-            if reused is not None:
+            if reused is not None and not aliases:
+                receipt_storage.check_source_aliases(source_key, {})
                 # Read with the receipt, under the scope read's wait: the
                 # checks below await, and nothing may suspend between them
                 # and the return, or the file could change after it was
@@ -3615,6 +3697,39 @@ class IndexEngine:
         if scope_val != "user" or project_root is not None:
             new_chunks = self._apply_scope(new_chunks, scope_val, project_root)
 
+        change = scope_change(
+            ((r[1], r[2]) for r in stored_scopes),
+            scope_val,
+            project_root,
+            allow_nested_shared_escalation=True,
+        )
+
+        async def refuse_scope_change(change: ScopeChange) -> IndexFileResult:
+            hold_keys = aliases or (source_key,)
+            held = await self._hold_stored_keys(hold_keys, SCOPE_LOST_HOLD)
+            logger.warning(
+                "Refusing to re-index %s: its %s rows would become %s",
+                file_path.name,
+                change.stored_scope,
+                change.new_scope,
+            )
+            return {
+                "total": 0,
+                "indexed": 0,
+                "skipped": 0,
+                "deleted": 0,
+                "errors": [scope_change_detail(change, str(file_path))],
+                # True only when every stored row is under a held key, so the
+                # source's memory really is hidden: surfaces tell the caller so.
+                "scope_held": bool(stored_scopes) and all(r[0] in hold_keys for r in stored_scopes),
+                "mutated": held,
+            }
+
+        # Reconciliation can remove another spelling even without an
+        # upsert. Check its ownership before the empty-file delete too.
+        if aliases and change is not None:
+            return await refuse_scope_change(change)
+
         if not new_chunks:
             # File exists but is empty / unparseable — delete stale chunks.
             # Ahead of the mixed-namespace refusal below on purpose: an
@@ -3622,7 +3737,15 @@ class IndexEngine:
             # collapse, and refusing here would strand its rows as
             # permanently searchable content for a file with no content.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
-                deleted = await self._storage.delete_by_source(Path(source_key), as_stored=True)
+                if expected_read is not None:
+                    check_read_source()
+                if isinstance(self._storage, SqliteBackend):
+                    self._storage.check_source_aliases(source_key, aliases or {})
+                deleted = 0
+                for key in aliases or (source_key,):
+                    deleted += await self._storage.delete_by_source(Path(key), as_stored=True)
+                if aliases and scope_db is not None:
+                    reconcile_source_aliases(scope_db, source_key, aliases)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3682,7 +3805,8 @@ class IndexEngine:
                 source_key=source_key,
                 check_source=lambda: _require_same_source(file_path, source_key),
             )
-        existing_state = await self._storage.get_chunk_index_state(Path(source_key), as_stored=True)
+        source_keys = tuple(aliases) if aliases else (source_key,)
+        existing_state = await self._stored_chunk_state(source_keys)
         diff_result = compute_diff(existing_state, new_chunks)
         chunk_positions = {id(chunk): index + 1 for index, chunk in enumerate(new_chunks)}
         # ``new_chunk_ids`` in the return shape is documented as "freshly
@@ -3731,48 +3855,9 @@ class IndexEngine:
                 unchanged=[],
             )
 
-        # Project rows keep their scope and root (#2923). ``scope_val`` was
-        # classified against the tiers registered now; once a tier is
-        # unregistered it says ``user``, and writing that would make the rows
-        # readable from every project. Judged only where rows would be
-        # written, so an unchanged file whose receipt the unregistration
-        # invalidated is left alone — and on every pass while the source is
-        # already held for this, because a clean pass would lift the hold.
-        # Same ``scope_val`` as ``_apply_scope`` above, under the same lock: a
-        # tier unregistered after this point was not seen by either.
-        change = scope_change(
-            ((r[1], r[2]) for r in stored_scopes),
-            scope_val,
-            project_root,
-            allow_nested_shared_escalation=True,
-        )
+        # A single spelling retains the existing unchanged-file exception (#2923).
         if change is not None and (diff_result.to_upsert or held_scope_lost):
-            # Held under the key this pass writes and ``_index_file_locked``
-            # releases. Rows stored only under a legacy NFD spelling are
-            # judged above but not held: no index pass releases that key. They
-            # keep their stored project scope, readable only there, but stay
-            # searchable with the content they were indexed from. Opening the
-            # store moves a source stored only under such a key to the folded
-            # key, so this is left to one it could not move (#2926).
-            key = source_key
-            held = await self._hold_waiting(file_path, SCOPE_LOST_HOLD, key=key)
-            logger.warning(
-                "Refusing to re-index %s: its %s rows would become %s",
-                file_path.name,
-                change.stored_scope,
-                change.new_scope,
-            )
-            return {
-                "total": 0,
-                "indexed": 0,
-                "skipped": 0,
-                "deleted": 0,
-                "errors": [scope_change_detail(change, str(file_path))],
-                # True only when every stored row is under the held key, so the
-                # source's memory really is hidden: surfaces tell the caller so.
-                "scope_held": bool(stored_scopes) and all(r[0] == key for r in stored_scopes),
-                "mutated": held,
-            }
+            return await refuse_scope_change(change)
 
         # Embed BEFORE any deletion — if embedding fails, DB stays untouched.
         # Refuse to silently produce BM25-only chunks when the configured
@@ -3896,8 +3981,12 @@ class IndexEngine:
             # during the embedding or the writer wait as their own refusal.
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
+            if expected_read is not None:
+                check_read_source()
+            if isinstance(self._storage, SqliteBackend):
+                self._storage.check_source_aliases(source_key, aliases or {})
             carried_sources = await self._summary_coverage_to_carry(
-                source_key, decision_path, existing_state, diff_result
+                source_keys, decision_path, existing_state, diff_result
             )
             if diff_result.to_delete:
                 if isinstance(self._storage, SqliteBackend):
@@ -3934,6 +4023,9 @@ class IndexEngine:
                 metadata_changed = await self._storage.update_chunk_metadata(
                     diff_result.metadata_only
                 )
+
+            if aliases and scope_db is not None:
+                reconcile_source_aliases(scope_db, source_key, aliases)
 
             persisted_upserts: list[Chunk] = []
             if diff_result.to_upsert:
@@ -3978,7 +4070,7 @@ class IndexEngine:
             await self._record_source_commit(file_path)
             # Refuse a lasting relink after the transaction's last await,
             # before comparing content (#3180).
-            _require_same_source(file_path, source_key)
+            check_read_source()
             if receipt_policy and receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record
 
@@ -4006,7 +4098,11 @@ class IndexEngine:
         # Notify the bulk worker now that the transaction has committed, before
         # logging and the asynchronous summary refresh can lose the result.
         mutated = bool(
-            diff_result.to_delete or persisted_upserts or ranges_changed or metadata_changed
+            aliases
+            or diff_result.to_delete
+            or persisted_upserts
+            or ranges_changed
+            or metadata_changed
         )
         if mutated and on_mutation is not None:
             on_mutation()

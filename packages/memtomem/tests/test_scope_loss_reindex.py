@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
 import unicodedata
 from pathlib import Path
 
@@ -242,8 +241,10 @@ async def test_an_emptied_file_still_deletes_and_escalation_is_not_judged(
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(sys.platform != "darwin", reason="NFC/NFD fold only on macOS")
-async def test_a_legacy_nfd_key_is_judged_and_held(bm25_only_components, tmp_path: Path) -> None:
+async def test_a_legacy_nfd_key_is_judged_and_held(
+    bm25_only_components, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("memtomem.storage.sqlite_helpers.FOLDS_UNICODE_FORMS", True)
     comp, _ = bm25_only_components
     root, local, _shared = _project(tmp_path, "proj")
     comp.config.indexing.project_memory_dirs = [local]
@@ -257,14 +258,10 @@ async def test_a_legacy_nfd_key_is_judged_and_held(bm25_only_components, tmp_pat
     comp.config.indexing.project_memory_dirs = []
     stats = await comp.index_engine.index_file(target, force=True)
 
-    # Judged and refused, but not held under the legacy key: no clean pass
-    # would ever release it. ``scope_held`` says nothing was hidden. The rows
-    # keep their project scope (they also stay searchable with their indexed
-    # content, a limit of the pre-existing NFC/NFD key split, #2926).
     assert stats.errors and "no longer registered" in stats.errors[0]
-    assert not stats.scope_held
+    assert stats.scope_held
     assert _user_rows(comp) == 0
-    assert _hold_reason(comp, nfd_key) is None
+    assert _hold_reason(comp, nfd_key) == SCOPE_LOST_HOLD
     rows = (
         comp.storage._get_db()
         .execute("SELECT DISTINCT scope FROM chunks WHERE source_file=?", (nfd_key,))
@@ -280,12 +277,10 @@ async def test_a_legacy_nfd_key_is_judged_and_held(bm25_only_components, tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(sys.platform != "darwin", reason="NFC/NFD fold only on macOS")
-async def test_a_partly_legacy_source_does_not_claim_its_memory_is_hidden(
-    bm25_only_components, tmp_path: Path
+async def test_a_partly_legacy_source_is_held_under_both_keys(
+    bm25_only_components, tmp_path: Path, monkeypatch
 ) -> None:
-    # Rows under both spellings: the folded key's rows are held, the legacy
-    # NFD rows cannot be, so the result must not report the source as hidden.
+    monkeypatch.setattr("memtomem.storage.sqlite_helpers.FOLDS_UNICODE_FORMS", True)
     comp, _ = bm25_only_components
     _root, local, _shared = _project(tmp_path, "proj")
     comp.config.indexing.project_memory_dirs = [local]
@@ -301,7 +296,8 @@ async def test_a_partly_legacy_source_does_not_claim_its_memory_is_hidden(
     comp.config.indexing.project_memory_dirs = []
     stats = await comp.index_engine.index_file(target, force=True)
 
-    assert stats.errors and not stats.scope_held
+    assert stats.errors and stats.scope_held
+    assert _hold_reason(comp, nfd_key) == SCOPE_LOST_HOLD
     assert _user_rows(comp) == 0
     assert _hold_reason(comp, str(target)) == SCOPE_LOST_HOLD
 
