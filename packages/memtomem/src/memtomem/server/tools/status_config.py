@@ -1748,7 +1748,11 @@ def _save_or_restore(
     Timeouts and validation failures become :class:`_PersistRefused` with the
     message ``mem_config`` returns; anything else propagates after the restore.
     """
-    from memtomem.config import UnusableConfigFileError, save_config_overrides
+    from memtomem.config import (
+        UnsavedDependencyError,
+        UnusableConfigFileError,
+        save_config_overrides,
+    )
 
     try:
         return save_config_overrides(config, mcp_saved_fields(), changed={key})
@@ -1760,7 +1764,7 @@ def _save_or_restore(
                 "Could not persist config: another process is writing "
                 "config.json. Runtime change rolled back; retry in a moment."
             ) from e
-        if isinstance(e, UnusableConfigFileError):
+        if isinstance(e, UnusableConfigFileError) and not isinstance(e, UnsavedDependencyError):
             # This process keeps the config it loaded, so after the file is
             # fixed a save would write its older values over the new ones.
             raise _PersistRefused(
@@ -2314,6 +2318,16 @@ async def mem_embedding_reset(
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
         applied = EmbeddingIdentity.from_config(config.embedding)
+        # The live embedder keeps the artifact it was built on, so a stamp taken
+        # from replaced files would describe vectors it does not make (#4445).
+        built_on = getattr(app.embedder, "expected_artifact", None)
+        if isinstance(built_on, str) and applied.artifact_digest != built_on:
+            raise ConfigError(
+                "Embedding reset refused; nothing was changed. The ONNX artifact files changed "
+                "after this server started, and its embedder was built for the earlier ones. "
+                "Restart the MCP server; if it then reports an embedding mismatch, run the reset "
+                "there."
+            )
         await app.storage.reset_embedding_meta(
             dimension=applied.dimension,
             provider=applied.provider,
