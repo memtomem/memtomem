@@ -394,6 +394,26 @@ mem_status()
   Total chunks: 444, Source files: 104
 ```
 
+`mem_status(project_dir="/abs/path")` adds a last section that says which registered
+project that directory belongs to. It changes nothing. The project workflows use it to
+name the project of a linked git worktree:
+
+```
+Project for directory
+---------------------
+project_dir: /work/trees/topic
+project_root: /work/repo
+relation: linked_worktree
+project_slug: repo
+server_project: same
+```
+
+`relation` is `root`, `linked_worktree` (the top of a worktree of that project's repository),
+`inside` or `none`. `project_root` is `none` without a project and `unknown`, with a `reason`,
+when a worktree list cannot be read. `server_project` is `same`, `none`, or `different (<root>)`
+when this server's project-scoped calls use another project, and `unknown`, with a `reason`,
+when the server cannot tell its own.
+
 When configuration drift is detected (most commonly an embedding
 dimension mismatch between the DB and the runtime config), `mem_status`
 appends a `Warnings` block whose entries follow a stable schema so

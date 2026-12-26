@@ -9,9 +9,12 @@ record, or the request. Continue only when the result's first line is
 `Bound project root: <root>` or `Project root already bound: <root>` and `<root>` is the live
 Git root: the identical path, except that on Windows `/` and `\` count as one separator and
 letter case is ignored (a folder with Windows per-directory case sensitivity is the one place
-where that can match a different directory; it is not supported). Any other difference is not a
-match, even for the same directory under another spelling, and neither is a parent directory of
-the repository, which the server returns when only a parent's tier is registered: stop and report
+where that can match a different directory; it is not supported). A different `<root>` is
+accepted only when the second line is `Linked worktree: <path>` and `<path>` is the live Git
+root by the same comparison: the server has checked that `<root>` is its main checkout, which
+can also be a parent directory of it. Without that line, any other difference is not a match,
+even for the same directory under another spelling, and neither is a parent directory of the
+repository, which the server returns when only a parent's tier is registered: stop and report
 both paths.
 
 Never pass a `file` argument to `mem_add`: an explicit file path sets the destination scope
