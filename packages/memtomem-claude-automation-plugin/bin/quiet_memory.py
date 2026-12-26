@@ -29,20 +29,26 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 # --------------------------------------------------------------------------------------------
-# Constants to tune. MIN_TITLE_WORDS and the two recall groups were set with
-# tools/quiet-memory-eval/replay.py on its tuning set of 16 public repositories, and checked by
-# leaving repositories out; the others are starting values chosen by hand.
+# Constants to tune. MIN_TITLE_WORDS, the note sizes and the two recall groups were set with
+# tools/quiet-memory-eval/replay.py on its two tuning sets of 29 public repositories, and checked
+# by leaving repositories out; the others are starting values chosen by hand.
 # --------------------------------------------------------------------------------------------
 MAX_CONTEXT_CHARS = 500  # per event, framing included
-MAX_SURFACED = 3
-MIN_TITLE_WORDS = 5  # a commit with neither a fix nor an explanation needs a title this long
+MAX_SURFACED = 6  # the best note with its reason, the others by their title
+MIN_TITLE_WORDS = 4  # a commit with neither a fix nor an explanation needs a title this long
 MAX_TEXT_CHARS = 320  # stored text of one memory
-MIN_TEXT_CHARS = 60  # a memory that would be cut shorter than this is left out
+FIRST_TEXT_CHARS = 160  # of the best note when titles follow it
+MAX_TITLE_CHARS = 90
 
 # Prompt recall. A word seen in one memory weighs 1.0, one seen in all of them close to 0.
 PROMPT_MIN_SCORE = 3.0
 PROMPT_LENGTH_STEP = 0.4  # added to the minimum each time the prompt doubles past 24 terms
-PROMPT_MIN_RARE = 3  # rare words needed when no identifier or file name matches
+# A question about something else uses words no note knows. The minimum rises with their share
+# and falls below the middle; it takes effect as the store grows, half of it at KNOWN_NOTES.
+UNKNOWN_FACTOR = 4.0
+KNOWN_MIDDLE = 0.625
+KNOWN_NOTES = 300
+PROMPT_MIN_RARE = 4  # rare words needed when no identifier or file name matches
 RARE_WEIGHT = 0.55
 COMMON_FACTOR = 0.15  # everyday English, Korean and programming words
 TITLE_FACTOR = 3.0  # words in the first line of the prompt, which says what it is about
@@ -50,21 +56,21 @@ NAME_FACTOR = 1.6
 PATH_FACTOR = 1.6
 FULL_PATH_FACTOR = 2.4
 AGE_STEP = 0.5  # taken off, for order only, each time the number of newer memories doubles
-MAX_GAP = 4.0  # a second or third memory may be this far behind the best one
+MAX_GAP = 4.0  # a further memory may be this far behind the best one
 
 # Edit recall. What the last prompt pointed at counts together with the file and the lines.
 EDIT_MIN_SCORE = 4.2
+TITLE_MIN_SCORE = 3.2  # for a title that follows a note which reached the score above
 PROMPT_RANK_FACTOR = 4.0  # for the prompt's best match; the tenth gets 0.29 of it
 PROMPT_RANKED = 50  # matches kept for the edits after a prompt
 PROMPT_RANK_MIN_SCORE = 1.0  # a match below this is not looked at any further
-SAME_FILE = 3.5
+SAME_FILE = 3.5  # below EDIT_MIN_SCORE: the file alone is never enough
 FILE_CHANGED_STEP = 0.5  # taken off each time the number of later changes to that file doubles
 BUSY_FILE_STEP = 0.25  # taken off each time the number of memories about that file doubles
-LINE_FACTOR = 0.8  # for each replaced line this memory was the last to add
+LINE_FACTOR = 1.1  # for each replaced line this memory was the last to add
 MAX_LINE_MATCHES = 4
 EDIT_NAME_FACTOR = 0.45
 MAX_NAME_WEIGHT = 3.0
-NO_LINES_BONUS = 1.2  # for a match of the prompt when nothing was replaced: no line could agree
 
 MAX_QUERY_TERMS = 240
 MAX_CODE_CHARS = 60_000  # of one commit or edit; the rest is neither scanned nor used
@@ -1025,37 +1031,41 @@ def capture_commit(
     if not sha or not worth_saving(subject, body):
         return []
     files: List[str] = []
-    added: List[Tuple[int, str]] = []
-    code: List[str] = []
+    changes: List[Tuple[List[str], List[str]]] = []  # added and removed lines of each file
     room = MAX_CODE_CHARS
-    for number, item in enumerate(commit.get("files") or []):
+    for item in commit.get("files") or []:
         path = _norm_path(str(item.get("path") or ""))
         if not path or re.search(_LOCK_FILE, path):
             continue
         files.append(path)
-        for key in ("added", "removed"):
+        change: Tuple[List[str], List[str]] = ([], [])
+        for key, kept in zip(("added", "removed"), change):
             for line in item.get(key) or []:
                 room -= len(line)
                 if room < 0:
                     break
-                code.append(line)
-                if key == "added":
-                    added.append((number, line))
-    files = files[:MAX_FILES]
+                kept.append(line)
+        changes.append(change)
     text = _commit_text(subject, body)
-    # The whole message and every code line used below are checked, not only what is stored:
-    # names and fingerprints are taken from them too.
-    if _unsafe(subject, body, "\n".join(code), "\n".join(files)):
+    # The whole message and every file name are checked, not only what is stored.
+    if _unsafe(subject, body, "\n".join(files)):
         store.log("save skipped: the commit contains something that looks like a secret")
         return []
-    per_file: Dict[int, List[str]] = {}
-    for number, line in added:
-        mark = _fingerprint(line)
-        if mark and mark not in per_file.setdefault(number, []):
-            per_file[number].append(mark)
+    files = files[:MAX_FILES]
+    changes, tainted = _without_secrets(changes)
+    if tainted:
+        store.log("a file's lines were left out: they contain something that looks like a secret")
+    barred_names = {name.lower() for line in tainted for name in re.findall(_IDENT, line)}
+    barred_marks = set(map(_fingerprint, tainted))
+    code = [line for change in changes for kept in change for line in kept]
+    per_file: List[List[str]] = []
+    for added, _ in changes:
+        marks = dict.fromkeys(filter(None, map(_fingerprint, added)))
+        per_file.append([mark for mark in marks if mark not in barred_marks])
+    per_file = [marks for marks in per_file if marks]
     lines: Dict[str, None] = {}
     share = max(MAX_LINES // max(len(per_file), 1), 5)
-    for marks in per_file.values():
+    for marks in per_file:
         lines.update(dict.fromkeys(marks[:share]))
     meta = {
         "kind": "fix" if re.search(_FIX, subject) else "decision",
@@ -1066,14 +1076,39 @@ def capture_commit(
         "session": session,
         "event": event,
         "files": files,
-        "names": _top_names(code),
+        "names": _top_names(code, barred_names),
         "lines": list(lines)[:MAX_LINES],
     }
     memory = store.save("commit-" + sha[:16].lower(), meta, text)
     return [memory] if memory else []
 
 
-def _top_names(code: Iterable[str]) -> List[str]:
+def _without_secrets(
+    changes: List[Tuple[List[str], List[str]]],
+) -> Tuple[List[Tuple[List[str], List[str]]], List[str]]:
+    """The changes, emptied for each file whose lines look like a secret, and the lines taken out.
+
+    What those lines contain is not taken from another file either: a token that is recognised
+    in one place may stand bare in the next.
+    """
+    if not _unsafe("\n".join(line for change in changes for kept in change for line in kept)):
+        return changes, []
+    clean: List[Tuple[List[str], List[str]]] = []
+    tainted: List[str] = []
+    for added, removed in changes:
+        if _unsafe("\n".join([*added, *removed])):
+            tainted += [*added, *removed]
+            clean.append(([], []))
+        else:
+            clean.append((added, removed))
+    if _unsafe("\n".join(line for change in clean for kept in change for line in kept)):
+        # The pieces only look like a secret together, so no file can be named.
+        tainted += [line for change in clean for kept in change for line in kept]
+        clean = [([], []) for _ in clean]
+    return clean, tainted
+
+
+def _top_names(code: Iterable[str], barred: Any = frozenset()) -> List[str]:
     """Names a change touched: the ones it defines first, then the most used."""
     counts: Dict[str, int] = {}
     uses: Dict[str, int] = Counter()
@@ -1085,7 +1120,8 @@ def _top_names(code: Iterable[str]) -> List[str]:
     for name, lines in uses.items():
         if _is_name(name):
             counts[name.lower()] = counts.get(name.lower(), 0) + lines
-    return sorted(counts, key=lambda name: (-counts[name], name))[:MAX_NAMES]
+    allowed = [name for name in counts if name not in barred]
+    return sorted(allowed, key=lambda name: (-counts[name], name))[:MAX_NAMES]
 
 
 def _iso(value: Any) -> str:
@@ -1164,6 +1200,7 @@ class _Index:
         newest = self.db.execute("SELECT id FROM memory ORDER BY created DESC, id DESC")
         self.age = {row[0]: age for age, row in enumerate(newest)}
         self.total = len(self.age)
+        self.known: Set[str] = set()  # looked-up terms that any memory has, however many do
         self.until = time.perf_counter() + (RECALL_DEADLINE_S if not store.inline_sync else 5.0)
 
     def late(self) -> bool:
@@ -1190,9 +1227,13 @@ class _Index:
         found: Dict[str, Tuple[float, Any]] = {}
         for term in wanted:
             blob = packed.get(term, b"")
-            if blob is not None:
+            if blob is None:
+                self.known.add(term)
+            else:
                 ids = array("I", blob)
                 ids.extend(fresh.get(term, ()))
+                if ids:
+                    self.known.add(term)
                 if 0 < len(ids) <= most:
                     rarity = math.log((self.total + 50) / (len(ids) + 0.5)) / scale
                     found[term] = (rarity, ids)
@@ -1264,7 +1305,12 @@ def _match_prompt(index: _Index, prompt: str) -> Tuple[Dict[int, _Tally], List[i
             tally.strong = strong.get(memory, [])
             tally.words = rare.get(memory, [])
     ranked = sorted(tallies, key=lambda memory: (-tallies[memory].order, index.age.get(memory, 0)))
-    minimum = PROMPT_MIN_SCORE + PROMPT_LENGTH_STEP * max(0.0, math.log2(max(len(words), 1) / 24))
+    telling = [word for word, _ in words if word not in common]
+    known = sum(_WORD + word in index.known for word in telling)
+    share = (known + 1) / (len(telling) + 2)
+    grown = index.total / (index.total + KNOWN_NOTES)
+    minimum = PROMPT_MIN_SCORE + UNKNOWN_FACTOR * (KNOWN_MIDDLE - share) * grown
+    minimum += PROMPT_LENGTH_STEP * max(0.0, math.log2(max(len(words), 1) / 24))
     return tallies, ranked, minimum
 
 
@@ -1303,8 +1349,6 @@ def _score_edit(
             tally = tallies.setdefault(memory, _Tally())
             tally.score = same_file - FILE_CHANGED_STEP * math.log2(later + 1)
             tally.paths.append(path.rsplit("/", 1)[-1])
-            if memory in pointed and not old.strip():
-                tally.score += NO_LINES_BONUS
     marks = list(dict.fromkeys(filter(None, map(_fingerprint, old.split("\n")))))
     used = _names_in(old + "\n" + new)[:80]
     found = index.look_up([*marks[:MAX_QUERY_TERMS], *(_NAME + name for name in used)])
@@ -1327,7 +1371,7 @@ def _score_edit(
         tally.score += PROMPT_RANK_FACTOR * pointed.get(memory, 0.0)
         tally.asked = memory in pointed
         tally.order = tally.score
-    return {memory: tally for memory, tally in tallies.items() if tally.score >= EDIT_MIN_SCORE}
+    return {memory: tally for memory, tally in tallies.items() if tally.score >= TITLE_MIN_SCORE}
 
 
 def _why(tally: _Tally, prompt: bool) -> str:
@@ -1375,8 +1419,8 @@ def recall(
     more: at the prompt it is given *keep*, a function that receives what the prompt points at as
     ``{memory id: weight}``, and it passes that back as *pointed*.
 
-    Their texts are cut so that ``render`` stays within MAX_CONTEXT_CHARS; one that no longer
-    fits is left out.
+    The best one comes with its reason, the others with their title. ``render`` stays within
+    MAX_CONTEXT_CHARS; one that no longer fits is left out.
     """
     db = _ready(store)
     # One snapshot: a writer in between could give a row id to another note.
@@ -1407,12 +1451,11 @@ def recall(
             db.execute("ROLLBACK")
     if prompt and keep is not None:
         keep({files[memory][0][:-3]: weight for memory, weight in weights.items()})
-    out: List[Surfaced] = []
-    room = MAX_CONTEXT_CHARS - len(FRAME)
-    floor = -math.inf
+    good: List[Tuple[Surfaced, str]] = []
+    floor = EDIT_MIN_SCORE if edit else -math.inf
     for memory in ranked:
         tally = tallies[memory]
-        if len(out) >= MAX_SURFACED or tally.order < floor or index.late():
+        if len(good) >= MAX_SURFACED or tally.order < floor or index.late():
             break
         name, digest = files[memory]
         if name[:-3] in seen:
@@ -1422,6 +1465,8 @@ def recall(
             _reindex(store, name)
             continue
         meta, text = parse_memory(raw)
+        if not text:
+            continue
         item = Surfaced(
             name[:-3],
             meta.get("source", ""),
@@ -1431,13 +1476,27 @@ def recall(
             tally.score,
             source_label(meta),
         )
-        left = room - len(_item_line(item._replace(text="")))
-        if not text or left < min(len(text), MIN_TEXT_CHARS):
-            continue
-        item = item._replace(text=_shorten(item.text, left))
-        room -= len(_item_line(item))
-        out.append(item)
-        floor = max(floor, tally.order - MAX_GAP)
+        good.append((item, _safe(str(meta.get("created", ""))[:10])))
+        if len(good) == 1:  # the best one sets how far behind the others may be
+            floor = TITLE_MIN_SCORE if edit else tally.order - MAX_GAP
+    return _fit(good)
+
+
+def _fit(good: List[Tuple[Surfaced, str]]) -> List[Surfaced]:
+    """Notes cut to what one event may add: a text first, then one line of title and date each."""
+    out: List[Surfaced] = []
+    room = MAX_CONTEXT_CHARS - len(FRAME)
+    for item, date in good:
+        if out:
+            title = re.split(_SENTENCE_END, item.text, maxsplit=1)[0]
+            item = item._replace(text=_shorten(title, MAX_TITLE_CHARS), label=date)
+        else:
+            limit = MAX_TEXT_CHARS if len(good) == 1 else FIRST_TEXT_CHARS
+            limit = min(limit, room - len(_item_line(item._replace(text=""))))
+            item = item._replace(text=_shorten(item.text, limit))
+        if len(_item_line(item)) <= room:
+            room -= len(_item_line(item))
+            out.append(item)
     return out
 
 

@@ -71,18 +71,19 @@ session's project, no cause or decision is saved from the response. Other decisi
 are missed too. No note is made from what you type: a rule that Claude should always
 follow belongs in `CLAUDE.md`.
 
-A note is shown when your prompt shares enough rare words, names or file names with
-it. After an edit Claude made, three things count together: the note is about that
-file, the edit replaces lines or uses names from that change, and your last request
-pointed at the note. An edit in another project than the session's shows nothing.
-Among similar notes the newer change comes first. At most three
-notes and 500 characters are added per event, and each note is shown once per session.
-For the edits that follow, the session keeps the ids of the notes your request pointed
-at. The reason a note was shown is kept too, in the session record, and `memories`
-prints it: it names up to three matching words of your prompt. A request that seems to
-hold a password, key or token, or is longer than 60,000 characters, is not looked up at
-all and leaves no record. Notes reach Claude labelled as reference data, not
-instructions.
+A note is shown when your prompt shares enough rare words, names or file names with it.
+A prompt made mostly of words that none of the project's notes know needs more. After an
+edit Claude made, three things count together: the note is about that file, the edit
+replaces lines or uses names from that change, and your last request pointed at the
+note. An edit in another project than the session's shows nothing. Among similar notes
+the newer change comes first. The best note comes with its reason and up to five more
+with title and date only. No event adds more than 500 characters, and each note is shown
+once per session. For the edits that follow, the session keeps the ids of the notes your
+request pointed at. The reason a note was shown is kept too, in the session record, and
+`memories` prints it: it names up to three matching words of your prompt. A request that
+seems to hold a password, key or token, or is longer than 60,000 characters, is not
+looked up at all and leaves no record. Notes reach Claude labelled as reference data,
+not instructions.
 
 You see one line each time something is saved or shown, with the reason. Three
 commands cover the rest, and Claude cannot start them on its own:
@@ -107,14 +108,16 @@ It works without `mm`. When the pinned `mm` is installed, the files Claude edits
 still indexed, without making Claude wait. If the last edit reaches the queue after
 the response has ended, the next response indexes it.
 
-A message that seems to hold a password, key or token is not saved. For a commit, the
-check covers the whole message, everything the note stores, and the changed lines the
-names and hashes are taken from. It does not cover lock files and other generated
-files (`package-lock.json`, `npm-shrinkwrap.json`, `go.sum`, `*.lock`, `*-lock.yaml`,
-`*-lock.yml`, `*.min.js`, `*.min.css`, `*.svg`, `*.snap`, `*.map`, `*.ipynb`), or changes
-beyond the first 60,000 characters. Nothing from the listed files is stored, not even
-their names. From the rest only file names are stored, and they are checked. The check
-knows common formats, not every secret.
+A message that seems to hold a password, key or token is not saved. A commit is not
+saved when its message or a file name does. When only changed lines do, the commit is
+saved without anything from those files' lines: no name and no hash, not even one that
+also occurs in another file. Only their file names stay. The check covers all of this
+before anything is written. It does not cover lock files and other generated files
+(`package-lock.json`, `npm-shrinkwrap.json`, `go.sum`, `*.lock`, `*-lock.yaml`,
+`*-lock.yml`, `*.min.js`, `*.min.css`, `*.svg`, `*.snap`, `*.map`, `*.ipynb`), or
+changes beyond the first 60,000 characters. Nothing from the listed files is stored, not
+even their names. From the rest only file names are stored, and they are checked. The
+check knows common formats, not every secret.
 
 Uninstalling the plugin deletes its index and the session records. The
 notes themselves stay.

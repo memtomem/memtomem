@@ -33,6 +33,7 @@ _CODE = 'def parse_header(raw_bytes):\n    return raw_bytes.decode("latin-1").sp
 _SUBJECT = "fix: decode headers as latin-1"
 _BODY = "Decoding as UTF-8 crashed parse_header, because old servers send other bytes."
 _ASK = "parse_header in http_header.py returns the wrong text for accented names"
+_ASK_SHORT = "frob_table and parse_header in http_header.py"
 _ASK_MANY = "header_table and parse_header and raw_bytes in src/http_header.py"
 
 
@@ -243,23 +244,89 @@ def test_secret_check_agrees_with_privacy(text: str, secret: bool) -> None:
     assert bool(privacy.scan(text)) is secret
 
 
-@pytest.mark.parametrize("where", ["body", "added line", "removed line"])
-def test_a_commit_with_a_secret_saves_nothing(box: Sandbox, where: str) -> None:
+def _nowhere(box: Sandbox, *words: str) -> None:
+    """None of *words* is in any file quiet memory wrote: notes, index, session records, log."""
+    for root in (box.data, box.home / ".memtomem"):
+        for path in [p for p in root.rglob("*") if p.is_file()]:
+            raw = path.read_bytes().lower()
+            for word in words:
+                assert word.lower().encode() not in raw, (word, path)
+
+
+@pytest.mark.parametrize("where", ["body", "file name"])
+def test_a_secret_in_the_message_or_a_file_name_keeps_the_commit_out(
+    box: Sandbox, where: str
+) -> None:
     token = _fake_token()
-    code, body = _CODE, _BODY
-    if where == "body":
-        body += f" The test used {token}."
-    else:
-        code += f'KEY = "{token}"\n'
-    if where == "removed line":
-        box.commit("src/http_header.py", code, "start the project")
-        code = _CODE
-    sha = box.commit("src/http_header.py", code, _SUBJECT, body)
+    body = f"{_BODY} The test used {token}." if where == "body" else _BODY
+    path = "src/http_header.py" if where == "body" else f"src/{token}.py"
+    sha = box.commit(path, _CODE, _SUBJECT, body)
     assert box.committed(tool_response=_reply(f"[main {sha[:7]}] x")) == {}
     assert box.files() == []
     assert "save skipped" in box.log()
-    for path in [p for p in box.data.rglob("*") if p.is_file()]:
-        assert token.encode() not in path.read_bytes(), path
+    _nowhere(box, token)
+
+
+@pytest.mark.parametrize("where", ["added line", "removed line", "emphasis"])
+def test_a_secret_in_a_changed_line_leaves_out_everything_of_that_file(
+    box: Sandbox, where: str
+) -> None:
+    token = _fake_token()
+    leak = f"**password**: {token}\n" if where == "emphasis" else f'KEY = "{token}"\n'
+    tainted = f"sesame_door = open_vault(first_key, second_key)\n{leak}"
+    if where == "removed line":
+        box.commit("conf/vault.py", tainted, "start the project")
+        tainted = "sesame_door = open_vault(first_key, second_key)\n"
+    for path, text in (
+        ("conf/vault.py", tainted + "# rusty_gate\n"),
+        ("src/http_header.py", _CODE),
+    ):
+        (box.repo / path).parent.mkdir(exist_ok=True)
+        (box.repo / path).write_text(text, encoding="utf-8")
+    sha = box.commit("other.py", "x = 1\n", _SUBJECT, _BODY)
+    assert (
+        "saved a fix" in box.committed(tool_response=_reply(f"[main {sha[:7]}] x"))["systemMessage"]
+    )
+    (path,) = box.files()
+    meta, text = qm.parse_memory(path.read_text(encoding="utf-8"))
+    # The message, the file names and the clean file's names and lines stay.
+    assert text == f"{_SUBJECT}. {_BODY}"
+    assert meta["files"] == ["conf/vault.py", "other.py", "src/http_header.py"]
+    assert meta["names"] == ["parse_header", "raw_bytes"]
+    assert meta["lines"] == [qm._fingerprint(line) for line in _CODE.splitlines()]
+    assert "lines were left out" in box.log()
+    _nowhere(box, token, "sesame", "rusty_gate", "first_key")
+
+
+def _capture(root: Path, *files: dict) -> dict:
+    store = qm.open_store(root / "store")
+    commit = {"sha": "ab12", "time": _day(1), "subject": _SUBJECT, "body": _BODY, "files": files}
+    (memory,) = qm.capture_commit(store, commit)
+    store.close()
+    return qm.parse_memory(Path(memory.path).read_text(encoding="utf-8"))[0]
+
+
+def test_what_a_secret_file_holds_is_not_taken_from_another_file(tmp_path: Path) -> None:
+    # Bare, the value looks like any identifier; only the first file shows what it is.
+    shared = "door = open_vault(meadow_river, second_key)"
+    meta = _capture(
+        tmp_path,
+        {"path": "a.py", "added": ["password = meadow_river", shared], "removed": []},
+        {"path": "b.py", "added": [shared, "use_door(meadow_river)", *_CODE.splitlines()]},
+    )
+    assert meta["names"] == ["parse_header", "raw_bytes", "use_door"]
+    assert qm._fingerprint(shared) not in meta["lines"]
+    assert qm._fingerprint(_CODE.splitlines()[0]) in meta["lines"]
+
+
+def test_a_secret_split_over_two_files_leaves_out_both(tmp_path: Path) -> None:
+    meta = _capture(
+        tmp_path,
+        {"path": "a.py", "added": ["open_vault(first_key)", "-----BEGIN"], "removed": []},
+        {"path": "b.py", "added": ["PRIVATE KEY-----", "close_vault(second_key)"], "removed": []},
+    )
+    assert "names" not in meta and "lines" not in meta
+    assert meta["files"] == ["a.py", "b.py"]
 
 
 def test_messages_with_a_secret_save_nothing(box: Sandbox) -> None:
@@ -304,6 +371,11 @@ def test_commits_without_a_decision_are_left_out(box: Sandbox, subject: str) -> 
     box.commit("src/http_header.py", _CODE, subject)
     assert box.committed() == {}
     assert box.files() == []
+
+
+def test_a_plain_title_is_enough_from_four_words_on() -> None:
+    assert qm.worth_saving("Make block equations breakable", "")
+    assert not qm.worth_saving("Refactor line building", "")
 
 
 def test_a_command_that_made_no_commit_saves_nothing(box: Sandbox) -> None:
@@ -497,10 +569,11 @@ def test_of_two_equal_notes_the_newer_change_comes_first(tmp_path: Path) -> None
 def test_the_first_line_of_a_prompt_weighs_more_than_the_rest(tmp_path: Path) -> None:
     store = _notes(
         tmp_path,
-        {"text": "Quokka zebra lantern", "created": _day(1)},
-        {"text": "Walrus pelican trombone", "created": _day(2)},
+        {"text": "Quokka zebra lantern biscuit", "created": _day(1)},
+        {"text": "Walrus pelican trombone gazebo", "created": _day(2)},
     )
-    found = qm.recall(store, prompt="quokka zebra lantern\n\nwalrus pelican trombone")
+    ask = "quokka zebra lantern biscuit\n\nwalrus pelican trombone gazebo"
+    found = qm.recall(store, prompt=ask)
     assert found[0].memory_id == "commit-0"
 
 
@@ -520,9 +593,9 @@ def test_each_later_change_to_the_file_makes_an_older_note_less_likely(tmp_path:
     notes = [{"text": f"Note {n}", "created": _day(n + 1), "files": ["a.py"]} for n in range(12)]
     store = _notes(tmp_path, *notes)
     edit = {"path": "a.py", "old": "x = 1", "new": "x = 2"}
-    pointed = {"commit-0": 0.6, "commit-11": 0.6}
-    found = qm.recall(store, edit=edit, pointed=pointed)
-    assert [item.memory_id for item in found] == ["commit-11"]
+    for oldest_or_newest, shown in (("commit-0", []), ("commit-11", ["commit-11"])):
+        found = qm.recall(store, edit=edit, pointed={oldest_or_newest: 0.45})
+        assert [item.memory_id for item in found] == shown
 
 
 def test_a_request_passed_as_text_counts_like_the_remembered_one(tmp_path: Path) -> None:
@@ -576,19 +649,19 @@ def _many(box: Sandbox, count: int, text: str = "") -> None:
     shutil.move(box.home / "scratch", target)
 
 
-def test_one_event_shows_at_most_three_within_the_limit(box: Sandbox) -> None:
-    _many(box, 6, f"{_ASK_MANY} keep <b>bytes</b>.")
-    context = box.ask(_ASK_MANY)
-    assert context.count("\n- ") == 3 == qm.MAX_SURFACED
+def test_one_event_shows_at_most_six_within_the_limit(box: Sandbox) -> None:
+    _many(box, 9, f"{_ASK_SHORT} <b>.")
+    context = box.ask(_ASK_SHORT)
+    assert context.count("\n- ") == 6 == qm.MAX_SURFACED
     assert len(context) <= qm.MAX_CONTEXT_CHARS == 500
     assert "<" not in context.replace(qm.FRAME, "")
 
 
 def test_a_second_prompt_moves_on_to_what_was_not_shown(box: Sandbox) -> None:
-    _many(box, 6, f"{_ASK_MANY}.")
-    first, second = box.ask(_ASK_MANY), box.ask(_ASK_MANY)
-    assert first.count("\n- ") == second.count("\n- ") == 3
-    assert len(list((box.data / "quiet/sessions/s2").glob("*/*.json"))) == 6
+    _many(box, 12, f"{_ASK_SHORT}.")
+    first, second = box.ask(_ASK_SHORT), box.ask(_ASK_SHORT)
+    assert first.count("\n- ") == second.count("\n- ") == 6
+    assert len(list((box.data / "quiet/sessions/s2").glob("*/*.json"))) == 12
 
 
 def test_long_memories_are_cut_to_the_limit(box: Sandbox) -> None:
@@ -600,10 +673,52 @@ def test_long_memories_are_cut_to_the_limit(box: Sandbox) -> None:
     assert len(records) == context.count("\n- ")
 
 
-def test_a_note_is_left_out_rather_than_cut_to_a_scrap(box: Sandbox) -> None:
-    _many(box, 6, f"{_ASK_MANY} ".ljust(176, "x"))
-    notes = box.ask(_ASK_MANY).split("\n- ")[1:]
-    assert len(notes) == 2 and all("…" not in note for note in notes)
+def test_the_best_note_brings_its_reason_and_the_others_their_title(tmp_path: Path) -> None:
+    reason = "It dropped rows, because the lock was gone. " + "More about this follows here. " * 9
+    notes = [
+        {"text": f"Fix frob_table in case {n}. {reason}"[:320], "created": _day(n + 1)}
+        for n in range(4)
+    ]
+    store = _notes(tmp_path, *notes)
+    found = qm.recall(store, prompt="frob_table")
+    assert found[0].text.startswith("Fix frob_table in case 3. It dropped rows, because")
+    assert len(found[0].text) <= qm.FIRST_TEXT_CHARS
+    assert found[0].label == "commit " + f"{3:040x}"[:9] + ", 2026-01-04"
+    assert [(item.text, item.label) for item in found[1:]] == [
+        ("Fix frob_table in case 2.", "2026-01-03"),
+        ("Fix frob_table in case 1.", "2026-01-02"),
+        ("Fix frob_table in case 0.", "2026-01-01"),
+    ]
+    # Alone, a note has room for all it holds.
+    (last,) = qm.recall(store, prompt="frob_table", seen={item.memory_id for item in found[:3]})
+    assert last.text == notes[0]["text"].strip()
+
+
+def test_titles_follow_an_edit_only_behind_a_note_that_is_sure(tmp_path: Path) -> None:
+    notes = [{"text": f"Note {n}", "created": _day(n + 1), "files": ["a.py"]} for n in range(3)]
+    store = _notes(tmp_path, *notes)
+    edit = {"path": "a.py", "old": "x = 1", "new": "x = 2"}
+    # 3.5 for the file less its other changes: a fifth of a request makes a title, not a first note.
+    assert qm.recall(store, edit=edit, pointed={"commit-2": 0.2}) == []
+    found = qm.recall(store, edit=edit, pointed={"commit-2": 0.9, "commit-1": 0.2})
+    assert [item.memory_id for item in found] == ["commit-2", "commit-1"]
+
+
+def test_a_question_in_words_no_note_knows_needs_more(tmp_path: Path) -> None:
+    filler = [f"Note {n} about frob_table and gadget_list_{n} here" for n in range(600)]
+    texts = ["Quokka zebra lantern biscuit", *filler]
+    store = _notes(tmp_path, *({"text": text, "created": _day(1)} for text in texts))
+    ask = "Trouble today\nquokka zebra lantern biscuit"
+    assert [item.memory_id for item in qm.recall(store, prompt=ask)] == ["commit-0"]
+    strange = " ".join(f"{a}{b}orix" for a in "bcdfgklmnp" for b in "aeiou")
+    assert qm.recall(store, prompt=f"{ask} {strange}") == []
+
+
+@pytest.mark.parametrize(("words", "shown"), [(3, 0), (4, 1)])
+def test_words_alone_must_be_many(tmp_path: Path, words: int, shown: int) -> None:
+    store = _notes(tmp_path, {"text": "Quokka zebra lantern biscuit"})
+    ask = " ".join("quokka zebra lantern biscuit".split()[:words])
+    assert len(qm.recall(store, prompt=ask)) == shown
 
 
 def test_parallel_hooks_show_a_memory_once(saved: Sandbox) -> None:
@@ -951,14 +1066,6 @@ def test_a_secret_that_appears_once_marks_are_removed_is_not_saved(
 ) -> None:
     box.note(f"The cause was {label}={_wide_token()} in take_lock.py.")
     assert box.files() == []
-
-
-def test_a_secret_label_in_emphasis_keeps_a_commit_out(box: Sandbox) -> None:
-    value = "meadow_" + "river_42"
-    box.commit("notes.md", f"**password**: {value}\n", _SUBJECT, _BODY)
-    assert box.committed() == {}
-    assert box.files() == []
-    assert "save skipped" in box.log()
 
 
 def test_a_hand_written_secret_is_never_shown_listed_or_indexed(saved: Sandbox) -> None:
