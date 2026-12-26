@@ -1,0 +1,286 @@
+"""Memory arms: each turns the same past records into one agent setup.
+
+An arm's ``prepare`` gets the records a task may see and returns what to add to ``claude -p``.
+Every arm starts from the same workspace, model, tools, limits and prompt. To plug in another
+tool, subclass ``Arm``, load ``ctx.docs`` by the tool's own import path, and add it to ``ARMS``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+AGENT_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".claude", ".cursor", ".mcp.json")
+
+
+@dataclass
+class Context:
+    """What one run hands to its arm. ``state`` is outside the workspace."""
+
+    records: list[dict]  # what this task may see
+    foreign: list[dict]
+    records_all: list[dict]  # for building a store once; prune it to ``records`` before use
+    foreign_all: list[dict]
+    evidence: list[dict]
+    workspace: Path
+    state: Path
+    cache: Path
+    store_key: str
+
+
+@dataclass
+class Setup:
+    mcp: dict = field(default_factory=dict)
+    settings: dict = field(default_factory=dict)
+    plugin_dirs: list[Path] = field(default_factory=list)
+    allowed: list[str] = field(default_factory=list)
+    readable: list[Path] = field(default_factory=list)
+    prompt_prefix: str = ""
+    system_append: str = ""
+    info: dict = field(default_factory=dict)
+
+
+def doc_name(record: dict) -> str:
+    return f"{record['date'][:10]}-{record['id']}.md"
+
+
+def doc_text(record: dict) -> str:
+    head = f"# {record['title']}\n\n{record['kind']} {record['number']}, {record['date'][:10]}"
+    return f"{head}, {record.get('url', '')}\n\n{record['text'].strip()}\n"
+
+
+def write_docs(records: list[dict], target: Path) -> None:
+    target.mkdir(parents=True)
+    for record in records:
+        (target / doc_name(record)).write_text(doc_text(record), encoding="utf-8")
+
+
+class Arm:
+    """No memory at all: the repository's own agent instruction files are removed too."""
+
+    name = "none"
+    keep_agent_files = False
+
+    def prepare(self, ctx: Context) -> Setup:
+        return Setup()
+
+
+class RepoInstructions(Arm):
+    """The repository's own CLAUDE.md / AGENTS.md as committed at the base commit."""
+
+    name = "claude-md"
+    keep_agent_files = True
+
+
+class Oracle(RepoInstructions):
+    """Upper bound: the records a grader marked as deciding the task are put in the prompt."""
+
+    name = "oracle"
+
+    def prepare(self, ctx: Context) -> Setup:
+        if not ctx.evidence:
+            return Setup()
+        notes = "\n\n---\n\n".join(doc_text(r) for r in ctx.evidence)
+        return Setup(prompt_prefix=f"<project-notes>\n{notes}\n</project-notes>\n\n")
+
+
+class AutoMemory(RepoInstructions):
+    """Claude Code's own auto memory: one topic file per record and a MEMORY.md index.
+
+    Claude Code has no importer, so this layout is ours: newest first, one line per record, cut at
+    the documented load limit (200 lines or 25 KB). Every topic file stays readable on demand.
+    """
+
+    name = "auto-memory"
+
+    def prepare(self, ctx: Context) -> Setup:
+        memory = ctx.state / "memory"
+        write_docs(ctx.records, memory)
+        lines, size = [], 0
+        for record in reversed(ctx.records):
+            line = f"- [{record['title'][:110]}]({doc_name(record)})"
+            size += len(line.encode()) + 1
+            if len(lines) == 200 or size > 25_000:
+                break
+            lines.append(line)
+        (memory / "MEMORY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return Setup(
+            settings={"autoMemoryEnabled": True, "autoMemoryDirectory": str(memory)},
+            readable=[memory],
+            allowed=[f"Read(/{memory}/**)"],
+            info={"index_lines": len(lines)},
+        )
+
+
+class NotesFolder(RepoInstructions):
+    """No product: the same records as Markdown files the agent can grep, and one line saying so."""
+
+    name = "notes-folder"
+
+    def prepare(self, ctx: Context) -> Setup:
+        notes = ctx.state / "notes"
+        write_docs(ctx.records, notes)
+        line = f"Past project records are Markdown files in {notes}."
+        return Setup(system_append=line, readable=[notes], allowed=[f"Read(/{notes}/**)"])
+
+
+class Memtomem(RepoInstructions):
+    """memtomem's Claude Code plugin with this checkout's server, over the past records."""
+
+    name = "memtomem"
+    source = "records"
+    dense = True
+
+    def python(self, ctx: Context) -> Path:
+        venv = ctx.cache / "tools" / "memtomem"
+        python = venv / "bin" / "python"
+        if not (venv / ".ready").exists():
+            subprocess.run(["uv", "venv", "-q", "--clear", "-p", "3.12", str(venv)], check=True)
+            target = f"{REPO / 'packages' / 'memtomem'}[onnx]"
+            cmd = ["uv", "pip", "install", "-q", "--python", str(python), "-e", target]
+            subprocess.run(cmd, check=True)
+            (venv / ".ready").touch()
+        return python
+
+    def env(self, home: Path) -> dict[str, str]:
+        runtime = home / "runtime"
+        return {
+            "HOME": str(home),
+            "PATH": "/usr/bin:/bin",
+            "LANG": "en_US.UTF-8",
+            "PYTHON_DOTENV_DISABLED": "1",
+            "ORT_DISABLE_TELEMETRY": "1",
+            "HF_HUB_DISABLE_TELEMETRY": "1",
+            "HF_HOME": os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")),
+            # The override is honoured only beside PYTEST_CURRENT_TEST.
+            "_MEMTOMEM_TEST_RUNTIME_DIR": str(runtime),
+            "PYTEST_CURRENT_TEST": "memory-bench",
+            "MEMTOMEM_TOOL_MODE": "core",
+            "MEMTOMEM_EXTRA_TOOLS": "mem_update_coverage",
+        }
+
+    def config(self, home: Path, notes: Path) -> str:
+        config: dict = {
+            "storage": {"sqlite_path": str(home / "memtomem.db")},
+            "indexing": {"memory_dirs": [str(notes)]},
+        }
+        if self.dense:
+            model = {"provider": "onnx", "model": "multilingual-e5-small", "dimension": 384}
+            config["embedding"] = {**model, "threads": 8}
+        else:
+            config["embedding"] = {"provider": "none", "dimension": 384}
+            config["search"] = {"enable_dense": False}
+        return json.dumps(config)
+
+    def run(self, ctx: Context, home: Path, *args: str) -> str:
+        cmd = [str(self.python(ctx)), "-P", *args]
+        done = subprocess.run(
+            cmd, env=self.env(home), cwd=home, capture_output=True, text=True, check=False
+        )
+        # ``mm index`` also exits 1 when the redaction guard refuses some notes; those stay out.
+        if done.returncode and not (done.returncode == 1 and "index" in args):
+            raise RuntimeError(f"{args[-3:]}: {done.stdout[-800:]}{done.stderr[-800:]}")
+        return done.stdout + done.stderr
+
+    def full_store(self, ctx: Context) -> Path:
+        """Every record of the repository, indexed once; a task's store is pruned from it."""
+        kind = "dense" if self.dense else "bm25"
+        records = ctx.foreign_all if self.source == "foreign" else ctx.records_all
+        names = "\n".join(f"{r['id']} {r['date']}" for r in records)
+        key = hashlib.sha256(names.encode()).hexdigest()[:10]
+        store = ctx.cache / "stores" / f"{kind}-{key}"
+        if not (store / ".ready").exists():
+            shutil.rmtree(store, ignore_errors=True)
+            write_docs(records, store / "notes")
+            (store / ".memtomem").mkdir()
+            (store / "runtime").mkdir(mode=0o700)
+            (store / ".memtomem" / "config.json").write_text(self.config(store, store / "notes"))
+            code = "from memtomem.cli import cli; cli(prog_name='mm')"
+            log = self.run(ctx, store, "-c", code, "index", str(store / "notes"))
+            (store / "index.log").write_text(log)
+            (store / ".ready").touch()
+        return store
+
+    def task_store(self, ctx: Context) -> Path:
+        full = self.full_store(ctx)
+        store = full.with_name(f"{full.name}-{ctx.store_key}")
+        if not (store / ".ready").exists():
+            shutil.rmtree(store, ignore_errors=True)
+            self.copy_store(full, store)
+            records = ctx.foreign if self.source == "foreign" else ctx.records
+            keep = store / "keep.json"
+            keep.write_text(json.dumps([doc_name(r) for r in records]))
+            kept = self.run(ctx, store, str(HERE / "memtomem_prune.py"), str(keep))
+            (store / "kept.txt").write_text(f"{kept.strip().splitlines()[-1]}/{len(records)}")
+            (store / ".ready").touch()
+        return store
+
+    def copy_store(self, source: Path, home: Path) -> None:
+        for name in (".memtomem", "notes"):
+            (home / name).mkdir(parents=True)
+        (home / "runtime").mkdir(mode=0o700)
+        with (
+            closing(sqlite3.connect(f"file:{source / 'memtomem.db'}?mode=ro", uri=True)) as old,
+            closing(sqlite3.connect(home / "memtomem.db")) as new,
+        ):
+            old.backup(new)
+        (home / ".memtomem" / "config.json").write_text(self.config(home, home / "notes"))
+
+    def prepare(self, ctx: Context) -> Setup:
+        python = self.python(ctx)
+        store = self.task_store(ctx)
+        home = ctx.state / "mm"
+        self.copy_store(store, home)
+
+        plugin = ctx.state / "memtomem"
+        shutil.copytree(REPO / "packages" / "memtomem-claude-plugin", plugin)
+        code = "from memtomem._server_entry import main; main([])"
+        server = {"command": str(python), "args": ["-P", "-c", code], "env": self.env(home)}
+        # --strict-mcp-config keeps the user's own connectors out, and drops plugin servers with
+        # them. So the server is passed directly, under the name the plugin would give it.
+        (plugin / ".mcp.json").unlink()
+        name = "plugin_memtomem_memtomem"
+        return Setup(
+            mcp={name: server},
+            plugin_dirs=[plugin],
+            allowed=[f"mcp__{name}__*", "Skill"],
+            info={"records": (store / "kept.txt").read_text()},
+        )
+
+
+class MemtomemBm25(Memtomem):
+    """The same without an embedding model: keyword search only."""
+
+    name = "memtomem-bm25"
+    dense = False
+
+
+class MemtomemForeign(MemtomemBm25):
+    """Control: the same tool filled with another repository's records of about equal length."""
+
+    name = "memtomem-foreign"
+    source = "foreign"
+
+
+ARMS: dict[str, Arm] = {
+    arm.name: arm
+    for arm in (
+        Arm(),
+        RepoInstructions(),
+        Oracle(),
+        AutoMemory(),
+        NotesFolder(),
+        Memtomem(),
+        MemtomemBm25(),
+        MemtomemForeign(),
+    )
+}

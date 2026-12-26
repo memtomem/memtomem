@@ -1,0 +1,28 @@
+# Data formats
+
+A *data root* (`--data`) holds one directory per repository. Nothing in it is ever visible to the
+agent under test except through the workspace and the arm that the runner builds from it.
+
+```
+<data>/<repo>/repo.json        {"name", "url", "license", "python", "setup": [shell...], "test_cmd", "era": "recent"|"old"}
+<data>/<repo>/corpus.jsonl     one past record per line, oldest first
+<data>/<repo>/tasks/<id>.json  what the agent may be told
+<data>/<repo>/answers/<id>/    answer.json + fix.patch + tests.patch   (grader only)
+```
+
+Corpus record: `{"id": "pr-123", "kind": "pr"|"issue"|"review"|"commit", "number", "date" (UTC ISO,
+the time the text was final and public), "title", "text", "url"}`.
+
+Task: `{"id", "repo", "base_sha", "cutoff" (UTC ISO), "prompt", "class": "decision"|"plain",
+"exclude": [corpus ids that belong to the task's own issue/PR]}`.
+
+Answer: `{"id", "fix_sha", "fix_date", "issue", "pr", "test_files": [...], "fail_to_pass": [node ids],
+"pass_to_pass": [node ids], "evidence": [corpus ids holding the needed decision], "why"}`.
+
+Rules
+- An arm sees only corpus records with `date < cutoff` whose id is not in `exclude`.
+- `cutoff` is the time the task's issue was opened, or the fix PR if it had no issue.
+- `prompt` never names a hidden test, the fix PR, or the decision that `evidence` holds.
+- `class = decision` needs an evidence record that predates the cutoff, states something the hidden
+  tests check, and is not restated in the prompt. Labelled before any model run, never after.
+- Labels, tasks and tests are never edited in response to an arm's score.
