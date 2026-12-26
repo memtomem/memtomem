@@ -306,6 +306,21 @@ async def test_an_overlap_under_another_case_is_refused(site, client, candidate)
     await _assert_overlap_refused(site, client, site.home / candidate)
 
 
+@pytest.mark.parametrize("candidate", ["AREA/vault", "AREA/vault/new"])
+async def test_a_missing_protected_directory_under_another_case_is_refused(
+    site, client, candidate
+) -> None:
+    """Only the parent exists, so the protected directory has no identity to compare."""
+    (site.home / "area").mkdir()
+    if not (site.home / "AREA").exists():
+        pytest.skip("filesystem is case-sensitive; the alias is a different directory")
+    site.save(read_only_memory_dirs=site.dirs("area/vault"))
+    site.start()
+
+    await _assert_overlap_refused(site, client, site.home / candidate)
+    assert not (site.home / "area" / "vault").exists()
+
+
 async def test_protection_saved_after_the_start_is_seen(site, client) -> None:
     site.save()
     site.start()

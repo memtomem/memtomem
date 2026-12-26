@@ -82,18 +82,6 @@ class _FakeObserver:
         return True
 
 
-class _RecordingDict(dict):
-    """Records every ``setdefault`` key before any ``Path`` de-duplication."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.attempts: list[object] = []
-
-    def setdefault(self, key, default=None):
-        self.attempts.append(key)
-        return super().setdefault(key, default)
-
-
 @pytest.fixture
 def spellings(tmp_path, monkeypatch):
     """Two spellings of one name, each with its own root identity."""
@@ -192,14 +180,12 @@ async def test_a_backend_change_recovers_only_the_stale_spelling(spellings, stal
         old.dead.add(str(stale_path))
     else:
         spellings.identities[str(stale_path)] = (9, 9)
-    watcher._rescan_due = _RecordingDict()  # type: ignore[assignment]
     replacement = _FakeObserver()
 
     with patch.object(watcher_module, "_create_observer", return_value=replacement):
         await watcher.reconfigure(_config(spellings.upper, spellings.lower, backend="polling"))
 
-    assert [str(k) for k in watcher._rescan_due.attempts] == [str(stale_path)]  # type: ignore[attr-defined]
-    assert all(isinstance(k, Path) for k in watcher._rescan_due.attempts)  # type: ignore[attr-defined]
+    assert watcher._rescan_due == {str(stale_path): 0}
     assert sorted(replacement.scheduled) == sorted([str(spellings.upper), str(spellings.lower)])
 
 

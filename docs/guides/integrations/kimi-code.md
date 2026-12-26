@@ -81,7 +81,8 @@ Use the memtomem-status skill to inspect the current memory index.
 
 ## Project handoff
 
-From a Git worktree, initialize the private project tier once:
+From the repository's main checkout, not a linked worktree, initialize the private
+project tier once:
 
 ```bash
 cd /path/to/project

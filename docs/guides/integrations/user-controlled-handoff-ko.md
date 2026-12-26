@@ -89,6 +89,7 @@ Use $memtomem:memtomem-handoff to resume handoff_id <ID> for codex-cli.
 아직 파일을 수정하지 마세요.
 1. objective, completed, validation, blockers, next_action을 요약하세요.
 2. 저장된 project_root, git_head, worktree_state를 실제 Git과 비교하세요.
+   project_root가 다른 worktree이면 비교하지 말고 그 경로를 알려 주세요.
 3. divergence가 있으면 작업을 중단하고 차이를 보고하세요.
 4. 실행 계획을 제안한 뒤 제 승인을 기다리세요.
 5. 테스트, commit, push, 새 Handoff 저장도 아직 하지 마세요.
