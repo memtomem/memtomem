@@ -46,6 +46,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
+  `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and
+  the other two used `shared:<worktree-name>`. They now ask the server which project the worktree
+  belongs to and use the main checkout's memory. `mem_status` takes an optional `project_dir` for
+  that and prints the directory's project, how it belongs to it, and whether the server uses the
+  same one. On Antigravity and Cursor, `mem_project_bind` accepts a worktree beside the main
+  checkout and binds the main checkout's project; restart the memtomem server after upgrading. A
+  skill from an earlier release stops at that new answer, where it read user memory before. Worktrees
+  that share a project now share its handoffs: resume asks before it acts on a record saved in
+  another checkout. A worktree with a registered tier of its own keeps its own project, and
+  records already saved under `shared:<worktree-name>` stay there.
+
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
   and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more
   that still has the keyword table from before the prefix index, and point to the rebuild steps
@@ -95,7 +107,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   registered main checkout, and a directory that repository lists, whose own `.git` file points
   back, resolves to that checkout's project. `mem_status` prints a `Linked worktree:` line there
   and `mm status --json` reports `"project_context_source": "linked_worktree"`. What resolved
-  before resolves the same way, including a worktree with a tier of its own. Four things to
+  before resolves the same way, including a worktree with a tier of its own. Three things to
   know:
   - A confirmed `project_shared` write from such a worktree is written to the main checkout's
     working tree, as it already was from a worktree inside the main checkout.
@@ -108,9 +120,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     no registered project directory contains, resolves to neither. A read with a project-tier
     `scope` and `mem_project_bind` are refused there with a message saying so, and other calls
     behave as they do outside any project.
-  - `mem_project_bind` still names its target by path containment, so the Antigravity and
-    Cursor plugins behave as before, and the project workflows (`brief`, `harvest`, `handoff`)
-    still take the project's name from the worktree's directory.
   See [Project memory from a git worktree](docs/guides/configuration.md#project-memory-from-a-git-worktree)
   and ADR-0050.
 
@@ -171,6 +180,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
+  JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
+  `Infinity` when a save of any setting kept it. Such a save now leaves the file as it is and names the
+  setting, or the section of an unknown key, also when the file already holds `Infinity` or `NaN`; the
+  file still loads. Correct the setting with `mm config set`, or remove it with `mm config unset` or in
+  the file. A new edit of `decay.half_life_days` to `inf` or `nan` is refused; a saved one still loads.
+
+- **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
+  (#4445).** The model loads on first use, so files replaced after the start could be loaded under
+  the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
+  model had loaded, `mem_embedding_reset(mode="apply_current")` recorded the new files while the
+  server kept embedding with the old ones. It now refuses, deletes nothing and says to restart.
+
 - **`mm memory doctor` goes on when it is refused a look at a path, and no longer calls such a
   file deleted (#4438).** A path whose `stat` the operating system refuses, usually for lack of
   search permission on a directory above it, ended the whole report with a traceback on Python
@@ -196,6 +218,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   variable, also for a directory that is already listed; index such a directory with its Index or
   Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
   entry is refused too, because a configuration with both can keep memtomem from starting.
+
+- **The Web UI sees a protected directory that an environment variable hides (#4479).** While
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaced the saved
+  `read_only_memory_dirs`, adding a memory directory could save an overlap with a saved entry. Once
+  the variable was unset, memtomem did not start, or ignored the `indexing` section of
+  `config.json`. The add now answers HTTP 409 and names the variable. It is also refused when the
+  saved protected list cannot be read without the variable.
 
 - **`mm config set` and `mm config unset` say when a rerank change needs a server restart (#3103,
   #4370).** A running MCP server keeps the `rerank.*` settings it started with. Both commands now
