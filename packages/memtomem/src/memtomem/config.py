@@ -8,7 +8,7 @@ import os
 import pathlib
 import re
 import stat
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -2267,6 +2267,42 @@ def env_bindings_for(
     if _payload_outranks_delimiter(cast(dict, payload), field_name.lower()):
         return (section, delimiter)
     return (delimiter, section)
+
+
+def environment_without_indexing_fields(
+    environ: Mapping[str, str], fields: Collection[str]
+) -> tuple[dict[str, str], list[str]]:
+    """*environ* with no variable setting one of these ``indexing`` *fields*, and the names of
+    those that did.
+
+    For a load that asks what applies once the variables are unset
+    (:meth:`Mem2MemConfig.from_environment`). A ``MEMTOMEM_INDEXING`` value loses
+    only these fields: its other ones can decide whether a file's ``indexing``
+    section is usable at all. Of several case spellings of that name the last is
+    the one read, so only it can be named.
+    """
+    import json as _json
+
+    section = "memtomem_indexing"
+    field_names = {f"{section}__{field}" for field in fields}
+    bare: dict[str, str] = {}
+    names: list[str] = []
+    section_name: str | None = None
+    for name, value in environ.items():
+        lowered = name.lower()
+        if lowered in field_names:
+            names.append(name)
+            continue
+        if lowered == section:
+            section_name = None
+            payload = _decode_section_payload(name, environ)
+            if payload is not None:
+                kept = {key: item for key, item in payload.items() if key.lower() not in fields}
+                if len(kept) != len(payload):
+                    section_name = name
+                    value = _json.dumps(kept)
+        bare[name] = value
+    return bare, names + ([section_name] if section_name else [])
 
 
 def env_var_owning(
