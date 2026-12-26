@@ -46,6 +46,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **The Claude Code automation plugin can save decisions and fixes while you code, and show one
+  only when it matches the current work.** The new option, **Quiet memory**, is off by default;
+  installing or upgrading the plugin changes nothing until you turn it on in the plugin's
+  options or `/config`. It saves short notes from commits Claude makes, from responses that
+  state a cause or a decision, and from standing instructions such as "always …" or
+  "앞으로는 …". Each note is a Markdown file under `~/.memtomem/memories/auto/<project>/`. While it
+  is on, the search on every prompt is replaced by a local lookup that adds nothing unless
+  rare words, names, files or code lines match, and never more than 500 characters. A line tells
+  you what was saved or shown and why. `/memtomem-automation:memories` lists the notes,
+  `/memtomem-automation:undo` takes back the last save, a session's or all of them, and
+  `/memtomem-automation:restore` reverses that. It uses no language model and no network. A
+  commit or message that seems to contain a password, key or token is not saved. With the option
+  off, the plugin now also starts for `git` commands Claude runs, and exits without doing anything.
+
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
   `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and
   the other two used `shared:<worktree-name>`. They now ask the server which project the worktree

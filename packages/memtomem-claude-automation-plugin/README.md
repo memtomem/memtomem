@@ -42,5 +42,58 @@ first, which may be an older system Python: it needs Python 3.8 or newer, while
 
 The plugin searches prompts longer than 20 characters, queues changed Write or
 Edit targets for indexing, and flushes that queue when a response stops. It
-does not create or close episodic sessions. Disable or uninstall this plugin
+does not create or close episodic sessions. Unless you turn on quiet memory
+(below), it saves no notes of its own. Disable or uninstall this plugin
 when automatic context injection or file indexing is not desired.
+
+## Quiet memory (off by default)
+
+Quiet memory saves decisions and fixes while you code, and shows Claude one only
+when it matches the current work. Installing or upgrading the plugin does not
+turn it on.
+
+Turn it on once: set **Quiet memory** when Claude Code asks for the plugin's
+options, or later in `/config` (Claude Code 2.1.269 or newer). The same row turns
+it off again. The option is read from your user settings, so a repository cannot
+turn it on for you.
+
+While it is on, the search on every prompt stops and this happens instead:
+
+| When | What is saved |
+| :- | :- |
+| Claude runs `git commit` | One or two sentences of the commit message, unless it is routine (a merge, a version bump, a very short title), with the commit's files, the names it touched and hashes of the lines it added |
+| A response ends | At most two sentences that state a cause or a decision and name a file or an identifier |
+| You state a standing instruction ("always …", "never …", "앞으로는 …") | That sentence |
+
+Commits made outside Claude Code, in the background, or by a script are not seen,
+and other decisions are missed too.
+
+A note is shown when your prompt, or an edit Claude just made, shares enough rare
+words, names, file names or code lines with it. At most three notes and 500
+characters are added per event, and each note is shown once per session. Notes
+reach Claude labelled as reference data, not instructions.
+
+You see one line each time something is saved or shown, with the reason. Three
+commands cover the rest, and Claude cannot start them on its own:
+
+```text
+/memtomem-automation:memories   what is saved, its source, when and why it was shown
+/memtomem-automation:undo       undo the last save; add session, project or all for more
+/memtomem-automation:restore    bring back what the last undo removed
+```
+
+Each note is a Markdown file under `~/.memtomem/memories/auto/<project>/`. Read,
+edit or delete it like any other file; an old version is never shown. Linked
+worktrees share their main checkout's project. Undone notes move to
+`~/.memtomem/quiet-memory-trash/` and stay there until you delete them. `mm search`
+finds the notes once `mm` has indexed them, and can still return an undone one until
+`mm` next indexes that folder. Nothing is written to your repository.
+
+Quiet memory uses no language model and no network, and leaves no process
+running. It works without `mm`; when the pinned `mm` is installed, files are still
+queued for indexing, without making Claude wait. If a commit or message contains
+something that looks like a password, key or token, nothing from it is saved. That
+check knows common formats, not every secret.
+
+Uninstalling the plugin deletes its index and the record of what was shown. The
+notes themselves stay.

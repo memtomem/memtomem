@@ -19,6 +19,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 _DISPATCHER = Path("packages/memtomem-claude-automation-plugin/bin/hook_dispatch.py")
@@ -49,7 +50,11 @@ class Scenario:
         self.log = root / "mm.log"
         self._seen = 0
         self.cwd.mkdir()
-        env = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_MM_")}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("FAKE_MM_", "CLAUDE_PLUGIN_OPTION_"))
+        }
         env["CLAUDE_PLUGIN_DATA"] = str(self.data)
         env["FAKE_MM_LOG"] = str(self.log)
         env["FAKE_MM_VERSION"] = mm_version
@@ -196,6 +201,83 @@ def run(dispatcher: Path, scratch: Path) -> None:
     )
     assert broken.event("UserPromptSubmit", prompt="a prompt longer than twenty chars") == ""
     assert "command search failed to run: " in broken.hook_log(), broken.hook_log()
+
+    _run_quiet_memory(scenario("quiet"))
+
+
+def _wait_for_calls(scene: Scenario, count: int) -> list:
+    """The ``mm`` calls no hook waited for, once *count* have arrived."""
+    calls: list = []
+    until = time.monotonic() + 20
+    while len(calls) < count and time.monotonic() < until:
+        time.sleep(0.05)
+        calls += scene.new_calls()
+    return calls
+
+
+def _run_quiet_memory(quiet: Scenario) -> None:
+    """The switch turned on: save from each source, show once, undo. ``mm search`` never runs."""
+    home = quiet.cwd.parent / "home"
+    home.mkdir()
+    for name in [n for n in quiet.env if n.startswith("GIT_")]:
+        del quiet.env[name]
+    quiet.env.update(HOME=str(home), USERPROFILE=str(home))
+    quiet.env["CLAUDE_PLUGIN_OPTION_QUIET_MEMORY"] = "true"
+    here = {"cwd": str(quiet.cwd)}
+    assert quiet.event("SessionStart", session_id="a", **here) == ""
+    assert quiet.new_calls() == [["--version"]]
+
+    code = 'def parse_header(raw_bytes):\n    return raw_bytes.decode("latin-1").split(":")\n'
+    (quiet.cwd / "http_header.py").write_text(code, encoding="utf-8")
+    reason = "UTF-8 crashed because of old servers."
+    identity = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"]
+    message = ["-m", "fix: decode headers as latin-1", "-m", reason]
+    for args in (["init", "-q"], ["add", "."], [*identity, "commit", "-q", *message]):
+        subprocess.run(["git", *args], cwd=quiet.cwd, env=quiet.env, check=True)
+    commit = {"tool_name": "Bash", "tool_input": {"command": "git commit -m x"}, **here}
+    saved = json.loads(quiet.event("PostToolUse", session_id="a", **commit))
+    assert "saved a fix from the commit" in saved["systemMessage"], saved
+    assert "hookSpecificOutput" not in saved, saved
+    order = {"prompt": "Never push to main directly.", **here}
+    saved = json.loads(quiet.event("UserPromptSubmit", session_id="a", **order))
+    assert "saved your instruction" in saved["systemMessage"], saved
+    done = {"last_assistant_message": "The root cause was a stale lock in `take_lock`.", **here}
+    saved = json.loads(quiet.event("Stop", session_id="a", **done))
+    assert "saved a decision" in saved["systemMessage"], saved
+    files = sorted((home / ".memtomem" / "memories" / "auto").glob("*/*.md"))
+    assert len(files) == 3, files
+    expected = [["index", "--debounce-window", "5", str(path)] for path in files]
+    calls = _wait_for_calls(quiet, 4)
+    assert sorted(calls) == sorted([*expected, ["index", "--flush"]]), calls
+
+    ask = {"prompt": "parse_header in http_header.py returns the wrong accents", **here}
+    shown = quiet.event("UserPromptSubmit", session_id="b", **ask)
+    assert reason in _context(shown, "UserPromptSubmit"), shown
+    assert "because the prompt mentions" in json.loads(shown)["systemMessage"], shown
+    assert quiet.event("UserPromptSubmit", session_id="b", **ask) == ""
+    edit = {"file_path": str(quiet.cwd / "http_header.py"), "old_string": code, "new_string": "x"}
+    shown = quiet.event("PostToolUse", session_id="c", tool_name="Edit", tool_input=edit, **here)
+    assert reason in _context(shown, "PostToolUse"), shown
+
+    def command(*args: str) -> str:
+        script = quiet.dispatcher.with_name("quiet_memory.py")
+        completed = subprocess.run(
+            [sys.executable, str(script), "--data", str(quiet.data), *args],
+            env=quiet.env,
+            cwd=quiet.cwd,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        assert completed.returncode == 0 and completed.stderr == b"", completed.stderr
+        return completed.stdout.decode("utf-8")
+
+    assert "3 saved memories" in command("list")
+    assert "Undone: 3 memories" in command("undo", "all")
+    assert quiet.event("UserPromptSubmit", session_id="d", **ask) == ""
+    assert "Restored: 3 memories" in command("restore")
+    assert reason in quiet.event("UserPromptSubmit", session_id="d", **ask)
+    assert quiet.hook_log() == "", quiet.hook_log()
 
 
 def main(argv: list[str] | None = None) -> int:

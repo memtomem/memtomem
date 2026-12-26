@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    import subprocess
+
+# Modules only some events need are imported where they are used: every hook starts a new process.
 
 
 CORE_VERSION = "0.8.0"
@@ -79,11 +81,13 @@ def _data_dir() -> Path:
 
 
 def _log(message: str) -> None:
+    from datetime import datetime, timezone
+
     try:
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with (_data_dir() / "hook.log").open("a", encoding="utf-8") as handle:
             handle.write(f"{stamp} {message}\n")
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: there is no home directory
         pass
 
 
@@ -105,6 +109,9 @@ def _version_from(output: str) -> str | None:
 
 
 def _probe_mm() -> tuple[str | None, str | None]:
+    import shutil
+    import subprocess
+
     executable = shutil.which("mm")
     if not executable:
         return None, None
@@ -148,6 +155,8 @@ def _mm_probe(*, refresh: bool = False) -> tuple[str | None, str | None]:
 
 
 def _run(mm: str, args: list[str], timeout: float) -> subprocess.CompletedProcess[str] | None:
+    import subprocess
+
     subcommand = args[0] if args else "unknown"
     try:
         completed = subprocess.run(
@@ -163,6 +172,16 @@ def _run(mm: str, args: list[str], timeout: float) -> subprocess.CompletedProces
     if completed.returncode != 0:
         _log(f"command {subcommand} returned {completed.returncode}")
     return completed
+
+
+def _run_detached(mm: str, args: list[str], timeout: float) -> None:
+    """Start ``mm`` without waiting for it. Used only while quiet memory is on."""
+    try:
+        import quiet_memory
+
+        quiet_memory.detach([mm, *args])
+    except (OSError, ValueError) as exc:
+        _log(f"command {args[0]} failed to run: {type(exc).__name__}")
 
 
 def _emit_context(event: str, context: str) -> None:
@@ -199,7 +218,7 @@ def _user_prompt(payload: dict[str, Any], mm: str) -> None:
         _emit_context("UserPromptSubmit", completed.stdout.strip())
 
 
-def _post_tool_use(payload: dict[str, Any], mm: str) -> None:
+def _post_tool_use(payload: dict[str, Any], mm: str, run: Callable[..., Any] = _run) -> None:
     if payload.get("tool_name") not in {"Write", "Edit"}:
         return
     tool_input = payload.get("tool_input")
@@ -211,17 +230,62 @@ def _post_tool_use(payload: dict[str, Any], mm: str) -> None:
     path = Path(raw_path).expanduser()
     if path.suffix.lower() not in SUPPORTED_SUFFIXES or EXCLUDED_PARTS.intersection(path.parts):
         return
-    _run(mm, ["index", "--debounce-window", "5", str(path)], 8)
+    run(mm, ["index", "--debounce-window", "5", str(path)], 8)
 
 
-def _stop(mm: str) -> None:
-    _run(mm, ["index", "--flush"], 9)
+def _stop(mm: str, run: Callable[..., Any] = _run) -> None:
+    run(mm, ["index", "--flush"], 9)
+
+
+def _quiet_on() -> bool:
+    """The plugin's one switch: ``userConfig.quiet_memory``, off unless the user turned it on."""
+    value = os.environ.get("CLAUDE_PLUGIN_OPTION_QUIET_MEMORY", "")
+    return value.strip().lower() in {"true", "1", "yes", "on"}
+
+
+def _quiet(event: str, payload: dict[str, Any]) -> None:
+    """Run quiet memory for *event*, then index without making the hook wait for ``mm``."""
+    saved: list[str] = []
+    try:
+        import quiet_memory
+
+        output, saved = quiet_memory.handle(event, payload, str(_data_dir()), _log)
+        if output:
+            # Bytes, so a Windows console encoding cannot refuse the text.
+            sys.stdout.buffer.write(output.encode("utf-8") + b"\n")
+            sys.stdout.flush()
+    except Exception as exc:
+        _log(f"quiet memory skipped {event}: {type(exc).__name__}")
+
+    if event == "SessionStart":
+        _session_start()
+        return
+    if event == "UserPromptSubmit" and not saved:
+        return
+    executable, version = _mm_probe()
+    if not executable or version != CORE_VERSION:
+        return
+    for path in saved:
+        _run_detached(executable, ["index", "--debounce-window", "5", path], 0)
+    if event == "PostToolUse":
+        _post_tool_use(payload, executable, run=_run_detached)
+    elif event == "Stop":
+        _stop(executable, run=_run_detached)
 
 
 def main() -> int:
     event = sys.argv[1] if len(sys.argv) == 2 else ""
     payload = _read_payload()
     if payload is None or payload.get("hook_event_name") != event:
+        return 0
+
+    if _quiet_on():
+        try:
+            _quiet(event, payload)
+        except Exception as exc:
+            _log(f"skipped {event}: {type(exc).__name__}")
+        return 0
+    if event == "PostToolUse" and payload.get("tool_name") not in {"Write", "Edit"}:
         return 0
 
     if event == "SessionStart":
