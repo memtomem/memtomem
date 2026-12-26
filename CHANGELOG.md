@@ -187,6 +187,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   file still loads. Correct the setting with `mm config set`, or remove it with `mm config unset` or in
   the file. A new edit of `decay.half_life_days` to `inf` or `nan` is refused; a saved one still loads.
 
+- **`mem_search_feedback` and `mem_expand` use one project for the whole call (#4539).** Both read
+  the caller's project twice. When it changed in between, `mem_search_feedback` reported a valid
+  run as not found, and `mem_expand` left out neighbours the caller may read. `mem_agent_share`
+  now also screens the source and attributes the copy with one value; the copy and its link were
+  not affected. The similar-memory warning after a write still looks the project up on its own.
+
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
   the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
