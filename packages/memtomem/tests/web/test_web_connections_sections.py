@@ -259,6 +259,7 @@ def test_segment_selection_survives_forced_colors(
     _show(page, section)
     rows = _segment(page, track)
     highlight = _token(page, "Highlight")
+    assert sum(bool(row["active"]) for row in rows) == 1
     assert [row["background"] == highlight for row in rows] == [row["active"] for row in rows]
 
 
@@ -294,6 +295,67 @@ def test_control_bar_scrolls_away_on_a_narrow_screen(
     assert above[0] > 40 and above[1]
 
 
+# ── What a list box clips ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("section", "box"),
+    [(section, box) for section, box, _ in LISTS],
+    ids=[section for section, _, _ in LISTS],
+)
+def test_focus_ring_is_drawn_inside_the_box(
+    page: Page, mm_web_url: str, section: str, box: str
+) -> None:
+    """The boxes clip at their rounded corners, so a ring outside them is lost."""
+    _start(page, mm_web_url)
+    _show(page, section)
+    page.keyboard.press("Tab")  # from here on, focus is a keyboard focus
+    rings = page.evaluate(
+        """sel => { const box = [...document.querySelectorAll(sel)].find(el => el.checkVisibility());
+          const clip = box.getBoundingClientRect();
+          return [...box.querySelectorAll('button, summary, [tabindex="0"]')]
+            .filter(el => el.checkVisibility() && !el.disabled).map(el => {
+              el.focus({focusVisible: true});
+              const cs = getComputedStyle(el), r = el.getBoundingClientRect();
+              const out = parseFloat(cs.outlineOffset) + parseFloat(cs.outlineWidth);
+              return {name: el.className, style: cs.outlineStyle, width: parseFloat(cs.outlineWidth),
+                      inside: r.left - out >= clip.left && r.right + out <= clip.right
+                        && r.top - out >= clip.top && r.bottom + out <= clip.bottom}; }); }""",
+        box,
+    )
+    assert len(rings) > 0
+    assert [r for r in rings if r["style"] == "none" or r["width"] < 2 or not r["inside"]] == []
+
+
+def test_drop_target_and_deep_link_marks_are_drawn_inside_the_group(
+    page: Page, mm_web_url: str
+) -> None:
+    _start(page, mm_web_url)
+    _show(page, "ctx-skills")
+    offset, width, shadows = page.evaluate(
+        """() => { const head = document.querySelector('.ctx-scope-summary');
+          head.classList.add('ctx-drop-target--over');
+          const cs = getComputedStyle(head), card = document.querySelector('.ctx-card');
+          card.classList.add('ctx-card--highlight');
+          return [parseFloat(cs.outlineOffset), parseFloat(cs.outlineWidth),
+                  card.getAnimations()[0].effect.getKeyframes().map(k => k.boxShadow)]; }"""
+    )
+    assert width == 2 and offset <= -width
+    assert len(shadows) == 3 and all("inset" in shadow for shadow in shadows)
+
+
+def test_first_shown_card_has_no_line_above_it(page: Page, mm_web_url: str) -> None:
+    _start(page, mm_web_url)
+    _show(page, "ctx-skills")
+    lines = page.evaluate(
+        """() => { const cards = [...document.querySelectorAll('.ctx-card')];
+          const top = el => getComputedStyle(el).borderTopWidth;
+          const before = cards.map(top); cards[0].hidden = true;
+          return [before, top(cards[1])]; }"""
+    )
+    assert lines == [["0px", "1px"], "0px"]
+
+
 # ── Counts, text and fit ────────────────────────────────────────────────────
 
 
@@ -313,6 +375,19 @@ def test_count_chip_names_its_kind_in_text(page: Page, mm_web_url: str, lang: st
     assert {row["icon"] for row in seen} == {"true"}
     if lang == "ko":
         assert names[0] != "Skills"
+    # What a screen reader gets, which hidden text would not reach.
+    heard = page.locator(".ctx-portal-counts").first.aria_snapshot()
+    for name, count in zip(names, counts, strict=True):
+        assert f"{name} {count}" in heard
+
+
+def test_count_chip_shows_its_kind_without_the_icon_script(page: Page, mm_web_url: str) -> None:
+    page.route("**/icons.js*", lambda route: route.abort())
+    _start(page, mm_web_url)
+    _show(page, "ctx-projects")
+    chip = page.locator(".ctx-portal-count").first
+    assert chip.locator("svg").count() == 0
+    assert chip.locator("span").evaluate("el => el.getBoundingClientRect().width") > 20
 
 
 @pytest.mark.parametrize("section", CONNECTIONS)
@@ -378,3 +453,46 @@ def test_badges_are_readable_on_a_selected_row(page: Page, mm_web_url: str, them
     )
     assert len(colors) >= 4
     assert [name for name, text, back in colors if _contrast_ratio(text, back) < 4.5] == []
+
+
+@pytest.mark.parametrize("lang", ["en", "ko"])
+@pytest.mark.parametrize("state", ["missing_target", "missing_canonical", "out_of_sync"])
+def test_simple_overview_keeps_its_buttons_inside_the_row(
+    page: Page, mm_web_url: str, lang: str, state: str
+) -> None:
+    _start(page, mm_web_url, lang=lang)
+    kind = {**KIND, "in_sync": 0, "out_of_sync": 0, state: 2}
+    body = {**OVERVIEW, **{name: kind for name in ("skills", "commands", "agents", "mcp_servers")}}
+    page.route("**/api/context/overview**", lambda route: route.fulfill(json=body))
+    page.click('.tab-btn[data-tab="context-gateway"]')
+    expect(page.locator(".ctx-simple-row").first).to_be_visible()
+    for width in (1280, 521, 390, 320):
+        page.set_viewport_size({"width": width, "height": 800})
+        rows = page.evaluate(
+            """() => [...document.querySelectorAll('.ctx-simple-row')].map(row => {
+              const r = row.getBoundingClientRect(), pad = parseFloat(getComputedStyle(row).paddingRight);
+              const status = row.querySelector('.ctx-simple-row-status');
+              return {inside: [...row.children].every(el => { const b = el.getBoundingClientRect();
+                        return b.left >= r.left + pad - 0.5 && b.right <= r.right - pad + 0.5; }),
+                      whole: status.scrollWidth <= status.clientWidth + 1}; })"""
+        )
+        assert len(rows) == 5
+        assert all(row["inside"] and row["whole"] for row in rows), (width, rows)
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_missing_project_is_readable(page: Page, mm_web_url: str, theme: str) -> None:
+    _start(page, mm_web_url, theme=theme)
+    _show(page, "ctx-projects")
+    opacity, edge, colors = page.evaluate(
+        """() => { const c = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
+          const row = document.querySelector('.ctx-portal-row--missing'), cs = getComputedStyle(row);
+          const paint = (...layers) => { for (const l of layers) { c.fillStyle = l; c.fillRect(0, 0, 1, 1); }
+            const d = c.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2]]; };
+          const bg = el => getComputedStyle(el).backgroundColor, box = bg(row.parentElement);
+          return [cs.opacity, cs.borderLeftStyle,
+            ['.ctx-portal-label', '.ctx-portal-root', '.ctx-scope-badge'].map(s => row.querySelector(s))
+              .map(el => [paint(getComputedStyle(el).color), paint(box, bg(row), bg(el))])]; }"""
+    )
+    assert (opacity, edge) == ("1", "dashed")
+    assert all(_contrast_ratio(text, back) >= 4.5 for text, back in colors)

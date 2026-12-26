@@ -904,7 +904,9 @@ function _ctxPortalCountsHtml(scope) {
   const chips = _CTX_PORTAL_COUNT_TYPES.map(ct => {
     const n = scope.counts[ct.key] || 0;
     const title = escapeHtml(t(ct.labelKey));
-    return `<span class="ctx-portal-count" title="${title}">${_ctxPortalCountIcon(ct)}<span class="sr-only">${title}</span> ${n}</span>`;
+    // The icon stands for the name; without icons.js the name is shown.
+    const icon = _ctxPortalCountIcon(ct);
+    return `<span class="ctx-portal-count" title="${title}">${icon}<span${icon ? ' class="sr-only"' : ''}>${title}</span> ${n}</span>`;
   }).join('');
   return `<div class="ctx-portal-counts">${chips}</div>`;
 }

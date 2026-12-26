@@ -4242,15 +4242,15 @@ body.app-simple [data-ui-adv="advanced"] { display: none; }
 .ctx-simple-verdict--muted { color: var(--muted); }
 .ctx-simple-verdict--ok { color: var(--green); }
 .ctx-simple-rows { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
-.ctx-simple-row { display: flex; align-items: center; gap: var(--space-3); min-height: 48px; padding: var(--space-2) var(--space-4); }
+.ctx-simple-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); min-height: 48px; padding: var(--space-2) var(--space-4); }
 .ctx-simple-row + .ctx-simple-row { border-top: 1px solid var(--border); }
 .ctx-simple-row-type { flex: 0 0 auto; min-width: 9rem; font-weight: 600; color: var(--text); font-size: var(--text-base); }
-.ctx-simple-row-status { flex: 1 1 auto; display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: var(--text-sm); }
+.ctx-simple-row-status { flex: 1 1 7rem; display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: var(--text-sm); }
 .ctx-simple-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
 .ctx-simple-row--warn .ctx-simple-dot { background: var(--yellow); }
 .ctx-simple-row--info .ctx-simple-dot { background: var(--accent); }
 .ctx-simple-row--ok .ctx-simple-dot { background: var(--green); }
-.ctx-simple-manage, .ctx-simple-action { flex: 0 0 auto; }
+.ctx-simple-manage, .ctx-simple-action { flex: 0 0 auto; margin-left: auto; }
 /* ADR-0026 P1b: clean rows show a check (decorative — the status text carries
    the meaning, never glyph-only, D-G). */
 .ctx-simple-check { flex: 0 0 auto; color: var(--green); font-weight: 600; }
@@ -4269,7 +4269,11 @@ body.app-simple [data-ui-adv="advanced"] { display: none; }
 .ctx-simple-advanced-cta:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .ctx-card { position: relative; padding: 10px var(--space-4); cursor: pointer; transition: background-color var(--motion-fast); }
-.ctx-card + .ctx-card { border-top: 1px solid var(--border); }
+/* A deep link hides the cards that do not match, so only shown ones count. */
+.ctx-card:not([hidden]) ~ .ctx-card { border-top: 1px solid var(--border); }
+/* The group clips at its rounded corners, so these draw inside the edge. */
+.ctx-card:focus-visible,
+.ctx-scope-summary:focus-visible { outline-offset: -2px; }
 .ctx-card:hover { background: var(--surface-hover); }
 .ctx-card.active { background: var(--fill); }
 .ctx-card.active::before {
@@ -4289,6 +4293,7 @@ body.app-simple [data-ui-adv="advanced"] { display: none; }
 /* Shared hover state for both drop targets (project group header, tier chip).
    An outline, not a border, so it can't shift the target's layout mid-drag. */
 .ctx-drop-target--over { outline: 2px dashed var(--accent); outline-offset: 2px; }
+.ctx-scope-summary.ctx-drop-target--over { outline-offset: -3px; }
 .ctx-card-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px var(--space-3); }
 .ctx-card-name { font-weight: 600; font-size: var(--text-base); }
 .ctx-card-name .badge-tier { font-family: inherit; font-size: var(--text-xs); }
@@ -4454,9 +4459,10 @@ button.ctx-global-count-btn:focus-visible {
 @media (forced-colors: active) {
   .ctx-portal-row--active::before { background: Highlight; forced-color-adjust: none; }
 }
-/* Non-color cue in addition to the dimming + the "(missing)" text badge, so the
- * missing state isn't conveyed by opacity alone (WCAG 1.4.1). */
-.ctx-portal-row--missing { opacity: 0.6; border-left: 3px dashed var(--danger); }
+/* A dashed edge next to the "(missing)" badge. The row is not dimmed: that took
+ * its path and badge below 3:1. */
+.ctx-portal-row--missing { border-left: 3px dashed var(--danger); }
+.ctx-portal-row--missing .ctx-portal-label { color: var(--muted); }
 .ctx-portal-row-main { min-width: 0; flex: 1 1 220px; }
 .ctx-portal-row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ctx-portal-label { color: var(--text); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
@@ -4820,9 +4826,9 @@ button.ctx-runtime-chip--greyed:focus-visible {
    and removed via ``setTimeout`` after 2s; the keyframes carry the
    actual visual. */
 @keyframes ctx-card-deep-link-pulse {
-  0%   { box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0.55); background: rgba(var(--accent-rgb), 0.10); }
-  50%  { box-shadow: 0 0 0 6px rgba(var(--accent-rgb), 0.00); background: rgba(var(--accent-rgb), 0.04); }
-  100% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0.00); background: rgba(var(--accent-rgb), 0.10); }
+  0%   { box-shadow: inset 0 0 0 0 rgba(var(--accent-rgb), 0.55); background: rgba(var(--accent-rgb), 0.10); }
+  50%  { box-shadow: inset 0 0 0 3px rgba(var(--accent-rgb), 0.35); background: rgba(var(--accent-rgb), 0.04); }
+  100% { box-shadow: inset 0 0 0 0 rgba(var(--accent-rgb), 0.00); background: rgba(var(--accent-rgb), 0.10); }
 }
 .ctx-card--highlight {
   animation: ctx-card-deep-link-pulse 1s ease-in-out 2;

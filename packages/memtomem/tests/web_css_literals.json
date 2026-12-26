@@ -50,7 +50,9 @@
   },
   "Text on the accent fill": {
     ".btn-primary { color: #fff }": 1,
-    ".settings-section[data-canonical-count=\"0\"] .ctx-import-btn { color: #fff }": 1,
+    ".settings-section[data-canonical-count=\"0\"] .ctx-import-btn { color: #fff }": 1
+  },
+  "Text on the warning fill, light theme": {
     ":root[data-theme=\"light\"] .btn-warning { color: #fff }": 1
   },
   "Not moved to tokens yet: Home, Search, Sources, Index, Tags, Timeline and the shared controls": {
