@@ -331,6 +331,47 @@ def test_section_reads_title_then_description(
     assert seen == {"titles": 1, "described": True, "left": 0, "tools": True}
 
 
+@pytest.mark.parametrize(
+    ("tab", "section", "align"),
+    [
+        ("context-gateway", "ctx-skills", "flex-start"),
+        ("settings", "harness-scratch", "stretch"),
+    ],
+)
+def test_header_row_takes_its_narrow_screen_alignment(
+    page: Page, mm_web_url: str, tab: str, section: str, align: str
+) -> None:
+    _boot(page, mm_web_url, width=520)
+    _open(page, tab, section)
+    header = page.locator(f"#settings-{section} > :is(.ctx-header, .harness-header)")
+    read = "el => { const cs = getComputedStyle(el); return [cs.alignItems, cs.marginBottom]; }"
+    # Through a probe: Chromium may report flex-start under another name.
+    align = _token(page, align, "align-items")
+    assert header.evaluate(read) == [align, _token(page, "--space-1", "margin-bottom")]
+    page.set_viewport_size({"width": 1280, "height": 800})
+    assert header.evaluate(read) == ["center", _token(page, "--space-1", "margin-bottom")]
+
+
+def test_smallest_text_is_raised_in_settings_only(page: Page, mm_web_url: str) -> None:
+    """Connections shares the pane classes, and its content keeps its sizes."""
+    _boot(page, mm_web_url)
+    sizes = page.evaluate(
+        """() => { const read = parent => ['btn-xs', 'muted-sm', 'help-tip', 'tab-help-bar-dismiss']
+            .flatMap(name => { const el = document.createElement('span');
+              el.className = name; parent.append(el);
+              const out = [getComputedStyle(el).fontSize];
+              if (name === 'help-tip') out.push(getComputedStyle(el, '::after').fontSize);
+              el.remove(); return out; });
+          const pane = tab => document.querySelector(`#tab-${tab} .settings-content`);
+          return {shared: read(document.body), connections: read(pane('context-gateway')),
+                  settings: read(pane('settings'))}; }"""
+    )
+    floor = _token(page, "--text-xs", "font-size")
+    assert sizes["settings"] == [floor] * 5
+    assert sizes["connections"] == sizes["shared"]
+    assert sizes["shared"] != sizes["settings"]
+
+
 def test_export_and_import_are_parts_of_one_section(page: Page, mm_web_url: str) -> None:
     _boot(page, mm_web_url)
     _open(page, "settings", "export")
@@ -426,9 +467,12 @@ def test_restored_config_section_is_in_sight_on_a_phone(page: Page, mm_web_url: 
     chip = page.locator(".config-section-chip.active")
     assert chip.get_attribute("data-section") == "storage"
     expect(chip).to_be_visible()
-    box = chip.bounding_box()
-    pane = page.locator("#tab-settings .settings-content").bounding_box()
-    assert box and pane
+    # Both boxes in one read: the config reply can redraw the chips in between.
+    box, pane = page.evaluate(
+        """() => ['.config-section-chip.active', '#tab-settings .settings-content']
+              .map(sel => document.querySelector(sel).getBoundingClientRect().toJSON())"""
+    )
+    assert box["width"] and pane["width"]
     assert pane["x"] <= box["x"] and box["x"] + box["width"] <= pane["x"] + pane["width"]
     assert pane["y"] <= box["y"] and box["y"] + box["height"] <= min(
         pane["y"] + pane["height"], 844
@@ -444,7 +488,7 @@ STUCK = """([pane, bar]) => { const box = document.querySelector(pane);
   return {scrolled: box.scrollTop, offset: r.top - edge.top, opacity: cs.opacity, covers}; }"""
 
 
-@pytest.mark.parametrize("width", [390, 1000, 1280])
+@pytest.mark.parametrize("width", [761, 1000, 1280])
 def test_config_toolbar_sticks_and_covers_what_scrolls_under_it(
     page: Page, mm_web_url: str, width: int
 ) -> None:
@@ -459,6 +503,30 @@ def test_config_toolbar_sticks_and_covers_what_scrolls_under_it(
     assert background == _token(page, "--bg")
 
 
+@pytest.mark.parametrize(("width", "height"), [(320, 360), (390, 500), (521, 500), (760, 500)])
+def test_config_toolbar_scrolls_away_on_a_narrow_screen(
+    page: Page, mm_web_url: str, width: int, height: int
+) -> None:
+    """Its sections take several lines here, up to half the pane, so it must not stay stuck."""
+    _boot(page, mm_web_url, width=width, height=height)
+    _open(page, "settings", "config")
+    page.locator('.config-section-chip[data-section="__all__"]').click()
+    seen = page.evaluate(
+        """() => { const pane = document.querySelector('#tab-settings .settings-content');
+          const bar = document.getElementById('config-browser');
+          pane.scrollTop = bar.offsetHeight + 60;
+          const edge = pane.getBoundingClientRect().top;
+          const field = [...document.querySelectorAll('#config-content input')]
+            .find(el => el.checkVisibility() && el.getBoundingClientRect().top > edge);
+          field.scrollIntoView({block: 'start'});
+          const r = field.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return {above: bar.getBoundingClientRect().bottom <= edge,
+                  reachable: hit === field || !!hit?.closest('label')?.contains(field)}; }"""
+    )
+    assert seen == {"above": True, "reachable": True}
+
+
 @pytest.mark.parametrize("lang", ["en", "ko"])
 @pytest.mark.parametrize("width", [961, 1100, 1280])
 def test_config_guide_clears_the_stuck_toolbar(
@@ -467,12 +535,19 @@ def test_config_guide_clears_the_stuck_toolbar(
     _boot(page, mm_web_url, width=width, height=600, lang=lang)
     _open(page, "settings", "config")
     page.locator('.config-section-chip[data-section="__all__"]').click()
-    gap = page.evaluate(
-        """() => { document.querySelector('#tab-settings .settings-content').scrollTop = 300;
+    stops = page.evaluate(
+        """() => { const pane = document.querySelector('#tab-settings .settings-content');
           const box = id => document.getElementById(id).getBoundingClientRect();
-          return box('config-guide').top - box('config-browser').bottom; }"""
+          return [300, 420].map(top => { pane.scrollTop = top;
+            const guide = box('config-guide'), view = pane.getBoundingClientRect();
+            return {scrolled: pane.scrollTop, top: guide.top,
+                    clear: guide.top >= box('config-browser').bottom,
+                    seen: guide.top < view.bottom && guide.bottom > view.top}; }); }"""
     )
-    assert gap >= 0
+    assert [stop["scrolled"] for stop in stops] == [300, 420]
+    assert all(stop["clear"] and stop["seen"] for stop in stops)
+    # The same place at both offsets: the guide is stuck, not scrolling by.
+    assert stops[0]["top"] == pytest.approx(stops[1]["top"], abs=0.5)
 
 
 @pytest.mark.parametrize("width", [390, 1280])
@@ -619,14 +694,29 @@ def test_palette_marks_the_active_command(page: Page, mm_web_url: str, forced: b
 # ── Behaviour the redesign must not change ──────────────────────────────────
 
 
-def test_sections_stay_hidden_where_the_mode_hides_them(page: Page, mm_web_url: str) -> None:
-    _boot(page, mm_web_url, mode="prod", simple=True)
+DEV_ONLY = {name for name in SETTINGS if name.startswith("harness-")} | {"redaction"}
+ADVANCED_ONLY = {"dedup", "decay", "export"}
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize("mode", ["prod", "dev"])
+def test_sections_stay_hidden_where_the_mode_hides_them(
+    page: Page, mm_web_url: str, mode: str, simple: bool
+) -> None:
+    _boot(page, mm_web_url, mode=mode, simple=simple)
     page.click('.tab-btn[data-tab="settings"]')
+    # A folded group hides its sections in every mode, so open them all.
+    for name in ("runtime", "data"):
+        group = page.locator(f'#tab-settings .settings-nav-group[data-group="{name}"]')
+        if group.is_visible() and group.get_attribute("aria-expanded") == "false":
+            group.click()
     shown = page.evaluate(
         """() => [...document.querySelectorAll('#tab-settings .settings-nav-btn')]
               .filter(el => el.checkVisibility()).map(el => el.dataset.section)"""
     )
-    assert shown == ["config", "namespaces", "reset"]
+    hidden = (DEV_ONLY if mode == "prod" else set()) | (ADVANCED_ONLY if simple else set())
+    assert set(shown) == set(SETTINGS) - hidden
+    assert len(shown) == len(set(shown))
 
 
 @pytest.mark.parametrize("lang", ["en", "ko"])

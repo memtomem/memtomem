@@ -489,8 +489,9 @@ body { background: var(--bg); color: var(--text); font-family: var(--font); line
 }
 /* One header row for every section of Settings and Connections: the title, its
    tools on the same line, and the description below. The Watchdog block nests
-   a second .harness-header, which stays a plain row. */
-:is(.settings-page-header, .ctx-header, .ns-header, .hooks-sync-header, .settings-section > .harness-header) {
+   a second .harness-header, which stays a plain row. :where() keeps this at one
+   class, so the narrow-screen rules further down still win. */
+:is(.settings-page-header, .ctx-header, .ns-header, .hooks-sync-header, :where(.settings-section) > .harness-header) {
   display: flex; align-items: center; justify-content: space-between; gap: var(--space-2);
   min-height: 36px; margin-bottom: var(--space-1);
 }
@@ -3921,10 +3922,11 @@ body.dev-mode .home-stats-row { grid-template-columns: repeat(6, 1fr); }
 .help-tip:hover::after,
 .help-tip:focus-visible::after { opacity: 1; visibility: visible; }
 
-/* The smallest text in Settings and Connections is 11px. These classes are
-   shared with tabs that keep their own sizes, so the floor is set here. */
-.settings-content :is(.btn-xs, .muted-sm, .help-tip, .tab-help-bar-dismiss),
-.settings-content .help-tip::after { font-size: var(--text-xs); }
+/* The smallest text in Settings is 11px. These classes are shared with tabs
+   that keep their own sizes, and Connections shares the pane, so the floor
+   names the tab. */
+:where(#tab-settings) .settings-content :is(.btn-xs, .muted-sm, .help-tip, .tab-help-bar-dismiss),
+:where(#tab-settings) .settings-content .help-tip::after { font-size: var(--text-xs); }
 
 /* ── Global Help Toggle ── */
 body.help-hidden .tab-help-bar,
@@ -3940,6 +3942,7 @@ body.help-hidden .help-tip { display: none !important; }
 }
 
 /* One or two buttons follow the title; keep them together at the end. */
+.settings-section > .harness-header { margin-bottom: var(--space-1); }
 .settings-section > .harness-header h2 { margin-right: auto; }
 
 .harness-header h3 { margin: 0; font-size: var(--text-md); font-weight: 600; }
@@ -5389,6 +5392,9 @@ button.ctx-runtime-chip--greyed:focus-visible {
   /* Room for the touch-sized actions that float over the row's end. */
   .tag-row { min-height: 58px; }
   .skip-link { min-height: 44px; }
+  /* Touch-sized sections take several lines here, too much of the pane to
+     stay stuck over the fields. */
+  .config-browser { position: static; }
   .help-tip[tabindex] {
     display: inline-flex;
     align-items: center;
