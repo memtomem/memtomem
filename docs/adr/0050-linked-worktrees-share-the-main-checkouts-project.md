@@ -26,7 +26,9 @@ Only when containment finds nothing: for each registered project root `R`
 whose `R/.git` is a directory, git's own list of that repository's linked
 worktrees is read — `R/.git/worktrees/<name>/gitdir`, one file per worktree,
 naming the worktree's `.git` file. The path belongs to `R` when it is at or
-below such a worktree's top **and** the worktree's `.git` file names that same
+below such a worktree's top (matched by literal prefix, or by filesystem
+identity of the prefix at the worktree's depth when letter case or Unicode
+form differs on the volume) **and** the worktree's `.git` file names that same
 administration directory. The deepest matching worktree top wins.
 
 The first half is the authority. It is a file inside the registered project's
@@ -159,6 +161,13 @@ checkout it was saved in, and resume asks before acting on another one's.
    binding carrying where it came from.
 2. **`mm mem init` inside a linked worktree.** It registers a tier there,
    which D1 then prefers, splitting the memory per worktree.
+
+## Known limits
+
+- **Hand-edited `commondir` files.** The lookup checks `R/.git/worktrees/<name>/gitdir`
+  and the worktree's `.git` file without reading `<admin>/commondir`. A worktree
+  of `A` whose `commondir` was edited by hand to name `B/.git` is still
+  attributed to `A` rather than to `B` (#4490).
 
 ## Alternatives considered
 

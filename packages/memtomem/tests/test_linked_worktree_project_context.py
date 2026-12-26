@@ -31,8 +31,10 @@ from memtomem.errors import ProjectContextUnresolved, ProjectWorktreesUnreadable
 from memtomem.indexing import dir_stats
 from memtomem.indexing.dir_stats import _GITFILE_PREFIX, _marker_path, linked_worktree_main_root
 from memtomem.runtime.project_context import (
+    DirectoryProject,
     _resolve_project_context_from_dirs,
     _resolve_project_context_root,
+    project_of_directory,
 )
 from memtomem.server import context as server_context
 from memtomem.server.context import AppContext
@@ -1484,3 +1486,126 @@ def test_lookup_ignores_an_entry_that_does_not_name_a_git_file(main: Path, sibli
     )
 
     assert linked_worktree_main_root(sibling, [main]) is None
+
+
+# ---------------------------------------------------------------------------
+# Letter-case differences on a case-insensitive volume (#4490)
+# ---------------------------------------------------------------------------
+
+
+def _require_case_insensitive(base: Path) -> None:
+    probe = base / "CaseProbe"
+    probe.mkdir(exist_ok=True)
+    try:
+        if not (base / "caseprobe").exists():
+            pytest.skip("needs a case-insensitive volume (macOS, Windows)")
+    finally:
+        probe.rmdir()
+
+
+def test_worktree_recorded_with_different_case_resolves_to_its_project(
+    base: Path, main: Path, tier: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Case 1 of #4490: ``Trees`` on disk, ``trees/one`` passed to ``git worktree add``."""
+    _require_case_insensitive(base)
+    (base / "Trees").mkdir()
+    run("worktree", "add", "-q", str(base / "trees" / "one"), "-b", "one", cwd=main)
+    wt = base / "Trees" / "one"
+    (wt / "src").mkdir()
+
+    assert resolve([tier], wt) == main
+    assert resolve([tier], wt, scope="project_local") == main
+    assert resolve([tier], wt / "src") == main
+    assert resolve([tier], wt / "src", scope="project_local") == main
+    assert resolve([tier], wt / "gone" / "deeper") == main
+    assert project_of_directory([tier], wt) == DirectoryProject(main, "linked_worktree")
+    assert project_of_directory([tier], wt / "src") == DirectoryProject(main, "inside")
+
+    monkeypatch.chdir(wt)
+    assert _resolve_project_context_from_dirs([tier]) == main
+
+
+def test_nested_worktree_recorded_with_different_case_wins_over_outer(
+    base: Path, main: Path, tier: Path
+) -> None:
+    """Case 2 of #4490: B's inner worktree recorded in lowercase inside A's mixed-case outer."""
+    _require_case_insensitive(base)
+    outer = add_worktree(main, base / "Trees" / "Outer", "outer")
+    other = make_repo(base, "other")
+    other_tier = register(other)
+    run("worktree", "add", "-q", str(base / "trees" / "outer" / "Inner"), "-b", "inner", cwd=other)
+    inner = outer / "Inner"
+    (inner / "src").mkdir()
+
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        assert resolve(dirs, inner) == other
+        assert resolve(dirs, inner, scope="project_local") == other
+        assert resolve(dirs, inner / "src", scope="project_local") == other
+        assert project_of_directory(dirs, inner) == DirectoryProject(other, "linked_worktree")
+        assert project_of_directory(dirs, inner / "src") == DirectoryProject(other, "inside")
+        assert resolve(dirs, outer, scope="project_local") == main
+
+
+def test_unreadable_prefix_identity_on_deeper_worktree_never_falls_back(
+    main: Path, tier: Path, overlapping, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When prefix identity cannot be checked on a deeper worktree, do not return the outer one."""
+    _other, other_tier, inner = overlapping
+    real = dir_stats._path_at_or_below
+
+    def unreadable_inner(path: Path, top: Path) -> bool | None:
+        return None if top == inner else real(path, top)
+
+    monkeypatch.setattr(dir_stats, "_path_at_or_below", unreadable_inner)
+
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        assert resolve(dirs, inner) is None
+        with pytest.raises(ProjectWorktreesUnreadable):
+            resolve(dirs, inner, scope="project_local")
+
+
+def test_unreadable_samefile_in_prefix_check_returns_none_and_does_not_fall_back(
+    base: Path, main: Path, tier: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_path_at_or_below`` propagates an ``OSError`` from ``samefile`` as unknown."""
+    _require_case_insensitive(base)
+    outer = add_worktree(main, base / "Trees" / "Outer", "outer")
+    other = make_repo(base, "other")
+    other_tier = register(other)
+    run("worktree", "add", "-q", str(base / "trees" / "outer" / "Inner"), "-b", "inner", cwd=other)
+    inner = outer / "Inner"
+    recorded_inner = base / "trees" / "outer" / "Inner"
+    real_samefile = os.path.samefile
+
+    def denied_on_inner(a: Path, b: Path) -> bool:
+        if Path(b) == recorded_inner:
+            raise PermissionError(13, "Permission denied", str(b))
+        return real_samefile(a, b)
+
+    monkeypatch.setattr(dir_stats.os.path, "samefile", denied_on_inner)
+
+    assert dir_stats._path_at_or_below(inner, recorded_inner) is None
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        assert resolve(dirs, inner) is None
+        with pytest.raises(ProjectWorktreesUnreadable):
+            resolve(dirs, inner, scope="project_local")
+
+
+def test_zero_inode_mount_does_not_match_unrelated_directory_by_samefile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    top = tmp_path / "wt"
+    other = tmp_path / "other"
+    top.mkdir()
+    other.mkdir()
+    real_stat = os.stat
+    fake_stat = SimpleNamespace(st_ino=0, st_dev=1, st_mode=top.stat().st_mode)
+
+    monkeypatch.setattr(dir_stats.os.path, "samefile", lambda _a, _b: True)
+    monkeypatch.setattr(
+        dir_stats.os,
+        "stat",
+        lambda p, *a, **kw: fake_stat if Path(p) == top else real_stat(p, *a, **kw),
+    )
+
+    assert dir_stats._path_at_or_below(other, top) is False

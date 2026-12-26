@@ -96,12 +96,24 @@ def is_linked_worktree_top(directory: Path, root: Path) -> bool:
     cannot be read far enough to tell.
     """
     from memtomem.errors import ProjectWorktreesUnreadable
-    from memtomem.indexing.dir_stats import WorktreeListUnreadable, linked_worktree_owner
+    from memtomem.indexing.dir_stats import (
+        WorktreeListUnreadable,
+        _same_directory,
+        linked_worktree_owner,
+    )
 
     try:
-        return linked_worktree_owner(directory, [root], strict=True) == (root, directory)
+        found = linked_worktree_owner(directory, [root], strict=True)
     except WorktreeListUnreadable:
         raise ProjectWorktreesUnreadable() from None
+    if found is None or found[0] != root:
+        return False
+    if found[1] == directory:
+        return True
+    same = _same_directory(found[1], directory)
+    if same is None:
+        raise ProjectWorktreesUnreadable()
+    return same
 
 
 def project_of_directory(project_memory_dirs, directory: Path) -> DirectoryProject:

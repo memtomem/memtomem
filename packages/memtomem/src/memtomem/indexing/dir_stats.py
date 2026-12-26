@@ -339,6 +339,41 @@ def _is_no_marker(path: Path) -> bool:
     return not stat_module.S_ISREG(status.st_mode) or status.st_size > _GIT_MARKER_LIMIT
 
 
+def _same_directory(a: Path, b: Path) -> bool | None:
+    """Whether ``a`` and ``b`` name the same directory on disk.
+
+    Returns ``None`` when the check could not complete (for example
+    ``PermissionError``), so callers do not mistake an unreadable path for a
+    mismatch. Rejects mounts that report ``st_ino == 0`` because every
+    directory there compares equal under ``os.path.samefile``.
+    """
+    try:
+        if not os.path.samefile(a, b):
+            return False
+        return os.stat(b).st_ino != 0
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        return None
+
+
+def _path_at_or_below(path: Path, top: Path) -> bool | None:
+    """Whether resolved ``path`` lies at or below resolved ``top``.
+
+    A literal prefix match handles a non-existent tail under ``top``; when that
+    disagrees (for instance another letter case on a case-insensitive volume),
+    the prefix of ``path`` at ``top``'s depth is compared by filesystem
+    identity (#4490). Returns ``None`` when that identity check could not
+    complete, so callers never fall back to a shallower worktree.
+    """
+    if path.is_relative_to(top):
+        return True
+    depth = len(top.parts)
+    if len(path.parts) < depth:
+        return False
+    return _same_directory(Path(*path.parts[:depth]), top)
+
+
 def _worktree_names_admin(top: Path, admin: Path) -> bool | None:
     """Whether ``top/.git`` is a git file naming the administration directory ``admin``.
 
@@ -485,9 +520,13 @@ def linked_worktree_owner(
                 # ``RuntimeError``: a symlink loop on the way (3.12).
                 unplaced = True
                 continue
-            if not path.is_relative_to(top):
+            under = _path_at_or_below(path, top)
+            if under is False:
                 continue
             depth = len(top.parts)
+            if under is None:
+                unreadable_depth = max(unreadable_depth, depth)
+                continue
             confirmed = _worktree_names_admin(top, admin)
             if confirmed is None:
                 unreadable_depth = max(unreadable_depth, depth)
