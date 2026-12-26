@@ -452,6 +452,114 @@ async def test_a_listed_directory_is_accepted_when_nothing_is_saved(
     assert site.config_path.read_bytes() == before
 
 
+def _hide_a_removable_conflict_in_the_list_in_use(
+    site: _Site,
+    monkeypatch: pytest.MonkeyPatch,
+    variables: dict[str, str] | None = None,
+) -> bytes:
+    """``vault`` and ``extra`` are in use while the variable hides ``read_only_memory_dirs``.
+
+    Without the variable the loader ignores ``20.json`` because ``vault``
+    overlaps the saved protected list.
+    """
+    (site.home / "vault").mkdir(exist_ok=True)
+    (site.home / "extra").mkdir(exist_ok=True)
+    vault = site.dirs("vault")
+    _fragment(site, "10.json", read_only_memory_dirs=vault)
+    _fragment(site, "20.json", memory_dirs=site.dirs("vault", "extra"))
+    data = {"indexing": {"auto_discover": False, "read_only_memory_dirs": vault}}
+    write_new_revision(site.config_path, json.dumps(data))
+    _hot_reload._build_fresh_config()  # loads as it is
+    for name, value in (variables or {PROTECTED_VAR: "[]"}).items():
+        monkeypatch.setenv(name, value)
+    site.start()
+    names = [Path(p).name for p in site.in_use()]
+    assert names == ["memories", "vault", "extra"]
+    return site.config_path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "variables",
+    [
+        {PROTECTED_VAR: "[]"},
+        {SECTION_VAR: '{"Read_Only_Memory_Dirs": []}'},
+        {PROTECTED_VAR: "[]", SECTION_VAR: '{"read_only_memory_dirs": []}'},
+    ],
+    ids=["field", "section", "both"],
+)
+async def test_a_remove_that_would_save_another_protected_directory_is_refused(
+    site, client, monkeypatch, variables
+) -> None:
+    """Removing ``extra`` would persist ``vault`` beside its hidden protection (#4509)."""
+    before = _hide_a_removable_conflict_in_the_list_in_use(site, monkeypatch, variables)
+    in_use = site.in_use()
+
+    response = await _request(client, "remove", (site.home / "extra").resolve())
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "vault" in detail
+    assert f"once {' and '.join(variables)} no longer replaces" in detail
+    assert site.config_path.read_bytes() == before
+    assert site.in_use() == in_use
+    site.assert_untouched()
+    indexing = _load_without(monkeypatch, *variables)
+    assert [p.name for p in indexing.read_only_memory_dirs] == ["vault"]
+
+
+async def test_removing_the_overlapping_directory_itself_succeeds(
+    site, client, monkeypatch
+) -> None:
+    """Removing ``vault`` itself leaves only ``extra`` and loads once the env var is unset."""
+    _hide_a_removable_conflict_in_the_list_in_use(site, monkeypatch)
+
+    response = await _request(client, "remove", (site.home / "vault").resolve())
+
+    assert response.status_code == 200, response.text
+    indexing = _load_without(monkeypatch, PROTECTED_VAR)
+    assert [p.name for p in indexing.memory_dirs] == ["memories", "extra"]
+    assert [p.name for p in indexing.read_only_memory_dirs] == ["vault"]
+
+
+async def test_a_disjoint_remove_loads_again_once_the_variable_is_gone(
+    site, client, monkeypatch
+) -> None:
+    site.save(memory_dirs=site.dirs("mine", "more"), read_only_memory_dirs=site.dirs("vault"))
+    monkeypatch.setenv(PROTECTED_VAR, "[]")
+    site.start()
+
+    response = await _request(client, "remove", (site.home / "more").resolve())
+
+    assert response.status_code == 200, response.text
+    indexing = _load_without(monkeypatch, PROTECTED_VAR)
+    assert [p.name for p in indexing.memory_dirs] == ["mine"]
+    assert [p.name for p in indexing.read_only_memory_dirs] == ["vault"]
+
+
+async def test_a_remove_is_refused_when_the_saved_protection_cannot_be_read(
+    site, client, monkeypatch, caplog
+) -> None:
+    vault = site.dirs("vault\x1b[2J")
+    before = site.save(
+        memory_dirs=vault + site.dirs("more"),
+        read_only_memory_dirs=vault,
+    )
+    monkeypatch.setenv(PROTECTED_VAR, "[]")
+    site.start()
+
+    response = await _request(client, "remove", (site.home / "more").resolve())
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "could not be read" in detail and PROTECTED_VAR in detail
+    assert str(site.home) not in detail
+    logged = [r.getMessage() for r in caplog.records if "saved protection" in r.getMessage()]
+    assert len(logged) == 1
+    assert "\\x1b[2J" in logged[0] and "\x1b" not in logged[0]
+    assert site.config_path.read_bytes() == before
+    site.assert_untouched()
+
+
 async def test_a_project_conflict_under_its_own_variable_does_not_refuse(
     site, client, monkeypatch
 ) -> None:
