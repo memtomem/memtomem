@@ -143,6 +143,7 @@ DEFERRED_NS_SURFACES: frozenset[tuple[str, str, str]] = frozenset(
         ("recall.py", "mem_recall", "namespace"),
         ("reflection.py", "mem_reflect", "namespace"),
         ("verify_code.py", "mem_verify_code", "namespace"),
+        ("why.py", "mem_why", "namespace"),
         ("search.py", "mem_search", "namespace"),
         ("temporal.py", "mem_timeline", "namespace"),
         ("temporal.py", "mem_activity", "namespace"),

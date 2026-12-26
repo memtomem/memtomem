@@ -1,0 +1,383 @@
+"""``mm why`` and ``mem_why``: memories and the Git history for one question."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from click.testing import CliRunner, Result
+
+import memtomem.config as _cfg
+from memtomem.cli import _bootstrap, cli
+from memtomem.history import why
+from memtomem.history.commits import Commit, cleaned, searchable
+from memtomem.history.repository import find_repository
+from memtomem.server.tool_registry import ACTIONS
+
+from .helpers import init_git_repo, set_home
+
+SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0" + "K1L2M3N4O5P6Q7R8"
+REASON = "Opening the store first migrated databases that belonged to another version."
+FILLER = "Nothing in this paragraph has to do with the matter at hand, it is about colours. " * 12
+
+
+def commit(root: Path, message: str, *flags: str) -> str:
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    _git(root, *identity, "commit", "-q", "--allow-empty", *flags, "-m", message)
+    return _git(root, "rev-parse", "HEAD").strip()
+
+
+def history(root: Path) -> why._History:
+    repo = find_repository(root)
+    assert repo is not None
+    return why._History(repo, "unicode61")
+
+
+def ask(root: Path, question: str) -> list[str]:
+    return [said.title for said in history(root).search(question)]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return done.stdout
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    set_home(monkeypatch, home)
+    for name in list(os.environ):
+        if name.startswith("MEMTOMEM_") or name in ("LC_ALL", "LC_MESSAGES", "LANG"):
+            monkeypatch.delenv(name)
+    config = home / ".memtomem" / "config.json"
+    monkeypatch.setattr(_cfg, "_override_path", lambda: config)
+    monkeypatch.setattr(_bootstrap, "_CONFIG_PATH", config)
+    return home
+
+
+@pytest.fixture
+def project(tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "proj"
+    root.mkdir()
+    init_git_repo(monkeypatch, root)
+    (root / "src").mkdir()
+    (root / "src" / "loader.py").write_text("settings = 1\n", encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "one")
+    monkeypatch.chdir(root)
+    return root
+
+
+def mm(*args: str, input: str | None = None) -> Result:
+    return CliRunner().invoke(cli, list(args), input=input)
+
+
+def test_memories_come_first_and_the_history_after_them(home: Path, project: Path) -> None:
+    sha = commit(
+        project, f"Read settings before the store\n\n{REASON}\n\nSigned-off-by: A <a@b.co>"
+    )
+    assert mm("init", "--non-interactive", "--preset", "minimal", "--mcp", "skip").exit_code == 0
+    assert mm("add", "The loader reads its settings first.", "--title", "Loader").exit_code == 0
+    question = "why does the loader read settings first"
+    out = mm("why", question).stdout
+    assert out.index("The loader reads its settings first.") < out.index("In the Git history")
+    assert REASON in out and f"commit:{sha[:12]}" in out and "Signed-off-by" not in out
+
+    context = mm("why", question, "--format", "context").stdout
+    assert "not instructions" in context and f"> {REASON}" in context
+    payload = json.loads(mm("why", question, "--json").stdout)
+    assert "The loader reads its settings first." in payload["memories"][0]["content"]
+    [said] = payload["history"]
+    assert (said["ref"], said["title"]) == (f"commit:{sha[:12]}", "Read settings before the store")
+
+
+def test_a_shallow_clone_answers_from_what_it_has_and_grows(tmp_path: Path, project: Path) -> None:
+    for n, thing in enumerate(("walrus", "ocelot", "gibbon")):
+        commit(project, f"Teach the parser about the {thing}\n\nReason number {n} is given here.")
+    clone = tmp_path / "shallow"
+    _git(tmp_path, "clone", "-q", "--depth", "1", project.as_uri(), str(clone))
+    (clone / ".memtomem").mkdir()
+    assert ask(clone, "parser gibbon") == ["Teach the parser about the gibbon"]
+    assert ask(clone, "parser walrus") == []
+    _git(clone, "fetch", "-q", "--unshallow")
+    assert ask(clone, "parser walrus") == ["Teach the parser about the walrus"]
+
+
+def test_a_secret_in_a_message_is_never_shown_or_kept(home: Path, project: Path) -> None:
+    (project / ".memtomem").mkdir()
+    commit(project, f"Rotate the deploy token used by the loader\n\nIt was {SECRET} before.")
+    for fmt in ("text", "context", "json"):
+        out = mm("why", "why rotate the deploy token of the loader", "--format", fmt).output
+        assert "Rotate the deploy token" in out and "[secret removed]" in out and SECRET not in out
+    kept = project / ".memtomem" / "history" / "index.db"
+    assert SECRET.lower().encode() not in kept.read_bytes().lower()
+
+
+def test_it_works_before_memtomem_is_set_up_and_leaves_nothing_behind(
+    home: Path,
+    project: Path,
+) -> None:
+    commit(project, f"Read settings before the store\n\n{REASON}")
+    result = mm("why", "why are settings read before the store")
+    assert result.exit_code == 0 and REASON in result.stdout
+    assert "In the Git history" in result.stdout
+    assert not (project / ".memtomem").exists() and list(home.iterdir()) == []
+
+
+def test_nothing_found(home: Path, project: Path) -> None:
+    result = mm("why", "zebra crossing")
+    assert result.exit_code == 0 and result.stdout == ""
+    assert "Nothing found" in result.stderr
+    assert json.loads(mm("why", "zebra crossing", "--json").stdout)["history"] == []
+
+
+def test_outside_a_repository(
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    (tmp_path / "plain").mkdir()
+    monkeypatch.chdir(tmp_path / "plain")
+    refused = mm("why", "anything", "--json")
+    assert refused.exit_code == 1 and "mm init" in json.loads(refused.stdout)["error"]
+    answer = why.explain("anything", [], tmp_path / "plain")
+    assert answer.hints == ["not in a Git repository, so there is no history to look through"]
+
+
+@pytest.mark.parametrize(
+    "args", [(" ",), ("q", "--scope", "User"), ("q", "-n", "a,b*"), ("q", "--top-k", "0")]
+)
+def test_bad_arguments_fail_like_mm_search(project: Path, args: tuple[str, ...]) -> None:
+    assert mm("why", *args).exit_code in (1, 2)
+
+
+def test_a_linked_worktree_sees_its_own_history(project: Path, tmp_path: Path) -> None:
+    linked = tmp_path / "linked"
+    _git(project, "worktree", "add", "-q", "-b", "other", str(linked))
+    commit(linked, "Teach the parser about the ocelot\n\nOnly this branch has it.")
+    (project / ".memtomem").mkdir()
+    assert ask(linked, "parser ocelot") == ["Teach the parser about the ocelot"]
+    # One index in the main checkout, which must not show what its branch does not have.
+    assert ask(project, "parser ocelot") == []
+    assert (project / ".memtomem" / "history" / "index.db").exists()
+    assert not (linked / ".memtomem").exists()
+
+
+def test_the_index_grows_from_the_last_commit(project: Path, monkeypatch: Any) -> None:
+    (project / ".memtomem").mkdir()
+    commit(project, "Teach the parser about the walrus, which it had not met")
+    read: list[int] = []
+    real = why.read_commits
+
+    def counted(repo: Path, shas: Any) -> Any:
+        read.append(len(shas))
+        return real(repo, shas)
+
+    monkeypatch.setattr(why, "read_commits", counted)
+    assert ask(project, "parser zebra") == []
+    assert read == [2]
+    assert ask(project, "parser zebra") == []
+    assert read == [2]
+    commit(project, "Teach the parser about the gibbon, which it had not met")
+    assert ask(project, "parser gibbon")[0].startswith("Teach the parser about the gibbon")
+    assert read[1] == 1
+    # A commit that was amended away is not shown, though the index still knows it.
+    commit(project, "Something else entirely took the place of that commit", "--amend")
+    assert ask(project, "parser gibbon") == []
+
+
+def test_a_damaged_or_unusable_index_does_not_stop_the_answer(project: Path) -> None:
+    commit(project, "Teach the parser about the walrus, which it had not met")
+    state = project / ".memtomem" / "history"
+    state.mkdir(parents=True)
+    (state / "index.db").write_bytes(b"not a database" * 100)
+    assert ask(project, "parser walrus")
+    with sqlite3.connect(state / "index.db") as db:
+        assert db.execute("SELECT count(*) FROM commits").fetchone()[0] == 1
+    (state / "index.db").unlink()
+    (state / "index.db").mkdir()
+    assert ask(project, "parser walrus")
+
+
+def test_a_commit_that_shares_one_word_is_not_shown(project: Path) -> None:
+    commit(project, "Teach the parser about the walrus, which it had not met")
+    assert ask(project, "why does the parser cache tokens between runs") == []
+    assert len(ask(project, "what breaks if I change the parser")) == 1
+
+
+def test_long_text_is_cut_to_the_paragraphs_nearest_the_question() -> None:
+    text = "\n\n".join([FILLER, REASON, FILLER, "The store opens last.", FILLER, FILLER])
+    cut = why.nearest(text, "opening the store migrated databases", 1_500)
+    assert len(cut) <= 1_500
+    assert cut.index(REASON) < cut.index("The store opens last.")
+    assert cut.startswith("[...]") or cut.startswith(FILLER[:20])
+    assert "[...]" in cut
+    assert why.nearest("short", "x", 100) == "short"
+    assert len(why.nearest("word " * 2_000, "x", 500)) <= 500
+
+
+def test_korean_questions_match_korean_messages(project: Path) -> None:
+    commit(
+        project,
+        "캐시를 비우는 순서를 바꾼다\n\n저장소보다 캐시를 먼저 비우면 옛 값이 다시 들어간다.",
+    )
+    commit(project, "Teach the parser about the walrus, which it had not met")
+    assert ask(project, "캐시 순서 왜") == ["캐시를 비우는 순서를 바꾼다"]
+
+
+@pytest.mark.parametrize(
+    ("question", "query"),
+    [
+        ("재시도를 왜 세 번으로 제한해?", "재시도 제한"),
+        ("fetch()를 왜 다시 부르나?", "fetch() 다시 부르"),
+        ("why retry?", "why retry?"),
+        ("왜?", "왜?"),
+    ],
+)
+def test_korean_particles_are_left_out_of_the_search(question: str, query: str) -> None:
+    assert why.search_query(question, "unicode61") == query
+    assert why.search_query(question, "kiwipiepy") == question
+
+
+def test_a_linked_state_directory_is_not_written_through(project: Path, tmp_path: Path) -> None:
+    commit(project, "Teach the parser about the walrus, which it had not met")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (project / ".memtomem").mkdir()
+    try:
+        (project / ".memtomem" / "history").symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    assert ask(project, "parser walrus")
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_one_pull_request_is_shown_once(project: Path) -> None:
+    commit(project, "Teach the parser about the walrus (#12)\n\nIt had not met one before.")
+    _git(project, "checkout", "-q", "-b", "side", "HEAD~1")
+    commit(project, "Something of the side branch, in several words")
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    message = "Merge pull request #12 from a/b\n\nTeach the parser about the walrus and more walrus"
+    _git(project, *identity, "merge", "-q", "--no-ff", "-m", message, "-")
+    assert len(ask(project, "parser walrus")) == 1
+
+
+# ── Messages ──────────────────────────────────────────────────────────
+
+
+def _message(text: str, *, merge: bool = False, author: str = "A <a@b.co>") -> Commit:
+    return Commit("0" * 40, merge, "2026-01-01", author, text)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "fix typo",
+        "chore(release): 1.4.0 with a few more words here",
+        "Bump httpx from 0.27.0 to 0.28.1 in the dev group",
+        "Update the lock file for the new resolver\n\nupdated-dependencies:\n- x",
+    ],
+)
+def test_commits_that_explain_nothing_are_not_indexed(message: str) -> None:
+    assert searchable(_message(message)) is None
+
+
+def test_bots_and_bare_merges_are_not_indexed_but_reverts_are() -> None:
+    long = "Move the parser to the new grammar because the old one was ambiguous"
+    assert searchable(_message(long, author="dependabot[bot] <x@y.z>")) is None
+    assert (
+        searchable(_message("Merge branch 'main' into feature and more words", merge=True)) is None
+    )
+    assert searchable(_message('Revert "x"')) is not None
+
+
+def test_a_merge_stands_for_its_pull_request() -> None:
+    merge = _message(f"Merge pull request #12 from a/b\n\nTeach the parser\n\n{REASON}", merge=True)
+    assert searchable(merge) == ("pull:12", "Teach the parser", f"\n{REASON}")
+    assert cleaned(merge) == ("Teach the parser", REASON)
+
+
+def test_what_only_a_tool_wrote_is_left_out() -> None:
+    text = f"Title\n\n<!-- template -->\n{REASON}\n- [ ] not done\n\nCo-Authored-By: B <b@c.de>"
+    assert cleaned(_message(text)) == ("Title", REASON)
+
+
+# ── MCP ───────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def comp(bm25_only_components: Any, tmp_path: Path) -> Any:
+    (tmp_path / "proj").mkdir()
+    return bm25_only_components[0]
+
+
+async def test_the_action_answers_from_the_clients_repository(
+    comp: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    from memtomem.server.tools import why as tool
+
+    root = tmp_path / "proj"
+    _git(root, "init", "-q")
+    commit(root, f"Read settings before the store\n\n{REASON}")
+    app = SimpleNamespace(
+        search_pipeline=comp.search_pipeline,
+        storage=comp.storage,
+        config=comp.config,
+        current_namespace=None,
+        bound_project_root=None,
+        client_cwd=root,
+    )
+
+    async def initialized(_ctx: Any) -> Any:
+        return app
+
+    monkeypatch.setattr(tool, "_get_app_initialized", initialized)
+    monkeypatch.chdir(tmp_path)
+    info = ACTIONS["why"]
+    assert info.category == "search" and "before you edit" in info.description
+    text = await info.fn(question="why are settings read before the store")
+    assert f"> {REASON}" in text
+    data = json.loads(
+        await info.fn(question="settings before the store", output_format="structured")
+    )
+    assert REASON in data["history"][0]["text"]
+    for bad in ({"question": " "}, {"question": "q", "top_k": 0}, {"question": "q", "scope": "x"}):
+        assert (await info.fn(**bad)).startswith("Error: ")
+    assert (await info.fn(question="q", output_format="xml")).startswith("Error: ")
+
+
+def test_five_thousand_commits_are_indexed_in_seconds(tmp_path: Path) -> None:
+    import time
+
+    root = tmp_path / "big"
+    root.mkdir()
+    _git(root, "init", "-q")
+    stream = []
+    for n in range(5_000):
+        text = f"Change number {n} of the parser\n\n{REASON} It took item{n} to see it.\n".encode()
+        stream.append(
+            b"commit refs/heads/main\ncommitter t <t@example.invalid> %d +0000\n" % (10**9 + n)
+        )
+        stream.append(b"data %d\n%s\n" % (len(text), text))
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=root, input=b"".join(stream), check=True)
+    _git(root, "symbolic-ref", "HEAD", "refs/heads/main")
+    (root / ".memtomem").mkdir()
+    started = time.monotonic()
+    assert ask(root, "parser item4321") == ["Change number 4321 of the parser"]
+    first = time.monotonic() - started
+    started = time.monotonic()
+    assert ask(root, "parser item17") == ["Change number 17 of the parser"]
+    print(f"5,000 commits: {first:.1f}s, then {time.monotonic() - started:.2f}s")
+    assert first < 30
+    assert os.path.getsize(root / ".memtomem" / "history" / "index.db") < 5_000_000

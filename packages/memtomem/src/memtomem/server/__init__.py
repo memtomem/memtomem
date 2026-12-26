@@ -179,6 +179,7 @@ from memtomem.server.tools.session import mem_session_start, mem_session_end, me
 from memtomem.server.tools.project_bind import mem_project_bind
 from memtomem.server.tools.update_coverage import mem_update_coverage
 from memtomem.server.tools.verify_code import mem_verify_code
+from memtomem.server.tools.why import mem_why
 from memtomem.server.tools.scratch import mem_scratch_set, mem_scratch_get, mem_scratch_promote
 from memtomem.server.tools.procedure import mem_procedure_save, mem_procedure_list
 from memtomem.server.tools.decision_record import mem_decision_record
