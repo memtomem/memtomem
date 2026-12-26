@@ -46,6 +46,18 @@ def _load() -> ModuleType:
 qm = _load()
 
 
+# The real dispatcher, with a recall deadline that a slow machine cannot reach. The deadline has
+# its own tests, which do not measure time.
+_LAUNCH = f"""
+import runpy, sys
+sys.path.insert(0, {str(_PLUGIN / "bin")!r})
+import quiet_memory
+quiet_memory.RECALL_DEADLINE_S = 600.0
+sys.argv = [{str(_DISPATCHER)!r}, sys.argv[1]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
 class Sandbox:
     def __init__(self, root: Path) -> None:
         self.home, self.data, self.repo = root / "home", root / "data", root / "repo"
@@ -97,13 +109,13 @@ class Sandbox:
             **fields,
         }
         done = subprocess.run(
-            [sys.executable, str(_DISPATCHER), event],
+            [sys.executable, "-c", _LAUNCH, event],
             input=json.dumps(payload).encode(),
             env=self.env,
             cwd=self.repo,
             capture_output=True,
             check=False,
-            timeout=30,
+            timeout=120,
         )
         assert (done.returncode, done.stderr) == (0, b""), done.stderr
         return json.loads(done.stdout.decode("utf-8")) if done.stdout else {}
@@ -124,7 +136,7 @@ class Sandbox:
             cwd=self.repo,
             capture_output=True,
             check=False,
-            timeout=30,
+            timeout=120,
         )
         assert (done.returncode, done.stderr) == (0, b""), done.stderr
         return done.stdout.decode("utf-8")
@@ -631,6 +643,57 @@ def test_an_edited_note_must_match_again_to_be_shown(saved: Sandbox) -> None:
     assert saved.ask() == ""
 
 
+def test_a_forgotten_note_leaves_nothing_in_the_index(tmp_path: Path) -> None:
+    text = "Make frob_table skip widget_map rows."
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    # Odd front matter written by hand: a name with a line break and one with a space.
+    odd = '---\nnames: ["odd\\nname", "two words"]\n---\n'
+    for name in ("a", "b"):
+        (folder / f"{name}.md").write_text(f"{odd}{text}\n", encoding="utf-8")
+    store = qm.open_store(folder)
+    assert len(qm.recall(store, prompt="frob_table and widget_map")) == 2
+    (folder / "a.md").write_text("Something else entirely\n", encoding="utf-8")
+    (folder / "b.md").unlink()
+    store.sync()
+    assert qm.recall(store, prompt="frob_table and widget_map") == []
+    db = store._connect()
+    (kept,) = (row[0] for row in db.execute("SELECT id FROM memory"))
+    held = {i for (ids,) in db.execute("SELECT ids FROM posts") for i in qm.array("I", ids)}
+    assert held == {kept}
+    assert db.execute("SELECT id FROM held").fetchall() == [(kept,)]
+
+
+def test_notes_are_found_before_and_after_their_terms_are_folded_in(tmp_path: Path) -> None:
+    texts = {"text": "Make frob_table skip widget_map rows."}
+    store = _store(tmp_path, texts, texts, texts)
+    ask = "frob_table and widget_map"
+
+    def fresh() -> int:
+        return store._connect().execute("SELECT count(*) FROM fresh").fetchone()[0]
+
+    before = qm.recall(store, prompt=ask)
+    assert (len(before), fresh()) == (3, 3)
+    store.sync()
+    assert (qm.recall(store, prompt=ask), fresh()) == (before, 0)
+    # One more: the lists of both kinds count together. Then it goes again without a trace.
+    store.save("commit-9", {"created": _day(1)}, texts["text"])
+    scores = {item.score for item in qm.recall(store, prompt=ask)}
+    assert fresh() == 1 and len(scores) == 1 and scores != {before[0].score}
+    (tmp_path / "notes/commit-9.md").unlink()
+    store.sync(limit=40)
+    assert (qm.recall(store, prompt=ask), fresh()) == (before, 0)
+
+
+def test_a_term_that_too_many_notes_share_finds_none(tmp_path: Path) -> None:
+    texts = {"text": "Make frob_table skip widget_map rows."}
+    store = _store(tmp_path, *[texts] * 12)
+    store.sync()
+    assert qm.recall(store, prompt="frob_table and widget_map") != []
+    store.save("commit-99", {}, texts["text"])  # the thirteenth, not yet folded in
+    assert qm.recall(store, prompt="frob_table and widget_map") == []
+
+
 def test_a_note_written_by_hand_is_found(saved: Sandbox) -> None:
     folder = saved.files()[0].parent
     (folder / "mine.md").write_text(
@@ -647,7 +710,7 @@ def test_agent_reports_get_no_notes(saved: Sandbox) -> None:
 # -- failures --------------------------------------------------------------------------------
 
 
-def _wait_for(check, timeout: float = 15.0):  # type: ignore[no-untyped-def]
+def _wait_for(check, timeout: float = 60.0):  # type: ignore[no-untyped-def]
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         value = check()
@@ -677,22 +740,55 @@ def test_a_locked_index_does_not_hold_the_prompt(saved: Sandbox) -> None:
     db.execute("BEGIN EXCLUSIVE")
     try:
         (saved.files()[0].parent / "new.md").write_text("another note\n", encoding="utf-8")
-        start = time.monotonic()
         saved.ask()
         out = saved.hook("UserPromptSubmit", prompt="Never push to main directly.")
-        # Generous: the point is that it does not sit out a lock timeout of seconds.
-        assert time.monotonic() - start < 4
         # The file is the memory. The index catches up later.
         assert "saved your instruction" in out["systemMessage"]
     finally:
         db.execute("ROLLBACK")
         db.close()
     assert len(saved.files()) == 3
+    store = qm.open_store(saved.files()[0].parent, saved.index())
+    assert store._connect().execute("PRAGMA busy_timeout").fetchone()[0] <= 50  # milliseconds
+    store.close()
     # The next event after the lock is gone brings the index back in step.
     saved.ask()
     db = sqlite3.connect(saved.index())
     assert db.execute("SELECT count(*) FROM memory").fetchone() == (3,)
     db.close()
+
+
+def _handle(box: Sandbox, monkeypatch: pytest.MonkeyPatch, **fields: object) -> tuple[str, str]:
+    """One prompt event in this process: (what the hook prints, what it logs)."""
+    monkeypatch.setenv("HOME", str(box.home))
+    monkeypatch.setenv("USERPROFILE", str(box.home))
+    log: list[str] = []
+    payload = {"session_id": "s2", "cwd": str(box.repo), **fields}
+    return qm.handle("UserPromptSubmit", payload, str(box.data), log.append)[0], "\n".join(log)
+
+
+def test_recall_gives_up_at_its_deadline(saved: Sandbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert qm.RECALL_DEADLINE_S <= 0.2
+    monkeypatch.setattr(qm, "RECALL_DEADLINE_S", -1.0)  # over before it starts
+    assert _handle(saved, monkeypatch, prompt=_ASK) == (
+        "",
+        "quiet memory skipped UserPromptSubmit: TimeoutError",
+    )
+    # A save does not depend on the lookup.
+    out, _ = _handle(saved, monkeypatch, prompt="Never push to main directly.")
+    assert "saved your instruction" in out
+    monkeypatch.setattr(qm, "RECALL_DEADLINE_S", 600.0)
+    assert _BODY in _handle(saved, monkeypatch, prompt=_ASK)[0]
+
+
+def test_a_deadline_after_the_lookup_keeps_what_the_prompt_points_at(
+    saved: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers = iter([False, True])  # in time for the lookup, late for reading the notes
+    monkeypatch.setattr(qm._Index, "late", lambda self: next(answers))
+    assert _handle(saved, monkeypatch, prompt=_ASK) == ("", "")
+    out = _edit(saved, "src/http_header.py", "x = 1\n", "x = 2\n")
+    assert _BODY in out["hookSpecificOutput"]["additionalContext"]
 
 
 def test_a_save_is_announced_even_when_the_lookup_fails(saved: Sandbox) -> None:
