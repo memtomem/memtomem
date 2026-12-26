@@ -1479,13 +1479,13 @@ class IndexEngine:
         return (self._registry.supported_extensions() & configured) - NEVER_INDEX_EXTENSIONS
 
     def is_unsupported_file(self, path: Path) -> bool:
-        """Whether *path* is a file whose extension the indexer takes no content from.
+        """Whether *path* is a file no chunker takes, so indexing it stores nothing.
 
-        A directory walk filters by extension, but a file named directly is
-        walked whatever its extension and yields no chunks. Callers that report
-        such a run use this to say so.
+        The lookup is the one an index run makes on the file it reads, not the
+        extensions a directory walk looks for: a file named directly is indexed
+        whenever its type has a chunker, configured for discovery or not.
         """
-        return path.is_file() and path.suffix.lower() not in self.active_extensions()
+        return path.is_file() and self._registry.get(resolve_path(path).suffix) is None
 
     def _chunk_projected_content(self, file_path: Path, content: str) -> list[Chunk]:
         if self._config.hard_max_chunk_tokens and file_path.suffix.lower() in ALL_CODE_EXTENSIONS:

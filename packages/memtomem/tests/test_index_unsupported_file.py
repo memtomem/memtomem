@@ -54,6 +54,28 @@ def test_the_opt_in_the_message_names_makes_the_file_searchable(home: Path) -> N
     assert "purple walrus" in runner.invoke(cli, ["search", "walrus"]).stdout
 
 
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("q.sql", "-- purple walrus\nCREATE TABLE walrus (id INT);\n"),
+        ("guide.rst", "Walrus\n======\n\nThe purple walrus sleeps.\n"),
+    ],
+)
+def test_a_type_a_walk_skips_but_a_chunker_takes_is_indexed(
+    home: Path, name: str, text: str
+) -> None:
+    """The default discovery extensions do not decide about a file named directly."""
+    file = home / name
+    file.write_text(text, encoding="utf-8")
+    runner = CliRunner()
+
+    result = runner.invoke(cli, ["index", str(file)])
+
+    assert result.exit_code == 0, result.output
+    assert "Indexed 1 file(s)" in result.stdout
+    assert name in runner.invoke(cli, ["search", "walrus"]).stdout
+
+
 def test_never_indexed_extension_gets_no_opt_in_advice(home: Path) -> None:
     file = home / "poetry.lock"
     file.write_text("x", encoding="utf-8")
@@ -75,11 +97,17 @@ def test_supported_file_and_directory_are_unaffected(home: Path) -> None:
         assert "Indexed 1 file(s)" in result.stdout
 
 
-async def test_debounce_drain_calls_it_skipped(components, memory_dir: Path) -> None:
-    file = memory_dir / "notes.jsonl"
-    file.write_text("{}\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("name", "text", "outcome"),
+    [("notes.jsonl", "{}\n", "skipped"), ("q.sql", "CREATE TABLE t (id INT);\n", "indexed")],
+)
+async def test_debounce_drain_calls_it_skipped(
+    components, memory_dir: Path, name: str, text: str, outcome: str
+) -> None:
+    file = memory_dir / name
+    file.write_text(text, encoding="utf-8")
 
-    assert await _make_indexer(components)(str(file), None, False) == "skipped"
+    assert await _make_indexer(components)(str(file), None, False) == outcome
 
 
 async def test_mem_index_reports_an_error(
