@@ -128,6 +128,29 @@ def test_auto_namespace_skips_the_root_under_another_spelling(
     assert namespace(other / "topic" / "note.md") == "topic"
 
 
+@pytest.mark.parametrize("walked_as_configured", [True, False])
+def test_a_nested_worktree_is_skipped_under_another_root_spelling(
+    roots, bm25_only_components, walked_as_configured
+):
+    """Git recorded the checkout under one spelling; the root is configured under the other."""
+    named, other, same = roots
+    checkout = other / "wt"
+    admin = other / ".git" / "worktrees" / "wt"
+    checkout.mkdir()
+    admin.mkdir(parents=True)
+    (checkout / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / "gitdir").write_text(f"{checkout / '.git'}\n", encoding="utf-8")
+    for directory in (named, other, checkout):
+        (directory / "note.md").write_text("text", encoding="utf-8")
+    comp, _ = bm25_only_components
+    engine = comp.index_engine
+    engine._config.memory_dirs = [named]
+
+    walked = named if walked_as_configured else other
+    found = engine.discover_indexable_files(walked)
+    assert found == ([walked / "note.md"] if same or walked_as_configured else [])
+
+
 def test_unicode_alias_keeps_the_original_suffix(tmp_path):
     named, other = tmp_path / "Straße", tmp_path / "STRASSE"
     named.mkdir()

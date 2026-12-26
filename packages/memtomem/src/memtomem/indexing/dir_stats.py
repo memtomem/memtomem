@@ -215,7 +215,9 @@ def _is_linked_worktree(directory: Path) -> bool:
     if not pointed.is_absolute():
         pointed = admin / pointed
     try:
-        return pointed.resolve() == (directory / ".git").resolve()
+        # Git recorded one case spelling; the walk may use another (#2499).
+        marker = str((directory / ".git").resolve())
+        return root_relative_path(str(pointed.resolve()), marker) == ""
     except (OSError, ValueError, RuntimeError):
         # ``RuntimeError``: a symlink loop on the way to the target (3.12).
         # ``ValueError``: an embedded NUL the filesystem never sees.
