@@ -1847,6 +1847,7 @@ def _component_for(
     model: str | None,
     holder: object | None,
     enabled: bool,
+    artifact_path: str = "",
 ) -> ModelComponent:
     """Build a ``ModelComponent`` snapshot for one lazy loader.
 
@@ -1857,6 +1858,7 @@ def _component_for(
     """
     from memtomem.embedding.aliases import approx_size_mb, resolve_embedder_id
     from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
+    from memtomem.embedding.memtomem_small import loads_from_directory
     from memtomem.embedding.readiness import model_snapshot_present
 
     if not enabled or provider not in _INTROSPECTABLE_PROVIDERS or holder is None:
@@ -1871,7 +1873,7 @@ def _component_for(
     if fastembed_id:
         try:
             cache_dir = resolve_fastembed_cache_dir()
-            cache_present = model_snapshot_present(cache_dir, fastembed_id)
+            cache_present = model_snapshot_present(cache_dir, fastembed_id, artifact_path)
         except Exception:
             # Resolving the cache dir or stat'ing it should never raise in
             # practice; fall through to ``cache_present=False`` so the
@@ -1891,7 +1893,8 @@ def _component_for(
     elif load_error:
         state = "error"
     elif loading:
-        state = "downloading" if not cache_present else "loading"
+        local = loads_from_directory(fastembed_id or "", artifact_path)
+        state = "loading" if cache_present or local else "downloading"
     else:
         state = "cold"
 
@@ -1926,6 +1929,7 @@ async def get_model_readiness(
         model=emb_cfg.model,
         holder=embedder,
         enabled=True,
+        artifact_path=getattr(emb_cfg, "onnx_artifact_path", ""),
     )
 
     # Reranker: lives on the SearchPipeline. ``app.state.search_pipeline``

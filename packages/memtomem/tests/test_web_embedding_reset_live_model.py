@@ -201,6 +201,27 @@ async def test_a_reset_after_a_live_model_change_is_refused_until_the_restart(si
         assert _vectors(server) == [_stored_vector("model-b")] * len(old_vectors)
 
 
+async def test_a_reset_to_a_local_model_whose_file_is_gone_keeps_the_vectors(
+    site, tmp_path, monkeypatch
+) -> None:
+    """Nothing could re-embed what the reset would delete."""
+    pytest.importorskip("tokenizers")
+    from .test_memtomem_small import _write_model
+
+    model = _write_model(tmp_path / "model", monkeypatch)
+    site.configure(
+        {"provider": "onnx", "model": "memtomem-embed-small", "onnx_artifact_path": str(model)}
+    )
+    async with site.serve() as server:
+        await _index(server, site)
+        stamp, vectors = _stamp(server), _vectors(server)
+        assert vectors
+        (model / "model.onnx").unlink()
+        resp = await server.client.post("/api/embedding-reset")
+        assert (resp.status_code, _stamp(server), _vectors(server)) == (409, stamp, vectors)
+        assert "has no model.onnx" in resp.json()["detail"]
+
+
 @pytest.mark.parametrize(
     ("start", "edited", "names"),
     [

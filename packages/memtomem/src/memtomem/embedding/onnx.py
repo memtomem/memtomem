@@ -740,9 +740,12 @@ class OnnxEmbedder:
         # identical to a single submission (numerical parity — fastembed pads
         # per batch, so moved boundaries could shift float results) and a
         # concurrent ``set_onnx_batch_size`` applies to the next call only.
-        batch_size = self._onnx_batch_size
+        # memtomem's own model always runs one text at a time, so its slices must not
+        # grow with the setting: a queued query would wait for all of them.
+        small = is_memtomem_small(self._config.model)
+        batch_size = 1 if small else self._onnx_batch_size
         # Both models' chunkers keep passages inside 512 tokens.
-        chunk_profile = is_e5(self._config.model) or is_memtomem_small(self._config.model)
+        chunk_profile = is_e5(self._config.model) or small
         sub = (
             max(batch_size, (8 // batch_size) * batch_size)
             if chunk_profile

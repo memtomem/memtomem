@@ -10,9 +10,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from memtomem._file_access import expand_setting_path
+
+if TYPE_CHECKING:
+    from memtomem.config import EmbeddingConfig
 
 MEMTOMEM_SMALL_MODEL = "memtomem-embed-small"
 # Where the files are published. Not decided yet: with ``None`` they load only from
@@ -73,6 +76,24 @@ def memtomem_small_policy() -> str:
     )
 
 
+def loads_from_directory(model: str, artifact_path: str) -> bool:
+    """Whether this model's files come from a local directory, never from a download."""
+    return is_memtomem_small(model) and (bool(artifact_path) or MEMTOMEM_SMALL_HUB_REPO is None)
+
+
+def check_local_files(embedding: EmbeddingConfig) -> None:
+    """Raise ``ValueError`` when the directory *embedding* loads from is unusable.
+
+    Called before work that cannot be undone or would fail later: startup, a reset
+    that deletes vectors, ``mm init``. Never downloads, and does nothing for another
+    model. The checksums are cached by size and mtime, so a repeat costs two ``stat``.
+    """
+    if embedding.provider.lower() == "onnx" and loads_from_directory(
+        embedding.model, embedding.onnx_artifact_path
+    ):
+        memtomem_small_snapshot(embedding.onnx_artifact_path)
+
+
 def memtomem_small_snapshot(artifact_path: str) -> Path:
     """The directory holding both files, each checked against its pin.
 
@@ -100,7 +121,7 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
     if missing:
         raise ValueError(
             f"embedding.onnx_artifact_path has no {' or '.join(missing)}; "
-            f"{MEMTOMEM_SMALL_MODEL} needs both model.onnx and tokenizer.json there"
+            f"{MEMTOMEM_SMALL_MODEL} needs both model.onnx and tokenizer.json there."
         )
     try:
         verify_pinned_files(root, MEMTOMEM_SMALL_SHA256)
@@ -108,7 +129,7 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
         raise ValueError(
             f"the files in embedding.onnx_artifact_path are not the {MEMTOMEM_SMALL_MODEL} "
             "files this memtomem version expects (checksum mismatch); use the files released "
-            "for this version"
+            "for this version."
         ) from exc
     return root
 

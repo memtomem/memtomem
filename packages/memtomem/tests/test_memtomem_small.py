@@ -7,7 +7,9 @@ stand-in ORT session. The last tests run the real model and are opt-in through
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -191,19 +193,47 @@ def test_a_decided_repository_is_downloaded_and_checked(
         small.memtomem_small_snapshot("")
 
 
-def test_readiness_never_calls_a_local_load_a_download(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(readiness, "MEMTOMEM_SMALL_HUB_REPO", None)
-    assert readiness.model_snapshot_present(tmp_path, _NAME)
+def test_readiness_looks_where_the_loader_does(model_dir, tmp_path, monkeypatch) -> None:
+    def present(artifact: Path | str = "") -> bool:
+        return readiness.model_snapshot_present(tmp_path, _NAME, str(artifact))
+
+    monkeypatch.setattr(small, "MEMTOMEM_SMALL_HUB_REPO", None)
+    assert present(model_dir)
+    assert not present()
+    for name in _FILES:
+        data = (model_dir / name).read_bytes()
+        (model_dir / name).unlink()
+        assert not present(model_dir)
+        (model_dir / name).write_bytes(data)
+
+    monkeypatch.setattr(small, "MEMTOMEM_SMALL_HUB_REPO", "example/repo")
     monkeypatch.setattr(readiness, "MEMTOMEM_SMALL_HUB_REPO", "example/repo")
     monkeypatch.setattr(readiness, "MEMTOMEM_SMALL_HUB_REVISION", "abc")
-    assert not readiness.model_snapshot_present(tmp_path, _NAME)
+    assert not present()
     snapshot = tmp_path / "models--example--repo" / "snapshots" / "abc"
     snapshot.mkdir(parents=True)
     for name in _FILES:
         (snapshot / name).write_bytes(b"")
-    assert readiness.model_snapshot_present(tmp_path, _NAME)
+    assert present()
+    # A configured directory is what loads, published or not.
+    assert not present(tmp_path / "elsewhere")
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_the_readiness_route_reads_the_configured_directory(model_dir, complete: bool) -> None:
+    from memtomem.web.routes.system import _component_for
+
+    if not complete:
+        (model_dir / "model.onnx").unlink()
+    component = _component_for(
+        provider="onnx",
+        model=_NAME,
+        holder=SimpleNamespace(_model=None, _loading=True, _load_error=None),
+        enabled=True,
+        artifact_path=str(model_dir),
+    )
+    assert component.cache_present is complete
+    assert component.state == "loading"  # Never "downloading": it is local either way.
 
 
 # -- chunk budget ------------------------------------------------------------
@@ -229,7 +259,7 @@ def test_chunks_are_budgeted_with_its_own_tokenizer(model_dir: Path) -> None:
     (model_dir / "tokenizer.json").write_text(
         (model_dir / "tokenizer.json").read_text(encoding="utf-8") + "\n", encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="chunk tokenizer checksum differs"):
+    with pytest.raises(ValueError, match="not the memtomem-embed-small files"):
         validate_budget_configuration(config)
 
 
@@ -340,6 +370,19 @@ async def test_a_vector_never_depends_on_its_neighbours(session: Path, batch_siz
     await embedder.close()
 
 
+async def test_a_large_batch_setting_does_not_hold_up_a_query(session: Path) -> None:
+    """A queued query runs between slices, so a slice stays short."""
+    embedder = _embedder(session, onnx_batch_size=256)
+    slices: list[int] = []
+    embed = embedder._embed_sync
+    embedder._embed_sync = lambda texts, *args, **kw: (
+        slices.append(len(texts)) or embed(texts, *args, **kw)
+    )
+    await embedder.embed_texts(["alpha"] * 20)
+    assert slices == [8, 8, 4]
+    await embedder.close()
+
+
 async def test_an_oversized_passage_is_refused_and_a_query_truncated(session, caplog) -> None:
     embedder = _embedder(session)
     with pytest.raises(EmbeddingError, match=f"{_NAME} input exceeds 512 tokens"):
@@ -368,37 +411,150 @@ async def test_a_load_that_cannot_work_tells_the_caller_why(session, change, mes
     await embedder.close()
 
 
+def _store_config(root: Path | str, tmp_path: Path) -> Mem2MemConfig:
+    notes = tmp_path / "notes"
+    notes.mkdir(exist_ok=True)
+    return Mem2MemConfig(
+        storage={"sqlite_path": tmp_path / "store.db"},
+        indexing={"memory_dirs": [notes]},
+        embedding={"provider": "onnx", "model": _NAME, "onnx_artifact_path": str(root)},
+    )
+
+
+async def _open(config: Mem2MemConfig) -> Any:
+    from memtomem.runtime import create_components
+
+    return await create_components(config, load_ambient_config=False, entity_backfill=False)
+
+
+async def _index_one_note(root: Path, tmp_path: Path) -> dict[Any, list[float]]:
+    """Index a note with the stand-in model and return its vectors."""
+    from memtomem.runtime import close_components
+
+    config = _store_config(root, tmp_path)
+    (tmp_path / "notes" / "a.md").write_text("# alpha\n\nbeta gamma\n", encoding="utf-8")
+    components = await _open(config)
+    try:
+        stats = await components.index_engine.index_path(tmp_path / "notes", recursive=True)
+        assert (stats.errors, stats.indexed_chunks) == ((), 1)
+        ids = [str(chunk) for chunk in stats.new_chunk_ids]
+        vectors = await components.storage.get_embeddings_for_chunks(ids)
+        assert len(vectors) == 1 and components.storage.embedding_mismatch is None
+        return vectors
+    finally:
+        await close_components(components)
+
+
 async def test_new_weights_are_not_mixed_into_an_existing_index(
     session: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from memtomem.runtime import close_components, create_components
+    from memtomem.runtime import close_components
 
-    def config() -> Mem2MemConfig:
-        return Mem2MemConfig(
-            storage={"sqlite_path": tmp_path / "store.db"},
-            indexing={"memory_dirs": [notes]},
-            embedding={"provider": "onnx", "model": _NAME, "onnx_artifact_path": str(session)},
-        )
-
-    async def open_store() -> Any:
-        return await create_components(config(), load_ambient_config=False, entity_backfill=False)
-
-    notes = tmp_path / "notes"
-    notes.mkdir()
-    (notes / "a.md").write_text("# alpha\n\nbeta gamma\n", encoding="utf-8")
-    components = await open_store()
-    try:
-        await components.index_engine.index_path(notes, recursive=True)
-        assert components.storage.embedding_mismatch is None
-    finally:
-        await close_components(components)
+    before = await _index_one_note(session, tmp_path)
+    assert all(any(vector) for vector in before.values())
 
     (session / "model.onnx").write_bytes(b"newer graph")
     digest = hashlib.sha256(b"newer graph").hexdigest()
     monkeypatch.setitem(small.MEMTOMEM_SMALL_SHA256, "model.onnx", digest)
-    components = await open_store()
+    (tmp_path / "notes" / "b.md").write_text("# delta\n\nalpha\n", encoding="utf-8")
+    components = await _open(_store_config(session, tmp_path))
     try:
         assert components.storage.embedding_mismatch is not None
+        stats = await components.index_engine.index_path(tmp_path / "notes", recursive=True)
+        assert stats.errors and stats.indexed_chunks == 0
+        stamp = await components.storage.read_embedding_stamp_fresh()
+        after = await components.storage.get_embeddings_for_chunks([str(key) for key in before])
+        assert stamp["vectors"] == 1 and after == before
+    finally:
+        await close_components(components)
+
+
+# -- a local directory that cannot be used -----------------------------------
+
+
+def _break(root: Path, how: str) -> None:
+    name, _, change = how.partition(" ")
+    if change == "missing":
+        (root / name).unlink()
+    else:
+        (root / name).write_bytes(b"{ not the released file")
+
+
+_BROKEN = ["model.onnx missing", "model.onnx changed", "tokenizer.json missing"]
+_BROKEN += ["tokenizer.json changed"]
+
+
+@pytest.mark.parametrize("how", _BROKEN)
+async def test_startup_refuses_an_unusable_directory(session, tmp_path, how: str) -> None:
+    _break(session, how)
+    with pytest.raises(ValueError, match="embedding.onnx_artifact_path") as refused:
+        await _open(_store_config(session, tmp_path))
+    assert str(session) not in str(refused.value)
+
+
+@pytest.mark.parametrize("how", [*_BROKEN, "no directory"])
+def test_the_cli_reset_keeps_the_vectors(session, tmp_path, monkeypatch, how: str) -> None:
+    from click.testing import CliRunner
+
+    from memtomem.cli import cli
+
+    from .helpers import isolate_config_paths, set_home
+
+    asyncio.run(_index_one_note(session, tmp_path))
+    if how == "no directory":
+        path = ""
+    else:
+        path = str(session)
+        _break(session, how)
+    home = tmp_path / "home"
+    home.mkdir()
+    set_home(monkeypatch, home)
+    config = {
+        "storage": {"sqlite_path": str(tmp_path / "store.db")},
+        "embedding": {"provider": "onnx", "model": _NAME, "onnx_artifact_path": path},
+    }
+    config_home = isolate_config_paths(monkeypatch, home / ".memtomem")
+    (config_home / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    result = CliRunner().invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+    assert result.exit_code == 1, result.output
+    assert "no vectors were deleted" in result.output
+    assert "embedding.onnx_artifact_path" in result.output
+    assert _vector_count(tmp_path) == 1
+
+
+def _vector_count(tmp_path: Path) -> int:
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    async def count() -> int:
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "store.db"), dimension=384, strict_dim_check=False
+        )
+        await storage.initialize()
+        try:
+            return int((await storage.read_embedding_stamp_fresh())["vectors"])
+        finally:
+            await storage.close()
+
+    return asyncio.run(count())
+
+
+async def test_the_mcp_reset_keeps_the_vectors(session: Path, tmp_path: Path) -> None:
+    """The file can go away after the server started with it."""
+    from memtomem.runtime import close_components
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools.status_config import mem_embedding_reset
+
+    from .helpers import StubCtx
+
+    await _index_one_note(session, tmp_path)
+    components = await _open(_store_config(session, tmp_path))
+    try:
+        (session / "model.onnx").unlink()
+        ctx = StubCtx(AppContext.from_components(components))
+        out = await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+        assert "no vectors were deleted" in out and "has no model.onnx" in out
+        assert (await components.storage.read_embedding_stamp_fresh())["vectors"] == 1
     finally:
         await close_components(components)
 

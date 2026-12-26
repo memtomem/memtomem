@@ -1035,8 +1035,15 @@ def validate_budget_configuration(config: Any, previous: Any = None) -> None:
         raise ValueError("Chunk budget changes require a Core restart")
     if not config.indexing.hard_max_chunk_tokens:
         return
+    from memtomem.embedding.memtomem_small import (
+        MEMTOMEM_SMALL_SHA256,
+        check_local_files,
+        is_memtomem_small,
+    )
+
+    # Before the budget below parses its tokenizer, so a bad file gets the remedy.
+    check_local_files(config.embedding)
     budget = TokenBudget(config.indexing)  # fail before any component/state mutation
-    from memtomem.embedding.memtomem_small import MEMTOMEM_SMALL_SHA256, is_memtomem_small
     from memtomem.embedding.profiles import E5_TOKENIZER_SHA256, is_e5
 
     if config.embedding.provider.lower() == "onnx" and is_e5(config.embedding.model):
