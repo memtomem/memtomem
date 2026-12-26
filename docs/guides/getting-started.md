@@ -10,6 +10,7 @@ or connected AI editor for the first success.
 - [What is memtomem?](#what-is-memtomem)
 - [Prerequisites](#prerequisites)
 - [Install](#install)
+- [Setup without questions](#setup-without-questions)
 - [Setup wizard](#setup-wizard)
 - [First use](#first-use)
 - [Connect to your AI editor](#connect-to-your-ai-editor-manual)
@@ -164,9 +165,38 @@ uv run mm --help
 
 Source checkouts also use the `uv run mm ...` form.
 
+## Setup without questions
+
+```bash
+mm setup
+```
+
+`mm setup` creates the store with the wizard's defaults, indexes the Claude Code and
+Codex memory files it finds (or writes one first note), connects the coding agents
+installed on this machine, and ends with a real search. It exits 1 when that search
+finds nothing. Run it again whenever you install another agent: an existing store
+keeps its settings, and an agent that already has memtomem is left alone.
+
+| Agent | How `mm setup` connects it |
+|---|---|
+| Claude Code, Codex CLI, Antigravity CLI | Installs the memtomem plugin with the agent's own command. If that fails, it registers the plugin's server without the workflow skills |
+| Hermes Agent | Installs the memtomem plugin from the Hermes catalog |
+| OpenClaw | `openclaw mcp set memtomem` |
+| Cursor, OpenCode, Kimi Code | Adds one `memtomem` entry to the agent's MCP file |
+
+A settings file it changes is first copied beside itself as `<name>.mm-backup-<time>`.
+`mm setup --undo` disconnects the agents it connected and keeps your memories and
+settings. `--preset minimal` skips the model download, and `--no-agents` leaves every
+agent alone.
+
+When the model for semantic search cannot be downloaded, `mm setup` and `mm init` say
+so and set up keyword search. Run `mm setup` again once the model host
+(`huggingface.co`) can be reached: it loads the model, then embeds what is already
+indexed.
+
 ## Setup wizard
 
-Run:
+To choose the settings yourself, run:
 
 ```bash
 mm init

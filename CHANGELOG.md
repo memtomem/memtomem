@@ -46,6 +46,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **One command installs memtomem and sets it up.** `install.sh` (macOS and Linux) and
+  `install.ps1` (Windows) install uv if it is missing, from a pinned release checked against its
+  SHA-256, then `memtomem[all]`, and run `mm setup`. They ask nothing, need no administrator
+  rights, use `HTTPS_PROXY`, run nothing when their own download is cut off, and can be run again.
+  Alpine and other musl-based systems are refused before anything is installed, because
+  `sqlite-vec` has no build for them. The PowerShell script has not been run on Windows yet.
+
 - **`mm setup` goes from an installed package to a memory an agent can find, without questions.** It
   creates the store with the wizard's defaults, indexes the Claude Code and Codex memory files
   `mm init` offers (or writes one first note), connects the coding agents it finds, and ends with a
@@ -652,6 +659,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   fixed pillow is released.
 
 ### Documentation
+
+- **The README gives the measured install size.** `memtomem[all]` takes about 440 MB on macOS and
+  515 MB on Linux (0.8.0, arm64, without the model), not 340 MB, and memtomem without extras about
+  70 MB, not 50 MB.
 
 - **The shared-daemon guide now gives memory and search latency with the ONNX embedder
   loaded (#4307).** On one Mac, four sessions launched the way the Claude Code plugin launches
