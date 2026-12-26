@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-import subprocess
+import subprocess  # nosec B404
 from pathlib import Path
 
 from memtomem.errors import Mem2MemError
@@ -34,7 +34,8 @@ def git(root: Path, *args: str, stdin: bytes | None = None, timeout: float = 300
         {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     )
     try:
-        done = subprocess.run(  # type: ignore[call-overload]
+        # Fixed subcommands without a shell. Text from a question never becomes an argument.
+        done = subprocess.run(  # type: ignore[call-overload]  # nosec B603
             command, check=False, capture_output=True, env=env, timeout=timeout, **source
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
