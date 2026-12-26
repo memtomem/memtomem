@@ -6,6 +6,7 @@ Arms:
   commits   every commit message indexed as it is; top 5 of ``mm search``
   git       the same agent, which may also run read-only git in a clone that ends at the cutoff
   agent:X   the ``git`` agent, with the top 5 search results of store X in its prompt
+  why@X     ``mm why`` over store X; with ``agent:why@X`` the agent gets that
   <other>   any store made in ``arms/<arm>/home`` (``backfill`` for ``mm backfill``)
 
     python arms.py room --split dev --arm backfill      # clean home + clone for a store
@@ -145,8 +146,18 @@ def build_commits(split: str, name: str) -> str:
     return f"{name}: {count} commits in {seconds}s; {last}"
 
 
+def why(split: str, name: str, arm: str, question: str) -> str:
+    base = arm_dir(split, name, arm)
+    run = mm(base / "home", base / "repo", "why", question, "--format", "context", timeout=180)
+    if run.returncode not in (0, 1) or not run.stdout.strip():
+        raise RuntimeError(f"mm why failed for {name}: {run.stderr[-400:]}")
+    return re.sub(r"(?m)^(Source|File): .*/", r"\1: ", run.stdout).strip()
+
+
 def search(split: str, name: str, arm: str, question: str) -> str:
-    """What the product returns to an agent: ``mm search --format context``."""
+    """What the product returns to an agent: ``mm search`` or, for ``why@STORE``, ``mm why``."""
+    if arm.startswith("why@"):
+        return why(split, name, arm.removeprefix("why@"), question)
     base = arm_dir(split, name, arm)
     cwd = base / "repo" if (base / "repo").exists() else base / "home"
     run = mm(
