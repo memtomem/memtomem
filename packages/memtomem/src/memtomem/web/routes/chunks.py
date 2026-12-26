@@ -16,6 +16,7 @@ from memtomem.embedding.identity import embedder_identity, embedding_mismatch_co
 from memtomem.embedding.probe import embed_document_probe
 from memtomem.errors import NamespaceResolutionError, StaleQueryEmbeddingError
 from memtomem.indexing.scope_guard import path_changed_detail, scope_held_notice
+from memtomem.memory_scope import MemoryScopeError, uses_entry_files
 from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter
 from memtomem.search.visibility import resolve_visible_chunk
 from memtomem.storage.base import WRITER_WAIT_S
@@ -38,6 +39,11 @@ from memtomem.source_provenance import (
     excluded_after_write_notice,
     relinked_after_write_notice,
 )
+from memtomem.tools.entry_replacement import (
+    EntryReplacementIncompleteError,
+    entry_replacement,
+    incomplete_once_created,
+)
 from memtomem.tools.memory_writer import (
     EditBaseMismatchError,
     IndexedBase,
@@ -51,6 +57,7 @@ from memtomem.tools.memory_writer import (
     SourceReplacedError,
     StoredReadOnlyError,
     WrittenSource,
+    chunk_body_edit,
     explain_read_only_span,
     non_lf_line_break_refusal,
     open_fence_delete_refusal,
@@ -487,42 +494,64 @@ async def edit_chunk(
                 },
             )
 
+        # The SPA edits the span's source text (``GET /{id}/source``) and
+        # sends its hash, so the edit replaces exactly the text it showed.
+        # Without a hash the request edits the indexed content, which
+        # ``replace_chunk_body`` accepts only where that content is the
+        # span's body (heading + blockquote header kept, ``## `` overrides
+        # them); a projection of the span is refused with its source text.
+        # The helper asks the engine about the file before writing and
+        # rolls it back on a reindex failure.
+        edit_base = (
+            SourceBase(body.base_hash) if body.base_hash is not None else IndexedBase(fresh.content)
+        )
+        # An entry file in a repository that opted in is replaced, not
+        # rewritten (ADR-0051), as in MCP ``mem_edit``.
         try:
-            # The SPA edits the span's source text (``GET /{id}/source``) and
-            # sends its hash, so the edit replaces exactly the text it showed.
-            # Without a hash the request edits the indexed content, which
-            # ``replace_chunk_body`` accepts only where that content is the
-            # span's body (heading + blockquote header kept, ``## `` overrides
-            # them); a projection of the span is refused with its source text.
-            # The helper asks the engine about the file before writing and
-            # rolls it back on a reindex failure.
-            edit_base = (
-                SourceBase(body.base_hash)
-                if body.base_hash is not None
-                else IndexedBase(fresh.content)
-            )
-            stats = await mutate_source_and_reindex(
+            replacement = await asyncio.to_thread(
+                entry_replacement,
                 index_engine,
-                meta.source_file,
-                # ``expected_identity`` is the pre-image's: the rewrite refuses
-                # rather than recreating a source removed since it was read, or
-                # splicing a replacement at the old file's line numbers (#2367).
-                # A chunk stored read-only is checked for a line break other than
-                # LF instead, and written nothing (#3793).
-                None
-                if meta.source_read_only
-                else lambda pre: replace_chunk_body(
+                fresh,
+                chunk_body_edit(
                     meta.source_file,
                     meta.start_line,
                     meta.end_line,
                     body.new_content,
                     base=edit_base,
                     expected_source_span_hash=meta.source_span_hash,
-                    expected_identity=pre.identity,
                 ),
-                force_unsafe=guard.decision == "bypassed",
-                stored=meta,
+                project_memory_dirs=config.indexing.project_memory_dirs,
             )
+        except MemoryScopeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        try:
+            with incomplete_once_created(replacement):
+                stats = await mutate_source_and_reindex(
+                    index_engine,
+                    meta.source_file,
+                    # ``expected_identity`` is the pre-image's: the rewrite refuses
+                    # rather than recreating a source removed since it was read, or
+                    # splicing a replacement at the old file's line numbers (#2367).
+                    # A chunk stored read-only is checked for a line break other than
+                    # LF instead, and written nothing (#3793).
+                    None
+                    if meta.source_read_only
+                    else replacement.empty_old
+                    if replacement is not None
+                    else lambda pre: replace_chunk_body(
+                        meta.source_file,
+                        meta.start_line,
+                        meta.end_line,
+                        body.new_content,
+                        base=edit_base,
+                        expected_source_span_hash=meta.source_span_hash,
+                        expected_identity=pre.identity,
+                    ),
+                    force_unsafe=guard.decision == "bypassed",
+                    stored=meta,
+                    prepare=replacement.prepare if replacement is not None else None,
+                )
             # #2141, the web twin of ``memory_crud._mutate_file_and_reindex``:
             # the edit rewrote chunk text (or only its tags / line ranges,
             # which the counters report as ``skipped``), so a query warmed
@@ -537,6 +566,13 @@ async def edit_chunk(
             # A missing source stays visible under ``retain_missing_dirs``
             # (#2833). Raised at the pre-image read, before anything is written.
             raise HTTPException(status_code=409, detail=SOURCE_MISSING_DETAIL) from exc
+        except EntryReplacementIncompleteError as exc:
+            # Ahead of its base class: the edited text is in a new file and
+            # indexed or not, and the old one may be as it was. A 500 with
+            # what to do, not a 409: sending the edit again would save it twice.
+            search_pipeline.invalidate_cache()
+            logger.error("Chunk edit %s did not finish", chunk_id, exc_info=True)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         except UnsupportedSourceError as exc:
             # Raised at the pre-image read too: not a regular file, or past the
             # index size limit (#3805). Also by the rewrite itself, when the file
@@ -671,7 +707,11 @@ async def edit_chunk(
     # succeeded, so this only decides whether the response echoes the fresh
     # row or the pre-edit one; a chunk re-scoped out from under us during the
     # write falls back rather than returning a row the caller may not read.
-    updated = await resolve_visible_chunk(storage, chunk_id, project_context_root=_boundary(config))
+    # An entry that was replaced lives on under a new row in its new file.
+    moved = await replacement.edited_chunk(storage) if replacement is not None else None
+    updated = await resolve_visible_chunk(
+        storage, moved.id if moved is not None else chunk_id, project_context_root=_boundary(config)
+    )
     out = chunk_to_out(updated if updated is not None else chunk)
     if stats.relinked_files:
         # Replaced by a symlink while the edit ran: the re-index held the
@@ -1004,6 +1044,14 @@ async def delete_chunk(
                             "namespace has its own, then retry."
                         ),
                     )
+                # A repository on entry files keeps an emptied file as 0 bytes
+                # (ADR-0051); a marker that cannot be used refuses the write.
+                try:
+                    empty_when_blank = await asyncio.to_thread(
+                        uses_entry_files, source, inferred_scope
+                    )
+                except MemoryScopeError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 # The re-index below must not store the file's project rows as
                 # another scope, and the write must not go through a key that
                 # now names another file (#2923). Asked before the pre-image is
@@ -1079,6 +1127,7 @@ async def delete_chunk(
                         meta.end_line,
                         expected_source_span_hash=meta.source_span_hash,
                         expected_identity=expected_identity,
+                        empty_when_blank=empty_when_blank,
                     )
                     if cancelled is not None:
                         raise cancelled

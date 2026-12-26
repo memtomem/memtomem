@@ -26,6 +26,7 @@ from memtomem.memory_scope import (
     entry_is_link,
     is_entry_file,
     new_entry_token,
+    uses_entry_files,
 )
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
@@ -109,6 +110,7 @@ if TYPE_CHECKING:
 
     from memtomem.models import Chunk, ChunkMetadata, IndexingStats
     from memtomem.shared_entry import SharedEntryRules
+    from memtomem.tools.entry_replacement import EntryReplacement
     from memtomem.storage.base import StorageBackend
     from memtomem.tools.memory_writer import Appended, JudgedSource, PreImage, Rewrite
 
@@ -800,6 +802,7 @@ async def _mutate_file_and_reindex(
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
     postcheck: _Postcheck | None = None,
+    replacement: EntryReplacement | None = None,
 ) -> tuple[IndexingStats | None, str | None]:
     """Backup-read → ``mutate`` → incremental re-index, rolling back on failure.
 
@@ -852,6 +855,11 @@ async def _mutate_file_and_reindex(
 
     ``stored`` is the metadata of the chunk ``source_file`` came from, for
     :meth:`~memtomem.indexing.engine.IndexEngine.is_managed_source`.
+
+    ``replacement`` is an edit whose text goes to a new file (ADR-0051). Its
+    ``prepare`` runs after every gate and before ``mutate``, which then only
+    empties ``source_file``; its refusals wrote nothing there, so they are
+    answered as ``mutate``'s are.
 
     Returns ``(stats, None)`` on success or ``(None, error_message)`` after
     a refusal or a rollback; ``op`` ("edit"/"delete") only shapes the messages.
@@ -930,6 +938,15 @@ async def _mutate_file_and_reindex(
         mutation_completed = False
         cancelled = None
         try:
+            if replacement is not None:
+                try:
+                    await replacement.prepare(pre_image)
+                finally:
+                    if replacement.created is not None:
+                        # The new file is on disk whatever happens next.
+                        app.search_pipeline.invalidate_cache()
+                        with anyio.CancelScope(shield=True):
+                            await flag_untracked_write(app, provenance_session_id)
             written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
             mutation_completed = True
             if postcheck is not None:
@@ -996,6 +1013,9 @@ async def _mutate_file_and_reindex(
                 # Refused at the rewrite's own read or before its write (#3843, #3985).
                 # Restoring the pre-image would overwrite what another writer put there.
                 return None, f"Error: {exc}"
+            if isinstance(exc, PrivacyRejection) and exc.mutation_outcome == "not_written":
+                # The replacement judged the edited text before anything was written.
+                return None, exc.mutation_detail(f"mem_{op}", outcome="not_written", surface="mcp")
             if isinstance(exc, SourceChangedError) and not mutation_completed:
                 # The write refused before putting a byte on disk (#2367), so there
                 # is nothing of ours to undo — and restoring anyway would be the
@@ -2235,7 +2255,17 @@ async def mem_edit(
         return "Error: base_hash must be the 64-character hex hash an edit_base_mismatch returned."
 
     from memtomem import privacy
-    from memtomem.tools.memory_writer import IndexedBase, SourceBase, replace_chunk_body
+    from memtomem.tools.entry_replacement import (
+        EntryReplacementIncompleteError,
+        entry_replacement,
+        incomplete_once_created,
+    )
+    from memtomem.tools.memory_writer import (
+        IndexedBase,
+        SourceBase,
+        chunk_body_edit,
+        replace_chunk_body,
+    )
 
     app = await _get_app_initialized(ctx)
     mismatch_msg = _check_embedding_mismatch(app)
@@ -2336,30 +2366,68 @@ async def mem_edit(
         # ``replace_chunk_body`` accepts only where that content is the span's
         # body (heading + blockquote header kept; ``## `` overrides them). A
         # projection is refused with the source text and hash to edit instead.
-        stats, mutate_err = await _mutate_file_and_reindex(
-            app,
-            meta.source_file,
-            # ``expected_identity`` is the pre-image's, so the rewrite refuses
-            # rather than recreating a source removed since it was read, or
-            # splicing a replacement at the removed file's line numbers (#2367).
-            None
-            if meta.source_read_only
-            else lambda pre: replace_chunk_body(
-                meta.source_file,
-                meta.start_line,
-                meta.end_line,
-                new_content,
-                base=SourceBase(base_hash) if base_hash is not None else IndexedBase(chunk.content),
-                expected_source_span_hash=meta.source_span_hash,
-                expected_identity=pre.identity,
-            ),
-            force_unsafe=guard.decision == "bypassed",
-            op="edit",
-            stored=meta,
-        )
+        edit_base = SourceBase(base_hash) if base_hash is not None else IndexedBase(chunk.content)
+        # An entry file in a repository that opted in is replaced, not rewritten
+        # (ADR-0051), so that two branches that change it still merge.
+        try:
+            replacement = await asyncio.to_thread(
+                entry_replacement,
+                app.index_engine,
+                chunk,
+                chunk_body_edit(
+                    meta.source_file,
+                    meta.start_line,
+                    meta.end_line,
+                    new_content,
+                    base=edit_base,
+                    expected_source_span_hash=meta.source_span_hash,
+                ),
+                project_memory_dirs=app.config.indexing.project_memory_dirs,
+            )
+        except MemoryScopeError as exc:
+            return f"Error: {exc}"
+        try:
+            with incomplete_once_created(replacement):
+                stats, mutate_err = await _mutate_file_and_reindex(
+                    app,
+                    meta.source_file,
+                    # ``expected_identity`` is the pre-image's, so the rewrite refuses
+                    # rather than recreating a source removed since it was read, or
+                    # splicing a replacement at the removed file's line numbers (#2367).
+                    None
+                    if meta.source_read_only
+                    else replacement.empty_old
+                    if replacement is not None
+                    else lambda pre: replace_chunk_body(
+                        meta.source_file,
+                        meta.start_line,
+                        meta.end_line,
+                        new_content,
+                        base=edit_base,
+                        expected_source_span_hash=meta.source_span_hash,
+                        expected_identity=pre.identity,
+                    ),
+                    force_unsafe=guard.decision == "bypassed",
+                    op="edit",
+                    stored=meta,
+                    replacement=replacement,
+                )
+        except EntryReplacementIncompleteError as exc:
+            return f"Error: {exc}"
         if mutate_err:
+            if replacement is not None and replacement.created is not None:
+                detail = replacement.incomplete_detail()
+                if detail not in mutate_err:
+                    return f"Error: {detail} Cause: {mutate_err.removeprefix('Error: ')}"
             return mutate_err
         assert stats is not None
+        if replacement is not None and replacement.stats is not None:
+            return (
+                f"Memory updated in {replacement.created}\n"
+                f"- Replaces {meta.source_file}, which is now empty and stays in the "
+                "repository so that other edits of it merge\n"
+                f"- Re-indexed: {replacement.stats.indexed_chunks} chunks"
+            ) + _rewrite_notices("edit", stats, meta.source_file)
 
         return (
             f"Memory updated in {meta.source_file}\n"
@@ -2556,6 +2624,12 @@ async def _delete_chunk(
         refusal = _gate_b_refusal(meta, chunk_id, confirm_project_shared, surface=surface)
         if refusal is not None:
             return refusal
+        try:
+            empty_when_blank = await asyncio.to_thread(
+                uses_entry_files, meta.source_file, meta.scope or "user"
+            )
+        except MemoryScopeError as exc:
+            return f"Error: {exc}"
         postcheck = await precheck(chunk) if precheck is not None else None
         if isinstance(postcheck, str):
             return postcheck
@@ -2572,6 +2646,7 @@ async def _delete_chunk(
                 meta.end_line,
                 expected_source_span_hash=meta.source_span_hash,
                 expected_identity=pre.identity,
+                empty_when_blank=empty_when_blank,
             ),
             op="delete",
             stored=meta,

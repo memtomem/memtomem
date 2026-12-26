@@ -1550,6 +1550,34 @@ def replace_chunk_body(
     :class:`SourceReplacedError`, in both cases having written nothing. See
     :func:`_rewrite_in_place`.
     """
+    return _rewrite_in_place(
+        file_path,
+        expected_identity,
+        chunk_body_edit(
+            file_path,
+            start_line,
+            end_line,
+            new_content,
+            base=base,
+            expected_source_span_hash=expected_source_span_hash,
+        ),
+    )
+
+
+def chunk_body_edit(
+    file_path: Path,
+    start_line: int,
+    end_line: int,
+    new_content: str,
+    *,
+    base: EditBase,
+    expected_source_span_hash: str | None,
+) -> Callable[[str], str]:
+    """The edit :func:`replace_chunk_body` makes, from the file's text to the edited text.
+
+    Apart from the write, for an edit whose result goes to another file
+    (ADR-0051). Raises the same refusals when it is called.
+    """
 
     def edit(text: str) -> str:
         trailing_newline = text.endswith("\n")
@@ -1577,6 +1605,13 @@ def replace_chunk_body(
         _edit_open_fence(file_path, text, result, len(lines) - end_line)
         return result
 
+    return edit
+
+
+def rewrite_whole_file(
+    file_path: Path, expected_identity: tuple[int, int] | None, edit: Callable[[str], str]
+) -> Rewrite:
+    """Replace a file's whole text under :func:`_rewrite_in_place`'s checks."""
     return _rewrite_in_place(file_path, expected_identity, edit)
 
 
@@ -1651,8 +1686,13 @@ def remove_lines(
     *,
     expected_source_span_hash: str | None,
     expected_identity: tuple[int, int] | None = None,
+    empty_when_blank: bool = False,
 ) -> Rewrite:
     """Remove lines [start_line, end_line] (1-based, inclusive) from file.
+
+    ``empty_when_blank`` writes a file that would keep only whitespace as 0
+    bytes, for a repository on entry files (ADR-0051): two branches that delete
+    the same memory then leave the same file, and it merges.
 
     Never creates; see :func:`_rewrite_in_place` for what a removed or replaced
     source raises. A delete whose source somebody else already removed is not a
@@ -1671,6 +1711,8 @@ def remove_lines(
         require_lf_line_breaks(text)
         _validate_source_span(lines, start_line, end_line, expected_source_span_hash)
         result = without_lines(lines, start_line, end_line, text.endswith("\n"))
+        if empty_when_blank and not result.strip():
+            result = ""
         _edit_open_fence(file_path, text, result, len(lines) - end_line)
         return result
 
