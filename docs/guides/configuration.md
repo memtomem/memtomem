@@ -984,8 +984,17 @@ Two rules are worth knowing before you set it:
   being registered at all). Sibling directories that merely share a
   prefix (`~/vault` and `~/vault2`) are disjoint and both allowed.
   Adding an overlapping directory in the Web UI is refused with HTTP 409.
-  That check uses the protected list in effect, so it misses an entry
-  that an environment variable currently hides.
+  While an environment variable replaces the protected list, the saved
+  entries it hides count too, for the new directory and for every other
+  one the save would write. If the saved protected list cannot be read
+  without the variable, for example because it already overlaps a saved
+  memory directory, every add is refused. The check covers only this
+  overlap, not whether the rest of the configuration loads. A
+  `MEMTOMEM_INDEXING` value is checked with only its `read_only_memory_dirs`
+  key removed, so unsetting the whole variable can still give a different
+  result. When that value and `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS` both
+  carry a list, the check misses an overlap that appears after only one of
+  them is unset.
 - **A configuration that asks for protection and fails to load is
   fatal.** An invalid `[indexing]` section is normally warned about and
   ignored, but ignoring one that set `read_only_memory_dirs` would leave
