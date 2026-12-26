@@ -334,6 +334,15 @@ save until it has loaded it again. The Web UI does that by itself after an edit,
 change of permissions alone; restart `mm web` then. A missing file and an unknown top-level key do
 not refuse.
 
+A save also refuses, and leaves the file as it is, when the result would hold infinity or NaN, which
+JSON cannot represent. A number too large for a float, such as `1e400`, counts: it is infinity once
+it is read. This includes a file that already holds `Infinity` or `NaN`; it still loads. The message
+names up to three settings. If there is one, give it a valid value with `mm config set <key> <value>`.
+If there are several, remove them in one `mm config unset <key> <key>`, because a save that leaves one
+behind is refused as well. Edit the file for a key that these commands do not accept. A key that is not
+a memtomem setting is not named, only the section it is in; look in the file for `Infinity`, `NaN` or a
+very large number.
+
 #### A section that failed validation
 
 A section can be an object and still be ignored, because its values do not fit together, such as
@@ -984,8 +993,17 @@ Two rules are worth knowing before you set it:
   being registered at all). Sibling directories that merely share a
   prefix (`~/vault` and `~/vault2`) are disjoint and both allowed.
   Adding an overlapping directory in the Web UI is refused with HTTP 409.
-  That check uses the protected list in effect, so it misses an entry
-  that an environment variable currently hides.
+  While an environment variable replaces the protected list, the saved
+  entries it hides count too, for the new directory and for every other
+  one the save would write. If the saved protected list cannot be read
+  without the variable, for example because it already overlaps a saved
+  memory directory, every add is refused. The check covers only this
+  overlap, not whether the rest of the configuration loads. A
+  `MEMTOMEM_INDEXING` value is checked with only its `read_only_memory_dirs`
+  key removed, so unsetting the whole variable can still give a different
+  result. When that value and `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS` both
+  carry a list, the check misses an overlap that appears after only one of
+  them is unset.
 - **A configuration that asks for protection and fails to load is
   fatal.** An invalid `[indexing]` section is normally warned about and
   ignored, but ignoring one that set `read_only_memory_dirs` would leave
@@ -1404,13 +1422,14 @@ Limits to know:
   `mem_project_bind` are refused with a message saying so, and other calls
   behave as they do outside any project. Keep one of the two in
   `indexing.project_memory_dirs`.
-- **`mem_project_bind` does not follow worktrees.** On a host that starts the
-  server outside the project (the Antigravity and Cursor plugins), a worktree
-  in the second row of the table, which no registered project directory
-  contains and which has no tier of its own, still has no project tier.
-- **The project workflows do not use this yet.** `brief`, `harvest` and
-  `handoff` still take the project's name from the worktree's directory
-  (#3948).
+- **The project workflows need the worktree's top.** `brief`, `harvest` and
+  `handoff` ask the server which project their Git root is in, with
+  `mem_status(project_dir=...)`, and use the main checkout's memory in every row
+  of the table that names it. They stop in a separate repository kept inside a
+  registered directory or inside a worktree: it is in that project's directory,
+  and it is not that project's repository.
+- **One list of handoffs.** All worktrees that share a project share its
+  handoffs. Resume asks before it acts on one saved in another checkout.
 
 ### Provider memory folders (opt-in via `mm init`)
 
