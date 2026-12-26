@@ -31,6 +31,7 @@ from memtomem.errors import ProjectContextUnresolved, ProjectWorktreesUnreadable
 from memtomem.indexing import dir_stats
 from memtomem.indexing.dir_stats import _GITFILE_PREFIX, _marker_path, linked_worktree_main_root
 from memtomem.runtime.project_context import (
+    is_linked_worktree_top,
     DirectoryProject,
     _resolve_project_context_from_dirs,
     _resolve_project_context_root,
@@ -1567,28 +1568,56 @@ def test_unreadable_prefix_identity_on_deeper_worktree_never_falls_back(
 def test_unreadable_samefile_in_prefix_check_returns_none_and_does_not_fall_back(
     base: Path, main: Path, tier: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``_path_at_or_below`` propagates an ``OSError`` from ``samefile`` as unknown."""
-    _require_case_insensitive(base)
-    outer = add_worktree(main, base / "Trees" / "Outer", "outer")
+    """``_path_at_or_below`` propagates an ``OSError`` from ``samefile`` as unknown.
+
+    The names differ by more than letter case: Windows paths compare without it,
+    and the literal check would answer before ``samefile`` is asked.
+    """
+    outer = add_worktree(main, base / "trees" / "outer", "outer")
+    inner = outer / "inner"
+    inner.mkdir()
     other = make_repo(base, "other")
     other_tier = register(other)
-    run("worktree", "add", "-q", str(base / "trees" / "outer" / "Inner"), "-b", "inner", cwd=other)
-    inner = outer / "Inner"
-    recorded_inner = base / "trees" / "outer" / "Inner"
+    deeper = add_worktree(other, base / "trees" / "elsewhere" / "inner", "inner")
+    orders = ([tier, other_tier], [other_tier, tier])
+    assert [resolve(dirs, inner) for dirs in orders] == [main, main]
     real_samefile = os.path.samefile
 
-    def denied_on_inner(a: Path, b: Path) -> bool:
-        if Path(b) == recorded_inner:
+    def denied_on_deeper(a: Path, b: Path) -> bool:
+        if Path(b) == deeper:
             raise PermissionError(13, "Permission denied", str(b))
         return real_samefile(a, b)
 
-    monkeypatch.setattr(dir_stats.os.path, "samefile", denied_on_inner)
+    monkeypatch.setattr(dir_stats.os.path, "samefile", denied_on_deeper)
 
-    assert dir_stats._path_at_or_below(inner, recorded_inner) is None
-    for dirs in ([tier, other_tier], [other_tier, tier]):
+    assert dir_stats._path_at_or_below(inner, deeper) is None
+    for dirs in orders:
         assert resolve(dirs, inner) is None
         with pytest.raises(ProjectWorktreesUnreadable):
             resolve(dirs, inner, scope="project_local")
+
+
+@pytest.mark.parametrize("same", [True, False, None])
+def test_worktree_top_under_another_spelling_is_judged_by_identity(
+    main: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch, same: bool | None
+) -> None:
+    """The list can give the top another spelling; not being able to tell refuses."""
+    recorded = sibling.with_name("recorded")
+    monkeypatch.setattr(dir_stats, "linked_worktree_owner", lambda *_a, **_k: (main, recorded))
+    asked = []
+
+    def same_directory(a: Path, b: Path) -> bool | None:
+        asked.append((a, b))
+        return same
+
+    monkeypatch.setattr(dir_stats, "_same_directory", same_directory)
+
+    if same is None:
+        with pytest.raises(ProjectWorktreesUnreadable):
+            is_linked_worktree_top(sibling, main)
+    else:
+        assert is_linked_worktree_top(sibling, main) is same
+    assert asked == [(recorded, sibling)]
 
 
 def test_zero_inode_mount_does_not_match_unrelated_directory_by_samefile(
