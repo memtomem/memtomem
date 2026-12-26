@@ -15,6 +15,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from memtomem._runtime_paths import scrub_text
 from memtomem.config import (
     FIELD_CONSTRAINTS,
     MUTABLE_FIELDS,
@@ -23,6 +24,7 @@ from memtomem.config import (
     build_comparand,
     coerce_and_validate,
     env_bindings_for,
+    environment_without_indexing_fields,
     memory_dir_kind,
     persistence_suffix,
     rejected_section_error,
@@ -31,6 +33,7 @@ from memtomem.config import (
     save_config_overrides,
     saved_embedding_identity,
 )
+from memtomem.config_signature import _build_config
 from memtomem.embedding.identity import (
     EmbeddingIdentity,
     bind_embedding_identity,
@@ -40,15 +43,19 @@ from memtomem.embedding.identity import (
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
-from memtomem.errors import RetryableError, TransactionOwnedError
+from memtomem.errors import ConfigError, RetryableError, TransactionOwnedError
 from memtomem.search.reranker.factory import create_reranker, load_reranker
 from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
     fold_path_form,
+    norm_dir_prefix,
     norm_path,
     resolve_path,
+    resolved_spelling,
     resolves_under_any_root,
+    root_relative_path,
 )
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
@@ -1034,16 +1041,30 @@ def _refuse_if_env_sets_memory_dirs() -> None:
     )
 
 
+def _roots_overlap(one: Path, other: Path) -> bool:
+    """Whether either directory contains the other, or both are the same one.
+
+    A directory that does not exist yet has no identity to compare, so the
+    comparison of ``check_read_only_roots_disjoint`` is asked too. It still
+    knows an existing parent under another case (#2499).
+    """
+    if resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one]):
+        return True
+    a, b = norm_dir_prefix(one), norm_dir_prefix(other)
+    return root_relative_path(a, b) is not None or root_relative_path(b, a) is not None
+
+
 def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
     """Refuse a new writable root that overlaps a ``read_only_memory_dirs`` entry.
 
     ``IndexingConfig.check_read_only_roots_disjoint`` refuses the two lists
     together on the next load, which can keep memtomem from starting (#4451).
-    That check compares spellings. This one also knows an existing directory
-    under another case, since the caller creates the directory next.
+    Here it is asked before the caller creates the directory. Both checks know
+    an existing directory, or an existing parent of a missing one, under another
+    case.
     """
     for entry in protected:
-        if resolves_under_any_root(resolved, [entry]) or resolves_under_any_root(entry, [resolved]):
+        if _roots_overlap(resolved, entry):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1051,6 +1072,54 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
                     "A directory cannot be both a memory directory and read-only."
                 ),
             )
+
+
+def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
+    """Refuse *writable* roots that overlap protection a variable currently replaces.
+
+    The saved ``read_only_memory_dirs`` apply again once the variable is unset.
+    The next load then fails, or ignores the ``indexing`` section of
+    ``config.json`` when only ``config.d`` protects the directory (#4479). Only
+    that field is set aside: a saved ``project_memory_dirs`` conflict that its
+    own variable hides has nothing to do with this edit. A ``MEMTOMEM_INDEXING`` value keeps its other
+    fields, so unsetting all of it can still load differently. When both
+    variables carry the list, both are set aside: what applies with only one of
+    them unset is not checked.
+
+    The load is as tolerant as a start: another section that is rejected says
+    nothing about protection, and one that loses a request for it still raises.
+    """
+    bare, variables = environment_without_indexing_fields(os.environ, {"read_only_memory_dirs"})
+    if not variables:
+        return
+    names = " and ".join(variables)
+    try:
+        hidden = _build_config(
+            quiet=True, strict_overrides=False, validate_profile=False, _environ=bare
+        ).indexing.read_only_memory_dirs
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        # Paths and validator messages come from the files.
+        logger.warning("%s", scrub_text(f"Cannot read the saved protection without {names}: {exc}"))
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The environment sets read_only_memory_dirs through {names}, and the "
+                "protected directories in the saved configuration could not be read "
+                "without it. The mm web log has the reason. Nothing was changed."
+            ),
+        ) from exc
+    for root in writable:
+        for entry in hidden:
+            if _roots_overlap(root, entry):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"{root} overlaps {entry}, which the saved read_only_memory_dirs "
+                        f"protects once {names} no longer replaces that list. Saving both "
+                        "can keep memtomem from starting then, or make it ignore the indexing "
+                        "section of config.json."
+                    ),
+                )
 
 
 @router.post(
@@ -1085,7 +1154,9 @@ async def add_memory_dir(
     Answers 409 and changes nothing while an environment variable sets the
     list, also for a directory that is already listed. A directory that
     overlaps a ``read_only_memory_dirs`` entry is refused with 409 too: it is
-    not created, registered or indexed (#4451).
+    not created, registered or indexed (#4451). While a variable sets
+    ``read_only_memory_dirs``, the saved entries it replaces count too, and
+    they are compared with every directory the save would write (#4479).
     """
     sys_mod = _sys()
     hr = getattr(sys_mod, "_hot_reload", _hot_reload)
@@ -1114,17 +1185,21 @@ async def add_memory_dir(
                 # After the reload, so protection saved meanwhile counts, and
                 # before ``mkdir``, so nothing is created inside a protected root.
                 _refuse_protected_overlap(resolved, config.indexing.read_only_memory_dirs)
+                current = [Path(p).expanduser().resolve() for p in config.indexing.memory_dirs]
+                already_present = norm_path(resolved) in {norm_path(p) for p in current}
+                # An add saves the whole list in use, not only the new entry.
+                _refuse_overlap_hidden_by_env(
+                    [resolved] if already_present else [resolved, *current]
+                )
                 if not resolved.is_dir():
                     resolved.mkdir(parents=True, exist_ok=True)
 
-                current = [Path(p).expanduser().resolve() for p in config.indexing.memory_dirs]
                 # ``kind`` is preserved on the response for downstream
                 # consumers (CLI scripts, settings UI). The Web UI's
                 # historic "Switch view" toast was retired in PR #568 when
                 # the Memory/General sub-toggle disappeared, but the
                 # field stays for API stability.
                 kind = memory_dir_kind(resolved)
-                already_present = norm_path(resolved) in {norm_path(p) for p in current}
 
                 if not already_present:
                     snapshot = _ConfigSnapshot(config, {"indexing": {"memory_dirs"}})
@@ -1268,8 +1343,9 @@ async def remove_memory_dir(
     Body: ``{path: str, delete_chunks?: bool}``. ``delete_chunks=False`` (the
     default) is the safe behaviour — only the registration is removed,
     indexed chunks stay searchable. ``delete_chunks=True`` additionally
-    drops the chunks of every source under the removed dir that no
-    still-configured index root contains. A nested root, an enclosing root,
+    drops chunks whose stored keys match the removed directory's literal
+    prefix after Unicode form folding, unless a configured root still
+    contains the source. A nested root, an enclosing root,
     or the same path listed in another tier keeps its sources, since it would
     index them again anyway (#2524, #2534). The dir's status
     ``delete_chunk_count``, which the confirm dialog shows, is a preview of
@@ -1293,7 +1369,9 @@ async def remove_memory_dir(
       before this request: another tab, the CLI, a ``config.json`` edit, or
       the watcher. The sweep applies the rule to the roots and rows present
       when it runs, so it can delete more or fewer chunks than the dialog
-      showed. More only when a nested root went away or files were indexed
+      showed. Rows counted through a case alias stay indexed, as do rows
+      with a possible surviving owner whose identity cannot be checked.
+      More only when a nested root went away or files were indexed
       under the dir, which leaves chunks under the dir that no remaining root
       would index. The route does not re-check the count, because any
       watcher write that changes the dir's chunks would fail it (#2537).
@@ -1391,22 +1469,18 @@ async def remove_memory_dir(
                 deleted_chunks = 0
                 sweep_refused = False
                 if delete_chunks:
-                    from memtomem.indexing.engine import norm_dir_prefix, swept_on_remove
+                    from memtomem.indexing.engine import swept_on_remove
 
-                    # The same form :func:`norm_dir_prefix` builds (Unicode form
-                    # folded where the filesystem folds it, a trailing
-                    # ``os.sep``; #647), made from the path checked above
-                    # instead of resolving it again after the await.
-                    # A second resolve would follow a symlink swapped in
-                    # meanwhile and sweep that directory (#2539).
-                    prefix = (
-                        resolved_norm if resolved_norm.endswith(os.sep) else resolved_norm + os.sep
-                    )
+                    # Use the address checked above. A second resolve could
+                    # follow a swapped symlink (#2539).
+                    removed = str(resolved)
                     # Every root still configured now that this one is gone. A
-                    # source any of them contains stays (#2524, #2534); the
-                    # status ``delete_chunk_count`` the dialog shows applies the
-                    # same rule.
-                    surviving = [norm_dir_prefix(p) for p in config.indexing.all_index_roots()]
+                    # source any of them contains stays (#2524, #2534).
+                    surviving = [
+                        resolved_spelling(Path(p).expanduser())
+                        for p in config.indexing.all_index_roots()
+                    ]
+                    memo = RootMatchCache()
                     # One transaction that waits for another task's (#3181).
                     # ``delete_by_source`` does not suspend, so the loop held the
                     # event loop for its whole length already; holding the writer
@@ -1422,8 +1496,7 @@ async def remove_memory_dir(
                                 # Judged and deleted by the stored key: resolving
                                 # it would follow a path that has since become a
                                 # link to another source's rows (#2835, #2878).
-                                key = fold_path_form(str(source_path))
-                                if swept_on_remove(key, prefix, surviving):
+                                if swept_on_remove(str(source_path), removed, surviving, memo=memo):
                                     swept += await storage.delete_by_source(
                                         source_path, as_stored=True
                                     )

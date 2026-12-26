@@ -8,7 +8,7 @@ import os
 import pathlib
 import re
 import stat
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -695,14 +695,10 @@ class IndexingConfig(ConfigModel):
         Nesting is rejected in *both* directions: a read-only root inside a
         writable one would be written through the parent, and a writable root
         inside a read-only one would punch a hole in the protected subtree.
-        Comparison goes through :func:`norm_dir_prefix` so ``~`` expansion,
-        symlink aliases, the Unicode-form fold (macOS only) and the
-        trailing-separator rule (so
-        ``/vault`` does not claim ``/vault2``) are the same ones the engine's
-        own predicate uses — a second spelling of this rule would be free to
-        drift from the one that enforces it.
+        Use the indexer's root comparison, including alternate case spellings
+        that the filesystem identifies as the same directory.
         """
-        from memtomem.storage.sqlite_helpers import norm_dir_prefix
+        from memtomem.storage.sqlite_helpers import norm_dir_prefix, root_relative_path
 
         if not self.read_only_memory_dirs:
             return self
@@ -713,7 +709,10 @@ class IndexingConfig(ConfigModel):
         for ro in self.read_only_memory_dirs:
             ro_prefix = norm_dir_prefix(ro)
             for w, w_prefix in writable:
-                if ro_prefix.startswith(w_prefix) or w_prefix.startswith(ro_prefix):
+                if (
+                    root_relative_path(ro_prefix, w_prefix) is not None
+                    or root_relative_path(w_prefix, ro_prefix) is not None
+                ):
                     raise ValueError(
                         f"read_only_memory_dirs entry {ro} overlaps the writable index root "
                         f"{w}. A read-only root must be disjoint from every entry in "
@@ -1594,6 +1593,12 @@ def _validate_supported_extensions_write(value: object) -> None:
     value[:] = sorted(normalized)
 
 
+def _validate_finite_write(value: object) -> None:
+    """Refuse infinity and NaN, which ``config.json`` cannot hold (#4462)."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("must be a finite number")
+
+
 def _validate_exclude_patterns(value: object) -> None:
     """Reject empty strings, duplicates, and malformed pathspec patterns.
 
@@ -1783,7 +1788,11 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "embedding.onnx_batch_size": {"type": int, "min": 1, "max": 256},
     "embedding.progress_threshold": {"type": int, "min": 0, "max": 100000},
     "decay.enabled": {"type": bool},
-    "decay.half_life_days": {"type": float, "min": 0.1},
+    "decay.half_life_days": {
+        "type": float,
+        "min": 0.1,
+        "write_validator": _validate_finite_write,
+    },
     "mmr.enabled": {"type": bool},
     "mmr.lambda_param": {"type": float, "min": 0.0, "max": 1.0},
     "search.rrf_weights": {
@@ -2270,6 +2279,42 @@ def env_bindings_for(
     if _payload_outranks_delimiter(cast(dict, payload), field_name.lower()):
         return (section, delimiter)
     return (delimiter, section)
+
+
+def environment_without_indexing_fields(
+    environ: Mapping[str, str], fields: Collection[str]
+) -> tuple[dict[str, str], list[str]]:
+    """*environ* with no variable setting one of these ``indexing`` *fields*, and the names of
+    those that did.
+
+    For a load that asks what applies once the variables are unset
+    (:meth:`Mem2MemConfig.from_environment`). A ``MEMTOMEM_INDEXING`` value loses
+    only these fields: its other ones can decide whether a file's ``indexing``
+    section is usable at all. Of several case spellings of that name the last is
+    the one read, so only it can be named.
+    """
+    import json as _json
+
+    section = "memtomem_indexing"
+    field_names = {f"{section}__{field}" for field in fields}
+    bare: dict[str, str] = {}
+    names: list[str] = []
+    section_name: str | None = None
+    for name, value in environ.items():
+        lowered = name.lower()
+        if lowered in field_names:
+            names.append(name)
+            continue
+        if lowered == section:
+            section_name = None
+            payload = _decode_section_payload(name, environ)
+            if payload is not None:
+                kept = {key: item for key, item in payload.items() if key.lower() not in fields}
+                if len(kept) != len(payload):
+                    section_name = name
+                    value = _json.dumps(kept)
+        bare[name] = value
+    return bare, names + ([section_name] if section_name else [])
 
 
 def env_var_owning(
@@ -4231,6 +4276,9 @@ def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -
             _relativize_config_paths_in_place(existing)
             try:
                 _atomic_write_json(config_path, existing)
+            except UnusableConfigFileError as exc:
+                _log.warning("Skipped saving the auto_discover migration: %s", exc)
+                return False
             except OSError as exc:
                 _log.warning(
                     "Failed to persist auto_discover migration to %s: %s", config_path, exc
@@ -4406,6 +4454,51 @@ def _config_write_lock(config_path: Path, *, timeout: float | None = None) -> It
         yield
 
 
+def _holds_nonfinite(value: object) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, (dict, list)):
+        return any(map(_holds_nonfinite, value.values() if isinstance(value, dict) else value))
+    return False
+
+
+def refuse_nonfinite_numbers(data: Mapping[str, object], path: Path) -> None:
+    """Raise if *data*, saved to *path*, would hold infinity or NaN (#4462).
+
+    Neither is JSON. A number too large for a float, such as ``1e400``, is valid
+    JSON in the file, but it is infinity once read.
+
+    The message goes to logs and the Web UI, so it holds no directory and no text
+    from the file: a key that is not a setting can be a credential.
+    """
+    import json
+
+    places: list[str] = []
+    for section, fields in json.loads(json.dumps(data, default=_json_default)).items():
+        if not _holds_nonfinite(fields):
+            continue
+        declared = Mem2MemConfig.model_fields.get(section)
+        if declared is None:
+            places.append("unknown sections")
+        elif not isinstance(fields, dict):
+            places.append(section)
+        else:
+            known = cast("type[BaseModel]", declared.annotation).model_fields
+            places += [
+                f"{section}.{field}" if field in known else f"unknown keys in {section}"
+                for field, value in fields.items()
+                if _holds_nonfinite(value)
+            ]
+    places = list(dict.fromkeys(places))
+    if not places:
+        return
+    more = " and more" if len(places) > 3 else ""
+    raise UnusableConfigFileError(
+        f"{path.name} was left unchanged because it would hold infinity or NaN, which JSON "
+        f"cannot, in {', '.join(places[:3])}{more}. Set a finite number there or remove it first"
+    )
+
+
 def _atomic_write_json(path: Path, data: dict) -> None:
     """Write JSON atomically via tempfile in the same directory + os.replace.
 
@@ -4413,22 +4506,32 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     dies mid-write or disk fills up. The tempfile lives in ``path.parent``
     so ``os.replace`` is a same-filesystem rename (atomic on POSIX + Windows).
 
-    All four config.json writers (``save_config_overrides``, ``mm config
-    unset``, ``mm init``'s ``_write_config_and_summary``, and
-    ``_persist_auto_discover_migration``) route through this helper. Atomic
-    replace covers crash-mid-write; concurrent writers are serialized by
-    ``_config_write_lock``, which callers hold across their read-modify-write.
+    All five config.json writers (``save_config_overrides``, ``mm config
+    unset``, ``mm init``'s ``_write_config_and_summary``,
+    ``_persist_auto_discover_migration`` and ``register_project_memory_dir``)
+    route through this helper. Atomic replace covers crash-mid-write; concurrent
+    writers are serialized by ``_config_write_lock``, which callers hold across
+    their read-modify-write.
+
+    Raises :class:`UnusableConfigFileError`, before it creates anything, when
+    *data* holds a number that JSON cannot (#4462).
     """
     import json as _json
     import os
     import tempfile
+
+    try:
+        text = _json.dumps(data, indent=2, default=_json_default, allow_nan=False)
+    except ValueError:
+        refuse_nonfinite_numbers(data, path)
+        raise
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".config.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            _json.dump(data, f, indent=2, default=_json_default)
+            f.write(text)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -4845,11 +4948,16 @@ def _registration_list(existing: dict[str, Any], path: Path) -> list[object]:
     """The list registration appends to.
 
     Mirrors load semantics: config.json REPLACES the fragment-appended value
-    when it holds a list.
+    when it holds a list. A non-null, non-list value is rejected rather than
+    treated as absent so registration never overwrites a user's mistake.
     """
     raw = existing["indexing"].get("project_memory_dirs")
     if isinstance(raw, list):
         return list(raw)
+    if raw is not None:
+        raise ValueError(
+            f"indexing.project_memory_dirs in {path} must be a list, got {type(raw).__name__}"
+        )
     # A fragment may be valid only under the target file's profile. A
     # context-free comparand would discard its entire indexing section and
     # let the registrar's REPLACE-on-load write hide existing roots. Replay
