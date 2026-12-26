@@ -1372,6 +1372,12 @@ def test_a_separate_git_directory_names_no_main_worktree(tmp_path):
     assert CodeVerifier(linked).main_worktree_dir() is None
 
 
+def _replace_git_file(marker: Path, text: str) -> None:
+    """Git hides this file on Windows, and a hidden file cannot be opened for ``w``."""
+    marker.unlink()
+    marker.write_text(text, encoding="utf-8", newline="")
+
+
 @pytest.mark.parametrize("ending", ["extra\n", "\0\n"])
 def test_a_submodule_checkout_with_a_malformed_git_file_is_not_used(tmp_path, ending):
     lib = _submodule(tmp_path)
@@ -1379,9 +1385,7 @@ def test_a_submodule_checkout_with_a_malformed_git_file_is_not_used(tmp_path, en
     lib.git("worktree", "add", "-q", "--detach", str(linked))
     marker = lib.root / ".git"
     text = marker.read_text(encoding="utf-8")
-    marker.write_text(
-        (text if ending == "extra\n" else text.rstrip("\n")) + ending, encoding="utf-8"
-    )
+    _replace_git_file(marker, (text if ending == "extra\n" else text.rstrip("\n")) + ending)
     assert CodeVerifier(linked).main_worktree_dir() is None
 
 
@@ -1398,7 +1402,7 @@ def test_command_in_a_worktree_the_repository_does_not_list_reads_no_project(
     records = main.root / ".git" / "worktrees"
     if break_it == "record_elsewhere":
         kept = records.rename(records.with_name("kept"))
-        (linked / ".git").write_text(f"gitdir: {(kept / 'linked').as_posix()}\n", encoding="utf-8")
+        _replace_git_file(linked / ".git", f"gitdir: {(kept / 'linked').as_posix()}\n")
     elif break_it == "malformed_record":
         with (records / "linked" / "gitdir").open("a", encoding="utf-8") as record:
             record.write("extra\n")
