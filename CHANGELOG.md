@@ -221,6 +221,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   available, setup says why and saves keyword search instead, and `mm setup` turns semantic search
   on later. A store that already holds chunks under a model keeps its settings.
 
+- **`mm index` reports a file it cannot read.** It printed `Indexed 1 file(s)` and exited 0; it now
+  names the file and exits 1. `mm index --debounce-window` keeps such a file queued for a retry.
+
 - **`mm index <file>` and `mem_index` say so when a file's type is not indexed.** Naming a file
   of a type no chunker takes, such as `notes.jsonl`, printed `Indexed 1 file(s): 0 new` and
   exited 0, although nothing in it could be found. It now prints `Not indexed`, with the setting
