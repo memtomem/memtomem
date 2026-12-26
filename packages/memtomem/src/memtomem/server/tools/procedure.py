@@ -6,6 +6,7 @@ from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
+from memtomem.services.search_service import dense_degraded_hint
 from memtomem.tools.temporal import format_source_name
 
 
@@ -83,7 +84,7 @@ async def mem_procedure_list(
 
     # Find all chunks tagged with "procedure". record=False: the query is
     # fixed text, so a listing is neither an access nor a user query (#2691).
-    results, _ = await app.search_pipeline.search(
+    results, stats = await app.search_pipeline.search(
         query="procedure workflow steps",
         top_k=50,
         tag_filter="procedure",
@@ -91,8 +92,15 @@ async def mem_procedure_list(
         record=False,
     )
 
+    detail = getattr(stats, "mismatch_detail", None)
+    hint_tail = (
+        f"\n\n({dense_degraded_hint(detail if isinstance(detail, dict) else None)})"
+        if getattr(stats, "dense_suppressed_mismatch", False) is True
+        else ""
+    )
+
     if not results:
-        return "No procedures found."
+        return "No procedures found." + hint_tail
 
     # Deduplicate by source file
     seen_sources: set[str] = set()
@@ -111,4 +119,4 @@ async def mem_procedure_list(
         tag_suffix = f" [{tags}]" if tags else ""
         lines.append(f"  {heading}{tag_suffix}")
 
-    return "\n".join(lines)
+    return "\n".join(lines) + hint_tail

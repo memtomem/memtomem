@@ -822,6 +822,7 @@ READERS: dict[str, tuple[str, str | None]] = {
     "web/routes/system_config.py::get_embedding_status": ("key", "changed_while_open"),
     # Hand the record to a function above or to one that reads the key.
     "server/helpers.py::_announce_dim_mismatch_once": ("hands", "_dim_mismatch_hint"),
+    "server/tools/conflict.py::mem_conflict_check": ("hands", "dense_degraded_hint"),
     "web/routes/chunks.py::similar_chunks": ("hands", "_similar_mismatch_detail"),
     # One-shot commands: they open the store themselves, so what they report was
     # there at open.
