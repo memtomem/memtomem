@@ -15,7 +15,7 @@ underneath, but the two surfaces differ on:
   write-amplifying loop into every runtime AND the repo), so
   :func:`enforce_write_guard` returns ``blocked_project_shared`` there.
   Only ``user`` / ``project_local`` destinations honour the bypass —
-  ``mm context sync --force-unsafe`` (fan-out) and
+  ``mm context sync --include=<kinds> --force-unsafe`` (fan-out) and
   ``mm context init --force-unsafe-import`` (import). Both
   :func:`scan_artifact_tree` and :func:`scan_text_content` take a
   ``force_unsafe`` param (default ``False``) the sync callers thread.

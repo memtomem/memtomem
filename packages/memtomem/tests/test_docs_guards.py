@@ -32,6 +32,7 @@ import subprocess
 import tomllib
 import types
 import typing
+from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -4734,41 +4735,45 @@ async def _async_true() -> bool:
 
 # ── ``mm context sync`` examples name the kinds they push (#4499) ─────────────
 
-# Joins the parts of a command wrapped across prose lines, shell continuations
-# or adjacent Python string literals.
-_SYNC_GAP = r"""(?:\s|\\\n|["']\s*\n\s*f?["'])+"""
+# An option may start a new line, where prose wraps the command.
 _SYNC_COMMAND = re.compile(
-    rf"mm\s+context\s+sync((?:{_SYNC_GAP}--[a-z][a-z-]*(?:(?:=|[ \t]+)(?!-)[^\s`]+)?)*)"
+    r"""\bmm\s+context\s+sync((?:\s+--?[a-z][a-z-]*(?:(?:=|[ \t]+)(?!-)[^\s`"']+)?)*)"""
 )
-# These flags qualify an artifact push, and only ``--include`` selects one.
-_SYNC_ARTIFACT_FLAG = re.compile(r"--(?:scope|label|runtime|force-unsafe)\b")
+# These options qualify an artifact push, and only ``--include`` selects one.
+_SYNC_ARTIFACT_OPTIONS = {"--scope", "--label", "--runtime", "--force-unsafe"}
 
-# Text that names the flag or tells what a past command did, and advises nothing.
+# Text that names the option or tells what a command would do, and advises nothing.
 _SYNC_NOT_ADVICE = {
-    ("docs/adr/0011-canonical-artifact-scope-hierarchy.md", "--scope=..."),
-    ("docs/adr/0037-context-artifact-bundle-file-transport.md", "--label v1"),
-    ("packages/memtomem/src/memtomem/context/privacy_scan.py", "--force-unsafe"),
-    ("packages/memtomem/src/memtomem/context/scope_resolver.py", "--scope=..."),
+    ("docs/adr/0011-canonical-artifact-scope-hierarchy.md", "--scope=..."): 1,
+    ("docs/adr/0037-context-artifact-bundle-file-transport.md", "--label v1"): 1,
+    ("packages/memtomem/src/memtomem/context/scope_resolver.py", "--scope=..."): 1,
 }
 
 
 def _sync_commands_missing_include(text: str) -> list[str]:
-    return [
-        " ".join(options.split())
-        for options in _SYNC_COMMAND.findall(text)
-        if _SYNC_ARTIFACT_FLAG.search(options) and "--include" not in options
-    ]
+    text = re.sub(r"""["']\s*\n\s*f?["']""", "", text)  # adjacent Python literals
+    text = text.replace("\\\n", " ")  # shell continuations
+    missing = []
+    for arguments in _SYNC_COMMAND.findall(text):
+        options = {word.partition("=")[0] for word in arguments.split() if word.startswith("-")}
+        if options & _SYNC_ARTIFACT_OPTIONS and "--include" not in options:
+            missing.append(" ".join(arguments.split()))
+    return missing
 
 
 @pytest.mark.parametrize(
     ("text", "missing"),
     [
         ("run `mm context sync --scope user`", ["--scope user"]),
+        ("mm context sync -y --scope user", ["-y --scope user"]),
         ("mm context sync --yes\nmm context sync --label v1\n", ["--label v1"]),
+        ("mm context sync --label release--include", ["--label release--include"]),
         ("run `mm context\n  sync --runtime <name>`", ["--runtime <name>"]),
         ("`mm context sync\n--force-unsafe` (Store", ["--force-unsafe"]),
-        ("mm context sync \\\n  --scope user", ["\\ --scope user"]),
-        ('f"mm context sync "\n    f"--scope {tier}"', ['" f"--scope {tier}"']),
+        ("mm context \\\n  sync \\\n  --label v1", ["--label v1"]),
+        ('"mm context "\n    "sync --scope user"', ["--scope user"]),
+        ('f"mm context sync "\n    f"--scope {tier}"', ["--scope {tier}"]),
+        ('"mm context sync --scope user"\n    " --include=agents"', []),
         ("`mm context sync\n--include=agents --scope user`", []),
         ("`mm context sync --scope user --include agents`", []),
         ("`mm context sync` without `--label`", []),
@@ -4788,10 +4793,10 @@ def test_sync_examples_with_artifact_flags_name_the_kinds() -> None:
         *(_REPO_ROOT / "packages").glob("*/*.md"),
         *(path for ext in ("py", "js", "json", "html", "md") for path in src.rglob(f"*.{ext}")),
     ]
-    found = {
+    found = Counter(
         (path.relative_to(_REPO_ROOT).as_posix(), command)
         for path in paths
         if path.name != "CHANGELOG.md"
         for command in _sync_commands_missing_include(path.read_text(encoding="utf-8"))
-    }
+    )
     assert found == _SYNC_NOT_ADVICE

@@ -458,7 +458,8 @@ memtomem's version refuses the same way when the rule it would write has one.
 Remove the secret from `.memtomem/settings.json`, then sync again.
 
 The override flag has two spellings, one per direction: `mm context sync
---include=<kind> --force-unsafe` (Store → runtimes) and `mm context init --force-unsafe-import`
+--include=skills --scope user --force-unsafe` (Store → runtimes) and `mm context init
+--include=skills --scope user --force-unsafe-import`
 (existing runtime files being pulled into the Store). Both follow the tier
 rules above — a `project_shared` destination always hard-refuses.
 

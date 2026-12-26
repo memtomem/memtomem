@@ -702,7 +702,7 @@ mm context status                      # installed wiki assets + their drift sta
 mm context status --all-projects       # aggregated drift across enrolled on-disk projects (read-only; same data as GET /api/context/status-all)
 mm context sync                        # push context.md → agent files (project_shared default); no artifact kind
 mm context sync --include=skills       # push skills only; CLAUDE.md / AGENTS.md etc. are left as they are
-mm context sync --include=agents,commands,skills --scope user   # fan out from ~/.memtomem/... → ~/.{claude,gemini,codex,kimi}/... (Codex: skills → ~/.agents/skills, commands → ~/.codex/prompts)
+mm context sync --include=agents,commands,skills --scope user   # fan out from ~/.memtomem/... → ~/.{claude,gemini,codex,kimi-code}/... (Codex skills → ~/.agents/skills; commands go to Claude and Gemini only)
 mm context sync --include=skills --scope user --force-unsafe   # bypass Gate A on a reviewed false positive (user/project_local only; project_shared hard-refuses)
 mm context sync --include=skills --scope project_local   # NO_FANOUT skip (no runtime per ADR §3)
 mm context sync --include=agents,commands --label production # push using the 'production' labeled version (agents/commands only)
@@ -906,7 +906,8 @@ Shared rules, all verbs: destination collisions always refuse (no
 `--force` valve); destination runtime fan-out is **not** generated —
 the result prints the exact follow-up `mm context sync` command (for
 `mcp-servers`, `cd <dst> && mm context sync --include=mcp-servers
---scope project_shared`, with web Push as an equivalent option); a
+--scope project_shared`, with web Push as an equivalent option), except for a
+`project_local` destination, which has no runtime fan-out; a
 `project_shared` landing runs the privacy scan (Gate A,
 no bypass) and requires `--confirm-project-shared` with `--apply`;
 default is always a dry-run preview.
