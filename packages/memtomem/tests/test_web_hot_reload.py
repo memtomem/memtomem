@@ -1738,7 +1738,7 @@ class TestOffloadedValidationSupersession:
     async def test_superseded_permission_recovery_yields_to_newer_failure(
         self, home: Path, app, monkeypatch: pytest.MonkeyPatch
     ):
-        """A slower recovery that fails or succeeds must not overwrite a newer failure."""
+        """A slower recovery that succeeds must not overwrite a newer failure."""
         import memtomem.chunking.bounded as bounded
 
         cfg_path = _write_config(home, {"search": {"default_top_k": 12}})
@@ -1783,6 +1783,81 @@ class TestOffloadedValidationSupersession:
         assert current is not None
         assert current.message == "ValueError: newer recovery failure"
         assert app.state.config.search.default_top_k == 12
+
+    @pytest.mark.parametrize("newest_is_valid", [True, False])
+    @pytest.mark.parametrize("save", [False, True])
+    async def test_an_older_failure_does_not_supersede_a_newer_reload(
+        self,
+        home: Path,
+        app,
+        client: AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+        newest_is_valid: bool,
+        save: bool,
+    ):
+        """Three reloads overlap: 11 fails after 12 is installed and while 13 is checked.
+
+        The late error is still shown, but it says nothing about 13. Dropping that
+        reload let the save write 12 over it (#4448).
+        """
+        import memtomem.chunking.bounded as bounded
+
+        cfg_path = _write_config(home, {"search": {"default_top_k": 10}})
+        app.state.config = _hot_reload._build_fresh_config()
+        app.state.config_signature = _hot_reload.current_signature()
+        app.state.last_reload_error = None
+
+        failures = {11: "older", 13: None if newest_is_valid else "newest"}
+        entered = {top_k: threading.Event() for top_k in failures}
+        release = {top_k: threading.Event() for top_k in failures}
+
+        def _validate(cfg, *_args: object, **_kwargs: object) -> None:
+            top_k = cfg.search.default_top_k
+            if top_k not in failures or entered[top_k].is_set():
+                return
+            entered[top_k].set()
+            assert release[top_k].wait(10), "test deadlock: release was never set"
+            if failures[top_k] is not None:
+                raise ValueError(failures[top_k])
+
+        monkeypatch.setattr(bounded, "validate_budget_configuration", _validate)
+
+        tasks = []
+        try:
+            _write_config(home, {"search": {"default_top_k": 11}})
+            older = asyncio.create_task(_hot_reload.reload_if_stale(app))
+            tasks.append(older)
+            assert await asyncio.to_thread(entered[11].wait, 10)
+
+            _write_config(home, {"search": {"default_top_k": 12}})
+            assert await _hot_reload.reload_if_stale(app) is True
+
+            _write_config(home, {"search": {"default_top_k": 13}})
+            newest = asyncio.create_task(
+                client.post("/api/config/save") if save else _hot_reload.reload_if_stale(app)
+            )
+            tasks.append(newest)
+            assert await asyncio.to_thread(entered[13].wait, 10)
+
+            release[11].set()
+            assert await older is False
+            late = _hot_reload.get_reload_error(app)
+            assert late is not None and late.message == "ValueError: older"
+            release[13].set()
+            result = await newest
+        finally:
+            for event in release.values():
+                event.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        if save:
+            assert result.status_code == (200 if newest_is_valid else 409), result.text
+        else:
+            assert result is newest_is_valid
+        assert json.loads(cfg_path.read_text(encoding="utf-8"))["search"]["default_top_k"] == 13
+        assert app.state.config.search.default_top_k == (13 if newest_is_valid else 12)
+        error = _hot_reload.get_reload_error(app)
+        assert (error and error.message) == (None if newest_is_valid else "ValueError: newest")
 
 
 class TestReloadErrorReleaseIsCompositeAware:

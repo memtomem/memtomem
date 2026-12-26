@@ -377,15 +377,12 @@ async def reload_if_stale(
         # writes until this succeeds.
 
     def _is_superseded() -> bool:
-        # Compare generation and error identity alongside the signature: a
-        # permission-restored recovery runs and clears the error without moving
+        # Compare the generation alongside the signature: a permission-restored
+        # recovery runs and clears the error without moving
         # ``config_signature``, and a runtime-only PATCH after it leaves the
-        # signature unchanged too (#4448).
-        return (
-            _get_last_signature(app) != last
-            or _get_reload_generation(app) != entry_gen
-            or get_reload_error(app) is not entry_err
-        )
+        # signature unchanged too (#4448). The error itself is not compared: a
+        # superseded attempt can raise one, and that is no newer state.
+        return _get_last_signature(app) != last or _get_reload_generation(app) != entry_gen
 
     # What the error below is bound to. Seeded here so a failure inside the
     # rebuild still describes the disk it read.
@@ -419,9 +416,7 @@ async def reload_if_stale(
         # the one standing describes a newer layer set than ours, and ours
         # would be released as stale on the next read — opening the write gate
         # on a configuration that never validated, which is precisely what
-        # ``_check_reload_block`` exists to prevent. Raising a banner where
-        # there is none stays unconditional, so the #273 contract below (a
-        # superseded failure still surfaces) is untouched.
+        # ``_check_reload_block`` exists to prevent.
         superseded = _is_superseded()
         candidate_err = _reload_error(
             exc, at_mtime_ns=attempted_mtime_ns, at_signature=attempted_sig
@@ -429,14 +424,18 @@ async def reload_if_stale(
         # Drop a superseded permission-recovery failure (or any failure whose
         # disk state another reload already loaded cleanly) so it neither
         # replaces a newer banner nor strands the UI with a non-stale 409.
-        # Keep the #273 contract when no error is standing and disk already
-        # moved past what this attempt read.
-        if not superseded or (
+        # Where no error is standing and disk already moved past what this
+        # attempt read, the failure still surfaces (#273). It leaves the
+        # generation alone: a reload of the newer file that is still running
+        # would drop its own result, and a save would then write over that file.
+        if not superseded:
+            _set_reload_error(app, candidate_err)
+        elif (
             entry_err is None
             and get_reload_error(app) is None
             and reload_error_is_stale(candidate_err)
         ):
-            _set_reload_error(app, candidate_err)
+            app.state.last_reload_error = candidate_err
         # Update the signature we've seen so we don't re-try on every hit;
         # we only retry once disk mtime changes again. Mirror of the
         # success-path CAS (#269 / issue #273): if a writer's
