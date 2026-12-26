@@ -2490,19 +2490,17 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         if mismatch is None and not policy_mismatch:
             return
 
-        if state.get("_model_fallback") and store_has_nothing_to_reset(
-            *await embedding_reset_counts(storage)
+        # The user chose a model and this run replaced it; an empty store
+        # stamped for that model would refuse every add until it is reset.
+        if state.get("_model_fallback") and await storage.restamp_vectorless_store(
+            await storage.read_embedding_stamp_fresh(),
+            chunks_allowed=False,
+            dimension=embedding.dimension,
+            provider=embedding.provider,
+            model=embedding.model,
+            policy_fingerprint=policy_fingerprint,
+            max_sequence_tokens=embedding.max_sequence_tokens,
         ):
-            # The user chose a model and this run replaced it; an empty store
-            # stamped for that model would refuse every add until it is reset,
-            # and the reset has nothing to delete.
-            await storage.reset_embedding_meta(
-                dimension=embedding.dimension,
-                provider=embedding.provider,
-                model=embedding.model,
-                policy_fingerprint=policy_fingerprint,
-                max_sequence_tokens=embedding.max_sequence_tokens,
-            )
             click.echo("  The empty store was set to keyword search.")
             return
 
@@ -3467,7 +3465,7 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     return True
 
 
-def _offer_first_note(memory_dirs: list[Path]) -> bool:
+def _offer_first_note(notes_dir: Path) -> bool:
     """Offer one first note when no memory directory holds anything to index.
 
     Without it a run accepted with Enter ended in an empty store, where the
@@ -3478,7 +3476,7 @@ def _offer_first_note(memory_dirs: list[Path]) -> bool:
     click.echo()
     try:
         wanted = click.confirm(
-            f"  Nothing to index yet. Write a first note in {scrub_text(str(memory_dirs[0]))}, "
+            f"  Nothing to index yet. Write a first note in {scrub_text(str(notes_dir))}, "
             "so a search finds something?",
             default=True,
         )
@@ -3486,11 +3484,11 @@ def _offer_first_note(memory_dirs: list[Path]) -> bool:
         return False
     if not wanted:
         return False
-    note = write_first_note(memory_dirs[0])
+    note = write_first_note(notes_dir)
     if note is None:
         click.secho("  The note could not be written there.", fg="yellow")
         return False
-    return _seed_with_progress([memory_dirs[0]])
+    return _seed_with_progress([notes_dir])
 
 
 def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
@@ -3507,8 +3505,8 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
     Policy:
 
     1. No existing paths → silent skip.
-    2. Non-TTY (CI, piped ``mm init --non-interactive``) → silent skip. ``click.confirm``
-       with no TTY raises ``Abort``, so we gate explicitly
+    2. ``--non-interactive``, ``mm setup``, or no TTY → silent skip.
+       ``click.confirm`` with no TTY raises ``Abort``, so we gate explicitly
        (``feedback_click_prompt_needs_isatty_gate.md``).
     3. Nothing to index in any of them → offer a first note
        (:func:`_offer_first_note`).
@@ -3537,10 +3535,10 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
         c, b = _collect_seed_scale(p, existing)
         file_count += c
         total_bytes += b
-    if not sys.stdin.isatty():
+    if state.get("non_interactive") or not sys.stdin.isatty():
         return False
     if file_count == 0:
-        return _offer_first_note(existing)
+        return _offer_first_note(Path(state["memory_dir"]).expanduser())
 
     is_small = file_count <= _SEED_MAX_FILES and total_bytes <= _SEED_MAX_BYTES
     click.echo()
@@ -4000,7 +3998,7 @@ def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
 _ROOT_LIST_FIELDS = ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs")
 
 
-def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> None:
+def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> Mem2MemConfig:
     """Raise when a server could not use the config this run is about to save.
 
     *existing* is the config being merged into, without the keys ``--fresh``
@@ -4073,7 +4071,7 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
     )
     bare, root_variables = environment_without_indexing_fields(os.environ, _ROOT_LIST_FIELDS)
     if not root_variables:
-        return
+        return cfg
     try:
         load(bare)
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
@@ -4082,6 +4080,7 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
             f"{_config_error_text(exc)} "
             f"(loaded without the index roots set by {', '.join(root_variables)})"
         ) from exc
+    return cfg
 
 
 def _config_error_text(exc: BaseException) -> str:
@@ -4752,7 +4751,7 @@ def _write_config_and_summary(
         wrote_registration = True
         click.echo(f"  Kimi Code MCP config: wrote {scrub_text(str(kimi_path))}")
     elif mcp_choice == 5:
-        from memtomem.cli._agent_connect import connect_claude
+        from memtomem.cli._agent_connect import connect_claude, kept_backup
 
         click.echo("  Installing the Claude Code plugin...")
         outcome = connect_claude()
@@ -4761,6 +4760,8 @@ def _write_config_and_summary(
         else:
             note = f" ({outcome.detail})" if outcome.detail else ""
             click.secho(f"  Claude Code: connected{note}", fg="green")
+            if backup := kept_backup(outcome.undo or {}):
+                click.echo(f"    Its settings from before: {scrub_text(backup)}")
 
     # Summary
     click.echo()
@@ -5434,13 +5435,19 @@ def _override_from_flags(
         state["mcp_choice"] = _MCP_MODE_CHOICES.get(mcp_mode, 3)
 
 
-def save_embedding_identity(provider: str, model: str, dimension: int) -> None:
+def save_embedding_identity(
+    provider: str, model: str, dimension: int, *, accepted: Callable[[EmbeddingConfig], bool]
+) -> bool:
     """Save only the embedding identity to an existing ``config.json``.
 
     A settings save keeps the identity the file names on purpose, so changing it
     takes init's own write: the candidate is loaded as the next start would load
     it, and nothing is written when that is refused. Raises ``ConfigError`` or
     ``ValueError`` then, and leaves every other setting as it is.
+
+    *accepted* is asked last, for the store, with the settings as the next start
+    will load them: when it says no, the file stays as it was and the answer is
+    ``False``.
     """
     from memtomem.config import IndexingConfig, _atomic_write_json, _config_write_lock
 
@@ -5454,9 +5461,12 @@ def save_embedding_identity(provider: str, model: str, dimension: int) -> None:
         roots = indexing.get("memory_dirs", [str(p) for p in IndexingConfig().memory_dirs])
         candidate: dict[str, dict] = {name: {} for name in _model_coupled_fields()}
         candidate |= {"embedding": identity, "indexing": {"memory_dirs": roots}}
-        _validate_init_candidate(config_path, existing, candidate)
+        cfg = _validate_init_candidate(config_path, existing, candidate)
         existing["embedding"] = {**section, **identity}
+        if not accepted(cfg.embedding):
+            return False
         _atomic_write_json(config_path, existing)
+    return True
 
 
 def set_up_with_defaults(preset: str, memory_dir: str) -> dict:

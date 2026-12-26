@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,7 +16,7 @@ from .test_init_embedding_switch_next_steps import (
     _store_state,
     offline_embedder as offline_embedder,
 )
-from .test_init_fts_tokenizer_rebuild import _mm, home as home
+from .test_init_fts_tokenizer_rebuild import _mm, home as home, onnx_extra as onnx_extra
 
 BLOCKED = "the model host answered HTTP 403"
 
@@ -82,6 +83,31 @@ def test_agent_memory_files_are_indexed_instead_of_a_first_note(
     assert not (home / "memories" / _first_note.FIRST_NOTE_NAME).exists()
 
 
+def test_a_folder_without_markdown_is_indexed_too(home: Path) -> None:
+    memories = home / "memories"
+    memories.mkdir()
+    (memories / "facts.json").write_text('{"kettle": "whistles at noon"}', encoding="utf-8")
+
+    result = _setup()
+
+    assert result.exit_code == 0, result.output
+    assert "Memories: indexed 1 files" in result.output
+    assert not (memories / _first_note.FIRST_NOTE_NAME).exists()
+
+
+def test_setup_in_a_terminal_asks_nothing(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from memtomem.cli import init_cmd
+
+    memories = home / "memories"
+    memories.mkdir()
+    (memories / "a.md").write_text("The kettle whistles.\n", encoding="utf-8")
+    monkeypatch.setattr(init_cmd.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(init_cmd.click, "confirm", lambda *_a, **_k: pytest.fail("asked"))
+    state = {"non_interactive": True, "provider": "none"}
+
+    assert init_cmd._maybe_seed_initial_index([memories], state) is False
+
+
 def test_a_secret_only_folder_still_ends_with_a_memory(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -99,14 +125,20 @@ def test_a_secret_only_folder_still_ends_with_a_memory(
 def test_a_search_that_finds_nothing_exits_nonzero(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def nothing() -> None:
-        return None
+    from memtomem.search.pipeline import SearchPipeline
 
-    monkeypatch.setattr(setup_cmd, "_search_a_stored_memory", nothing)
+    asked: list[str] = []
+
+    async def nothing(_self: object, query: str, **_kwargs: object) -> tuple[list, None]:
+        asked.append(query)
+        return [], None
+
+    monkeypatch.setattr(SearchPipeline, "search", nothing)
 
     result = _setup()
 
     assert result.exit_code == 1
+    assert asked and all("memtomem" in query for query in asked)
     assert "found no memory" in result.output
 
 
@@ -148,6 +180,7 @@ def _blocked_store(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _mm("add", "purple walrus deploys").exit_code == 0
 
 
+@pytest.mark.usefixtures("onnx_extra")
 def test_semantic_search_comes_on_when_the_model_loads(
     home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
 ) -> None:
@@ -166,6 +199,7 @@ def test_semantic_search_comes_on_when_the_model_loads(
     assert not setup_state_path().exists()
 
 
+@pytest.mark.usefixtures("onnx_extra")
 def test_a_model_that_is_still_blocked_changes_nothing(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -180,6 +214,7 @@ def test_a_model_that_is_still_blocked_changes_nothing(
     assert _files(home) == before
 
 
+@pytest.mark.usefixtures("onnx_extra")
 def test_a_store_that_records_another_model_is_not_reset(
     home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
 ) -> None:
@@ -198,14 +233,74 @@ def test_a_store_that_records_another_model_is_not_reset(
         await storage.close()
 
     asyncio.run(restamp())
+    before = _files(home)
 
     result = _mm("setup")
 
     assert "already records another model" in result.output
+    assert _files(home) == before
     mismatch, _coverage = _store_state()
     assert mismatch is not None and mismatch["stored"]["model"] == "nomic"
 
 
+@pytest.mark.usefixtures("onnx_extra")
+def test_vectors_under_a_stamp_that_names_none_are_kept(
+    home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
+) -> None:
+    """The stamp says the store holds no vectors; the store itself is asked."""
+    import asyncio
+
+    from memtomem.cli.config_cmd import _fresh_effective_config
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    _blocked_store(monkeypatch)
+    storage_config = _fresh_effective_config().storage
+
+    async def vectors(*, write: bool) -> int:
+        storage = SqliteBackend(storage_config, dimension=0, strict_dim_check=False)
+        await storage.initialize()
+        try:
+            if write:
+                db = storage._get_db()
+                db.execute("CREATE VIRTUAL TABLE chunks_vec USING vec0(embedding float[2])")
+                db.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES (1, '[1, 2]')")
+                db.commit()
+            return (await storage.read_embedding_stamp_fresh())["vectors"]
+        finally:
+            await storage.close()
+
+    assert asyncio.run(vectors(write=True)) == 1
+    before = _files(home)
+
+    result = _mm("setup")
+
+    assert "Semantic search: still off" in result.output
+    assert asyncio.run(vectors(write=False)) == 1
+    assert _files(home) == before
+
+
+def test_without_the_onnx_extra_the_store_stays_on_keyword_search(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    _blocked_store(monkeypatch)
+    before = _files(home)
+    real = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: None if name == "fastembed" else real(name, *a),
+    )
+
+    result = _mm("setup")
+
+    assert result.exit_code == 0, result.output
+    assert "the onnx extra is not installed" in result.output
+    assert _files(home) == before
+
+
+@pytest.mark.usefixtures("onnx_extra")
 def test_an_interrupted_switch_is_finished_by_the_next_run(
     home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
 ) -> None:

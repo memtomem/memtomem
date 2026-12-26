@@ -1827,7 +1827,9 @@ class SqliteBackend(
         model: str = "",
         policy_fingerprint: str = "",
         max_sequence_tokens: int | None = None,
-    ) -> None:
+        *,
+        only_if: Callable[[sqlite3.Connection], bool] | None = None,
+    ) -> bool:
         """Drop and recreate chunks_vec with *dimension*, updating all meta.
 
         This is the only sanctioned way to change the embedding model/dimension
@@ -1847,6 +1849,9 @@ class SqliteBackend(
         A caller that should wait out another task's transaction calls
         ``_wait_for_writer_idle`` immediately before this method; with no
         ``await`` in here, nothing can take the writer in between.
+
+        *only_if* is asked under the write lock, before anything is dropped;
+        when it says no, nothing is changed and the answer is ``False``.
         """
         assert self._meta is not None
         self._require_transaction_idle("reset_embedding_meta")
@@ -1875,6 +1880,9 @@ class SqliteBackend(
             ) from exc
         self._transaction_owner = task
         try:
+            if only_if is not None and not only_if(db):
+                db.rollback()
+                return False
             db.execute("DROP TABLE IF EXISTS chunks_vec")
             db.execute("DROP TABLE IF EXISTS chunks_vec_info")
             self._dimension = dimension
@@ -1932,6 +1940,43 @@ class SqliteBackend(
         finally:
             self._transaction_owner = None
         self.clear_embedding_mismatch()
+        return True
+
+    async def restamp_vectorless_store(
+        self,
+        expected: Mapping[str, Any],
+        *,
+        chunks_allowed: bool,
+        dimension: int,
+        provider: str,
+        model: str,
+        policy_fingerprint: str,
+        max_sequence_tokens: int | None,
+    ) -> bool:
+        """Record another embedding identity, only where that deletes nothing.
+
+        For a caller that changes the stamp without asking the user. The store
+        must still carry the *expected* stamp (a :meth:`read_embedding_stamp_fresh`
+        result) and hold no vector row, orphans included; without
+        *chunks_allowed* it must hold no chunk either. All of it is read inside
+        the transaction that restamps, so what another process committed since
+        the caller looked is seen. Returns ``False``, with nothing changed,
+        when any of it does not hold.
+        """
+
+        def nothing_to_lose(db: sqlite3.Connection) -> bool:
+            if self._stamp_on_disk(db) != {**expected, "vectors": 0}:
+                return False
+            return chunks_allowed or db.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is None
+
+        return await self.reset_embedding_meta(
+            dimension,
+            provider,
+            model,
+            policy_fingerprint,
+            max_sequence_tokens,
+            only_if=nothing_to_lose,
+        )
 
     async def reset_vec_dimension(self, new_dimension: int) -> None:
         """Backward-compatible wrapper around reset_embedding_meta()."""

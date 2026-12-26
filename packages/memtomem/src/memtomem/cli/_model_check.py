@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import os
+import re
 from pathlib import Path
 
 import click
@@ -19,11 +20,8 @@ from memtomem._runtime_paths import scrub_text
 
 #: Settings that decide the model outside the wizard's choice. With one of them
 #: set, falling back in ``config.json`` would not change what runs.
-_MODEL_ENV = (
-    "MEMTOMEM_EMBEDDING",
-    "MEMTOMEM_EMBEDDING__PROVIDER",
-    "MEMTOMEM_EMBEDDING__MODEL",
-    "MEMTOMEM_EMBEDDING__ONNX_VARIANT",
+_MODEL_ENV = tuple(
+    f"MEMTOMEM_EMBEDDING{field}" for field in ("", "__PROVIDER", "__MODEL", "__ONNX_VARIANT")
 )
 _PROBE_TIMEOUT_S = 10.0
 
@@ -86,6 +84,12 @@ def _probe_model_host(model: str) -> None:
             response.raise_for_status()
 
 
+def _shown(exc: BaseException) -> str:
+    """The first line of *exc*, without addresses: a proxy URL can hold a password."""
+    first = (str(exc).splitlines() or [""])[0]
+    return scrub_text(re.sub(r"\S*(?:://|@)\S*", "<address>", first))
+
+
 def _reason(exc: BaseException) -> str:
     """One line naming why the model is unavailable, without URLs or credentials."""
     seen: set[int] = set()
@@ -99,15 +103,13 @@ def _reason(exc: BaseException) -> str:
         if isinstance(status, int):
             return f"the model host answered HTTP {status}"
         if name == "ProxyError":
-            first = (str(link).splitlines() or [""])[0]
-            return f"the proxy refused the connection to the model host ({scrub_text(first)[:60]})"
+            return f"the proxy refused the connection to the model host ({_shown(link)[:60]})"
         link = link.__cause__ or link.__context__
     if "OfflineModeIsEnabled" in names:
         return "HF_HUB_OFFLINE is set and the model is not downloaded yet"
     if {"ConnectError", "ConnectTimeout", "ReadTimeout", "LocalEntryNotFoundError"} & set(names):
         return "the model host huggingface.co could not be reached"
-    first = (str(exc).splitlines() or [""])[0]
-    return f"{type(exc).__name__}: {scrub_text(first)[:200]}"
+    return f"{type(exc).__name__}: {_shown(exc)[:200]}"
 
 
 def local_model_problem(model: str, dimension: int, *, download: bool) -> str | None:

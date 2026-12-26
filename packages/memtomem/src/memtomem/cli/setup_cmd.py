@@ -18,7 +18,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
@@ -26,6 +26,9 @@ from memtomem._runtime_paths import scrub_text
 from memtomem.cli import _agent_connect, _model_check
 from memtomem.cli._errors import raise_cli_error
 from memtomem.cli._setup_state import read_setup_state, update_setup_state
+
+if TYPE_CHECKING:
+    from memtomem.config import EmbeddingConfig, IndexingConfig
 
 SETUP_EPILOG = """\
 Examples:
@@ -123,7 +126,9 @@ def _set_up(preset: str | None, memory_dir: str | None, with_agents: bool) -> No
 
 
 #: Variables that say which store to use, or how it is embedded.
-_STORE_ENV = ("MEMTOMEM_STORAGE", "MEMTOMEM_INDEXING__MEMORY_DIRS", "MEMTOMEM_EMBEDDING")
+_STORE_ENV = tuple(
+    f"MEMTOMEM_{setting}" for setting in ("STORAGE", "INDEXING__MEMORY_DIRS", "EMBEDDING")
+)
 
 
 def _config_path() -> Path:
@@ -187,19 +192,18 @@ def _index(paths: list[Path], *, force: bool = False) -> dict[str, Any]:
 
 def _seed_empty_store() -> None:
     """Index what is there, or one first note, when the store holds nothing."""
-    from memtomem.cli._index_progress import _collect_seed_scale
 
-    async def _read() -> tuple[int, list[Path]]:
+    async def _read() -> tuple[int, IndexingConfig]:
         async with _open_components() as comp:
-            chunks = (await comp.storage.get_stats())["total_chunks"]
-            return chunks, [Path(p).expanduser() for p in comp.config.indexing.memory_dirs]
+            return (await comp.storage.get_stats())["total_chunks"], comp.config.indexing
 
-    chunks, memory_dirs = asyncio.run(_read())
+    chunks, indexing = asyncio.run(_read())
     if chunks:
         click.echo(f"Memories: {chunks} chunks already indexed.")
         return
-    existing = [path for path in memory_dirs if path.exists()]
-    if any(_collect_seed_scale(path, existing)[0] for path in existing):
+    roots = [Path(path).expanduser() for path in indexing.all_index_roots()]
+    existing = [root for root in roots if root.exists()]
+    if existing:
         try:
             agg = _index(existing)
         except KeyboardInterrupt:
@@ -214,11 +218,12 @@ def _seed_empty_store() -> None:
             click.echo(f"Memories: indexed {agg['total_files']} files ({agg['indexed']} chunks).")
             return
     from memtomem.cli._first_note import write_first_note
+    from memtomem.memory_scope import require_user_base
 
-    note = write_first_note(memory_dirs[0]) if memory_dirs else None
+    notes = require_user_base(indexing.memory_dirs, indexing.project_memory_dirs)
+    note = write_first_note(notes)
     if note is None:
-        shown = scrub_text(str(memory_dirs[0])) if memory_dirs else "(no notes directory)"
-        raise click.ClickException(f"No note could be written in {shown}.")
+        raise click.ClickException(f"No note could be written in {scrub_text(str(notes))}.")
     _index([note])
     click.echo(f"Memories: none found, so a first note was written: {scrub_text(str(note))}")
 
@@ -244,6 +249,13 @@ def _finish_pending_model() -> None:
     if current.provider.lower() not in ("", "none") and current.model != model:
         update_setup_state(pending_model=None)  # Another model was chosen since.
         return
+    if importlib.util.find_spec("fastembed") is None:
+        click.secho(
+            "Semantic search: still off, the onnx extra is not installed. Install it with "
+            "`uv tool install --python 3.12 'memtomem[all]'`, then run `mm setup` again.",
+            fg="yellow",
+        )
+        return
     if not _model_check.model_cached(model):
         click.echo(f"Semantic search: downloading the model {model}.")
     reason = _model_check.local_model_problem(model, dimension, download=True)
@@ -253,8 +265,17 @@ def _finish_pending_model() -> None:
     if current.provider.lower() in ("", "none"):
         from memtomem.cli.init_cmd import save_embedding_identity
 
-        save_embedding_identity("onnx", model, dimension)
-    if not asyncio.run(_stamp_vectorless_store()):
+        # The store first: settings that name a model the store refuses would
+        # stop every write.
+        switched = save_embedding_identity(
+            "onnx",
+            model,
+            dimension,
+            accepted=lambda embedding: asyncio.run(_stamp_vectorless_store(embedding)),
+        )
+    else:
+        switched = asyncio.run(_stamp_vectorless_store(current))
+    if not switched:
         click.secho(
             "Semantic search: still off. The store already records another model; "
             "run `mm embedding-reset --mode status`.",
@@ -274,14 +295,13 @@ def _finish_pending_model() -> None:
     click.echo("Semantic search: on. Restart your agents so their servers use it.")
 
 
-async def _stamp_vectorless_store() -> bool:
-    """Record the configured model on a store stamped as holding no vectors."""
+async def _stamp_vectorless_store(embedding: EmbeddingConfig) -> bool:
+    """Record *embedding* on a store that is stamped as holding no vectors, and holds none."""
     from memtomem.cli.config_cmd import _fresh_effective_config
     from memtomem.config import embedding_policy_fingerprint
     from memtomem.storage.sqlite_backend import SqliteBackend
 
     cfg = _fresh_effective_config()
-    embedding = cfg.embedding
     policy_fingerprint = embedding_policy_fingerprint(embedding)
     storage = SqliteBackend(
         cfg.storage,
@@ -297,16 +317,18 @@ async def _stamp_vectorless_store() -> bool:
     try:
         if storage.embedding_mismatch is None:
             return True
-        if storage.embedding_mismatch["stored"]["dimension"] != 0:
+        stored = await storage.read_embedding_stamp_fresh()
+        if stored["dimension"] != 0:
             return False
-        await storage.reset_embedding_meta(
+        return await storage.restamp_vectorless_store(
+            stored,
+            chunks_allowed=True,
             dimension=embedding.dimension,
             provider=embedding.provider,
             model=embedding.model,
             policy_fingerprint=policy_fingerprint,
             max_sequence_tokens=embedding.max_sequence_tokens,
         )
-        return True
     finally:
         await storage.close()
 
@@ -401,13 +423,18 @@ def _undo() -> None:
 
 async def _search_a_stored_memory() -> tuple[str, str, str] | None:
     """Search for the opening words of a stored memory: query, source, first line."""
+    from memtomem.runtime.project_context import _resolve_project_context_root
+
     async with _open_components() as comp:
-        chunks = await comp.storage.recall_chunks(limit=20)
+        project = _resolve_project_context_root(comp)
+        chunks = await comp.storage.recall_chunks(limit=20, project_context_root=project)
         for chunk in chunks:
             query = _opening_words(chunk.content)
             if not query:
                 continue
-            results, _stats = await comp.search_pipeline.search(query, top_k=3, record=False)
+            results, _stats = await comp.search_pipeline.search(
+                query, top_k=3, record=False, project_context_root=project
+            )
             if results:
                 top = results[0].chunk
                 return query, str(top.metadata.source_file), _first_line(top.content)

@@ -749,3 +749,83 @@ async def test_reset_counts_see_a_table_created_after_open(tmp_path: Path) -> No
         assert store_has_nothing_to_reset(*counts) is False
     finally:
         await storage.close()
+
+
+# ── Restamping without asking (mm setup, mm init's fallback) ──────────
+
+
+@pytest.mark.parametrize(
+    ("chunk", "vector", "chunks_allowed", "restamped"),
+    [
+        (False, False, False, True),
+        (True, False, True, True),
+        (True, False, False, False),
+        (True, True, True, False),
+        (False, True, False, False),
+    ],
+)
+async def test_a_restamp_is_made_only_where_it_deletes_nothing(
+    tmp_path: Path, chunk: bool, vector: bool, chunks_allowed: bool, restamped: bool
+) -> None:
+    storage = SqliteBackend(
+        StorageConfig(sqlite_path=tmp_path / "m.db"),
+        dimension=4,
+        embedding_provider="onnx",
+        embedding_model="old",
+    )
+    await storage.initialize()
+    try:
+        expected = await storage.read_embedding_stamp_fresh()
+        if chunk:
+            await storage.upsert_chunks([make_chunk(embedding=[0.1] * 4 if vector else [])])
+        elif vector:
+            db = storage._get_db()
+            db.execute("INSERT INTO chunks_vec(rowid, embedding) VALUES (9, '[1, 2, 3, 4]')")
+            db.commit()
+        before = await storage.read_embedding_stamp_fresh()
+        assert before["vectors"] == int(vector)
+
+        done = await storage.restamp_vectorless_store(
+            expected,
+            chunks_allowed=chunks_allowed,
+            dimension=8,
+            provider="onnx",
+            model="new",
+            policy_fingerprint="p",
+            max_sequence_tokens=None,
+        )
+
+        after = await storage.read_embedding_stamp_fresh()
+        assert done is restamped
+        if restamped:
+            assert (after["dimension"], after["model"]) == (8, "new")
+        else:
+            assert after == before
+            assert storage._dimension == 4
+        assert not storage._get_db().in_transaction
+    finally:
+        await storage.close()
+
+
+async def test_a_restamp_refuses_a_stamp_another_process_wrote(tmp_path: Path) -> None:
+    config = StorageConfig(sqlite_path=tmp_path / "m.db")
+    storage, other = SqliteBackend(config, dimension=0), SqliteBackend(config, dimension=0)
+    await storage.initialize()
+    await other.initialize()
+    try:
+        expected = await storage.read_embedding_stamp_fresh()
+        await other.reset_embedding_meta(8, "ollama", "theirs")
+
+        assert not await storage.restamp_vectorless_store(
+            expected,
+            chunks_allowed=True,
+            dimension=4,
+            provider="onnx",
+            model="new",
+            policy_fingerprint="p",
+            max_sequence_tokens=None,
+        )
+        assert (await storage.read_embedding_stamp_fresh())["model"] == "theirs"
+    finally:
+        await storage.close()
+        await other.close()

@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,6 +22,7 @@ import pytest
 from _subprocess_env import subprocess_env
 
 from memtomem.cli import _model_check, _setup_state
+from memtomem.config import EmbeddingConfig, Mem2MemConfig
 
 from .test_init_embedding_switch_next_steps import _store_state
 from .test_init_fts_tokenizer_rebuild import Store, _mm, home as home, onnx_extra as onnx_extra
@@ -82,6 +84,40 @@ def test_an_empty_store_stamped_for_the_model_is_restamped(home: Path) -> None:
     _round_trip(store)
 
 
+def test_a_store_filled_while_init_looks_at_it_is_not_reset(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent's server stores a memory after init found the store empty."""
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    store = Store(home)
+    assert store.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
+    _create_store()
+    real = SqliteBackend.read_embedding_stamp_fresh
+    seen: list[dict] = []
+
+    async def then_written(self: SqliteBackend) -> dict:
+        stamp = await real(self)
+        if not seen:
+            with ThreadPoolExecutor(1) as other:
+                other.submit(_create_store, with_chunk=True).result()
+        seen.append(stamp)
+        return stamp
+
+    # Before any fallback setting is saved: the other server runs the model.
+    dense = _config(home)["embedding"]
+    monkeypatch.setattr(SqliteBackend, "read_embedding_stamp_fresh", then_written)
+    monkeypatch.setitem(globals(), "_embedding", lambda _cfg: EmbeddingConfig(**dense))
+    monkeypatch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+
+    result = store.init("--preset", "english")
+
+    assert seen[0]["vectors"] == 0
+    assert "The empty store was set to keyword search." not in result.output
+    monkeypatch.setattr(SqliteBackend, "read_embedding_stamp_fresh", real)
+    assert _store_state()[1] == {"total": 1, "with_dense": 1}
+
+
 def test_a_store_with_dense_chunks_keeps_its_model(home: Path) -> None:
     store = Store(home)
     assert store.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
@@ -120,6 +156,10 @@ def test_a_model_chosen_by_the_environment_is_left_alone(
     assert _config(home)["embedding"]["provider"] == "onnx"
 
 
+def _embedding(cfg: Mem2MemConfig) -> EmbeddingConfig:
+    return cfg.embedding
+
+
 def _create_store(*, with_chunk: bool = False) -> None:
     """Open the configured store once, as the first command after init does."""
     import asyncio
@@ -129,13 +169,14 @@ def _create_store(*, with_chunk: bool = False) -> None:
     from memtomem.storage.sqlite_backend import SqliteBackend
 
     cfg = _fresh_effective_config()
+    embedding = _embedding(cfg)
 
     async def _open() -> None:
         storage = SqliteBackend(
             cfg.storage,
-            dimension=cfg.embedding.dimension,
-            embedding_provider=cfg.embedding.provider,
-            embedding_model=cfg.embedding.model,
+            dimension=embedding.dimension,
+            embedding_provider=embedding.provider,
+            embedding_model=embedding.model,
         )
         await storage.initialize()
         if with_chunk:
@@ -144,7 +185,7 @@ def _create_store(*, with_chunk: bool = False) -> None:
                     Chunk(
                         content="kept",
                         metadata=ChunkMetadata(source_file=Path("/x/kept.md")),
-                        embedding=[0.1] * cfg.embedding.dimension,
+                        embedding=[0.1] * embedding.dimension,
                     )
                 ]
             )
@@ -217,3 +258,9 @@ def test_reason_names_the_cause_without_the_url() -> None:
     wrapped.__cause__ = HubError("https://user:secret@host/x")
 
     assert _model_check._reason(wrapped) == "the model host answered HTTP 403"
+
+
+def test_an_unknown_error_is_shown_without_its_addresses() -> None:
+    error = ValueError("bad proxy http://user:hunter2@proxy.test:1 for user:hunter2@proxy.test")
+
+    assert _model_check._reason(error) == "ValueError: bad proxy <address> for <address>"
