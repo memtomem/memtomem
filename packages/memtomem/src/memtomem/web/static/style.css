@@ -2394,12 +2394,6 @@ kbd {
 .tl-expand-actions button:hover,
 .tl-file-open-source:hover { background: var(--fill-strong); }
 
-@keyframes tl-flash {
-  0%   { background: color-mix(in srgb, var(--accent) 30%, var(--surface)); }
-  100% { background: transparent; }
-}
-.tl-date-flash { animation: tl-flash 1.2s ease-out; }
-
 .timeline-item-toggle { cursor: pointer; }
 .timeline-item-toggle:focus-visible { border-radius: var(--radius-sm); }
 .timeline-file-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; cursor: pointer; }
@@ -2431,8 +2425,7 @@ kbd {
 
 /* Source-tab chunk card flash for Timeline → Source navigation. The
    target chunk is scrolled into view and pulsed once so the user can
-   spot which card was the navigation target among the ~100-chunk list.
-   Reuses the same accent-on-surface palette as .tl-date-flash. */
+   spot which card was the navigation target among the ~100-chunk list. */
 @keyframes tl-target-flash {
   0%   { background: color-mix(in srgb, var(--accent) 30%, var(--surface)); }
   100% { background: transparent; }
@@ -2827,6 +2820,7 @@ body.show-retrieval-debug .score-detail-row[data-tooltip-debug]:hover::after {
   background: var(--bg); overflow: auto; max-height: 400px;
   padding: 4px 0;
 }
+.ctx-conflict-diff { max-height: 220px; overflow: auto; margin-bottom: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .diff-line { display: flex; gap: 0; white-space: pre; padding: 0 8px; }
 .diff-prefix { width: 14px; flex-shrink: 0; user-select: none; opacity: 0.7; }
 .diff-add { background: rgba(76, 175, 125, 0.15); color: var(--green); }
@@ -2913,6 +2907,7 @@ body.show-retrieval-debug .score-detail-row[data-tooltip-debug]:hover::after {
  * their own diff view as the effective detail. */
 .hooks-rule-row { cursor: pointer; }
 .hooks-rule-row:hover { background: var(--bg); }
+.hooks-rule-row.active { border-color: var(--accent); background: var(--surface-hover); }
 .hooks-rule-row--synced { padding: 0.25rem 0.5rem; border-radius: var(--radius); }
 .hooks-section-header {
   display: flex;
@@ -2922,6 +2917,7 @@ body.show-retrieval-debug .score-detail-row[data-tooltip-debug]:hover::after {
   margin: 1rem 0 0.5rem;
 }
 .hooks-section-header h3 { margin: 0; }
+.hooks-section-title { margin: 1rem 0 0.5rem; }
 .hooks-rule-detail {
   display: block;
   width: 100%;
@@ -4119,8 +4115,7 @@ body.help-hidden .help-tip { display: none !important; }
 /* rank 11: persistent gateway header control bar. Hosts the active-project
    switcher + canonical-tier filter once, above the section panels, instead of
    re-emitting them into every section. Sticky so it stays put while the section
-   content scrolls under it (.settings-content is the overflow-y:auto ancestor);
-   opaque --bg (the inherited panel background) covers the scrolled rows. The
+   content scrolls under it (.settings-content is the overflow-y:auto ancestor). The
    descendant margin reset drops the controls' stacking margin-bottom — in this
    horizontal row the bar's gap owns the spacing. */
 .ctx-control-bar {
@@ -4128,19 +4123,22 @@ body.help-hidden .help-tip { display: none !important; }
   align-items: center;
   flex-wrap: wrap;
   gap: 12px;
-  padding: 10px 0;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(6px);
   position: sticky;
-  top: 0;
-  z-index: 20;
+  top: calc(-1 * var(--pane-pad));
+  z-index: 6;
 }
 .ctx-control-bar .ctx-project-switcher,
 .ctx-control-bar .ctx-tier-switcher,
 .ctx-control-bar .ctx-tier-filter {
   margin: 0;
 }
+.ctx-mcp-scope-note { margin-left: 8px; font-size: 0.72rem; }
 
 /* Sync All per-phase progress + result summary (ADR-0021 §C). */
 .ctx-sync-status {
@@ -4285,6 +4283,14 @@ body.app-simple [data-ui-adv="advanced"] { display: none; }
    the meaning, never glyph-only, D-G). */
 .ctx-simple-check { flex: 0 0 auto; color: var(--green); font-weight: 600; }
 .ctx-simple-empty-hint { margin-top: 14px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 0.82rem; }
+.ctx-simple-active-chip {
+  display: inline-flex; align-items: center; min-height: 28px;
+  padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface-subtle); color: var(--muted); font-size: .76rem;
+  cursor: pointer;
+}
+.ctx-simple-active-chip:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface-raised); }
+#tab-context-gateway:not(.ctx-simple) .ctx-simple-active-chip { display: none; }
 .ctx-mode-toggle:focus-visible,
 .ctx-simple-manage:focus-visible,
 .ctx-simple-action:focus-visible,
@@ -4390,6 +4396,17 @@ body.app-simple [data-ui-adv="advanced"] { display: none; }
   color: var(--text-secondary);
 }
 .ctx-global-count strong { color: var(--text-primary); }
+button.ctx-global-count-btn {
+  appearance: none;
+  cursor: pointer;
+  color: var(--text);
+  transition: border-color var(--motion-fast), background var(--motion-fast);
+}
+button.ctx-global-count-btn:hover,
+button.ctx-global-count-btn:focus-visible {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
 .ctx-global-drift-summary { margin: 4px 0 12px; color: var(--text-secondary); }
 .ctx-global-drift-summary--drift { color: var(--yellow); }
 .ctx-global-rows { display: flex; flex-direction: column; gap: 6px; }
@@ -4896,6 +4913,9 @@ button.ctx-runtime-chip--greyed:focus-visible {
 
 .ctx-detail { padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); margin-top: 12px; background: var(--surface); }
 .ctx-detail-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.ctx-detail-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ctx-detail-header-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ctx-diff-runtime-block { margin-bottom: 12px; }
 /* The artifact name is an <h2> (region label + focus target on open); reset
  * heading defaults so it keeps the inline-strong look it replaced. The
  * tabindex=-1 focus is programmatic-only, so suppress the outline unless the
@@ -4996,8 +5016,9 @@ button.ctx-runtime-chip--greyed:focus-visible {
 
 .ctx-import-result { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .ctx-import-priority { font-size: 0.78rem; color: var(--muted); margin-bottom: 8px; font-style: italic; }
-.ctx-import-item { padding: 4px 0; font-size: 0.85rem; }
+.ctx-import-item { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: 4px 0; font-size: 0.85rem; }
 .ctx-import-item .badge { font-size: 0.68rem; margin-left: 6px; }
+.ctx-import-source, .ctx-import-duplicates { color: var(--muted); font-size: .78rem; }
 
 .ctx-field-map { width: 100%; min-width: max-content; font-size: 0.78rem; border-collapse: collapse; margin-top: 8px; }
 .ctx-field-map th, .ctx-field-map td { padding: 4px 12px; border-bottom: 1px solid var(--border); text-align: center; }
@@ -5195,6 +5216,8 @@ button.ctx-runtime-chip--greyed:focus-visible {
 /* ── Wiki browser (ADR-0008 PR-E, ctx-wiki) ─────────────────────────────── */
 .wiki-head { display: flex; align-items: center; gap: 8px; font-size: 0.8rem; color: var(--muted); }
 .wiki-head-sha code { font-family: var(--mono); color: var(--text); }
+.wiki-header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wiki-filter-input { min-width: 150px; max-width: 220px; padding: 5px 10px; font-size: 0.82rem; }
 /* Always-on scope cue beside the Wiki heading: the wiki is host-global (one
    ~/.memtomem-wiki shared by every project), unlike the project-scoped Context
    Gateway artifacts. Passive/idle styling (var(--muted)) — it states scope, it
@@ -5210,6 +5233,7 @@ button.ctx-runtime-chip--greyed:focus-visible {
 .wiki-detail { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
 .wiki-detail-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .wiki-detail-name { margin: 0; font-size: 1rem; }
+.wiki-detail-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .wiki-detail-type { font-size: 0.72rem; color: var(--muted); font-weight: 400; }
 .wiki-vendor-row { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); }
 .wiki-vendor-select { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; font-size: 0.82rem; }
@@ -5241,10 +5265,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
 .diff-file { color: var(--muted); font-weight: 600; }
 .diff-hunk { color: var(--accent); }
 
-/* =========================================================
-   2026 UI refresh foundation
-   Keep the existing SPA contract while normalizing its visual language.
-   ========================================================= */
 /* Light-mode Prism syntax highlighting overrides (prism-tomorrow.min.css stays
    vendored and loaded for dark mode; these theme-scoped tokens raise light
    code contrast from ~1.4:1 to WCAG AA >=4.5:1 over --code-bg). */
@@ -5340,12 +5360,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
   .skeleton { animation: none; background: var(--surface-subtle); }
 }
 
-/* Shared layout utilities replacing inline style="" attributes */
-.ctx-detail-flex { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ctx-detail-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.ctx-diff-preview { max-height: 240px; overflow: auto; margin-bottom: 8px; }
-.ctx-inline-field { width: 100%; margin-top: 8px; }
-.hooks-group-heading { margin: 1rem 0 0.5rem; font-size: 0.85rem; color: var(--muted); }
 .dirty-badge {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 1px 7px; border-radius: 999px;
@@ -5363,23 +5377,16 @@ button.ctx-runtime-chip--greyed:focus-visible {
 .editor-label-group { display: inline-flex; align-items: center; gap: 8px; }
 #results-panel.is-loading #results-list { opacity: 0.55; transition: opacity var(--motion-fast); pointer-events: none; }
 
-.ctx-control-bar { background: var(--bg); padding: var(--space-3) 0; }
-.ctx-simple-active-chip {
-  display: inline-flex; align-items: center; min-height: 28px;
-  padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px;
-  background: var(--surface-subtle); color: var(--muted); font-size: .76rem;
-  cursor: pointer;
-}
-.ctx-simple-active-chip:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface-raised); }
-#tab-context-gateway:not(.ctx-simple) .ctx-simple-active-chip { display: none; }
-.ctx-simple-empty-hint { flex-wrap: wrap; }
 .page-state { min-height: 160px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-6); text-align: center; border: 1px dashed var(--border); border-radius: var(--radius); color: var(--muted); background: var(--surface-subtle); }
 .page-state--error { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
 .page-state-details { width: min(100%, 720px); text-align: left; }
 .page-state-details summary { cursor: pointer; color: var(--muted); }
 .page-state-details pre { max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; padding: var(--space-3); border-radius: var(--radius-sm); background: var(--bg); color: var(--muted); }
-.ctx-import-item { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
-.ctx-import-source, .ctx-import-duplicates { color: var(--muted); font-size: .78rem; }
+
+/* ── Responsive rules (order matters) ──
+   From here to the end of the file. Many of these selectors are as specific as
+   the base rules above and as each other, so the later one wins: add a base
+   rule to its component's section, not below this line. */
 
 @media (max-width: 760px) {
   button,
@@ -5499,41 +5506,6 @@ button.ctx-runtime-chip--greyed:focus-visible {
   .ctx-control-bar > * { max-width: 100%; }
 }
 
-/* Connections and Settings polish */
-
-
-#ctx-control-bar:not([hidden]) {
-  position: sticky;
-  top: calc(-1 * var(--pane-pad));
-  z-index: 6;
-  background: color-mix(in srgb, var(--surface) 94%, transparent);
-  backdrop-filter: blur(6px);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 10px 12px;
-  margin-bottom: 12px;
-}
-.ctx-mcp-scope-note { margin-left: 8px; font-size: 0.72rem; }
-.ctx-detail-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.ctx-detail-header-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.ctx-diff-runtime-block { margin-bottom: 12px; }
-.ctx-conflict-diff { max-height: 220px; overflow: auto; margin-bottom: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
-button.ctx-global-count-btn {
-  appearance: none;
-  cursor: pointer;
-  color: var(--text);
-  transition: border-color var(--motion-fast), background var(--motion-fast);
-}
-button.ctx-global-count-btn:hover,
-button.ctx-global-count-btn:focus-visible {
-  border-color: var(--accent);
-  background: var(--surface-hover);
-}
-.wiki-header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.wiki-filter-input { min-width: 150px; max-width: 220px; padding: 5px 10px; font-size: 0.82rem; }
-.wiki-detail-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.hooks-section-title { margin: 1rem 0 0.5rem; }
-.hooks-rule-row.active { border-color: var(--accent); background: var(--surface-hover); }
 
 /* Narrow-phone refinements placed after 520px so they win by source order */
 @media (max-width: 430px) {
