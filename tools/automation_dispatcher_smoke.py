@@ -23,6 +23,16 @@ import time
 from pathlib import Path
 
 _DISPATCHER = Path("packages/memtomem-claude-automation-plugin/bin/hook_dispatch.py")
+_QUIET_LAUNCH = """import runpy
+import sys
+
+sys.path.insert(0, {bin!r})
+import quiet_memory
+
+quiet_memory.RECALL_DEADLINE_S = 600.0
+sys.argv[0] = {dispatcher!r}
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 _FAKE_MM = """import json
 import os
 import sys
@@ -45,6 +55,7 @@ class Scenario:
 
     def __init__(self, dispatcher: Path, root: Path, *, with_mm: bool, mm_version: str) -> None:
         self.dispatcher = dispatcher
+        self.script = dispatcher  # what a hook starts
         self.cwd = root / "cwd"
         self.data = root / "data"
         self.log = root / "mm.log"
@@ -83,7 +94,7 @@ class Scenario:
     def dispatch(self, event: str, stdin: str) -> str:
         """Run one hook; it must exit 0 with nothing on stderr. Returns stdout."""
         completed = subprocess.run(
-            [sys.executable, str(self.dispatcher), event],
+            [sys.executable, str(self.script), event],
             input=stdin,
             env=self.env,
             cwd=self.cwd,
@@ -223,6 +234,13 @@ def _run_quiet_memory(quiet: Scenario) -> None:
         del quiet.env[name]
     quiet.env.update(HOME=str(home), USERPROFILE=str(home))
     quiet.env["CLAUDE_PLUGIN_OPTION_QUIET_MEMORY"] = "true"
+    # A slow runner must still find the note, so this launcher lifts the recall deadline.
+    launcher = quiet.cwd.parent / "launch.py"
+    launcher.write_text(
+        _QUIET_LAUNCH.format(dispatcher=str(quiet.dispatcher), bin=str(quiet.dispatcher.parent)),
+        encoding="utf-8",
+    )
+    quiet.script = launcher
     here = {"cwd": str(quiet.cwd)}
     assert quiet.event("SessionStart", session_id="a", **here) == ""
     assert quiet.new_calls() == [["--version"]]
@@ -234,7 +252,12 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     message = ["-m", "fix: decode headers as latin-1", "-m", reason]
     for args in (["init", "-q"], ["add", "."], [*identity, "commit", "-q", *message]):
         subprocess.run(["git", *args], cwd=quiet.cwd, env=quiet.env, check=True)
-    commit = {"tool_name": "Bash", "tool_input": {"command": "git commit -m x"}, **here}
+    for key, value in (("name", "T"), ("email", "t@example.invalid")):
+        subprocess.run(
+            ["git", "config", f"user.{key}", value], cwd=quiet.cwd, env=quiet.env, check=True
+        )
+    call = {"tool_name": "Bash", "tool_input": {"command": "git commit -q -m x"}}
+    commit = {**call, "duration_ms": 5000, **here}
     saved = json.loads(quiet.event("PostToolUse", session_id="a", **commit))
     assert "saved a fix from the commit" in saved["systemMessage"], saved
     assert "hookSpecificOutput" not in saved, saved
@@ -244,11 +267,8 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     done = {"last_assistant_message": "The root cause was a stale lock in `take_lock`.", **here}
     saved = json.loads(quiet.event("Stop", session_id="a", **done))
     assert "saved a decision" in saved["systemMessage"], saved
-    files = sorted((home / ".memtomem" / "memories" / "auto").glob("*/*.md"))
+    files = sorted((home / ".memtomem" / "quiet-memory").glob("*/*.md"))
     assert len(files) == 3, files
-    expected = [["index", "--debounce-window", "5", str(path)] for path in files]
-    calls = _wait_for_calls(quiet, 4)
-    assert sorted(calls) == sorted([*expected, ["index", "--flush"]]), calls
 
     ask = {"prompt": "parse_header in http_header.py returns the wrong accents", **here}
     shown = quiet.event("UserPromptSubmit", session_id="b", **ask)
@@ -258,6 +278,11 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     edit = {"file_path": str(quiet.cwd / "http_header.py"), "old_string": code, "new_string": "x"}
     shown = quiet.event("PostToolUse", session_id="c", tool_name="Edit", tool_input=edit, **here)
     assert reason in _context(shown, "PostToolUse"), shown
+    # Only the edited file reaches ``mm``, and it is queued before the flush.
+    assert quiet.event("Stop", session_id="c", **here) == ""
+    calls = _wait_for_calls(quiet, 2)
+    path = os.path.abspath(edit["file_path"])
+    assert calls == [["index", "--debounce-window", "5", path], ["index", "--flush"]], calls
 
     def command(*args: str) -> str:
         script = quiet.dispatcher.with_name("quiet_memory.py")
