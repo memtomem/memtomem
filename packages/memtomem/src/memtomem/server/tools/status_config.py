@@ -2376,6 +2376,16 @@ async def mem_embedding_reset(
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
         applied = EmbeddingIdentity.from_config(config.embedding)
+        # The live embedder keeps the artifact it was built on, so a stamp taken
+        # from replaced files would describe vectors it does not make (#4445).
+        built_on = getattr(app.embedder, "expected_artifact", None)
+        if isinstance(built_on, str) and applied.artifact_digest != built_on:
+            raise ConfigError(
+                "Embedding reset refused; nothing was changed. The ONNX artifact files changed "
+                "after this server started, and its embedder was built for the earlier ones. "
+                "Restart the MCP server; if it then reports an embedding mismatch, run the reset "
+                "there."
+            )
         await app.storage.reset_embedding_meta(
             dimension=applied.dimension,
             provider=applied.provider,
