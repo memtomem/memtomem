@@ -60,8 +60,11 @@ async def mem_watchdog(
                 return f"{suppressed}To recover, {config_fix}{revert if can_revert else ''}."
             if not can_revert:
                 return (
-                    f'{suppressed}Run mem_embedding_reset(mode="apply_current") to recover — '
-                    "the watchdog starts as part of that recovery."
+                    f"{suppressed}The store does not record which model its vectors were built "
+                    "with, so they cannot be kept by reverting. Restore that record from a "
+                    'known-good backup, or run mem_embedding_reset(mode="apply_current"), which '
+                    "deletes all vectors, then re-index with mem_index(force=true) — the "
+                    "watchdog starts as part of that recovery."
                 )
             return (
                 f'{suppressed}Run mem_embedding_reset(mode="apply_current") '

@@ -575,7 +575,8 @@ loaded before the file broke applies that one. Restart the MCP server and `mm we
 the file. A file in `config.d` that cannot be used refuses even if it was not about embeddings,
 because its content is unknown; fix or remove it. A missing `config.json` does not refuse.
 `mm embedding-reset --mode status` keeps working and names the file and the reason. While a file is
-left out, messages about the mismatch name it instead of a reset. If fixing it restores the stored
+left out, the indexing errors, `mem_status`, `mem_watchdog` and the Web UI banner name it instead
+of a reset. If fixing it restores the stored
 settings, restart any running server and do not reset: the vectors are valid.
 
 Saving a setting refuses too while `config.json` cannot be used, or while one of its sections is not

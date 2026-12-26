@@ -45,7 +45,7 @@
   "banner.emb_mismatch_policy": "max sequence tokens: DB {db} ≠ config {config}",
   "banner.emb_missing_setting": "To fix it, set {setting} in your configuration, then restart `mm web`.",
   "banner.emb_rejected_config": "These config files could not be used: {files}. Fix them (`mm config show` gives the reason), then restart `mm web`.",
-  "banner.emb_restart_required": "The configuration changed after `mm web` started. Restart `mm web`; if the mismatch is still reported, reset then.",
+  "banner.emb_restart_required": "The configuration changed after `mm web` started. Restart `mm web`, then compare the configuration with the stored settings.",
   "banner.emb_changed_while_open": "The stored embedding settings changed while `mm web` was running. Check your configuration against them, then restart `mm web`; resetting from here could delete existing vectors.",
   "home.quick_search_placeholder": "Quick search memories...",
   "home.search_btn": "Search",

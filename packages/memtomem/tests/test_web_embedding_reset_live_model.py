@@ -614,7 +614,30 @@ async def test_the_status_reads_the_config_after_its_last_wait(site, monkeypatch
         assert status["missing_setting"] == "embedding.model"
 
 
-async def test_an_unreadable_identity_does_not_fail_the_status(site, monkeypatch) -> None:
+async def test_a_mismatch_cleared_during_the_status_is_not_reported(site, monkeypatch) -> None:
+    from memtomem.web.routes import system_config
+
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+    site.configure(OLLAMA_B)
+    async with site.serve() as server:
+        real = system_config.embedding_vector_count
+
+        async def reset_meanwhile(storage):
+            count = await real(storage)
+            storage.clear_embedding_mismatch()
+            return count
+
+        monkeypatch.setattr(system_config, "embedding_vector_count", reset_meanwhile)
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert (status["has_mismatch"], status["stored"]) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "error", [ValueError("no manifest"), RuntimeError("Symlink loop"), OSError("denied")], ids=repr
+)
+async def test_an_unreadable_identity_does_not_fail_the_status(site, monkeypatch, error) -> None:
     site.configure(OLLAMA_A)
     async with site.serve() as server:
         await _index(server, site)
@@ -622,7 +645,7 @@ async def test_an_unreadable_identity_does_not_fail_the_status(site, monkeypatch
     async with site.serve() as server:
 
         def unreadable(config):
-            raise ValueError("no manifest")
+            raise error
 
         monkeypatch.setattr(EmbeddingIdentity, "from_config", unreadable)
         resp = await server.client.get("/api/embedding-status")

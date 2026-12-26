@@ -234,6 +234,28 @@ describe('reasons the server refuses a reset (#4458)', () => {
     window.close();
   });
 
+  it('names the first thing to fix when there are several reasons', async () => {
+    // The order the reset route checks them in; a stamp changed by another process leads.
+    const all = { missing_setting: 'embedding.model', rejected_config: ['config.d/20.json'], restart_required: true };
+    const leads = [
+      [{ ...all, changed_while_open: true }, 'The stored embedding settings changed'],
+      [all, 'could not be used: config.d/20.json.'],
+      [{ ...all, rejected_config: [] }, 'set embedding.model'],
+    ];
+    for (const [reasons, lead] of leads) {
+      const { window } = await bootApp({
+        apiResponses: { '/api/embedding-status': { ...MISMATCH, ...reasons } },
+      });
+      await flush(window);
+      const text = window.document.getElementById('emb-banner-msg').textContent;
+      const said = ['The stored embedding settings changed', 'could not be used', 'set embedding.model', 'The configuration changed after']
+        .filter((part) => text.includes(part));
+      expect(said).toHaveLength(1);
+      expect(text).toContain(lead);
+      window.close();
+    }
+  });
+
   it.each(REASONS)('%s found at the click opens no confirmation', async (key, value, en) => {
     const apiResponses = {
       '/api/embedding-status': { ...MISMATCH, rejected_config: [], restart_required: false },

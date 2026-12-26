@@ -2675,6 +2675,8 @@ async def test_the_watchdog_offers_a_revert_only_to_a_known_model(
     assert ("revert_to_stored" in text) is bool(stored_model)
     assert ("apply_current" in text) is bool(configured_model)
     assert ("set embedding.model" in text) is not bool(configured_model)
+    # The reset is the only way left there, so its cost is said.
+    assert ("deletes all vectors" in text) is bool(configured_model and not stored_model)
 
 
 async def test_the_degraded_reopen_keeps_the_rejected_file(tmp_path, monkeypatch) -> None:

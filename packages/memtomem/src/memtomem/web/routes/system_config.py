@@ -1735,7 +1735,12 @@ async def get_embedding_status(
 
     # Only the reset dialog needs the raw count, including orphan vectors.
     vector_count = await embedding_vector_count(storage)
-    # Read after the last ``await``: a reload may have replaced it meanwhile.
+    # Read both after the last ``await``: a reset may have cleared the record
+    # meanwhile, and a reload may have replaced the config.
+    mismatch = getattr(storage, "embedding_mismatch", None)
+    if mismatch is None:
+        # The stamp read above may be the one that reset replaced.
+        return EmbeddingStatusResponse(has_mismatch=False, coverage=coverage_out)
     config = request.app.state.config
     return EmbeddingStatusResponse(
         has_mismatch=True,
@@ -1884,8 +1889,9 @@ def _config_left_live_embedder(config, live: EmbeddingIdentity | None) -> bool:
         return False
     try:
         return not EmbeddingIdentity.from_config(config.embedding).same_vectors_as(live)
-    except ValueError:
-        # An unreadable artifact manifest. The status still has to answer.
+    except (OSError, RuntimeError, ValueError):
+        # The artifact's manifest or its path cannot be read (``RuntimeError``:
+        # a symlink loop on Python 3.12). The status still has to answer.
         return False
 
 
