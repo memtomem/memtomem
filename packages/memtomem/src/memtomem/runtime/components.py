@@ -331,6 +331,7 @@ async def create_components(
             llm=llm,
             generation=generation,
             chunk_source_labels=chunk_source_labels,
+            app_config=config,
         )
 
         search_pipeline = create_search_pipeline(

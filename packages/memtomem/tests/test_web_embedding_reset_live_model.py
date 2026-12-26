@@ -98,6 +98,7 @@ class _Site:
         self.note = self.notes / "note.md"
         self.note.write_text("## Alpha\n\nalpha falcon body\n", encoding="utf-8")
         self._config = config_home / "config.json"
+        self.config_dir = config_home
         self._writes = 0
 
     def configure(self, embedding: dict, **sections) -> None:
@@ -484,3 +485,92 @@ async def test_a_stamp_that_changed_under_the_server_is_reported(site) -> None:
         assert status["changed_while_open"] is True
         assert status["missing_setting"] is None
         assert (status["stored"]["model"], status["configured"]["model"]) == ("model-b", "model-a")
+
+
+async def test_missing_setting_tracks_hot_reload(site) -> None:
+    """``GET /api/embedding-status`` checks the reloaded config, not the open-time record (#4458)."""
+    empty = {"provider": "ollama", "model": "", "dimension": DIM}
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+
+    # 1. Start with a complete model, reload to empty model -> reports missing_setting.
+    site.configure(OLLAMA_B)
+    async with site.serve() as server:
+        assert (await server.client.get("/api/embedding-status")).json()["missing_setting"] is None
+        site.configure(empty)
+        await _reload(server)
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["missing_setting"] == "embedding.model"
+        reset = await server.client.post("/api/embedding-reset")
+        assert reset.status_code == 409
+        assert "Missing embedding.model" in reset.json()["detail"]
+
+    # 2. Start with empty model, reload to complete model -> clears missing_setting.
+    site.configure(empty)
+    async with site.serve() as server:
+        assert (await server.client.get("/api/embedding-status")).json()[
+            "missing_setting"
+        ] == "embedding.model"
+        site.configure(OLLAMA_B)
+        await _reload(server)
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["missing_setting"] is None
+        reset = await server.client.post("/api/embedding-reset")
+        assert reset.status_code == 409
+        assert "Restart `mm web`" in reset.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [OLLAMA_B, {"provider": "ollama", "model": "", "dimension": DIM}],
+    ids=["complete", "empty-model"],
+)
+async def test_rejected_fragment_is_named_by_status_and_indexing(site, configured) -> None:
+    """Rejected ``config.d`` embedding fragments surface in status and indexing errors (#4458)."""
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+
+    fragment_dir = site.config_dir / "config.d"
+    fragment_dir.mkdir(exist_ok=True)
+    (fragment_dir / "20.json").write_text('{"embedding": "invalid"}', encoding="utf-8")
+    site.configure(configured)
+
+    async with site.serve() as server:
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert status["missing_setting"] is None
+        assert any("config.d/20.json" in line for line in status["rejected_sections"])
+
+        indexed = await server.app.state.index_engine.index_file(site.note)
+        assert indexed.errors
+        err = " ".join(indexed.errors)
+        assert "config.d/20.json" in err
+        assert "apply-current" not in err and "apply_current" not in err
+        assert "set embedding.model" not in err
+
+        reset = await server.client.post("/api/embedding-reset")
+        assert reset.status_code == 409
+        assert "config.d/20.json" in reset.json()["detail"]
+
+
+async def test_rejected_fragment_added_after_reload_updates_indexing_advice(site) -> None:
+    """Hot reload propagates the new config's diagnostics onto ``index_engine`` (#4458)."""
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+
+    site.configure(OLLAMA_B)
+    async with site.serve() as server:
+        fragment_dir = site.config_dir / "config.d"
+        fragment_dir.mkdir(exist_ok=True)
+        (fragment_dir / "20.json").write_text('{"embedding": "invalid"}', encoding="utf-8")
+        await _reload(server)
+
+        status = (await server.client.get("/api/embedding-status")).json()
+        assert any("config.d/20.json" in line for line in status["rejected_sections"])
+
+        indexed = await server.app.state.index_engine.index_file(site.note)
+        assert indexed.errors
+        assert "config.d/20.json" in " ".join(indexed.errors)
+        assert "apply-current" not in " ".join(indexed.errors)

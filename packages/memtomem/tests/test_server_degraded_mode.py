@@ -2645,3 +2645,44 @@ async def test_mem_embedding_reset_refuses_real_provider_without_model(
             assert "apply_current" not in text and "apply-current" not in text
     finally:
         await close_components(comp)
+
+
+@pytest.mark.parametrize(
+    ("configured_model", "expected_present", "expected_absent"),
+    [
+        ("model-a", 'mode="apply_current"', "revert_to_stored"),
+        ("", "set embedding.model in your configuration", "revert_to_stored"),
+    ],
+    ids=["complete-config", "incomplete-config"],
+)
+async def test_mem_watchdog_omits_revert_when_stored_identity_is_incomplete(
+    configured_model: str, expected_present: str, expected_absent: str
+) -> None:
+    """``mem_watchdog`` must not recommend ``revert_to_stored`` when stored has no model (#4458)."""
+    from types import SimpleNamespace
+
+    from memtomem.config import Mem2MemConfig
+    from memtomem.server.tools.watchdog import mem_watchdog
+
+    config = Mem2MemConfig()
+    config.health_watchdog.enabled = True
+    config.embedding.provider = "ollama"
+    config.embedding.model = configured_model
+    mismatch = {
+        "dimension_mismatch": True,
+        "model_mismatch": True,
+        "policy_mismatch": False,
+        "changed_while_open": False,
+        "stored": {"provider": "ollama", "model": "", "dimension": 16},
+        "configured": {"provider": "ollama", "model": configured_model, "dimension": 8},
+    }
+    app = SimpleNamespace(
+        config=config,
+        health_watchdog=None,
+        storage=SimpleNamespace(embedding_mismatch=mismatch),
+        ensure_initialized=AsyncMock(),
+    )
+    ctx = _StubCtx(app)  # type: ignore[arg-type]
+    out = await mem_watchdog(ctx=ctx)  # type: ignore[arg-type]
+    assert expected_present in out
+    assert expected_absent not in out

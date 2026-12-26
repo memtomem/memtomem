@@ -433,6 +433,7 @@ async def reload_if_stale(
         # the existing object in place so that request-local dependency still
         # validates against the freshly installed indexing roots.
         index_engine._config = new_cfg.indexing
+        index_engine._app_config = new_cfg
     watcher = getattr(app.state, "file_watcher", None)
     if watcher is not None:
         reconfigured = watcher.reconfigure(new_cfg.indexing)

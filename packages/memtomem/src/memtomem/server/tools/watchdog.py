@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 
-from memtomem.embedding.identity import STALE_PROCESS_FIX, embedding_mismatch_config_fix
+from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
+    embedding_identity_complete,
+    embedding_mismatch_config_fix,
+)
 from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
@@ -48,15 +52,26 @@ async def mem_watchdog(
                 "Health watchdog is enabled but suppressed: the server started in "
                 "degraded embedding mode. "
             )
-            config_fix = embedding_mismatch_config_fix(mismatch)
+            stored = mismatch.get("stored")
+            can_revert = not stored or embedding_identity_complete(
+                stored.get("provider"), stored.get("model")
+            )
+            config_fix = embedding_mismatch_config_fix(mismatch, config=app.config)
             if config_fix:
+                if can_revert:
+                    return (
+                        f"{suppressed}To recover, {config_fix}, or run "
+                        'mem_embedding_reset(mode="revert_to_stored").'
+                    )
+                return f"{suppressed}To recover, {config_fix}."
+            if can_revert:
                 return (
-                    f"{suppressed}To recover, {config_fix}, or run "
-                    'mem_embedding_reset(mode="revert_to_stored").'
+                    f'{suppressed}Run mem_embedding_reset(mode="apply_current") '
+                    'or mem_embedding_reset(mode="revert_to_stored") to recover — the '
+                    "watchdog starts as part of that recovery."
                 )
             return (
-                f'{suppressed}Run mem_embedding_reset(mode="apply_current") '
-                'or mem_embedding_reset(mode="revert_to_stored") to recover — the '
+                f'{suppressed}Run mem_embedding_reset(mode="apply_current") to recover — the '
                 "watchdog starts as part of that recovery."
             )
         # Name the mode: ``mem_embedding_reset`` defaults to ``mode="status"``,

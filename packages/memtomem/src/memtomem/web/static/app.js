@@ -2865,15 +2865,24 @@ function renderEmbMismatchBanner() {
   let text = t('banner.emb_mismatch', { details: parts.join(' / ') });
   if (data.changed_while_open) {
     text += ` ${t('banner.emb_changed_while_open')}`;
+  } else if (data.rejected_sections && data.rejected_sections.length) {
+    text += ` ${t('banner.emb_rejected_config', { details: data.rejected_sections.join('; ') })}`;
   } else if (data.missing_setting) {
     text += ` ${t('banner.emb_missing_setting', { setting: data.missing_setting })}`;
   }
   msgEl.textContent = text;
-  // The server refuses a reset while the configured identity is incomplete. A
-  // server older than the store's stamp would apply the settings it started
-  // with and delete the vectors built since.
+  // The server refuses a reset while the configured identity is incomplete or
+  // part of the embedding configuration could not be used. A server older than
+  // the store's stamp would apply the settings it started with and delete the
+  // vectors built since.
   const resetBtn = qs('emb-reset-btn');
-  if (resetBtn) resetBtn.hidden = Boolean(data.missing_setting || data.changed_while_open);
+  if (resetBtn) {
+    resetBtn.hidden = Boolean(
+      data.missing_setting
+      || data.changed_while_open
+      || (data.rejected_sections && data.rejected_sections.length),
+    );
+  }
 }
 
 async function checkEmbeddingMismatch() {
@@ -2910,9 +2919,13 @@ async function checkEmbeddingMismatch() {
           hide(banner);
           return;
         }
-        if (current.changed_while_open) {
-          // The stamp moved after the banner was drawn: show the restart
-          // advice, which also hides this button, and ask nothing.
+        if (
+          current.changed_while_open
+          || current.missing_setting
+          || (current.rejected_sections && current.rejected_sections.length)
+        ) {
+          // The stamp or config moved after the banner was drawn: show the
+          // updated advice, which also hides this button, and ask nothing.
           _embMismatchData = current;
           renderEmbMismatchBanner();
           return;

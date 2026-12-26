@@ -108,12 +108,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/chunks", tags=["chunks"])
 
 
-def _similar_mismatch_detail(mismatch: dict) -> str:
+def _similar_mismatch_detail(mismatch: dict, *, config: object | None = None) -> str:
     if mismatch.get("changed_while_open"):
         # The text a stale probe gets: a refused write has recorded the same
         # condition before this request reached the store (#4444).
         return _SIMILAR_STALE_DETAIL
-    config_fix = embedding_mismatch_config_fix(mismatch)
+    config_fix = embedding_mismatch_config_fix(mismatch, config=config)
     if config_fix:
         fix = f"To fix it, {config_fix}."
     else:
@@ -1317,7 +1317,9 @@ async def similar_chunks(
         # pipeline suppresses dense retrieval for the same condition.
         mismatch = getattr(storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):
-            raise HTTPException(status_code=409, detail=_similar_mismatch_detail(mismatch))
+            raise HTTPException(
+                status_code=409, detail=_similar_mismatch_detail(mismatch, config=config)
+            )
         # Embed what ingress embeds, on the document side (#2461).
         probe_identity = embedder_identity(embedder)
         embedding = await embed_document_probe(embedder, chunk.retrieval_content)

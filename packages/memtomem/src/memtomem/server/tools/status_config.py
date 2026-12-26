@@ -196,7 +196,7 @@ async def mem_stats(
     if mismatch is not None:
         stored = mismatch["stored"]
         cfg = mismatch["configured"]
-        config_fix = embedding_mismatch_config_fix(mismatch)
+        config_fix = embedding_mismatch_config_fix(mismatch, config=app.config)
         fix = (
             f"To repair, {config_fix}."
             if config_fix
@@ -733,7 +733,7 @@ async def collect_status_report(app: AppContext) -> dict:
                 "chunks": chunks,
                 "vectors": vectors,
                 "detail": detail,
-                "fix": embedding_mismatch_config_fix(mismatch)
+                "fix": embedding_mismatch_config_fix(mismatch, config=config)
                 or "uv run mm embedding-reset --mode apply-current",
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
@@ -2128,6 +2128,7 @@ async def _revert_to_stored_locked(
             # A component setting, not a config field: carry it over, or the
             # rebuilt engine would put the labels back (#3209).
             chunk_source_labels=comp.index_engine._chunk_source_labels,
+            app_config=config,
         )
         # Storage-only since the scan stopped embedding; rebuilt with the rest
         # so a construction failure still rolls back before any publication.

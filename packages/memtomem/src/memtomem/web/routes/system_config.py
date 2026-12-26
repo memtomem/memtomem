@@ -27,6 +27,7 @@ from memtomem.config import (
     environment_without_indexing_fields,
     memory_dir_kind,
     persistence_suffix,
+    rejected_embedding_sections,
     rejected_section_error,
     rejected_sections,
     UnusableConfigFileError,
@@ -1752,7 +1753,10 @@ async def memory_dirs_status(
 
 
 @router.get("/embedding-status", response_model=EmbeddingStatusResponse)
-async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusResponse:
+async def get_embedding_status(
+    request: Request = None,  # type: ignore[assignment]
+    storage=Depends(get_storage),
+) -> EmbeddingStatusResponse:
     # ``stored_embedding_info`` reads the writer synchronously; wait for
     # another task's transaction first, with no ``await`` before the read (#3182).
     await wait_for_writer(storage, detail=WRITER_BUSY_READ_DETAIL)
@@ -1793,6 +1797,18 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
 
     # Only the reset dialog needs the raw count, including orphan vectors.
     vector_count = await embedding_vector_count(storage)
+    config = getattr(getattr(getattr(request, "app", None), "state", None), "config", None)
+    rejected = rejected_embedding_sections(config) if config is not None else []
+    if rejected:
+        missing_setting = None
+    elif config is not None and getattr(config, "embedding", None) is not None:
+        missing_setting = missing_identity_setting(
+            config.embedding.provider, config.embedding.model
+        )
+    else:
+        missing_setting = missing_identity_setting(
+            mismatch["configured"].get("provider"), mismatch["configured"].get("model")
+        )
     return EmbeddingStatusResponse(
         has_mismatch=True,
         dimension_mismatch=mismatch["dimension_mismatch"],
@@ -1806,9 +1822,8 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
             }
         ),
         configured=EmbeddingConfigInfo(**mismatch["configured"]),
-        missing_setting=missing_identity_setting(
-            mismatch["configured"].get("provider"), mismatch["configured"].get("model")
-        ),
+        missing_setting=missing_setting,
+        rejected_sections=rejected,
         changed_while_open=bool(mismatch.get("changed_while_open")),
         coverage=coverage_out,
         vector_count=vector_count,

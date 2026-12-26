@@ -126,7 +126,7 @@ def _check_embedding_mismatch(app: object) -> str | None:
         return None
     stored = mismatch["stored"]
     configured = mismatch["configured"]
-    config_fix = embedding_mismatch_config_fix(mismatch)
+    config_fix = embedding_mismatch_config_fix(mismatch, config=getattr(app, "config", None))
     fix = (
         f"To fix it, {config_fix}.\n"
         if config_fix
@@ -155,7 +155,7 @@ def _dim_mismatch_hint(app: object) -> str | None:
     stored = mismatch["stored"]
     configured = mismatch["configured"]
     fix = (
-        embedding_mismatch_config_fix(mismatch)
+        embedding_mismatch_config_fix(mismatch, config=getattr(app, "config", None))
         or "`uv run mm embedding-reset --mode apply-current`"
     )
     # A stamp that changed under this process need not differ in width, and

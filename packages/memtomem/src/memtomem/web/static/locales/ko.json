@@ -44,6 +44,7 @@
   "banner.emb_mismatch_model": "모델: DB {db} ≠ 설정 {config}",
   "banner.emb_mismatch_policy": "최대 시퀀스 토큰: DB {db} ≠ 설정 {config}",
   "banner.emb_missing_setting": "해결하려면 설정에서 {setting} 값을 지정한 뒤 `mm web`을 다시 시작하세요.",
+  "banner.emb_rejected_config": "설정 일부를 사용할 수 없습니다({details}). 여기에 표시된 각 파일을 수정한 뒤 `mm web`을 다시 시작하세요.",
   "banner.emb_changed_while_open": "`mm web` 실행 중에 저장된 임베딩 설정이 바뀌었습니다. 설정을 저장된 값과 대조한 뒤 `mm web`을 다시 시작하세요. 여기서 재설정하면 기존 벡터가 삭제될 수 있습니다.",
   "home.quick_search_placeholder": "기억 빠른 검색...",
   "home.search_btn": "검색",

@@ -90,15 +90,27 @@ STALE_PROCESS_FIX = (
 )
 
 
-def embedding_mismatch_config_fix(mismatch: Mapping[str, Any]) -> str | None:
+def embedding_mismatch_config_fix(
+    mismatch: Mapping[str, Any], *, config: object | None = None
+) -> str | None:
     """What to do instead of a reset, or ``None`` when a reset is the remedy.
 
     For a storage backend's ``embedding_mismatch``: :data:`STALE_PROCESS_FIX`
-    when the stamp changed while this process was running, else
-    :func:`identity_config_fix` for the configured identity.
+    when the stamp changed while this process was running, else any unusable
+    embedding config section on *config*, else :func:`identity_config_fix` for
+    the configured identity.
     """
     if mismatch.get("changed_while_open"):
         return STALE_PROCESS_FIX
+    if config is not None:
+        from memtomem.config import rejected_embedding_sections
+
+        rejected = rejected_embedding_sections(config)
+        if rejected:
+            return (
+                f"fix the rejected embedding configuration ({'; '.join(rejected)}), "
+                "then restart any running MCP server and `mm web`"
+            )
     configured = mismatch["configured"]
     return identity_config_fix(configured.get("provider"), configured.get("model"))
 

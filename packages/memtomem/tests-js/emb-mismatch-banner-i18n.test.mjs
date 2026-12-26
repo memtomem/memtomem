@@ -212,3 +212,76 @@ describe('stamp changed while the server ran (#4444)', () => {
     window.close();
   });
 });
+
+describe('rejected config or missing setting at click (#4458)', () => {
+  it.each([
+    ['en', 'config.d/20.json'],
+    ['ko', 'config.d/20.json'],
+  ])('%s names the rejected fragment and offers no reset', async (lang, expected) => {
+    const status = {
+      ...MISMATCH,
+      rejected_sections: ['[embedding] in config.d/20.json: not a JSON object.'],
+    };
+    const { window } = await bootApp({ apiResponses: { '/api/embedding-status': status } });
+    await flush(window);
+    await window.I18N.setLang(lang);
+    await flush(window);
+    const { document } = window;
+    const text = document.getElementById('emb-banner-msg').textContent;
+    expect(document.getElementById('embedding-mismatch-banner').hidden).toBe(false);
+    expect(text).toContain(expected);
+    expect(text).not.toContain('banner.emb_');
+    expect(document.getElementById('emb-reset-btn').hidden).toBe(true);
+    window.close();
+  });
+
+  it.each([
+    [
+      'missing_setting',
+      {
+        ...MISMATCH,
+        configured: { dimension: 8, provider: 'ollama', model: '' },
+        missing_setting: 'embedding.model',
+      },
+      'embedding.model',
+    ],
+    [
+      'rejected_sections',
+      {
+        ...MISMATCH,
+        rejected_sections: ['[embedding] in config.d/20.json: not a JSON object.'],
+      },
+      'config.d/20.json',
+    ],
+  ])('stops at the click when %s appears after the banner was drawn', async (_label, updated, fragment) => {
+    const apiResponses = { '/api/embedding-status': { ...MISMATCH } };
+    const { window } = await bootApp({ apiResponses });
+    await flush(window);
+    const { document } = window;
+    const button = document.getElementById('emb-reset-btn');
+    const msg = document.getElementById('emb-banner-msg');
+    expect(button.hidden).toBe(false);
+
+    const modal = document.getElementById('confirm-modal');
+    let opened = false;
+    new window.MutationObserver(() => { if (!modal.hidden) opened = true; })
+      .observe(modal, { attributes: true });
+
+    const posts = [];
+    const fetch = window.fetch;
+    window.fetch = async (url, init) => {
+      if ((init?.method || 'GET') !== 'GET') posts.push(String(url));
+      return fetch(url, init);
+    };
+    apiResponses['/api/embedding-status'] = updated;
+    button.click();
+    await flush(window);
+
+    expect(opened).toBe(false);
+    expect(modal.hidden).toBe(true);
+    expect(posts).toEqual([]);
+    expect(button.hidden).toBe(true);
+    expect(msg.textContent).toContain(fragment);
+    window.close();
+  });
+});

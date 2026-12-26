@@ -220,6 +220,8 @@ class EmbeddingStatusResponse(BaseModel):
     # The config key to set before a reset can work, when the configured
     # identity is incomplete; the reset route refuses it (#4354).
     missing_setting: str | None = None
+    # Rejected config files or [embedding] sections that block a reset (#4458).
+    rejected_sections: list[str] = []
     # The stamp changed after this server opened the store. The banner then
     # names a restart and offers no reset: this server would apply the
     # settings it started with (#4444).

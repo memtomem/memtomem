@@ -740,6 +740,8 @@ class IndexEngine:
     # Class-level for the same reason: whether bounded chunk descriptions carry
     # the ``File:`` and ``Fragment`` lines (see ``bound_chunks``).
     _chunk_source_labels: bool = True
+    # Full config carrying ``load_diagnostics`` / ``embedding`` for mismatch advice.
+    _app_config: object | None = None
 
     def __init__(
         self,
@@ -753,6 +755,7 @@ class IndexEngine:
         generation: ComponentGeneration | None = None,
         *,
         chunk_source_labels: bool = True,
+        app_config: object | None = None,
     ) -> None:
         self._storage = storage
         self._embedder = embedder
@@ -760,6 +763,7 @@ class IndexEngine:
         # (langchain-memtomem's store): bounded descriptions are embedded and
         # BM25-indexed, so ``File: <name>`` would make the name searchable (#3209).
         self._chunk_source_labels = chunk_source_labels
+        self._app_config = app_config
         # The embedder/pipeline/engine generation this engine belongs to
         # (#2180); see the matching field on ``SearchPipeline``. Held for the
         # span of every entry point that can reach ``self._embedder``, so
@@ -3125,7 +3129,7 @@ class IndexEngine:
 
         mismatch = getattr(self._storage, "embedding_mismatch", None)
         if isinstance(mismatch, dict):
-            config_fix = embedding_mismatch_config_fix(mismatch)
+            config_fix = embedding_mismatch_config_fix(mismatch, config=self._app_config)
             fix = (
                 f"To fix it, {config_fix}."
                 if config_fix
