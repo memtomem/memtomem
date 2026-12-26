@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 
+from memtomem.cli._index_progress import unsupported_file_message
 from memtomem.constants import writable_namespace_arg
 from memtomem.server import mcp
 from memtomem.server.client_paths import resolve_client_path
@@ -163,6 +164,10 @@ async def mem_index(
             f"- Path: {target}\n"
             "- Root registration: unchanged (one-shot index)"
         )
+
+    if not stats.errors and not stats.total_chunks and app.index_engine.is_unsupported_file(target):
+        removed = f"\n- Deleted (stale): {stats.deleted_chunks}" if stats.deleted_chunks else ""
+        return f"Error: {unsupported_file_message(target)}{removed}"
 
     result = (
         f"Indexing complete:\n"

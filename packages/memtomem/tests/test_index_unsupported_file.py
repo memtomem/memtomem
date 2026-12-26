@@ -1,0 +1,119 @@
+"""``mm index`` / ``mem_index`` on a file the indexer takes nothing from.
+
+A file named directly is walked whatever its extension, so an unsupported one
+used to print ``Indexed 1 file(s)`` and exit 0 while nothing was searchable.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from click.testing import CliRunner
+
+from memtomem.cli import _bootstrap, cli
+from memtomem.cli.indexing import _make_indexer
+from memtomem.server.tools import indexing as indexing_tool
+
+from .helpers import set_home
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    set_home(monkeypatch, home)
+    monkeypatch.setattr(_bootstrap, "_CONFIG_PATH", home / ".memtomem" / "config.json")
+    result = CliRunner().invoke(cli, ["init", "--non-interactive", "--mcp", "skip"])
+    assert result.exit_code == 0, result.output
+    return home
+
+
+def test_unsupported_file_is_reported_and_exits_nonzero(home: Path) -> None:
+    file = home / "notes.jsonl"
+    file.write_text('{"text": "purple walrus"}\n', encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["index", str(file)])
+
+    assert result.exit_code == 1
+    assert "Not indexed: memtomem does not index .jsonl files" in result.stderr
+    assert "Indexed 1 file(s)" not in result.output
+
+
+def test_the_opt_in_the_message_names_makes_the_file_searchable(home: Path) -> None:
+    file = home / "notes.jsonl"
+    file.write_text('{"text": "purple walrus"}\n', encoding="utf-8")
+    runner = CliRunner()
+    assert "indexing.supported_extensions" in runner.invoke(cli, ["index", str(file)]).stderr
+
+    runner.invoke(cli, ["config", "set", "indexing.supported_extensions", '[".md", ".jsonl"]'])
+
+    assert runner.invoke(cli, ["index", str(file)]).exit_code == 0
+    assert "purple walrus" in runner.invoke(cli, ["search", "walrus"]).stdout
+
+
+def test_never_indexed_extension_gets_no_opt_in_advice(home: Path) -> None:
+    file = home / "poetry.lock"
+    file.write_text("x", encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["index", str(file)])
+
+    assert result.exit_code == 1
+    assert "indexing.supported_extensions" not in result.stderr
+
+
+def test_supported_file_and_directory_are_unaffected(home: Path) -> None:
+    (home / "notes").mkdir()
+    (home / "notes" / "a.md").write_text("# a\n\nhello\n", encoding="utf-8")
+    (home / "notes" / "b.jsonl").write_text("{}\n", encoding="utf-8")
+
+    for target in (home / "notes" / "a.md", home / "notes"):
+        result = CliRunner().invoke(cli, ["index", str(target)])
+        assert result.exit_code == 0, result.output
+        assert "Indexed 1 file(s)" in result.stdout
+
+
+async def test_debounce_drain_calls_it_skipped(components, memory_dir: Path) -> None:
+    file = memory_dir / "notes.jsonl"
+    file.write_text("{}\n", encoding="utf-8")
+
+    assert await _make_indexer(components)(str(file), None, False) == "skipped"
+
+
+async def test_mem_index_reports_an_error(
+    components, memory_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = memory_dir / "notes.jsonl"
+    file.write_text("{}\n", encoding="utf-8")
+    from contextlib import nullcontext
+
+    class _Gauge:
+        def write_in_flight(self):
+            class _Ctx(nullcontext):
+                async def __aenter__(self):
+                    return None
+
+                async def __aexit__(self, *exc):
+                    return None
+
+            return _Ctx()
+
+    app = SimpleNamespace(
+        index_engine=components.index_engine,
+        search_pipeline=components.search_pipeline,
+        storage=components.storage,
+        write_in_flight=_Gauge().write_in_flight,
+    )
+    monkeypatch.setattr(indexing_tool, "_get_app_initialized", AsyncMock(return_value=app))
+    monkeypatch.setattr(
+        indexing_tool,
+        "capture_session_and_namespace_split",
+        AsyncMock(return_value=(None, None, None)),
+    )
+    monkeypatch.setattr(indexing_tool, "record_write_provenance", AsyncMock())
+
+    out = await indexing_tool.mem_index(path=str(file))
+
+    assert out.startswith("Error: Not indexed: memtomem does not index .jsonl files")

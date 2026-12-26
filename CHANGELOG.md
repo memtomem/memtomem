@@ -180,6 +180,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm index <file>` and `mem_index` say so when a file's type is not indexed.** Naming a file
+  with an unsupported extension, such as `notes.jsonl`, printed `Indexed 1 file(s): 0 new` and
+  exited 0, although nothing in it could be found. It now prints `Not indexed`, with the setting
+  that opts the extension in, and exits 1; `mem_index` returns an error. A directory still skips
+  such files, and a debounced index reports them as skipped.
+
 - **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
   JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
   `Infinity` when a save of any setting kept it. Such a save now leaves the file as it is and names the

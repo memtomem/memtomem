@@ -166,6 +166,9 @@ async def run_with_progress(
         "errors": [],
         "retryable_errors": [],
         "bar_rendered": False,
+        # Files named directly whose extension the indexer does not support:
+        # the engine counts them as walked but stores nothing from them.
+        "unsupported": [],
         # ADR-0006 PR-A: files skipped by the redaction gate (count + paths),
         # aggregated from each stream's ``complete`` event. ``blocked_project_shared``
         # is the subset that is hard-refused even with force_unsafe.
@@ -265,7 +268,10 @@ async def run_with_progress(
                 if config is not None
                 else default_system_prefixes()
             )
+            is_unsupported = getattr(comp.index_engine, "is_unsupported_file", None)
             for p in paths:
+                if is_unsupported is not None and is_unsupported(p):
+                    agg["unsupported"].append(p)
                 stream = comp.index_engine.index_path_stream(
                     p,
                     recursive=recursive,
@@ -363,6 +369,25 @@ async def run_with_progress(
         _close_bar()
 
     return agg
+
+
+def unsupported_file_message(path: Path) -> str:
+    """Say that *path* was not indexed because of its extension, and what to do.
+
+    Shared by ``mm index`` and ``mem_index``. The opt-in is not offered for the
+    extensions the indexer never takes, whatever the configuration says.
+    """
+    from memtomem.chunking.code_languages import NEVER_INDEX_EXTENSIONS
+
+    ext = path.suffix.lower()
+    kind = f"{ext} files" if ext else "files without an extension"
+    text = f"Not indexed: memtomem does not index {kind} ({scrub_text(str(path))})."
+    if ext and ext not in NEVER_INDEX_EXTENSIONS:
+        return text + (
+            f' Convert it to Markdown (.md), or add "{scrub_text(ext)}" to '
+            "indexing.supported_extensions in ~/.memtomem/config.json to index it as plain text."
+        )
+    return text + " Save its text as Markdown (.md) to index it."
 
 
 def print_blocked_summary(

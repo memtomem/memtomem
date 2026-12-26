@@ -289,6 +289,7 @@ async def _index(
         print_missing_vector_advisory,
         print_namespace_advisory,
         run_with_progress,
+        unsupported_file_message,
     )
     from memtomem.storage.sqlite_helpers import resolve_path
 
@@ -327,6 +328,12 @@ async def _index(
     # non-``.md`` indexes).
     if agg["bar_rendered"]:
         click.echo()
+    if agg["unsupported"]:
+        for file in agg["unsupported"]:
+            click.secho(unsupported_file_message(file), fg="yellow", err=True)
+        if agg["deleted"]:
+            click.echo(f"Removed {agg['deleted']} chunk(s) that an earlier run stored for it.")
+        raise click.exceptions.Exit(1)
     click.echo(
         f"Indexed {agg['total_files']} file(s): "
         f"{agg['indexed']} new, {agg['skipped']} unchanged, "
@@ -529,6 +536,9 @@ def _make_indexer(comp):
         if stats.total_files == 0 or (
             not existed_as_file and stats.deleted_chunks == 0 and not target.is_dir()
         ):
+            return "skipped"
+        is_unsupported = getattr(comp.index_engine, "is_unsupported_file", None)
+        if is_unsupported is not None and is_unsupported(target):
             return "skipped"
         return "indexed"
 
