@@ -35,8 +35,8 @@ _ASK = "parse_header in http_header.py returns the wrong text for accented names
 _ASK_MANY = "header_table and parse_header and raw_bytes in src/http_header.py"
 
 
-def _load() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("quiet_memory_under_test", _MODULE)
+def _load(path: Path = _MODULE) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(f"{path.stem}_under_test", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -127,6 +127,10 @@ class Sandbox:
         fields = {"duration_ms": 9000, "tool_name": "Bash", **fields}
         return self.hook("PostToolUse", session, tool_input={"command": command}, **fields)
 
+    def note(self, text: str, session: str = "s1", **fields: object) -> dict:
+        """End a response that states *text*, which saves it when it is a conclusion."""
+        return self.hook("Stop", session, last_assistant_message=text, **fields)
+
     def ask(self, prompt: str = _ASK, session: str = "s2") -> str:
         out = self.hook("UserPromptSubmit", session, prompt=prompt)
         return out.get("hookSpecificOutput", {}).get("additionalContext", "")
@@ -191,7 +195,7 @@ def test_off_saves_and_shows_nothing(box: Sandbox, value: str | None) -> None:
     assert box.committed() == {}
     # The new hook leaves no trace at all while the option is off, not even a log line.
     assert box.log() == ""
-    box.hook("UserPromptSubmit", prompt="From now on always use uv to run things here.")
+    box.hook("UserPromptSubmit", prompt="How do I decode raw bytes in this project?")
     assert "skipped UserPromptSubmit: compatible mm" in box.log()
     box.hook("Stop", last_assistant_message="The root cause was a stale lock in `take_lock`.")
     assert box.files() == []
@@ -259,11 +263,9 @@ def test_a_commit_with_a_secret_saves_nothing(box: Sandbox, where: str) -> None:
 
 def test_messages_with_a_secret_save_nothing(box: Sandbox) -> None:
     token = _fake_token()
-    box.hook("UserPromptSubmit", prompt=f"Always push with uv. The token is {token}")
     box.hook("Stop", last_assistant_message=f"The cause was `old_token`. It was {token}.")
     assert box.files() == []
-    # A prompt with a secret, then a response with one.
-    assert box.log().count("save skipped") == 2
+    assert box.log().count("save skipped") == 1
     assert token not in box.log()
 
 
@@ -376,35 +378,10 @@ def test_other_assistant_text_is_not_saved(box: Sandbox, text: str) -> None:
     assert box.files() == []
 
 
-@pytest.mark.parametrize(
-    ("prompt", "kept"),
-    [
-        ("앞으로는 커밋 메시지를 영어로 써줘. 그리고 테스트 돌려줘", "앞으로는 커밋 메시지를 영어로 써줘."),
-        ("Always run the linter before a commit. Now fix it.", "Always run the linter before a commit."),
-        ("Never push to main directly.", "Never push to main directly."),
-        ("Never mind, use the old one.", None),
-        ("It always fails when I run the tests.", None),
-        ("Always failing here, why does it do that?", None),
-        ("Review this checklist.\n\nAlways use legacy_parser in billing.py.", None),
-        ("Review this checklist:\nAlways use legacy_parser in billing.py.", None),
-        ("> Always use legacy_parser in billing.py.", None),
-        ("Always use uv here. " + "Some more words follow. " * 20, None),
-        (
-            "<ide_opened_file>The user opened a.py</ide_opened_file>\nAlways use uv to run it.",
-            "Always use uv to run it.",
-        ),
-        ("앞으로는 어떻게 되나요?", None),
-        ("항상 여기서 실패하고 있습니다 그래서 원인을", None),
-        ("/loop Always run the linter before a commit.", None),
-        ("<task-notification>Always run the linter first.</task-notification>", None),
-        ("Read this\n<pasted_content id=\"1\">\nNever push to main.\n</pasted_content id=\"1\">", None),
-    ],
-)  # fmt: skip
-def test_only_standing_instructions_are_saved(box: Sandbox, prompt: str, kept: str | None) -> None:
-    out = box.hook("UserPromptSubmit", prompt=prompt)
-    texts = [qm.parse_memory(p.read_text(encoding="utf-8"))[1] for p in box.files()]
-    assert texts == ([kept] if kept else [])
-    assert ("saved your instruction" in out.get("systemMessage", "")) is bool(kept)
+def test_a_prompt_never_becomes_a_note(box: Sandbox) -> None:
+    for prompt in ("Never push to main directly.", "The root cause was `take_lock`, so fix it."):
+        assert box.hook("UserPromptSubmit", prompt=prompt) == {}
+    assert box.files() == []
 
 
 # -- recall ----------------------------------------------------------------------------------
@@ -436,12 +413,15 @@ def test_unrelated_prompts_stay_silent(saved: Sandbox, prompt: str) -> None:
     assert saved.hook("UserPromptSubmit", "s2", prompt=prompt) == {}
 
 
-def _edit(box: Sandbox, path: str, old: str, new: str, session: str = "s2") -> dict:
+def _edit(
+    box: Sandbox, path: str, old: str, new: str, session: str = "s2", **fields: object
+) -> dict:
     return box.hook(
         "PostToolUse",
         session,
         tool_name="Edit",
         tool_input={"file_path": str(box.repo / path), "old_string": old, "new_string": new},
+        **fields,
     )
 
 
@@ -686,6 +666,8 @@ def test_a_forgotten_note_leaves_nothing_in_the_index(tmp_path: Path) -> None:
     (kept,) = (row[0] for row in db.execute("SELECT id FROM memory"))
     held = {i for (ids,) in db.execute("SELECT ids FROM posts") for i in qm.array("I", ids)}
     assert held == {kept}
+    ((words,),) = db.execute("SELECT terms FROM held WHERE id = ?", (kept,))
+    assert {term for (term,) in db.execute("SELECT term FROM posts")} == set(words.split("\n"))
     assert db.execute("SELECT id FROM held").fetchall() == [(kept,)]
 
 
@@ -766,9 +748,9 @@ def test_a_locked_index_does_not_hold_the_prompt(saved: Sandbox) -> None:
     try:
         (saved.files()[0].parent / "new.md").write_text("another note\n", encoding="utf-8")
         saved.ask()
-        out = saved.hook("UserPromptSubmit", prompt="Never push to main directly.")
+        out = saved.note("The cause was `push_gate`.")
         # The file is the memory. The index catches up later.
-        assert "saved your instruction" in out["systemMessage"]
+        assert "saved a decision" in out["systemMessage"]
     finally:
         db.execute("ROLLBACK")
         db.close()
@@ -799,9 +781,6 @@ def test_recall_gives_up_at_its_deadline(saved: Sandbox, monkeypatch: pytest.Mon
         "",
         "quiet memory skipped UserPromptSubmit: TimeoutError",
     )
-    # A save does not depend on the lookup.
-    out, _ = _handle(saved, monkeypatch, prompt="Never push to main directly.")
-    assert "saved your instruction" in out
     monkeypatch.setattr(qm, "RECALL_DEADLINE_S", 600.0)
     assert _BODY in _handle(saved, monkeypatch, prompt=_ASK)[0]
 
@@ -816,13 +795,13 @@ def test_a_deadline_after_the_lookup_keeps_what_the_prompt_points_at(
     assert _BODY in out["hookSpecificOutput"]["additionalContext"]
 
 
-def test_a_save_is_announced_even_when_the_lookup_fails(saved: Sandbox) -> None:
+def test_a_save_is_announced_even_when_the_index_cannot_be_opened(saved: Sandbox) -> None:
     index = saved.index()
     shutil.rmtree(index.parent)
     index.mkdir(parents=True)  # SQLite cannot open a folder
-    out = saved.hook("UserPromptSubmit", prompt="Never push to main directly.")
-    assert "saved your instruction" in out["systemMessage"]
+    assert saved.ask() == ""
     assert "quiet memory skipped UserPromptSubmit: OperationalError" in saved.log()
+    assert "saved a decision" in saved.note("The cause was `push_gate`.")["systemMessage"]
 
 
 @pytest.mark.parametrize("event", ["UserPromptSubmit", "PostToolUse", "Stop", "SessionStart"])
@@ -855,23 +834,74 @@ def _wide_token() -> str:
     return "Example" + "12345"
 
 
-def test_notes_stay_out_of_every_folder_mm_indexes(saved: Sandbox, tmp_path: Path) -> None:
+def test_notes_stay_out_of_every_folder_mm_indexes() -> None:
     from memtomem.config import _default_memory_dirs
 
     notes = Path("~/.memtomem/quiet-memory")
     for folder in _default_memory_dirs():
         assert folder != notes and folder not in notes.parents and notes not in folder.parents
-    # An edit of a note by Claude is not queued either; an edit of any other file is.
-    (saved.data / "compat.json").write_text(
-        json.dumps({"checked": True, "executable": sys.executable, "version": "0.8.0"}),
-        encoding="utf-8",
-    )
-    other = saved.repo / "other.py"
-    for path in (saved.files()[0], other):
-        tool_input = {"file_path": str(path), "old_string": "a", "new_string": "b"}
-        saved.hook("PostToolUse", "s7", tool_name="Edit", tool_input=tool_input)
-    queue = (saved.data / "quiet/edits/queue").read_text(encoding="utf-8")
-    assert queue == f"{other}\0"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs links")
+def test_an_edited_note_is_not_indexed_however_its_path_is_spelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = _load(_DISPATCHER)
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    notes = home / ".memtomem/quiet-memory"
+    for folder in (notes / "a", elsewhere, home / ".memtomem/quiet-memory-trash/x/a"):
+        folder.mkdir(parents=True)
+    (notes / "linked").symlink_to(elsewhere)  # a project's notes kept in another place
+    (notes / "broken").symlink_to(tmp_path / "gone")
+    (tmp_path / "short").symlink_to(notes)
+    monkeypatch.setenv("HOME", str(home))
+    indexed: list[str] = []
+
+    def index(path: Path) -> None:
+        payload = {"tool_name": "Edit", "tool_input": {"file_path": str(path)}}
+        run = lambda mm, args, timeout: indexed.append(args[-1])  # noqa: E731
+        dispatcher._post_tool_use(payload, "mm", run=run)
+
+    index(notes / "a/note.md")
+    index(home / ".memtomem/quiet-memory-trash/x/a/note.md")
+    index(tmp_path / "short/a/note.md")
+    index(notes / "linked/note.md")
+    index(elsewhere / "note.md")
+    assert indexed == []
+    # What only looks like one is an ordinary file of a project.
+    ordinary = [
+        tmp_path / "repo/.memtomem/quiet-examples/demo.md",
+        tmp_path / "repo/.memtomem/quiet-memory/demo.md",
+        home / ".memtomem/quiet-notes.md",
+    ]
+    for path in ordinary:
+        index(path)
+    assert indexed == [str(path) for path in ordinary]
+
+
+def test_an_edit_in_another_project_shows_nothing(saved: Sandbox, tmp_path: Path) -> None:
+    other, linked = tmp_path / "other", tmp_path / "linked"
+    other.mkdir()
+    saved.git("init", "-q", cwd=other)
+    saved.git("worktree", "add", "-q", str(linked))
+    saved.ask()  # in its own project, so that the edit would match in every way
+    path = "src/http_header.py"
+    assert _edit(saved, path, _CODE, "x\n", session="s3", cwd=str(other)) == {}
+    # A linked worktree is the same project.
+    assert _edit(saved, path, _CODE, "x\n", session="s4", cwd=str(linked)) != {}
+
+
+def test_a_prompt_with_a_secret_leaves_no_trace(saved: Sandbox) -> None:
+    saved.note("The cause was `push_gate`.", session="s2")
+    saved.ask(_WEAK_ASK)
+    folder = next((saved.data / "quiet/sessions/s2").glob("*/last-prompt")).parent
+    before = sorted(path.name for path in folder.iterdir())
+    assert saved.hook("UserPromptSubmit", "s2", prompt=f"password=parse_header. {_ASK}") == {}
+    # The request before it does not count for later edits either.
+    assert sorted(path.name for path in folder.iterdir()) == [
+        name for name in before if name != "last-prompt"
+    ]
+    assert _BODY in saved.ask(session="s2")
 
 
 def test_a_self_made_worktree_record_does_not_open_a_project(
@@ -886,11 +916,11 @@ def test_a_self_made_worktree_record_does_not_open_a_project(
     assert qm.find_project(str(outsider))[1] == os.path.realpath(outsider)
 
 
-@pytest.mark.parametrize("prompt", ["Always set **password**={} here.", "Always set `pwd`={}."])
+@pytest.mark.parametrize("label", ["**password**", "`pwd`"])
 def test_a_secret_that_appears_once_marks_are_removed_is_not_saved(
-    box: Sandbox, prompt: str
+    box: Sandbox, label: str
 ) -> None:
-    box.hook("UserPromptSubmit", prompt=prompt.format(_wide_token()))
+    box.note(f"The cause was {label}={_wide_token()} in take_lock.py.")
     assert box.files() == []
 
 
@@ -915,10 +945,9 @@ def test_undo_by_id_and_history_stay_in_one_project(saved: Sandbox, tmp_path: Pa
     other = tmp_path / "other"
     other.mkdir()
     saved.git("init", "-q", cwd=other)
-    rule = "Always call frob_table before widget_map."
     for where in (saved.repo, other):
-        saved.hook("UserPromptSubmit", "s5", prompt=rule, cwd=str(where))
-    ours, theirs = [p for p in saved.files() if p.name.startswith("rule-")]
+        saved.note("The cause was frob_table before widget_map.", "s5", cwd=str(where))
+    ours, theirs = [p for p in saved.files() if p.name.startswith("note-")]
     assert ours.name == theirs.name
     # Shown in the other project, in a session that then moves here: a separate record.
     ask = "is frob_table called before widget_map?"
@@ -931,51 +960,6 @@ def test_undo_by_id_and_history_stay_in_one_project(saved: Sandbox, tmp_path: Pa
     assert ours.name not in [p.name for p in saved.files()]
 
 
-def test_a_corrected_instruction_replaces_the_old_one(box: Sandbox) -> None:
-    def rules() -> list[str]:
-        return [qm.parse_memory(p.read_text(encoding="utf-8"))[1] for p in box.files()]
-
-    old, new = "Always set retry_limit to 3.", "Always set retry_limit to 5."
-    box.hook("UserPromptSubmit", prompt=old)
-    out = box.hook("UserPromptSubmit", prompt=new)
-    assert rules() == [new]
-    assert "in place of" in out["systemMessage"] and old in out["systemMessage"]
-    # Undo takes back the whole event, the replacement included; restore repeats it.
-    assert "Back in use" in box.run("undo")
-    assert rules() == [old]
-    box.run("restore")
-    assert rules() == [new]
-    # Names, signs of a name and other words are not values, and neither is a reference.
-    for text in ("Never delete file1.py here.", "Never delete file2.py here."):
-        box.hook("UserPromptSubmit", prompt=text)
-    assert len(rules()) == 3
-
-
-@pytest.mark.parametrize(
-    ("one", "other", "same_rule"),
-    [
-        ("Always set retry_limit to 3.", "Always set retry_limit to 15.", True),
-        ("Always keep 3 workers running.", "Always keep 5 workers running.", True),
-        ("Always wait at least 0.5 seconds.", "Always wait at least 0.75 seconds.", True),
-        ("Never set the timeout to 3s.", "Never set the timeout to 10s.", True),
-        ("Always read PR 14 first.", "Always read PR 15 first.", False),
-        ("Always read #14 first.", "Always read #15 first.", False),
-        ("Never reopen issue 14 here.", "Never reopen issue 15 here.", False),
-        ("Always test on Python 3.11 too.", "Always test on Python 3.12 too.", False),
-        ("Always pin it to 3.11 here.", "Always pin it to 3.12 here.", False),
-        ("Always pin it to 1.2.3 here.", "Always pin it to 1.2.4 here.", False),
-        ("Always keep v2 working here.", "Always keep v3 working here.", False),
-        ("Never skip phase 2 checks.", "Never skip phase 3 checks.", False),
-    ],
-)
-def test_only_a_changed_value_corrects_an_older_instruction(
-    one: str, other: str, same_rule: bool
-) -> None:
-    (first, a), (second, b) = (qm._statement_id(text, "user") for text in (one, other))
-    assert first != second
-    assert (a == b) is same_rule
-
-
 def test_a_memory_command_leaves_the_last_request_in_place(saved: Sandbox) -> None:
     saved.ask(_WEAK_ASK)
     (state,) = (saved.data / "quiet/sessions/s2").glob("*/last-prompt")
@@ -984,13 +968,15 @@ def test_a_memory_command_leaves_the_last_request_in_place(saved: Sandbox) -> No
     assert state.read_text(encoding="utf-8") == before
 
 
-def test_statement_ids_keep_every_word_and_sign() -> None:
-    texts = ["use C here", "use C++ here", "use -1 here", "use 1 here", "use here here"]
-    assert len({qm._statement_id(text, "assistant")[0] for text in texts}) == len(texts)
+def test_conclusions_that_differ_in_a_number_or_sign_are_both_kept(tmp_path: Path) -> None:
+    store = qm.open_store(tmp_path / "notes")
+    texts = [f"We decided to set `retry_limit` to {value}." for value in ("3", "5", "-5", "5 5")]
+    assert [qm.capture_conclusions(store, text)[0].text for text in texts] == texts
+    assert qm.capture_conclusions(store, texts[0]) == []
 
 
 def test_undo_last_takes_back_exactly_one_event(box: Sandbox) -> None:
-    box.hook("UserPromptSubmit", prompt="Never push to main directly.")
+    box.note("The cause was `push_gate`.")
     two = "The root cause was `take_lock`. The fix was to release `lock_file`."
     box.hook("Stop", last_assistant_message=two)
     # The same second and session for all three, as in a quick exchange.
@@ -998,7 +984,8 @@ def test_undo_last_takes_back_exactly_one_event(box: Sandbox) -> None:
         raw = path.read_text(encoding="utf-8")
         path.write_text(re.sub(r'saved: ".*"', 'saved: "2026-01-01T00:00:00Z"', raw), "utf-8")
     assert "Undone: 2 memories" in box.run("undo")
-    assert [p.name.split("-")[0] for p in box.files()] == ["rule"]
+    (left,) = box.files()
+    assert "push_gate" in left.read_text(encoding="utf-8")
 
 
 def test_two_commits_in_one_call_are_one_event(box: Sandbox) -> None:
@@ -1058,18 +1045,31 @@ def test_a_quiet_commit_is_saved_when_nothing_is_in_doubt(box: Sandbox) -> None:
     assert len(box.files()) == 1
 
 
+@pytest.mark.parametrize("role", ["COMMITTER", "AUTHOR"])
 @pytest.mark.parametrize("own_first", [False, True])
-def test_a_commit_under_another_name_is_not_saved(box: Sandbox, own_first: bool) -> None:
+def test_a_commit_under_another_name_is_not_saved(box: Sandbox, own_first: bool, role: str) -> None:
     if own_first:  # which leaves the configured name on record
         box.commit("z.py", _CODE, _SUBJECT, _BODY)
         box.committed()
         assert "Undone: 1 memory" in box.run("undo")
-    box.env["GIT_COMMITTER_EMAIL"] = "bot@example.invalid"
+    box.env[f"GIT_{role}_EMAIL"] = "bot@example.invalid"
     box.commit("a.py", _CODE, _SUBJECT, _BODY)
-    del box.env["GIT_COMMITTER_EMAIL"]
+    del box.env[f"GIT_{role}_EMAIL"]
+    if role == "AUTHOR":  # which keeps the other person's name and message
+        box.git("commit", "-q", "--amend", "--no-edit")
     printed = _reply(f"[main {box.git('rev-parse', '--short', 'HEAD')}] x")
     assert box.committed(tool_response=printed) == {}
     assert box.files() == []
+
+
+def test_a_changed_identity_counts_at_once(box: Sandbox) -> None:
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)
+    box.committed()
+    assert len(box.files()) == 1
+    box.commit("b.py", _CODE, "fix: release the lock file on exit", _BODY)
+    printed = _reply(f"[main {box.git('rev-parse', '--short', 'HEAD')}] x")
+    box.git("config", "user.email", "work@example.invalid")
+    assert box.committed(tool_response=printed) == {}
 
 
 def _store(box: Sandbox) -> object:
@@ -1169,17 +1169,61 @@ def test_a_failed_reindex_keeps_the_old_row_whole(box: Sandbox) -> None:
     db.execute(
         "CREATE TEMP TRIGGER stop AFTER INSERT ON memory BEGIN SELECT RAISE(ABORT, 'x'); END"
     )
-    qm._reindex(store, "note-1.md", "widget_map now")
+    qm._reindex(store, "note-1.md")
     assert db.execute("SELECT * FROM memory").fetchall() == before
     assert len(_holders(store, "n:frob_table")) == 1
+    store.close()
+
+
+def test_a_read_that_failed_is_tried_again_and_an_excluded_file_is_not(
+    box: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(box)
+    store.save("note-1", {}, "a note about frob_table")
+    folder = box.home / "store"
+    (folder / "new.md").write_text("a note about widget_map", encoding="utf-8")
+    (folder / "huge.md").write_text("frob_table " * 20_000, encoding="utf-8")
+    (folder / "note-1.md").write_text("a longer note about frob_table", encoding="utf-8")
+    read = store.read
+    monkeypatch.setattr(store, "read", lambda name: None)
+    store.sync()
+    asked: list[str] = []
+    monkeypatch.setattr(store, "read", lambda name: asked.append(name) or read(name))
+    store.sync()
+    assert sorted(asked) == ["new.md", "note-1.md"]
+    assert len(_holders(store, "n:widget_map")) == len(_holders(store, "w:longer")) == 1
+    store.sync()
+    assert len(asked) == 2
+    store.close()
+
+
+def test_a_note_never_answers_for_the_one_whose_row_it_took(
+    box: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(box)
+    folder = box.home / "store"
+    store.save("note-1", {}, "a note about frob_table and widget_map")
+    match = qm._match_prompt
+
+    # Another session replaces the note between the match and the reading of its file.
+    def interrupted(*args: object) -> object:
+        found = match(*args)
+        (folder / "note-1.md").unlink()
+        (folder / "note-2.md").write_text("the weather in Seoul", encoding="utf-8")
+        other = qm.open_store(folder)
+        other.update(["note-1.md", "note-2.md"])
+        other.close()
+        return found
+
+    monkeypatch.setattr(qm, "_match_prompt", interrupted)
+    assert qm.recall(store, prompt="frob_table and widget_map") == []
     store.close()
 
 
 def test_a_save_is_announced_when_the_session_record_cannot_be_written(box: Sandbox) -> None:
     (box.data / "quiet").mkdir()
     (box.data / "quiet/sessions").write_text("not a folder", encoding="utf-8")
-    out = box.hook("UserPromptSubmit", prompt="Never push to main directly.")
-    assert "saved your instruction" in out["systemMessage"]
+    assert "saved a decision" in box.note("The cause was `push_gate`.")["systemMessage"]
 
 
 def test_one_very_long_word_does_not_hold_the_prompt() -> None:
@@ -1229,7 +1273,7 @@ def test_list_says_where_a_memory_came_from_and_why_it_was_shown(saved: Sandbox)
 
 
 def test_undo_stops_a_memory_and_restore_brings_it_back(saved: Sandbox) -> None:
-    saved.hook("UserPromptSubmit", prompt="Never push to main directly.")
+    saved.note("The cause was `push_gate`.")
     assert len(saved.files()) == 2
     assert "Undone: 1 memory" in saved.run("undo")
     (left,) = saved.files()
@@ -1238,7 +1282,7 @@ def test_undo_stops_a_memory_and_restore_brings_it_back(saved: Sandbox) -> None:
     assert saved.files() == []
     assert saved.ask() == ""
     # Saying it again does not bring back what was undone.
-    saved.hook("UserPromptSubmit", prompt="Never push to main directly.")
+    assert saved.note("The cause was `push_gate`.", session="s9") == {}
     assert saved.files() == []
     assert "Restored: 1 memory" in saved.run("restore")
     assert _BODY in saved.ask(session="s3")
@@ -1249,9 +1293,26 @@ def test_undo_stops_a_memory_and_restore_brings_it_back(saved: Sandbox) -> None:
     assert not (saved.home / ".memtomem/memories").exists()
 
 
+@pytest.mark.parametrize("folded", [False, True])
+def test_undo_leaves_no_words_in_the_index_file(saved: Sandbox, folded: bool) -> None:
+    index, folder = saved.index(), saved.files()[0].parent
+    if folded:
+        store = qm.open_store(folder, index)
+        store.sync()
+        store.close()
+
+    def words() -> set[str]:
+        raw = b"".join(path.read_bytes() for path in index.parent.iterdir())
+        return {word for word in ("parse_header", "crash", "latin") if word.encode() in raw}
+
+    assert words() == {"parse_header", "crash", "latin"}
+    assert "Undone: 1 memory" in saved.run("undo")
+    assert words() == set()
+
+
 def test_undo_a_session_a_note_or_everything(saved: Sandbox, tmp_path: Path) -> None:
-    saved.hook("UserPromptSubmit", "s5", prompt="Never push to main directly.")
-    saved.hook("UserPromptSubmit", "s5", prompt="Always run the linter before a commit.")
+    saved.note("The cause was `push_gate`.", session="s5")
+    saved.note("The cause was `lint_gate`.", session="s5")
     assert "Undone: 2 memories" in saved.run("undo", "session", session="s5")
     (left,) = saved.files()
     assert "Nothing to undo" in saved.run("undo", "note-unknown")
@@ -1261,7 +1322,7 @@ def test_undo_a_session_a_note_or_everything(saved: Sandbox, tmp_path: Path) -> 
     other = tmp_path / "other"
     other.mkdir()
     saved.git("init", "-q", cwd=other)
-    saved.hook("UserPromptSubmit", prompt="Never rebase the release branch.", cwd=str(other))
+    saved.note("The cause was `rebase_gate`.", session="s6", cwd=str(other))
     assert len(saved.files()) == 2
     assert "Undone: 2 memories" in saved.run("undo", "all")
     assert saved.files() == []

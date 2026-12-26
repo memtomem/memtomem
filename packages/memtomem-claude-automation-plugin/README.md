@@ -63,23 +63,21 @@ While it is on, the search on every prompt stops and this happens instead:
 | :- | :- |
 | Claude runs `git commit` | One or two sentences of the commit message, unless it is routine (a merge, a version bump, a very short title), with the commit's files, the names it touched and hashes of the lines it added |
 | A response ends | At most two sentences that state a cause or a decision and name a file or an identifier |
-| You type a standing instruction ("always …", "never …", "앞으로는 …") as a prompt of one short line | That sentence |
 
-Only commits that this Claude Code command made are taken, and only under the name
-the repository is configured for. A commit is skipped when that is not certain.
-Pasted text and prompts of several lines never become instructions. Other decisions
-are missed too. If you repeat an instruction with another value ("retry 5 times"
-after "retry 3 times"), the new one replaces the old one. A number that names
-something, such as PR 14 or Python 3.12, is not a value, so both stay.
+Only commits that this Claude Code command made are taken, and only when both the
+author and the committer are the user the repository is configured for. A commit is
+skipped when that is not certain. Other decisions are missed too. Nothing you type is
+saved: a rule that Claude should always follow belongs in `CLAUDE.md`.
 
 A note is shown when your prompt shares enough rare words, names or file names with
 it. After an edit Claude made, three things count together: the note is about that
 file, the edit replaces lines or uses names from that change, and your last request
-pointed at the note. Among similar notes the newer change comes first. At most three
+pointed at the note. An edit in another project than the session's shows nothing.
+Among similar notes the newer change comes first. At most three
 notes and 500 characters are added per event, and each note is shown once per session.
 For the edits that follow, the session keeps the ids of the notes your request pointed
-at, not its text, and nothing when the request holds something like a password. Notes
-reach Claude labelled as reference data, not instructions.
+at, not its text. A request that seems to hold a password, key or token, or is longer
+than 60,000 characters, is not looked up at all. Notes reach Claude labelled as reference data, not instructions.
 
 You see one line each time something is saved or shown, with the reason. Three
 commands cover the rest, and Claude cannot start them on its own:
@@ -87,23 +85,29 @@ commands cover the rest, and Claude cannot start them on its own:
 ```text
 /memtomem-automation:memories   what is saved, its source, when and why it was shown
 /memtomem-automation:undo       undo the last save; add session, project, all or a note's id
-/memtomem-automation:restore    reverse the last undo or replacement
+/memtomem-automation:restore    bring back what the last undo removed
 ```
 
 Each note is a Markdown file under `~/.memtomem/quiet-memory/<project>/`. Read,
 edit or delete it like any other file; an old version is never shown. Links, files
-over 64 KB and files that seem to hold a secret are ignored. Linked
-worktrees share their main checkout's project. Undone notes move to
+over 64 KB and files that seem to hold a secret are ignored. Linked worktrees share
+their main checkout's project. Undone notes move to
 `~/.memtomem/quiet-memory-trash/` and stay there until you delete them. `mm search`
 and the memtomem server do not see these notes: the folder is outside the ones `mm`
-indexes by default, so a note stays in its project and is never sent to an embedding provider.
-Nothing is written to your repository.
+indexes by default, so a note stays in its project and is never sent to an embedding
+provider. Nothing is written to your repository.
 
-Quiet memory uses no language model and no network, and leaves no process
-running. It works without `mm`. When the pinned `mm` is installed, the files Claude
-edits are still indexed as before, once per response and without making Claude wait. If a commit or message contains
-something that looks like a password, key or token, nothing from it is saved. That
-check knows common formats, not every secret.
+Quiet memory uses no language model and no network, and leaves no process running.
+It works without `mm`. When the pinned `mm` is installed, the files Claude edits are
+still indexed, without making Claude wait. If the last edit reaches the queue after
+the response has ended, the next response indexes it.
+
+A message that seems to hold a password, key or token is not saved. For a commit, the
+check covers the whole message, everything the note stores, and the changed lines the
+names and hashes are taken from. It does not cover lock files and other generated
+files, or changes beyond the first 60,000 characters. Nothing from those is stored
+except the names of changed files, which are checked, and never those of lock files.
+The check knows common formats, not every secret.
 
 Uninstalling the plugin deletes its index and the session records. The
 notes themselves stay.

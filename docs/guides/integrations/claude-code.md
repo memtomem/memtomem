@@ -401,8 +401,8 @@ says how to turn it on, what it saves, and how to undo it.
 | `Stop` | After each completed response | Flush the index queue; never close the memtomem session |
 
 The table describes the default. With quiet memory on, `UserPromptSubmit` and
-`Write|Edit` show matching notes instead of search results, commits, prompts and
-responses can be saved as notes, and indexing runs without making Claude wait.
+`Write|Edit` show matching notes instead of search results, commits and responses
+can be saved as notes, and indexing runs without making Claude wait.
 
 ### Important Caveats
 

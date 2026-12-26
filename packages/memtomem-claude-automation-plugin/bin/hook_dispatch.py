@@ -208,6 +208,38 @@ def _user_prompt(payload: dict[str, Any], mm: str) -> None:
         _emit_context("UserPromptSubmit", completed.stdout.strip())
 
 
+def _is_quiet_note(path: Path) -> bool:
+    """Whether *path* really lies in one of quiet memory's two folders, however it is spelled.
+
+    Its notes belong to one project; ``mm search`` would show them in every one.
+    """
+    folders = set()
+    for name in ("quiet-memory", "quiet-memory-trash"):
+        try:
+            root = Path.home() / ".memtomem" / name
+            for folder in (root, *root.iterdir()):  # a project's folder may be a link itself
+                if folder.is_dir():
+                    info = folder.stat()
+                    folders.add((info.st_dev, info.st_ino))
+        except (OSError, RuntimeError):
+            continue
+    for parent in path.resolve().parents if folders else ():
+        try:
+            info = parent.stat()
+        except OSError:
+            continue
+        if (info.st_dev, info.st_ino) in folders:
+            return True
+    return False
+
+
+def _run_detached(mm: str, args: list[str], timeout: float) -> None:
+    """Start ``mm`` without waiting for it. Used only while quiet memory is on."""
+    import quiet_memory
+
+    quiet_memory.detach([mm, *args])
+
+
 def _post_tool_use(payload: dict[str, Any], mm: str, run: Callable[..., Any] = _run) -> None:
     if payload.get("tool_name") not in {"Write", "Edit"}:
         return
@@ -220,14 +252,13 @@ def _post_tool_use(payload: dict[str, Any], mm: str, run: Callable[..., Any] = _
     path = Path(raw_path).expanduser()
     if path.suffix.lower() not in SUPPORTED_SUFFIXES or EXCLUDED_PARTS.intersection(path.parts):
         return
-    # Quiet memory's notes belong to one project; ``mm search`` would show them in every one.
-    if any(a == ".memtomem" and b.startswith("quiet-") for a, b in zip(path.parts, path.parts[1:])):
+    if _is_quiet_note(path):
         return
     run(mm, ["index", "--debounce-window", "5", str(path)], 8)
 
 
-def _stop(mm: str) -> None:
-    _run(mm, ["index", "--flush"], 9)
+def _stop(mm: str, run: Callable[..., Any] = _run) -> None:
+    run(mm, ["index", "--flush"], 9)
 
 
 def _quiet_on() -> bool:
@@ -249,26 +280,16 @@ def _quiet(event: str, payload: dict[str, Any]) -> None:
     if event == "SessionStart":
         _session_start()
         return
-    # Edits are noted here and indexed by one process per response, so that each file is queued
-    # before the flush. Saved notes are never among them.
-    edits = _data_dir() / "quiet" / "edits" / "queue"
-
-    def note(mm: str, args: list[str], timeout: float) -> None:
-        with quiet_memory.locked(str(edits.parent), 0.05):
-            with edits.open("a", encoding="utf-8") as handle:
-                handle.write(os.path.abspath(args[-1]) + "\0")
-
     edited = event == "PostToolUse" and payload.get("tool_name") in {"Write", "Edit"}
-    if not edited and not (event == "Stop" and edits.exists()):
+    if not edited and event != "Stop":
         return
     executable, version = _mm_probe()
     if not executable or version != CORE_VERSION:
         return
     if edited:
-        _post_tool_use(payload, executable, run=note)
+        _post_tool_use(payload, executable, run=_run_detached)
     else:
-        script = str(Path(quiet_memory.__file__).resolve())
-        quiet_memory.detach([sys.executable, script, "index-edits", executable, str(edits)])
+        _stop(executable, run=_run_detached)
 
 
 def main() -> int:

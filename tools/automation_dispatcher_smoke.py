@@ -261,14 +261,12 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     saved = json.loads(quiet.event("PostToolUse", session_id="a", **commit))
     assert "saved a fix from the commit" in saved["systemMessage"], saved
     assert "hookSpecificOutput" not in saved, saved
-    order = {"prompt": "Never push to main directly.", **here}
-    saved = json.loads(quiet.event("UserPromptSubmit", session_id="a", **order))
-    assert "saved your instruction" in saved["systemMessage"], saved
     done = {"last_assistant_message": "The root cause was a stale lock in `take_lock`.", **here}
     saved = json.loads(quiet.event("Stop", session_id="a", **done))
     assert "saved a decision" in saved["systemMessage"], saved
     files = sorted((home / ".memtomem" / "quiet-memory").glob("*/*.md"))
-    assert len(files) == 3, files
+    assert len(files) == 2, files
+    assert _wait_for_calls(quiet, 1) == [["index", "--flush"]]  # and never the notes
 
     ask = {"prompt": "parse_header in http_header.py returns the wrong accents", **here}
     shown = quiet.event("UserPromptSubmit", session_id="b", **ask)
@@ -278,11 +276,10 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     edit = {"file_path": str(quiet.cwd / "http_header.py"), "old_string": code, "new_string": "x"}
     shown = quiet.event("PostToolUse", session_id="c", tool_name="Edit", tool_input=edit, **here)
     assert reason in _context(shown, "PostToolUse"), shown
-    # Only the edited file reaches ``mm``, and it is queued before the flush.
+    calls = _wait_for_calls(quiet, 1)
+    assert calls == [["index", "--debounce-window", "5", edit["file_path"]]], calls
     assert quiet.event("Stop", session_id="c", **here) == ""
-    calls = _wait_for_calls(quiet, 2)
-    path = os.path.abspath(edit["file_path"])
-    assert calls == [["index", "--debounce-window", "5", path], ["index", "--flush"]], calls
+    assert _wait_for_calls(quiet, 1) == [["index", "--flush"]]
 
     def command(*args: str) -> str:
         script = quiet.dispatcher.with_name("quiet_memory.py")
@@ -297,10 +294,10 @@ def _run_quiet_memory(quiet: Scenario) -> None:
         assert completed.returncode == 0 and completed.stderr == b"", completed.stderr
         return completed.stdout.decode("utf-8")
 
-    assert "3 saved memories" in command("list")
-    assert "Undone: 3 memories" in command("undo", "all")
+    assert "2 saved memories" in command("list")
+    assert "Undone: 2 memories" in command("undo", "all")
     assert quiet.event("UserPromptSubmit", session_id="d", **ask) == ""
-    assert "Restored: 3 memories" in command("restore")
+    assert "Restored: 2 memories" in command("restore")
     assert reason in quiet.event("UserPromptSubmit", session_id="d", **ask)
     assert quiet.hook_log() == "", quiet.hook_log()
 
