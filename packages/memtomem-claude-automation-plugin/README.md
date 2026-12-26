@@ -68,9 +68,13 @@ While it is on, the search on every prompt stops and this happens instead:
 Commits made outside Claude Code, in the background, or by a script are not seen,
 and other decisions are missed too.
 
-A note is shown when your prompt, or an edit Claude just made, shares enough rare
-words, names, file names or code lines with it. At most three notes and 500
-characters are added per event, and each note is shown once per session. Notes
+A note is shown when your prompt shares enough rare words, names or file names with
+it. After an edit Claude made, three things count together: the note is about that
+file, the edit replaces lines or uses names from that change, and your last request
+pointed at the note. Among similar notes the newer change comes first. At most three
+notes and 500 characters are added per event, and each note is shown once per session.
+For the edits that follow, the session keeps the ids of the notes your request pointed
+at, not its text, and nothing when the request holds something like a password. Notes
 reach Claude labelled as reference data, not instructions.
 
 You see one line each time something is saved or shown, with the reason. Three
@@ -95,5 +99,5 @@ queued for indexing, without making Claude wait. If a commit or message contains
 something that looks like a password, key or token, nothing from it is saved. That
 check knows common formats, not every secret.
 
-Uninstalling the plugin deletes its index and the record of what was shown. The
+Uninstalling the plugin deletes its index and the session records. The
 notes themselves stay.

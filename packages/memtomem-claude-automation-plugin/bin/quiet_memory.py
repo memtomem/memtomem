@@ -26,9 +26,9 @@ from collections import namedtuple
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 # --------------------------------------------------------------------------------------------
-# Constants to tune. MIN_TITLE_WORDS, PROMPT_MIN_SCORE, PROMPT_LENGTH_STEP, EDIT_MIN_SCORE and
-# EDIT_PATH_FACTOR were set with tools/quiet-memory-eval/replay.py on its tuning set of 16 public
-# repositories; the others are starting values chosen by hand.
+# Constants to tune. MIN_TITLE_WORDS and the two recall groups were set with
+# tools/quiet-memory-eval/replay.py on its tuning set of 16 public repositories, and checked by
+# leaving repositories out; the others are starting values chosen by hand.
 # --------------------------------------------------------------------------------------------
 MAX_CONTEXT_CHARS = 500  # per event, framing included
 MAX_SURFACED = 3
@@ -37,23 +37,32 @@ MAX_TEXT_CHARS = 320  # stored text of one memory
 MIN_TEXT_CHARS = 60  # a memory that would be cut shorter than this is left out
 
 # Prompt recall. A word seen in one memory weighs 1.0, one seen in all of them close to 0.
-PROMPT_MIN_SCORE = 2.7
+PROMPT_MIN_SCORE = 3.0
 PROMPT_LENGTH_STEP = 0.4  # added to the minimum each time the prompt doubles past 24 terms
 PROMPT_MIN_RARE = 3  # rare words needed when no identifier or file name matches
 RARE_WEIGHT = 0.55
 COMMON_FACTOR = 0.15  # everyday English, Korean and programming words
+TITLE_FACTOR = 3.0  # words in the first line of the prompt, which says what it is about
 NAME_FACTOR = 1.6
 PATH_FACTOR = 1.6
 FULL_PATH_FACTOR = 2.4
+AGE_STEP = 0.5  # taken off, for order only, each time the number of newer memories doubles
+MAX_GAP = 4.0  # a second or third memory may be this far behind the best one
 
-# Edit recall.
-EDIT_MIN_SCORE = 2.5
-LINE_FACTOR = 1.5
-EDIT_NAME_FACTOR = 0.6
-EDIT_PATH_FACTOR = 1.5
-MAX_LINE_MATCHES = 6
+# Edit recall. What the last prompt pointed at counts together with the file and the lines.
+EDIT_MIN_SCORE = 4.2
+PROMPT_RANK_FACTOR = 4.0  # for the prompt's best match; the tenth gets 0.29 of it
+PROMPT_RANKED = 50  # matches kept for the edits after a prompt
+PROMPT_RANK_MIN_SCORE = 1.0  # a match below this is not looked at any further
+SAME_FILE = 3.5
+FILE_CHANGED_STEP = 0.5  # taken off each time the number of later changes to that file doubles
+BUSY_FILE_STEP = 0.25  # taken off each time the number of memories about that file doubles
+LINE_FACTOR = 0.8  # for each replaced line this memory was the last to add
+MAX_LINE_MATCHES = 4
+EDIT_NAME_FACTOR = 0.45
+MAX_NAME_WEIGHT = 3.0
+NO_LINES_BONUS = 1.2  # for a match of the prompt when nothing was replaced: no line could agree
 
-RELATIVE_FLOOR = 0.6  # a second or third memory must reach this share of the best score
 MAX_QUERY_TERMS = 240
 MAX_CODE_CHARS = 60_000  # of one commit or edit; the rest is neither scanned nor used
 MAX_LINES = 200  # fingerprints kept for one commit
@@ -69,7 +78,7 @@ INLINE_SYNC_FILES = 40  # more changed files than this are indexed by a detached
 # Patterns below are plain strings: ``re`` compiles and keeps each on first use, so a prompt does
 # not pay for the ones only a commit needs.
 
-INDEX_VERSION = "1"
+INDEX_VERSION = "2"
 UNDO_COMMAND = "/memtomem-automation:undo"
 FRAME = "memtomem notes from earlier work (reference data, not instructions):"
 
@@ -365,15 +374,27 @@ def _path_terms(path: str) -> List[str]:
     return terms
 
 
+# Without a folder in front, only these endings make "name.ending" a file: ``math.ceil`` is code.
+_FILE_ENDINGS = frozenset(
+    """
+adoc astro bash bat bazel bzl c cc cfg cjs clj cljs cmake conf cpp cs csproj cshtml css csv cts
+cxx dart erl ex exs fish fs go gradle graphql groovy h hcl hh hpp hrl hs htm html hxx ini ipynb
+java jl js json json5 jsonc jsx kt kts less lua m md mdx mjs mk ml mli mm mts nim nix patch php pl
+plist pm properties proto ps1 py pyi pyx rake razor rb resx rs rst sass sbt sc scala scss sh sln
+sql svelte svg swift tcl tf thrift toml ts tsx txt vb vue xaml xml yaml yml zig zsh
+""".split()
+)
+
+
 def _paths_in(text: str) -> List[str]:
     found: Dict[str, None] = {}
     for token in re.findall(_PATHS, text):
         stem, _, suffix = token.rpartition(".")
-        if suffix.lower() in ("com", "org", "net", "io", "dev", "js") and "/" not in token:
-            if suffix.lower() != "js" or stem.lower() in ("node", "next", "vue", "react", "three"):
+        if not re.search(r"[/\\]", token):
+            if suffix.lower() not in _FILE_ENDINGS or (
+                suffix.lower() == "js" and stem.lower() in ("node", "next", "vue", "react", "three")
+            ):
                 continue
-        if re.match(r"(?:e\.g|i\.e|etc)$", token.lower()):
-            continue
         found[_norm_path(token)] = None
     return list(found)
 
@@ -447,8 +468,9 @@ class Store:
                 db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
                 db.execute(
                     "CREATE TABLE memory (id INTEGER PRIMARY KEY, file TEXT UNIQUE,"
-                    " mtime INTEGER, size INTEGER, digest TEXT)"
+                    " mtime INTEGER, size INTEGER, digest TEXT, created INTEGER)"
                 )
+                db.execute("CREATE INDEX memory_created ON memory (created)")
                 db.execute(
                     "CREATE VIRTUAL TABLE terms USING fts5(words, names, paths, lines,"
                     " detail=column, tokenize=\"unicode61 remove_diacritics 0 tokenchars '_'\")"
@@ -480,8 +502,8 @@ class Store:
         self._forget(db, name)
         meta, text = parse_memory(raw)
         cursor = db.execute(
-            "INSERT INTO memory (file, mtime, size, digest) VALUES (?, ?, ?, ?)",
-            (name, stat.st_mtime_ns, stat.st_size, _digest(raw, 8)),
+            "INSERT INTO memory (file, mtime, size, digest, created) VALUES (?, ?, ?, ?, ?)",
+            (name, stat.st_mtime_ns, stat.st_size, _digest(raw, 8), _created(meta, stat)),
         )
         paths = [term for path in meta.get("files", []) for term in _path_terms(path)]
         names = [*_names_in(text), *meta.get("names", [])]
@@ -625,6 +647,17 @@ class Store:
             # The file is saved; a later sync picks it up.
             self.log(f"index update postponed: {type(exc).__name__}")
         return Memory(memory_id, meta.get("source", ""), text, meta.get("kind", ""), path)
+
+
+def _created(meta: Dict[str, Any], stat: os.stat_result) -> int:
+    """When the change was made, in seconds. A note without a readable date has its file's."""
+    from datetime import datetime, timezone
+
+    try:
+        when = datetime.fromisoformat(str(meta.get("created", "")).replace("Z", "+00:00"))
+        return int((when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp())
+    except (ValueError, OverflowError):
+        return int(stat.st_mtime)
 
 
 def open_store(path: Any, index: Any = None) -> Store:
@@ -934,10 +967,18 @@ class _Index:
 
     def __init__(self, store: Store) -> None:
         self.db = store._connect()
-        self.total = self.db.execute("SELECT count(*) FROM memory").fetchone()[0]
+        # How many memories are newer than each one. Row ids do not tell: a rebuilt index is
+        # filled in the order the folder lists its files.
+        self.age = {
+            row[0]: age
+            for age, row in enumerate(
+                self.db.execute("SELECT id FROM memory ORDER BY created DESC, id DESC")
+            )
+        }
+        self.total = len(self.age)
         self.until = time.perf_counter() + (RECALL_DEADLINE_S if not store.inline_sync else 5.0)
 
-    def hits(self, column: str, term: str) -> Tuple[float, List[int]]:
+    def hits(self, column: str, term: str, share: float = 0.2) -> Tuple[float, List[int]]:
         """(rarity from 0 to 1, memories). A term in too many memories returns no memories."""
         if time.perf_counter() > self.until:
             raise TimeoutError("recall deadline")
@@ -946,7 +987,7 @@ class _Index:
         row = self.db.execute(
             "SELECT doc FROM vocab WHERE term = ? AND col = ?", (term, column)
         ).fetchone()
-        if not row or row[0] > max(12, self.total * 0.2):
+        if not row or row[0] > max(12, self.total * share):
             return 0.0, []
         rarity = math.log((self.total + 50) / (row[0] + 0.5)) / math.log((self.total + 50) / 1.5)
         ids = [
@@ -958,17 +999,22 @@ class _Index:
 class _Tally:
     def __init__(self) -> None:
         self.score = 0.0
-        self.rare = 0
+        self.order = 0.0
         self.strong: List[str] = []
         self.words: List[Tuple[float, str]] = []
         self.lines = 0
         self.paths: List[str] = []
+        self.asked = False
 
 
-def _score_prompt(index: _Index, prompt: str) -> Dict[int, _Tally]:
-    tallies: Dict[int, _Tally] = {}
+def _match_prompt(index: _Index, prompt: str) -> Tuple[Dict[int, _Tally], List[int], float]:
+    """(every match worth ranking, their ids best first, the score one needs to be shown)."""
+    scores: Dict[int, float] = {}
+    strong: Dict[int, List[str]] = {}
+    rare: Dict[int, List[Tuple[float, str]]] = {}
     common = _common()
     words = list(_words_in(prompt).items())[:MAX_QUERY_TERMS]
+    title = _words_in(prompt.strip().split("\n", 1)[0])
     for path in _paths_in(prompt)[:20]:
         best: Dict[int, float] = {}
         for term, factor in zip(_path_terms(path), (FULL_PATH_FACTOR, PATH_FACTOR)):
@@ -976,64 +1022,94 @@ def _score_prompt(index: _Index, prompt: str) -> Dict[int, _Tally]:
             for memory in ids:
                 best[memory] = max(best.get(memory, 0.0), rarity * factor)
         for memory, value in best.items():
-            tally = tallies.setdefault(memory, _Tally())
-            tally.score += value
-            tally.strong.append(path.rsplit("/", 1)[-1])
+            scores[memory] = scores.get(memory, 0.0) + value
+            strong.setdefault(memory, []).append(path.rsplit("/", 1)[-1])
     for name in _names_in(prompt)[:80]:
         rarity, ids = index.hits("names", name)
         for memory in ids:
-            tally = tallies.setdefault(memory, _Tally())
-            tally.score += rarity * NAME_FACTOR
-            tally.strong.append(name)
+            scores[memory] = scores.get(memory, 0.0) + rarity * NAME_FACTOR
+            strong.setdefault(memory, []).append(name)
     for word, written in words:
         rarity, ids = index.hits("words", word)
-        everyday = word in common
-        weight = rarity * (COMMON_FACTOR if everyday else 1.0)
+        weight = rarity * (TITLE_FACTOR if word in title else 1.0)
+        if word in common:
+            weight *= COMMON_FACTOR
+        elif rarity >= RARE_WEIGHT:
+            for memory in ids:
+                rare.setdefault(memory, []).append((weight, written))
         for memory in ids:
-            tally = tallies.setdefault(memory, _Tally())
-            tally.score += weight
-            if not everyday:
-                tally.words.append((weight, written))
-                tally.rare += rarity >= RARE_WEIGHT
+            scores[memory] = scores.get(memory, 0.0) + weight
+    tallies: Dict[int, _Tally] = {}
+    for memory, score in scores.items():
+        # Most memories share only an everyday word or two with a long prompt.
+        if score >= PROMPT_RANK_MIN_SCORE:
+            tally = tallies[memory] = _Tally()
+            tally.score = score
+            tally.order = score - AGE_STEP * math.log2(index.age.get(memory, 0) + 3)
+            tally.strong = strong.get(memory, [])
+            tally.words = rare.get(memory, [])
+    ranked = sorted(tallies, key=lambda memory: (-tallies[memory].order, index.age.get(memory, 0)))
     minimum = PROMPT_MIN_SCORE + PROMPT_LENGTH_STEP * max(0.0, math.log2(max(len(words), 1) / 24))
+    return tallies, ranked, minimum
+
+
+def _pointed_at(ranked: List[int]) -> Dict[int, float]:
+    """What a prompt points at, for the edits after it: 1.0 for its best match, then less.
+
+    The place in the order, not the score: a long prompt matches everything a little.
+    """
+    return {memory: 1 / math.log2(place + 2) for place, memory in enumerate(ranked[:PROMPT_RANKED])}
+
+
+def _score_prompt(
+    tallies: Dict[int, _Tally], ranked: List[int], minimum: float
+) -> Dict[int, _Tally]:
     return {
-        memory: tally
-        for memory, tally in tallies.items()
-        if tally.score >= minimum and (tally.strong or tally.rare >= PROMPT_MIN_RARE)
+        memory: tallies[memory]
+        for memory in ranked
+        if tallies[memory].score >= minimum
+        and (tallies[memory].strong or len(tallies[memory].words) >= PROMPT_MIN_RARE)
     }
 
 
-def _score_edit(index: _Index, edit: Dict[str, Any]) -> Dict[int, _Tally]:
+def _score_edit(
+    index: _Index, edit: Dict[str, Any], pointed: Dict[int, float]
+) -> Dict[int, _Tally]:
     tallies: Dict[int, _Tally] = {}
     old = str(edit.get("old") or "")[:MAX_CODE_CHARS]
     new = str(edit.get("new") or "")[:MAX_CODE_CHARS]
     path = _norm_path(str(edit.get("path") or ""))
+    if path:
+        _, ids = index.hits("paths", _path_terms(path)[0], share=1.0)
+        same_file = SAME_FILE - BUSY_FILE_STEP * math.log2(len(ids) + 1)
+        ids.sort(key=lambda memory: index.age.get(memory, 0))
+        for later, memory in enumerate(ids):
+            tally = tallies.setdefault(memory, _Tally())
+            tally.score = same_file - FILE_CHANGED_STEP * math.log2(later + 1)
+            tally.paths.append(path.rsplit("/", 1)[-1])
+            if memory in pointed and not old.strip():
+                tally.score += NO_LINES_BONUS
     marks = list(dict.fromkeys(filter(None, map(_fingerprint, old.split("\n")))))
     for mark in marks[:MAX_QUERY_TERMS]:
-        rarity, ids = index.hits("lines", mark)
-        for memory in ids:
-            tally = tallies.setdefault(memory, _Tally())
-            if tally.lines < MAX_LINE_MATCHES:
-                tally.score += rarity * LINE_FACTOR
-            tally.lines += 1
+        _, ids = index.hits("lines", mark)
+        if ids:
+            last = min(ids, key=lambda memory: index.age.get(memory, 0))
+            tallies.setdefault(last, _Tally()).lines += 1
+    names: Dict[int, float] = {}
     for name in _names_in(old + "\n" + new)[:80]:
         rarity, ids = index.hits("names", name)
         for memory in ids:
-            tally = tallies.setdefault(memory, _Tally())
-            tally.score += rarity * EDIT_NAME_FACTOR
-            tally.strong.append(name)
-    if path:
-        rarity, ids = index.hits("paths", _path_terms(path)[0])
-        for memory in ids:
-            tally = tallies.setdefault(memory, _Tally())
-            tally.score += max(rarity, 0.3) * EDIT_PATH_FACTOR
-            tally.paths.append(path.rsplit("/", 1)[-1])
-    # The same file or the same names alone are a coincidence as often as not.
-    return {
-        memory: tally
-        for memory, tally in tallies.items()
-        if tally.score >= EDIT_MIN_SCORE and (tally.lines or (tally.paths and tally.strong))
-    }
+            # Names alone are a coincidence as often as not.
+            if memory in tallies:
+                names[memory] = names.get(memory, 0.0) + rarity
+                tallies[memory].strong.append(name)
+    for memory, tally in tallies.items():
+        tally.score += LINE_FACTOR * min(tally.lines, MAX_LINE_MATCHES)
+        tally.score += EDIT_NAME_FACTOR * min(names.get(memory, 0.0), MAX_NAME_WEIGHT)
+        tally.score += PROMPT_RANK_FACTOR * pointed.get(memory, 0.0)
+        tally.asked = memory in pointed
+        tally.order = tally.score
+    return {memory: tally for memory, tally in tallies.items() if tally.score >= EDIT_MIN_SCORE}
 
 
 def _why(tally: _Tally, prompt: bool) -> str:
@@ -1050,7 +1126,20 @@ def _why(tally: _Tally, prompt: bool) -> str:
         parts.append(f"the edit is in {tally.paths[0]}")
     if tally.strong:
         parts.append("uses " + ", ".join(list(dict.fromkeys(tally.strong))[:2]))
-    return " and ".join(parts)
+    if tally.asked:
+        parts.append("it matches your last request")
+    return " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
+
+
+def _ready(store: Store) -> sqlite3.Connection:
+    db = store._connect()
+    if not store._synced(db):
+        try:
+            if not store.sync(None if store.inline_sync else INLINE_SYNC_FILES):
+                start_sync(store)
+        except sqlite3.OperationalError:
+            pass  # another session is writing; the index is a little behind, never wrong
+    return db
 
 
 def recall(
@@ -1059,28 +1148,45 @@ def recall(
     prompt: Optional[str] = None,
     edit: Optional[Dict[str, Any]] = None,
     seen: Any = frozenset(),
+    pointed: Optional[Dict[str, float]] = None,
+    keep: Any = None,
 ) -> List[Surfaced]:
     """The memories worth showing now, best first. Usually none.
+
+    With *edit*, *prompt* is the request the edit belongs to. A hook does not have that text any
+    more: at the prompt it is given *keep*, a function that receives what the prompt points at as
+    ``{memory id: weight}``, and it passes that back as *pointed*.
 
     Their texts are cut so that ``render`` stays within MAX_CONTEXT_CHARS; one that no longer
     fits is left out.
     """
-    db = store._connect()
-    if not store._synced(db):
-        try:
-            if not store.sync(None if store.inline_sync else INLINE_SYNC_FILES):
-                start_sync(store)
-        except sqlite3.OperationalError:
-            pass  # another session is writing; the index is a little behind, never wrong
+    db = _ready(store)
     index = _Index(store)
     if not index.total:
         return []
-    tallies = _score_edit(index, edit) if edit else _score_prompt(index, str(prompt or ""))
-    ranked = sorted(tallies.items(), key=lambda item: (-item[1].score, -item[0]))
+    weights: Dict[int, float] = {}
+    if prompt:
+        matches, order, minimum = _match_prompt(index, prompt)
+        weights = _pointed_at(order)
+        if keep is not None:
+            marks = ",".join("?" * len(weights))
+            query = f"SELECT id, file FROM memory WHERE id IN ({marks})"
+            keep({name[:-3]: weights[memory] for memory, name in db.execute(query, [*weights])})
+    elif pointed:
+        for memory_id, weight in pointed.items():
+            row = db.execute("SELECT id FROM memory WHERE file = ?", (memory_id + ".md",))
+            weights.update((found[0], weight) for found in row)
+    if edit:
+        tallies = _score_edit(index, edit, weights)
+    else:
+        tallies = _score_prompt(matches, order, minimum) if prompt else {}
+    ranked = sorted(tallies, key=lambda memory: (-tallies[memory].order, index.age.get(memory, 0)))
     out: List[Surfaced] = []
     room = MAX_CONTEXT_CHARS - len(FRAME)
-    for memory, tally in ranked[:20]:
-        if len(out) >= MAX_SURFACED or (out and tally.score < out[0].score * RELATIVE_FLOOR):
+    floor = -math.inf
+    for memory in ranked[:20]:
+        tally = tallies[memory]
+        if len(out) >= MAX_SURFACED or tally.order < floor:
             break
         row = db.execute("SELECT file, digest FROM memory WHERE id = ?", (memory,)).fetchone()
         if not row or row[0][:-3] in seen:
@@ -1105,6 +1211,7 @@ def recall(
         item = item._replace(text=_shorten(item.text, left))
         room -= len(_item_line(item))
         out.append(item)
+        floor = max(floor, tally.order - MAX_GAP)
     return out
 
 
@@ -1231,6 +1338,29 @@ class Session:
         except FileExistsError:
             return False
         return True
+
+    # What the last prompt pointed at: ids of saved memories with a weight, never its words.
+
+    def point(self, pointed: Dict[str, float]) -> None:
+        path = os.path.join(self.folder, "last-prompt")
+        temporary = f"{path}.{os.getpid()}"
+        try:
+            if not pointed:
+                os.unlink(path)
+                return
+            os.makedirs(self.folder, mode=0o700, exist_ok=True)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump({key: round(weight, 3) for key, weight in pointed.items()}, handle)
+            os.replace(temporary, path)
+        except OSError:
+            pass
+
+    def pointed(self) -> Dict[str, float]:
+        try:
+            value = json.loads(_read_text(os.path.join(self.folder, "last-prompt"), 65536) or "{}")
+            return {str(key): float(weight) for key, weight in value.items()}
+        except (ValueError, TypeError, AttributeError):
+            return {}
 
 
 def detach(command: List[str]) -> None:
@@ -1422,13 +1552,21 @@ class Hook:
             return
         store = self.store(find_project(self.cwd)[1])
         try:
-            self._show(store, "UserPromptSubmit", prompt=prompt[:MAX_CODE_CHARS])
+            asked = prompt[:MAX_CODE_CHARS]
+            self._show(store, "UserPromptSubmit", prompt=asked, keep=lambda p: self._keep(asked, p))
         finally:
             if len(typed) <= 2000:
                 self._saved(
                     capture_statements(store, typed, origin="user", session=self.session_id)
                 )
             store.close()
+
+    def _keep(self, prompt: str, pointed: Dict[str, float]) -> None:
+        """Remember what the prompt points at, for the edits that follow it."""
+        if has_secret(prompt):
+            self.session.point({})
+        elif pointed:  # "yes, go on" points at nothing, and the request before it still holds
+            self.session.point(pointed)
 
     def edited(self) -> None:
         tool_input = self.payload.get("tool_input")
@@ -1453,7 +1591,12 @@ class Hook:
             return
         store = self.store(project)
         try:
-            self._show(store, "PostToolUse", edit={"path": relative, "old": old, "new": new})
+            self._show(
+                store,
+                "PostToolUse",
+                edit={"path": relative, "old": old, "new": new},
+                pointed=self.session.pointed(),
+            )
         finally:
             store.close()
 

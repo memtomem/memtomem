@@ -428,13 +428,115 @@ def test_the_same_file_alone_is_not_enough(saved: Sandbox) -> None:
     assert _edit(saved, "src/http_header.py", "x = 1\n", "x = 2\n") == {}
 
 
+_WEAK_ASK = "Accented letters look odd when old servers send a reply"
+
+
+def test_a_weak_request_and_the_same_file_together_are_enough(saved: Sandbox) -> None:
+    assert saved.ask(_WEAK_ASK) == ""
+    # "ok" points at nothing, so the request before it still counts.
+    assert saved.ask("ok, go on") == ""
+    out = _edit(saved, "src/http_header.py", "x = 1\n", "x = 2\n")
+    assert _BODY in out["hookSpecificOutput"]["additionalContext"]
+    assert "the edit is in http_header.py and it matches your last request" in out["systemMessage"]
+    # Another file, or a session that never asked, stays silent.
+    saved.ask(_WEAK_ASK, session="s3")
+    assert _edit(saved, "src/other.py", "x = 1\n", "x = 2\n", session="s3") == {}
+    assert _edit(saved, "src/http_header.py", "x = 1\n", "x = 2\n", session="s4") == {}
+
+
+def test_the_session_keeps_ids_and_no_words_of_the_prompt(saved: Sandbox) -> None:
+    saved.ask(_WEAK_ASK)
+    state = saved.data / "quiet/sessions/s2/last-prompt"
+    assert json.loads(state.read_text(encoding="utf-8")) == {
+        f"commit-{saved.sha[:16]}": 1.0  # type: ignore[attr-defined]
+    }
+    saved.ask(f"{_WEAK_ASK}\npassword = hunter2")
+    assert not state.exists()
+    assert _edit(saved, "src/http_header.py", "x = 1\n", "x = 2\n") == {}
+
+
+def _store(root: Path, *notes: dict):  # type: ignore[no-untyped-def]
+    """A store whose files are written, and so indexed, in the order given."""
+    store = qm.open_store(root / "notes")
+    for number, note in enumerate(notes):
+        meta = {"from": "commit", "source": f"{number:040x}", **note}
+        text = meta.pop("text")
+        store.save(f"commit-{number}", meta, text)
+    return store
+
+
+def _day(number: int) -> str:
+    return f"2026-01-{number:02d}T00:00:00Z"
+
+
+def test_of_two_equal_notes_the_newer_change_comes_first(tmp_path: Path) -> None:
+    text = "Make frob_table skip widget_map rows."
+    store = _store(tmp_path, {"text": text, "created": _day(9)}, {"text": text, "created": _day(2)})
+    found = qm.recall(store, prompt="frob_table and widget_map")
+    assert [item.memory_id for item in found] == ["commit-0", "commit-1"]
+
+
+def test_the_first_line_of_a_prompt_weighs_more_than_the_rest(tmp_path: Path) -> None:
+    store = _store(
+        tmp_path,
+        {"text": "Quokka zebra lantern", "created": _day(1)},
+        {"text": "Walrus pelican trombone", "created": _day(2)},
+    )
+    found = qm.recall(store, prompt="quokka zebra lantern\n\nwalrus pelican trombone")
+    assert found[0].memory_id == "commit-0"
+
+
+def test_a_line_counts_for_the_last_change_that_added_it(tmp_path: Path) -> None:
+    lines = [f"value_{n} = compute_total(first_{n}, second_{n})" for n in range(4)]
+    marks = [qm._fingerprint(line) for line in lines]
+    store = _store(
+        tmp_path,
+        {"text": "The later note", "created": _day(9), "lines": marks, "files": ["a.py"]},
+        {"text": "The earlier note", "created": _day(1), "lines": marks, "files": ["a.py"]},
+    )
+    found = qm.recall(store, edit={"path": "a.py", "old": "\n".join(lines), "new": ""})
+    assert [item.text for item in found] == ["The later note"]
+
+
+def test_each_later_change_to_the_file_makes_an_older_note_less_likely(tmp_path: Path) -> None:
+    notes = [{"text": f"Note {n}", "created": _day(n + 1), "files": ["a.py"]} for n in range(12)]
+    store = _store(tmp_path, *notes)
+    edit = {"path": "a.py", "old": "x = 1", "new": "x = 2"}
+    pointed = {"commit-0": 0.6, "commit-11": 0.6}
+    found = qm.recall(store, edit=edit, pointed=pointed)
+    assert [item.memory_id for item in found] == ["commit-11"]
+
+
+def test_a_request_passed_as_text_counts_like_the_remembered_one(tmp_path: Path) -> None:
+    store = _store(tmp_path, {"text": "Quokka zebra lantern", "files": ["a.py"]})
+    kept: dict = {}
+    edit = {"path": "a.py", "old": "x = 1", "new": "x = 2"}
+    qm.recall(store, prompt="the quokka zebra", keep=kept.update)
+    assert kept == {"commit-0": 1.0}
+    direct = qm.recall(store, prompt="the quokka zebra", edit=edit)
+    assert direct == qm.recall(store, edit=edit, pointed=kept) != []
+    assert qm.recall(store, edit=edit) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "paths"),
+    [
+        ("call math.ceil and this.props, not node.js", []),
+        ("see widget_map.py, ./docs/a.md and src/run.weird", ["widget_map.py", "docs/a.md", "src/run.weird"]),
+        ("e.g. foo.bar at example.com", []),
+    ],
+)  # fmt: skip
+def test_only_file_names_count_as_files(text: str, paths: list[str]) -> None:
+    assert qm._paths_in(text) == paths
+
+
 def test_a_rewritten_file_counts_only_the_lines_it_drops(saved: Sandbox) -> None:
     def write(content: str, session: str) -> dict:
         return saved.hook(
             "PostToolUse",
             session,
             tool_name="Write",
-            tool_input={"file_path": str(saved.repo / "src/other.py"), "content": content},
+            tool_input={"file_path": str(saved.repo / "src/http_header.py"), "content": content},
             tool_response={"originalFile": _CODE},
         )
 
