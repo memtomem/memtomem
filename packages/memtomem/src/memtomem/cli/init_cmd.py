@@ -4892,7 +4892,21 @@ def _write_config_and_summary(
             '  For repeat use, install permanently: uv tool install --python 3.12 "memtomem[all]"',
             fg="yellow",
         )
+    if not state.get("non_interactive") and _in_git_repository():
+        click.echo()
+        click.echo(
+            f"  In this repository, {run_prefix}mm backfill fills memory from its history "
+            "(it asks first)."
+        )
     click.echo()
+
+
+def _in_git_repository() -> bool:
+    try:
+        cwd = Path.cwd()
+    except OSError:
+        return False
+    return any((directory / ".git").exists() for directory in (cwd, *cwd.parents))
 
 
 def _merge_mcp_server_entry(mcp_path: Path, server_entry: dict) -> None:

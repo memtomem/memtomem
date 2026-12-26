@@ -187,6 +187,7 @@ TABLE: dict[str, dict[str, str]] = {
         "mem_update_coverage": "shas run_id",
         "mem_verify_code": "chunk_ids source_filter tag_filter namespace scope output_format",
         "mem_watchdog": "command check",
+        "mem_why": "question namespace scope output_format",
     },
 }
 
@@ -203,6 +204,9 @@ PROCESS_CWD_READS: dict[tuple[str, str, str], str] = {
     ),
     ("server/tools/status_config.py", "collect_status_report", "getcwd"): (
         "the fallback when the connection has no client_cwd; also what `mm status` reports"
+    ),
+    ("server/tools/why.py", "mem_why", "getcwd"): (
+        "the repository to look in when no project is bound and the connection has no client_cwd"
     ),
     ("context/scope_resolver.py", "find_project_root", "cwd"): (
         "the default start for a caller that passes none; the CLI and the web app do"

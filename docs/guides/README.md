@@ -35,6 +35,9 @@ guides are organized by outcome rather than by feature name.
 
 - **Save and search** — [Core memory tools](reference/core-memory-tools.md)
   covers `mm add`, `mm index`, `mm search`, `mem_add`, and `mem_search`.
+- **Start from your project's history** — [Fill memory from history](backfill.md)
+  covers `mm backfill`, which turns commits, pull requests, issues, and past
+  agent sessions into checked memories.
 - **Bring in existing tool memory** — [Data, config & CLI](reference/data-config-cli.md)
   covers `mm ingest` for Claude, Codex, and Gemini/Antigravity memory, and
   the `import_obsidian` / `import_notion` actions of `mem_do` for Obsidian

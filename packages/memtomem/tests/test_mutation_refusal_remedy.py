@@ -217,6 +217,8 @@ _RENDERERS = {"mutation_detail", "preflight_refusal", "privacy_remedy"}
 _PACKAGE_SURFACE = {"cli": "cli", "server": "mcp", "web": "web"}
 # Whole modules that speak to another surface than their package's.
 _MODULE_SURFACE = {
+    # Reached from ``mm backfill`` only.
+    "backfill/writer.py": "cli",
     "cli/shell.py": "shell",
     # ``MemtomemStore`` can run on an isolated config, where ``mm index`` would
     # index a different database and never lift this store's hold.

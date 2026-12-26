@@ -480,8 +480,8 @@ The complete v0.8.0 top-level command catalog is grouped below. Run `mm
 | Configuration and lifecycle | `config`, `embedding-reset`, `warmup`, `version`, `upgrade`, `daemon`, `reset`, `purge`, `gc`, `uninstall`, `doctor` |
 | Organization and automation | `tags`, `agent`, `session`, `activity`, `schedule`, `watchdog` |
 | Retrieval quality | `quality` |
-| Import and synchronization | `collection`, `ingest`, `context`, `wiki`, `sync-doctor` |
-| Interfaces and utilities | `web`, `shell`, `serve` |
+| Import and synchronization | `collection`, `ingest`, `backfill`, `context`, `wiki`, `sync-doctor` |
+| Interfaces and utilities | `why`, `web`, `shell`, `serve` |
 
 For CI, use the exit code of `mm status --json` first. A successful report
 exits 0. A failure the command recognizes still prints JSON, a single
@@ -802,6 +802,13 @@ mm watchdog history <check>            # show historical results for a check
 mm ingest claude-memory --source PATH  # index Claude Code auto-memory
 mm ingest gemini-memory --source PATH  # index Gemini CLI memory
 mm ingest codex-memory --source PATH   # index Codex CLI memory
+
+# Backfill (memories from this repository's history; see ../backfill.md)
+mm backfill --dry-run                  # what would be read, and roughly what it costs
+mm backfill                            # read, check, write; asks once before it starts
+mm backfill status                     # past runs and what is left of each
+mm backfill undo [RUN]                 # take a run back; memories you edited stay
+mm why "why is ..."                    # memories, what their sources said, and Git history
 
 # Utilities
 mm shell                               # interactive REPL

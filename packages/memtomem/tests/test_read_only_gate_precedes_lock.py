@@ -88,6 +88,7 @@ _MUST_GATE = {
     ("server/tools/hermes_mirror.py", "mem_hermes_mirror_apply"),
     ("server/tools/session.py", "_write_summary_archive"),
     ("tools/header_migration.py", "apply_header_migrations"),
+    ("backfill/writer.py", "_change_file"),
 }
 
 #: Acquires that are deliberately ungated, each with the reason.

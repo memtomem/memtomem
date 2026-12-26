@@ -19,6 +19,7 @@ _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "activity": ("memtomem.cli.session_cmd", "activity"),
     "add": ("memtomem.cli.memory", "add"),
     "agent": ("memtomem.cli.agent_cmd", "agent"),
+    "backfill": ("memtomem.cli.backfill_cmd", "backfill"),
     "collection": ("memtomem.cli.collection_cmd", "collection"),
     "config": ("memtomem.cli.config_cmd", "config"),
     "context": ("memtomem.cli.context_cmd", "context"),
@@ -50,6 +51,7 @@ _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "warmup": ("memtomem.cli.warmup_cmd", "warmup"),
     "watchdog": ("memtomem.cli.watchdog_cmd", "watchdog"),
     "web": ("memtomem.cli.web", "web"),
+    "why": ("memtomem.cli.why_cmd", "why"),
     "wiki": ("memtomem.cli.wiki_cmd", "wiki"),
 }
 

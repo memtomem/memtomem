@@ -32,6 +32,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm backfill` fills an empty memory from the history a project already has.** Your own coding
+  agent (Claude Code or Codex CLI, signed in as it is; no new API key) reads the repository's
+  commits, pull requests, issues and past agent sessions and writes down decisions, rules and
+  traps, each with its sources. Only what a line of the current code shows is kept, with a
+  citation that `mm memory verify` reads. With a locale that is not English, or `--language`,
+  each memory is also written in that language. The command shows what will be
+  read, by which agent, and an estimate of tokens and minutes, says that the text goes to that
+  agent's provider, and asks once. Secrets are masked before anything is sent and checked again
+  before anything is written, and the source text itself is not stored. The memories are Markdown in
+  `<project>/.memtomem/memories.local/backfill/`, which Git ignores. They are saved while the run
+  goes on, so the first can be searched while the rest is read, and a run that is stopped or
+  fails halfway keeps what it had and is continued by the next one. A later run reads only what
+  is new and never changes a memory you edited; `mm backfill undo` takes a run back, from the
+  files and the index. `mm init` ends with a line that points to it in a Git repository. See
+  [Fill memory from history](docs/guides/backfill.md).
+
+- **`mm why` and `mem_why` answer "why is it like this" with the reason in its own words.** They
+  search your memories, then quote what the commits, pull requests and issues behind the
+  `mm backfill` memories said, and add up to three more commits from the Git history that match the
+  question. They work in any Git repository, also before `mm backfill` was run. No model is
+  called and secrets in the quoted text are masked. Agents reach it as
+  `mem_do(action="why", params={"question": "..."})`; `full` mode now has 98 tools. See
+  [Ask why](docs/guides/backfill.md#ask-why).
+
 - **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
   there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
   of your newest memories and compare each with the commit the memory was written against. A

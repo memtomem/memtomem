@@ -34,6 +34,7 @@ import memtomem
 SRC = Path(memtomem.__file__).parent
 
 REGISTRY = {
+    "backfill/writer.py::_change_file": "modify",
     "cli/agent_cmd.py::_run_share": "modify",
     "cli/memory.py::_add": "modify",
     "cli/review_cmd.py::_decide": "modify",

@@ -24,6 +24,7 @@ EXPECTED_COMMANDS = {
     "activity",
     "add",
     "agent",
+    "backfill",
     "collection",
     "config",
     "context",
@@ -56,6 +57,7 @@ EXPECTED_COMMANDS = {
     "warmup",
     "watchdog",
     "web",
+    "why",
     "wiki",
 }
 

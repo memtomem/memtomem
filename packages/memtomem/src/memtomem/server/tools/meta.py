@@ -44,8 +44,8 @@ async def mem_do(
     params={"action": "<name>"} shows one action's parameters, and
     params={"category": "<name>"} a whole category with its usage notes.
 
-    Common aliases resolve automatically (e.g. "orphans" →
-    "cleanup_orphans", "health" → "eval").
+    Before editing code you do not know, ask
+    action="why", params={"question": "why ..."}.
 
     Args:
         action: The action name (e.g. "session_start", "tag_list", "help")

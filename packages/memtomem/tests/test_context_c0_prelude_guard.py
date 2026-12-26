@@ -722,6 +722,12 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "",
         "Memory FILE lock (L2) — the memory domain, not context artifacts.",
     ),
+    ("backfill/writer.py", "_change_file", 0, "async_writable_memory_file_lock"): (
+        MEMORY_L2,
+        "",
+        "Memory FILE lock (L2) — the backfill file `mm backfill` rewrites, held across "
+        "the preflight, the atomic replace and the re-index, like ``mm add``.",
+    ),
     ("cli/agent_cmd.py", "_run_share", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
