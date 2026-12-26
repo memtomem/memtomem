@@ -986,9 +986,12 @@ Two rules are worth knowing before you set it:
   Adding an overlapping directory in the Web UI is refused with HTTP 409.
   While an environment variable replaces the protected list, the saved
   entries it hides count too, for the new directory and for every other
-  one the save would write. If the saved protected list cannot be read
-  without the variable, for example because it already overlaps a saved
-  memory directory, every add is refused. The check covers only this
+  one the save would write. Removing a directory whose remaining list
+  would save an overlap is refused the same way; removing the
+  overlapping directory itself stays allowed when nothing left overlaps.
+  If the saved protected list cannot be read without the variable, for
+  example because it already overlaps a saved memory directory, every
+  add or remove is refused. The check covers only this
   overlap, not whether the rest of the configuration loads. A
   `MEMTOMEM_INDEXING` value is checked with only its `read_only_memory_dirs`
   key removed, so unsetting the whole variable can still give a different

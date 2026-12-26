@@ -1368,7 +1368,9 @@ async def remove_memory_dir(
     send the resolved path (#2539).
 
     While an environment variable sets the list, the route answers 409 and
-    changes nothing (#4451).
+    changes nothing (#4451). While a variable sets ``read_only_memory_dirs``,
+    the saved entries it replaces count too, and a removal whose remaining
+    directories overlap one of them is refused with 409 (#4509).
     """
     sys_mod = _sys()
     hr = getattr(sys_mod, "_hot_reload", _hot_reload)
@@ -1422,6 +1424,11 @@ async def remove_memory_dir(
                     raise HTTPException(status_code=404, detail="Directory not in memory_dirs")
                 if len(new_dirs) == 0:
                     raise HTTPException(status_code=400, detail="Cannot remove last memory_dir")
+                # A removal saves the remaining list in use, so every surviving
+                # entry must still be disjoint from any hidden protection (#4509).
+                _refuse_overlap_hidden_by_env(
+                    [resolve_path(Path(p).expanduser()) for p in new_dirs]
+                )
 
                 snapshot = _ConfigSnapshot(config, {"indexing": {"memory_dirs"}})
                 config.indexing.memory_dirs = new_dirs
