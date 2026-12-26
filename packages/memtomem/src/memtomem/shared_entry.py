@@ -76,7 +76,9 @@ def _author_handle(raw: str) -> str:
 
     An address must not reach a file the project commits, whichever setting it is in.
     """
-    return "" if _EMAIL_RE.search(raw) else bounded_handle(raw)
+    handle = bounded_handle(raw)
+    # Both forms: removing a character can join an address, or cut one short.
+    return "" if _EMAIL_RE.search(raw) or _EMAIL_RE.search(handle) else handle
 
 
 def _git_user_name(project_root: Path) -> str:
@@ -179,19 +181,23 @@ class WriteLayout:
             return resolve_entry_target(base, name, project_memory_dirs=dirs)
         return resolve_scope_target(base, name, scope=scope, project_memory_dirs=dirs)
 
-    def recheck(self, base: Path) -> None:
-        """Refuse a write whose tier opted in or out since this was decided.
+    def recheck(self, target: Path, scope: str | None = None) -> None:
+        """Refuse a write whose destination keeps the other layout than this one.
 
-        Asked under the target's lock: a ``git pull`` can bring the marker while a
-        write waits, and the entry would have been prepared for the other layout.
+        Asked under the target's lock, of every destination: a ``git pull`` can
+        bring the marker while a write waits, named file or not, and a day file
+        can be a link into another tier. ``scope`` is the destination's, when it
+        is not the one this was decided for.
 
         Raises:
-            MemoryScopeError: The marker changed, or cannot be used any more.
+            MemoryScopeError: The layouts differ, or the marker cannot be used.
         """
-        if uses_entry_files(base, self.scope) != self.entry_files:
+        if uses_entry_files(target, scope or self.scope) != self.entry_files:
             raise MemoryScopeError(
-                "How this repository stores shared memory changed while the write waited; "
-                "nothing was written. Retry."
+                "The repository this write lands in stores shared memory another way than the "
+                "write was prepared for: its .memtomem/shared-memory.json changed meanwhile, or "
+                "the file is a link into it. Nothing was written. Retry, without a named or "
+                "linked file."
             )
 
     def tagged(self, tags: list[str] | None) -> list[str] | None:

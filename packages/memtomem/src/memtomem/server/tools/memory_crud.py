@@ -402,12 +402,11 @@ def _day_file_retarget(
     and this reports the disagreement so it can re-acquire on the right
     one instead of appending to a file named for someone else's namespace.
 
-    The new file is judged where it resolves, like the first one (#2807), and
-    ``layout`` is asked whether it still holds: raises ``MemoryScopeError``.
+    The new file is judged where it resolves, like the first one (#2807):
+    raises ``MemoryScopeError`` when it leaves ``day_base`` or its scope.
     """
     if day_base is None:
         return None
-    layout.recheck(day_base)
     desired = layout.target(day_base, effective_ns, app.config, scope=layout.scope)
     return desired if desired != target else None
 
@@ -1783,6 +1782,7 @@ async def _mem_add_core(
                                 layout=layout,
                                 effective_ns=effective_ns,
                             )
+                            layout.recheck(target)
                         except MemoryScopeError as exc:
                             return await refused(f"Error: {exc}")
                         if retarget is not None:
@@ -3613,6 +3613,7 @@ async def mem_batch_add(
                                 layout=layout,
                                 effective_ns=effective_ns,
                             )
+                            layout.recheck(target)
                         except MemoryScopeError as exc:
                             return await refused(f"Error: {exc}")
                         if retarget is not None:

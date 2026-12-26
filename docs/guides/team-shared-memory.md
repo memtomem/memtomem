@@ -59,6 +59,10 @@ this itself; otherwise:
 mm index .memtomem/memories
 ```
 
+**When the setup itself arrives with a pull**, run that command once even if a server is watching. No
+memory file changed, so the server has nothing to notice, and memories that were replaced before the pull
+can still be found. `mm mem init --scope project_shared` prints the command too.
+
 ### Who wrote it
 
 Each entry carries the tag `author:<name>`, so `mm recall --tag-filter "author:Jay Kim"` lists one

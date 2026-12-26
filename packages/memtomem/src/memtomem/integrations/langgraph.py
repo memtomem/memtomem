@@ -710,11 +710,12 @@ class MemtomemStore:
             async with async_writable_memory_file_lock(
                 target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
             ):
-                if not file:
-                    try:
-                        layout.recheck(base)
-                    except MemoryScopeError as exc:
-                        return {"error": "shared_layout_refused", "detail": str(exc)}
+                # The scope is the target's: a day file may be a link into a
+                # shared tier, which can keep entry files.
+                try:
+                    layout.recheck(target, effective_scope)
+                except MemoryScopeError as exc:
+                    return {"error": "shared_layout_refused", "detail": str(exc)}
                 # #2488: an excluded target would take the append and re-index
                 # to zeroed stats. Ahead of the mix refusal, like the other adds.
                 if comp.index_engine.is_excluded(target):

@@ -709,7 +709,10 @@ def test_a_teammate_registers_the_clone_and_is_told_how_to_index_it(repo, tmp_pa
     assert mm("home2", clone, *shlex.split(command)[1:]).returncode == 0
     found = mm("home2", clone, "recall", "--tag-filter", "author:Jay", "--format", "json")
     assert "we deploy on tuesdays" in found.stdout
-    assert "indexing" not in mm("home2", clone, "mem", "init", *shared).stdout
+    again = mm("home2", clone, "mem", "init", *shared).stdout
+    assert (
+        "Nothing to do" in again and "If the setup came with a pull" in again and command in again
+    )
 
 
 async def test_a_linked_worktree_follows_the_registered_checkouts_marker(

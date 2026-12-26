@@ -232,7 +232,11 @@ async def get_chunk_source(
         stored_read_only_source_refusal,
     )
     from memtomem.indexing.redaction_exemption import indexer_text
-    from memtomem.web.routes.sources import read_resolved_source, resolve_readable_source
+    from memtomem.web.routes.sources import (
+        read_resolved_source,
+        refuse_retired_entry,
+        resolve_readable_source,
+    )
 
     # Screened like ``GET /{id}`` (ADR-0036) before anything about the source
     # is answered.
@@ -262,6 +266,7 @@ async def get_chunk_source(
     # spelling: this serves a slice of the same text that route serves whole.
     path = await resolve_readable_source(storage, str(meta.source_file))
     data = await asyncio.to_thread(read_resolved_source, path)
+    await refuse_retired_entry(storage, path, data)
     try:
         text = indexer_text(data)
     except UnicodeDecodeError as exc:
@@ -1280,11 +1285,16 @@ async def delete_chunk(
                         scope_held = stats.scope_held
                         excluded = bool(stats.excluded_files)
 
-                    if replacement is not None and await storage.list_chunks_by_source(source):
+                    if replacement is not None and await storage.list_chunks_by_source(
+                        source, as_stored=True
+                    ):
                         # The retired file holds no memory whatever the re-index
                         # did, and what the delete left lives in the new file: no
-                        # row of the old one may stay searchable beside it.
-                        await storage.delete_by_source(source)
+                        # row of the old one may stay searchable beside it. By the
+                        # stored key: resolving it would follow a link put there
+                        # since to another file's rows.
+                        async with storage.transaction(wait=WRITER_WAIT_S):
+                            await storage.delete_by_source(source, as_stored=True)
                     # A single-file index can report an error in IndexingStats instead
                     # of raising (for example, an embedding failure), or can finish with
                     # zero work after a read error.  Verify the target row rather than

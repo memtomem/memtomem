@@ -467,30 +467,44 @@ def _entry_files_state(root: Path) -> dict[str, bool]:
     return state
 
 
-def _entry_files_conflict(root: Path) -> str | None:
-    """What in the repository keeps the setup from working, as Git answers it.
+def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
+    """What keeps the setup from working, as Git answers it, or that Git gave no answer.
 
     A rule that is written can still be overruled, by a later line or a file in a
-    subdirectory. ``None`` as well when Git cannot be asked.
+    subdirectory. A rule ``state`` says is missing is not asked about: what Git
+    does without it says nothing about the setup.
     """
-    merge = _git_answer(root, "check-attr", "merge", "--", _SAMPLE_ENTRY)
-    if merge is not None and merge.stdout.strip() != f"{_SAMPLE_ENTRY}: merge: union".encode():
-        return (
-            "Git does not merge shared memory with `merge=union`. Another rule in a "
-            ".gitattributes file, or in .git/info/attributes, overrules the one in .gitattributes. "
-            f"`git check-attr merge -- {_SAMPLE_ENTRY}` shows what Git uses."
-        )
-    ignored = {
-        name: _git_answer(root, "check-ignore", "--quiet", "--no-index", "--", name)
-        for name in (f".memtomem/{SHARED_MEMORY_MARKER}", _SAMPLE_ENTRY, _SAMPLE_LOCK)
-    }
-    for name, answer in ignored.items():
-        if answer is None or answer.returncode not in (0, 1):
-            continue
-        if (answer.returncode == 0) != (name == _SAMPLE_LOCK):
+    unasked = "could not ask Git whether the rules for shared memory take effect ({})."
+    questions = [
+        ("check-ignore", f".memtomem/{SHARED_MEMORY_MARKER}", False),
+        ("check-ignore", _SAMPLE_ENTRY, False),
+    ]
+    if state[".gitignore"]:
+        questions.append(("check-ignore", _SAMPLE_LOCK, True))
+    if state[".gitattributes"]:
+        try:
+            answer = _ask_git(root, "check-attr", "merge", "--", _SAMPLE_ENTRY)
+        except OSError as exc:
+            return unasked.format(exc)
+        if answer.returncode != 0:
+            return unasked.format(_git_failure(answer))
+        if answer.stdout.strip() != f"{_SAMPLE_ENTRY}: merge: union".encode():
+            return (
+                "Git does not merge shared memory with `merge=union`. Another rule in a "
+                ".gitattributes file, or in .git/info/attributes, overrules the one in "
+                f".gitattributes. `git check-attr merge -- {_SAMPLE_ENTRY}` shows what Git uses."
+            )
+    for command, name, wanted in questions:
+        try:
+            answer = _ask_git(root, command, "--quiet", "--no-index", "--", name)
+        except OSError as exc:
+            return unasked.format(exc)
+        if answer.returncode not in (0, 1):
+            return unasked.format(_git_failure(answer))
+        if (answer.returncode == 0) != wanted:
             what = (
                 "Git does not ignore the lock files beside shared memory"
-                if name == _SAMPLE_LOCK
+                if wanted
                 else "Git ignores shared memory, so it would not be committed"
             )
             return f"{what}. `git check-ignore -v --no-index -- {name}` names the rule, if any."
@@ -515,7 +529,7 @@ def _write_entry_files_setup(root: Path) -> None:
             with open(root / name, "ab") as fh:
                 fh.write(f"{lead}{why}\n{rule}\n".encode())
             click.secho(f"  Added `{rule}` to {name}", fg="green")
-        conflict = _entry_files_conflict(root)
+        conflict = _entry_files_conflict(root, dict.fromkeys(state, True))
         if conflict is not None:
             raise click.ClickException(
                 f"{conflict} Fix that and run this again; until then the setup is not complete."
@@ -536,11 +550,11 @@ def _write_entry_files_setup(root: Path) -> None:
         )
 
 
-def _git_answer(root: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
-    """What ``git -C root`` answers, or ``None`` when it cannot be asked."""
+def _ask_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """What ``git -C root`` answers. ``OSError``, with the cause, when it cannot be asked."""
     git = shutil.which("git")
     if git is None:
-        return None
+        raise OSError("git was not found on PATH")
     env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARIABLES}
     try:
         return subprocess.run(  # nosec B603
@@ -551,8 +565,8 @@ def _git_answer(root: Path, *args: str) -> subprocess.CompletedProcess[bytes] | 
             timeout=_GIT_CHECK_TIMEOUT_S,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        raise OSError(f"no answer within {_GIT_CHECK_TIMEOUT_S} s") from None
 
 
 def _keeps_entry_files(root: Path) -> bool:
@@ -570,19 +584,26 @@ def _shared_entries_on_disk(tier_dir: Path) -> int:
     Read as the index reads them: regular files up to its size limit, and no link.
     """
     from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
+    from memtomem.indexing.redaction_exemption import indexer_text
 
     count = 0
     for path in tier_dir.rglob("*.md"):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_INDEX_FILE_BYTES:
             continue
-        text = (_read_regular_file_nofollow(path) or b"").decode("utf-8", errors="replace")
+        text = indexer_text(_read_regular_file_nofollow(path) or b"", errors="replace")
         count += bool(text.strip()) and not is_retired_entry(path, "project_shared", text)
     return count
 
 
-def _echo_entries_to_index(tier_dir: Path) -> None:
-    """Tell a teammate that registering a cloned tier did not index what it already holds."""
+def _echo_entries_to_index(tier_dir: Path, *, newly_registered: bool) -> None:
+    """Name the command that brings the index in line with a tier of entry files.
+
+    Registering a cloned tier does not index what it holds. In a tier that was
+    registered before, the index can predate the marker, which came with a pull
+    and changed no memory file: what it holds of replaced memories goes with the
+    next pass.
+    """
     try:
         count = _shared_entries_on_disk(tier_dir)
     except OSError:
@@ -591,10 +612,12 @@ def _echo_entries_to_index(tier_dir: Path) -> None:
         files = "file from this repository still needs"
         if count > 1:
             files = "files from this repository still need"
-        click.echo(
-            f"  {count} shared memory {files} indexing. Run:\n"
-            f"    mm index {shlex.quote(str(tier_dir))}"
+        lead = (
+            f"  {count} shared memory {files} indexing. Run:"
+            if newly_registered
+            else "  If the setup came with a pull, index the shared memories again, once:"
         )
+        click.echo(f"{lead}\n    mm index {shlex.quote(str(tier_dir))}")
 
 
 @dataclass
@@ -691,7 +714,7 @@ def _inspect_init(
             report.entry_files = _entry_files_state(root)
         except click.ClickException as exc:
             return report.refuse("entry_files_blocked", exc.message)
-        conflict = _entry_files_conflict(root) if all(report.entry_files.values()) else None
+        conflict = _entry_files_conflict(root, report.entry_files)
         if conflict is not None:
             return report.refuse("entry_files_overruled", conflict)
 
@@ -805,7 +828,7 @@ def _run_init_dry_run(
     default=False,
     help=(
         "Report the project root, tier, configuration and .gitignore state and "
-        "write nothing. Runs neither Git check. Exits 0 when a report is printed, "
+        "write nothing. Runs neither project_local Git check. Exits 0 when a report is printed, "
         "a refusal included."
     ),
 )
@@ -996,12 +1019,12 @@ def init_cmd(
             "  note: a running MCP server picks up the new tier on its next memory operation, "
             "and a running `mm web` the next time its page loads."
         )
-        if scope == "project_shared" and _keeps_entry_files(root):
-            _echo_entries_to_index(tier_dir)
     elif not created:
         click.echo(f"Already initialized: {tier_dir} exists and is registered. Nothing to do.")
     else:
         click.echo(f"  {tier_dir} was already registered; directory recreated.")
+    if scope == "project_shared" and _keeps_entry_files(root):
+        _echo_entries_to_index(tier_dir, newly_registered=newly_registered)
 
 
 @mem.command("rescan")

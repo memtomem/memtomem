@@ -361,6 +361,7 @@ async def test_opting_in_retires_what_was_indexed_before(project):
 async def test_every_other_receipt_is_what_it_was(opted_in, tmp_path):
     """Nothing outside opted-in entry files is indexed again because this feature exists."""
     import memtomem.indexing.engine as engine_module
+    from memtomem.indexing import source_receipt
 
     plain = tmp_path / "plain" / ".memtomem" / "memories"
     entry_name = Path(_today()) / f"{_today()}-0123456789ab.md"
@@ -389,9 +390,26 @@ async def test_every_other_receipt_is_what_it_was(opted_in, tmp_path):
         "chunk_content",
         lambda path, *a, **k: chunked.append(path) or chunk_content(path, *a, **k),
     )
+    policies = []
+    digest = source_receipt.digest
+
+    def _digest(value):
+        if isinstance(value, dict) and "chunkers" in value:
+            policies.append(value)
+        return digest(value)
+
+    opted_in.monkeypatch.setattr(source_receipt, "digest", _digest)
     for path in paths:
         await engine.index_file(path)
     assert chunked == []
+    # And the receipt holds the fields it always held, so an older one still matches.
+    assert len(policies) == len(paths)
+    assert not any("entry_files" in policy for policy in policies)
+    entry = opted_in.tier / entry_name
+    entry.parent.mkdir()
+    entry.write_text("## A\n\ntext\n", encoding="utf-8")
+    await engine.index_file(entry)
+    assert policies[-1]["entry_files"] is True
 
 
 @pytest.mark.parametrize("author", ["Jay <jay@example.com>", "jay@example.com"])
@@ -488,3 +506,176 @@ async def test_picking_a_delete_that_was_already_made_is_an_empty_pick(tmp_path,
     assert picked.returncode != 0 and "empty" in picked.stdout + picked.stderr
     assert not git("diff", "--name-only", "--diff-filter=U").stdout
     assert git("cherry-pick", "--skip").returncode == 0
+
+
+# ── stored keys, destinations and markers that move ──────────────────────
+
+
+async def test_cleaning_up_a_retired_file_never_follows_a_link(opted_in, tmp_path):
+    """The path is replaced by a link between the retirement and the cleanup."""
+    path, chunks = await _long(opted_in, "web")
+    other = opted_in.user / "other.md"
+    other.write_text("## Other\n\nunrelated text\n", encoding="utf-8")
+    engine, storage = opted_in.comp.index_engine, opted_in.comp.storage
+    await engine.index_file(other)
+    index_file = engine.index_file
+
+    async def _index(target, **kw):
+        if Path(target) != path:
+            return await index_file(target, **kw)
+        path.unlink()
+        _link(path, other)
+        raise RuntimeError("no index for the retired file")
+
+    opted_in.monkeypatch.setattr(engine, "index_file", _index)
+    await _delete(opted_in, chunks[1], "web")
+    assert [c.content for c in await storage.list_chunks_by_source(other)] == ["unrelated text"]
+    assert await storage.list_chunks_by_source(path, as_stored=True) == []
+
+
+@pytest.mark.parametrize("marked", [True, False])
+async def test_a_linked_day_file_follows_the_layout_of_where_it_lands(project, marked):
+    """The adapter lets a user day file lead into a shared tier, with consent."""
+    from memtomem.integrations.langgraph import MemtomemStore
+
+    if marked:
+        _write_marker(project.root)
+    note = project.tier / "notes.md"
+    note.write_text("## Earlier\n\ntext\n", encoding="utf-8")
+    _link(project.user / f"{_today()}.md", note)
+    project.comp.config.indexing.project_memory_dirs = [project.tier]
+    nested = project.user / "proj" / ".memtomem" / "memories"
+    nested.parent.mkdir(parents=True)
+    project.tier.rename(nested)
+    if marked:
+        _write_marker(project.user / "proj")
+    project.comp.config.indexing.project_memory_dirs = [nested]
+    (project.user / f"{_today()}.md").unlink()
+    _link(project.user / f"{_today()}.md", nested / "notes.md")
+    store = MemtomemStore()
+    store._components = project.comp
+    result = await store.add("through the link", confirm_project_shared=True)
+    text = (nested / "notes.md").read_text(encoding="utf-8")
+    assert ("error" in result) == marked, result
+    assert ("through the link" in text) != marked
+
+
+@every_surface
+async def test_a_marker_that_arrives_stops_a_write_to_a_named_file(project, surface):
+    engine = project.comp.index_engine
+    asked = engine.is_read_only_source
+
+    def _pulled(path):
+        _write_marker(project.root)
+        return asked(path)
+
+    project.monkeypatch.setattr(engine, "is_read_only_source", _pulled)
+    named = str(project.tier / "team.md") if surface == "langgraph_add" else "team.md"
+    result = await SURFACES[surface](project, "to a named file", file=named)
+    assert result.startswith("Error") and "Retry" in result, result
+    assert _memories(project.tier) == []
+
+
+async def test_a_retired_file_with_stale_rows_is_not_served(project):
+    """Indexed before the marker arrived; the rows stay until the next ``mm index``."""
+    from test_excluded_target_writes import _web_client
+
+    engine, storage = project.comp.index_engine, project.comp.storage
+    path = project.tier / _today() / f"{_today()}-0123456789ab.md"
+    path.parent.mkdir()
+    path.write_text(f"## A\n\nold text\n{RETIRED_ENTRY_LINE}\n", encoding="utf-8")
+    await engine.index_file(path)
+    (chunk,) = await storage.list_chunks_by_source(path)
+
+    async def _reads() -> list[int]:
+        async with _web_client(project.comp) as client:
+            whole = await client.get("/api/sources/content", params={"path": str(path)})
+            part = await client.get(f"/api/chunks/{chunk.id}/source")
+        return [whole.status_code, part.status_code]
+
+    assert await _reads() == [200, 200]
+    _write_marker(project.root)
+    assert await _reads() == [409, 409]
+
+
+@pytest.mark.parametrize("raw", ["jay\n@example.com", "jay\u200b@example.com", "j@e\n.com"])
+@pytest.mark.parametrize("source", ["setting", "git"])
+async def test_an_address_hidden_from_the_first_look_is_not_written(opted_in, raw, source):
+    import memtomem.shared_entry as shared_entry
+
+    shared_entry._git_names.clear()
+    opted_in.comp.config.memory.author = raw if source == "setting" else ""
+    opted_in.monkeypatch.setattr(
+        shared_entry, "_git_user_name", lambda _root: raw if source == "git" else ""
+    )
+    result = await SURFACES["mcp_add"](opted_in, "who")
+    (path,) = _memories(opted_in.tier)
+    assert "@" not in path.read_text(encoding="utf-8") and "no author tag" in result
+
+
+@pytest.mark.parametrize("answer", ["no git", "an error", "a timeout"])
+def test_setup_does_not_turn_on_what_git_did_not_confirm(repo, monkeypatch, answer):
+    from memtomem.cli import mem_cmd
+    from memtomem.memory_scope import project_uses_entry_files
+
+    real_run = subprocess.run
+
+    def _run(command, **kw):
+        if "check-ignore" not in command:
+            return real_run(command, **kw)
+        if answer == "a timeout":
+            raise subprocess.TimeoutExpired(command, 1)
+        return subprocess.CompletedProcess(command, 128, b"", b"fatal: broken")
+
+    if answer == "no git":
+        monkeypatch.setattr(mem_cmd.shutil, "which", lambda _name: None)
+    else:
+        monkeypatch.setattr(mem_cmd.subprocess, "run", _run)
+    result = _init(*SETUP)
+    assert result.exit_code != 0 and "could not ask Git" in result.output, result.output
+    assert not project_uses_entry_files(repo)
+
+
+@pytest.mark.parametrize(
+    ("file", "text", "said"),
+    [
+        (".gitignore", ".memtomem/\n", "Git ignores shared memory"),
+        (
+            ".gitattributes",
+            ".memtomem/memories/** merge=union\n.memtomem/memories/** -merge\n",
+            "merge=union",
+        ),
+    ],
+)
+def test_a_dry_run_reports_a_conflict_it_can_already_see(repo, file, text, said):
+    import json
+
+    (repo / file).write_text(text, encoding="utf-8")
+    report = json.loads(_init(*SETUP, "--dry-run", "--json").stdout)
+    assert report["refusal"]["reason"] == "entry_files_overruled"
+    assert said in report["refusal"]["message"]
+
+
+def test_the_note_after_a_clone_reads_line_breaks_as_the_index_does(repo):
+    _write_marker(repo, MARKER)
+    day = repo / ".memtomem" / "memories" / "2026-01-02"
+    day.mkdir(parents=True)
+    (day / "2026-01-02-0123456789ab.md").write_bytes(RETIRED.replace(b"\n", b"\r\n"))
+    (day / "2026-01-02-ba9876543210.md").write_bytes(b"## A\r\n\r\ntext\r\n")
+    assert "1 shared memory file from" in _init("--confirm-project-shared").output
+
+
+@pytest.mark.parametrize("secret", ["in the text", "in the author", "nowhere"])
+async def test_the_cli_records_one_guard_outcome_per_write(opted_in, secret):
+    from memtomem import privacy
+
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    if secret == "in the author":
+        opted_in.comp.config.memory.author = key
+    recorded = []
+    record = privacy.record
+    opted_in.monkeypatch.setattr(
+        privacy, "record", lambda outcome, tool: recorded.append(outcome) or record(outcome, tool)
+    )
+    await SURFACES["cli_add"](opted_in, key if secret == "in the text" else "plain")
+    assert recorded == ["pass" if secret == "nowhere" else "blocked"]

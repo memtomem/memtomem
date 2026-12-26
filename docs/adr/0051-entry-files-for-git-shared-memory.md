@@ -69,7 +69,9 @@ So in an opted-in repository:
 - **An entry file that holds the line, anywhere in it, is retired** and indexes to no chunks. This applies only to a
   file with an entry-file name in an opted-in `project_shared` tier. Every index pass and check takes its chunks from one
   function, so the rule is there; other readers work from stored chunks. For such a file the index receipt includes that the
-  tier opted in, because the marker is not in the file; every other receipt is unchanged. An entry whose own text holds the line is
+  tier opted in, because the marker is not in the file; every other receipt is unchanged.
+  A pull that brings only the marker changes no memory file, so a running server does not notice it: `mm index` on the
+  tier, once, settles it, and `mm mem init` prints that command. An entry whose own text holds the line is
   refused when it is written.
 - **A retired file is left as git merged it.** Rewriting it to the line alone would change files in a checkout whose
   owner did not ask for it.

@@ -1010,11 +1010,10 @@ async def add_memory(
         async with async_writable_memory_file_lock(
             target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
         ):
-            if not req.file:
-                try:
-                    layout.recheck(base)
-                except MemoryScopeError as exc:
-                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+            try:
+                layout.recheck(target)
+            except MemoryScopeError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             # #2488: an excluded target would take the append and then re-index
             # to zeroed stats. Ahead of the overridable mix refusal.
             if index_engine.is_excluded(target):

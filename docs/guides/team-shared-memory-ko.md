@@ -59,6 +59,10 @@ git add .memtomem/memories && git commit -m "Record the deploy day"
 mm index .memtomem/memories
 ```
 
+**설정 자체를 pull로 받았다면** 서버가 지켜보고 있더라도 이 명령을 한 번 실행하세요. 바뀐 기억 파일이 없어 서버가
+알아차리지 못하고, pull 전에 바뀐 기억이 계속 검색될 수 있습니다. `mm mem init --scope project_shared`도 이
+명령을 알려 줍니다.
+
 ### 누가 썼는지 보기
 
 기억마다 `author:<이름>` 태그가 붙습니다. `mm recall --tag-filter "author:김지은"`으로 한 사람의

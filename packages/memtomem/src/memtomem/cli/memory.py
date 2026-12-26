@@ -229,7 +229,7 @@ async def _add(
 
     from memtomem.tools.memory_writer import entry_guard_text, entry_open_fence, open_fence_refusal
 
-    def _guard_entry(entry_tags: list[str]) -> privacy.WriteGuardResult:
+    def _guard_entry(entry_tags: list[str], *, record: bool = True) -> privacy.WriteGuardResult:
         # An entry that leaves a fence open makes every later entry in the file
         # code inside it (#3618).
         fence = entry_open_fence(content, title, entry_tags)
@@ -243,7 +243,11 @@ async def _add(
             force_unsafe=force_unsafe,
             scope=scope,
             audit_context={"file": file_name, "scope": scope},
+            record_outcome=record,
         )
+        if not record and guard.decision != "pass":
+            # The answer is final, so this is the outcome to record.
+            return _guard_entry(entry_tags)
         if guard.decision == "blocked":
             raise click.ClickException(
                 f"Content matches {len(guard.hits)} privacy pattern(s); write rejected. "
@@ -265,7 +269,9 @@ async def _add(
             )
         return guard
 
-    guard = _guard_entry(tags)
+    # A project_shared entry can get an author tag further down, once its project
+    # is known, and is judged again with it. One write is one recorded outcome.
+    guard = _guard_entry(tags, record=scope != "project_shared")
 
     async with cli_components() as comp:
         from memtomem.runtime.project_context import _resolve_project_context_root
@@ -323,9 +329,7 @@ async def _add(
         retired = layout.refusal(content, title, authored)
         if retired is not None:
             raise click.ClickException(retired)
-        if authored != tags:
-            # The guard above ran before the project, and so its author tag,
-            # was known; the tag goes into the file too.
+        if scope == "project_shared":
             tags = authored
             guard = _guard_entry(tags)
         from memtomem.memory_scope import (
@@ -439,11 +443,11 @@ async def _add(
                     # command-parse time (#1991). ``None`` leaves the engine's
                     # namespace rules in charge, which is the pre-#1991 behavior.
                     effective_ns = namespace or await resolve_session_write_namespace(comp.storage)
+                    try:
+                        layout.recheck(target)
+                    except MemoryScopeError as exc:
+                        raise click.ClickException(str(exc)) from exc
                     if day_base is not None:
-                        try:
-                            layout.recheck(day_base)
-                        except MemoryScopeError as exc:
-                            raise click.ClickException(str(exc)) from exc
                         desired = _day_file(effective_ns)
                         if desired != target:
                             # The session changed namespaces while we waited;
