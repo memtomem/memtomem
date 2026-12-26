@@ -1464,6 +1464,8 @@ class Mem2MemConfig(BaseSettings):
     # nothing reads diagnostics off that transient stack.
     _load_diagnostics: list[ConfigLoadDiagnostic] = PrivateAttr(default_factory=list)
     _override_sets_memory_dirs: bool = PrivateAttr(default=False)
+    # ``memory_dirs`` as a deferred ``auto_discover`` migration left it in memory.
+    _deferred_memory_dirs: tuple[Path, ...] | None = PrivateAttr(default=None)
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
@@ -4170,7 +4172,8 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
         # config.json did not supply memory_dirs. Keep discovered directories in
         # memory for this load, but leave auto_discover set and skip writing
         # config.json so the default list does not shadow the fragment once it
-        # is fixed (#4436).
+        # is fixed (#4436). A later save compares with the list kept here.
+        config._deferred_memory_dirs = tuple(config.indexing.memory_dirs)
         return
     config.indexing.auto_discover = False
 
@@ -4662,6 +4665,14 @@ def save_config_overrides(
         live_view = config.model_copy(deep=True)
         live_view.embedding = rebase_embedding(identity, config.embedding)
         fill_e5_defaults(live_view)
+        # Directories that a deferred migration added are nobody's edit. Saved, the
+        # list would hide the ignored fragment's once that is fixed (#4436).
+        if (
+            requested is None
+            and config._deferred_memory_dirs == tuple(config.indexing.memory_dirs)
+            and "memory_dirs" not in existing.get("indexing", {})
+        ):
+            live_view.indexing.memory_dirs = list(comparand.indexing.memory_dirs)
 
         # Union with dedicated-endpoint fields (memory_dirs). No exemption —
         # env-dependent factory output is already part of the comparand, so

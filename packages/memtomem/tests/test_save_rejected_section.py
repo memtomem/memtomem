@@ -362,9 +362,58 @@ def test_an_ignored_fragment_does_not_write_default_memory_dirs(
     migrated = build_fresh_config(strict_overrides=False)
     assert migrated.indexing.auto_discover is False
     assert _disk(path)["indexing"] == {
-        "memory_dirs": [str(Path("~/.memtomem/memories")), "/vault", "~/.codex/memories"],
+        "memory_dirs": [
+            str(Path("~/.memtomem/memories")),
+            str(Path("/vault")),
+            "~/.codex/memories",
+        ],
         "auto_discover": False,
     }
+
+
+@pytest.mark.parametrize("repaired_before_save", [False, True])
+def test_a_full_save_leaves_out_directories_of_a_deferred_migration(
+    home: Path, path: Path, repaired_before_save: bool
+) -> None:
+    """Nobody chose the discovered directories, so a save of every field skips them (#4436)."""
+    (home / ".codex" / "memories").mkdir(parents=True)
+    fragment = {"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 100}}
+    fixed = {"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 512}}
+    _write_fragment(home, "10.json", fragment)
+    _write(path, {})
+    config = build_fresh_config(strict_overrides=False)
+    config.search.default_top_k = 7
+    if repaired_before_save:
+        _write_fragment(home, "10.json", fixed)
+
+    save_config_overrides(config)
+
+    saved = _disk(path)
+    assert saved["search"] == TOP_K["search"]
+    assert "memory_dirs" not in saved.get("indexing", {})
+    _write_fragment(home, "10.json", fixed)
+    assert Path("/vault") in [Path(p) for p in _load().indexing.memory_dirs]
+
+
+@pytest.mark.parametrize("changed", [None, {"indexing.memory_dirs"}])
+def test_a_directory_added_after_a_deferred_migration_is_saved(
+    home: Path, path: Path, changed: set[str] | None
+) -> None:
+    codex = home / ".codex" / "memories"
+    codex.mkdir(parents=True)
+    added = home / "added"
+    _write_fragment(
+        home, "10.json", {"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 100}}
+    )
+    _write(path, {})
+    config = build_fresh_config(strict_overrides=False)
+    config.indexing.memory_dirs = [*config.indexing.memory_dirs, added]
+
+    save_config_overrides(config, changed=changed)
+    save_config_overrides(config)
+
+    saved = {Path(p).expanduser() for p in _disk(path)["indexing"]["memory_dirs"]}
+    assert {codex, added} <= saved
 
 
 def test_config_set_while_fragment_ignored_keeps_memory_dirs_unset(home: Path, path: Path) -> None:
