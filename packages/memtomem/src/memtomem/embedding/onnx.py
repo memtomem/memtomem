@@ -337,8 +337,12 @@ class OnnxEmbedder:
     # context for truncation events.
     supports_input_context = True
 
-    def __init__(self, config: EmbeddingConfig) -> None:
+    def __init__(self, config: EmbeddingConfig, *, expected_artifact: str | None = None) -> None:
         self._config = config
+        # The manifest hash in the identity this embedder was built under. The
+        # model loads on first use, so the files can be replaced before that
+        # (#4445). Never rebound: ``apply_current`` compares with it.
+        self.expected_artifact = expected_artifact
         # Runtime-mutable and deliberately detached from ``_config``. Config
         # writers mutate/replace their candidate object before persistence;
         # inference must not observe a rejected candidate through a shared
@@ -459,11 +463,23 @@ class OnnxEmbedder:
                 model_options: dict[str, Any] = {}
                 if self._config.onnx_variant != "fp32":
                     from fastembed.common.model_description import ModelSource, PoolingType
-                    from memtomem.embedding.profiles import artifact_manifest
-
-                    artifact_manifest(
-                        self._config.onnx_artifact_path, model_id, self._config.onnx_variant
+                    from memtomem.embedding.profiles import (
+                        ArtifactChangedError,
+                        artifact_manifest,
                     )
+
+                    try:
+                        artifact_manifest(
+                            self._config.onnx_artifact_path,
+                            model_id,
+                            self._config.onnx_variant,
+                            expected_digest=self.expected_artifact,
+                        )
+                    except ArtifactChangedError as exc:
+                        raise EmbeddingError.vetted(
+                            "The ONNX artifact files changed after this process started, so the "
+                            "model was not loaded. Restart this process to use the new files."
+                        ) from exc
                     custom_id = model_id + ":" + self._config.onnx_variant
                     if custom_id not in {m["model"] for m in TextEmbedding.list_supported_models()}:
                         TextEmbedding.add_custom_model(

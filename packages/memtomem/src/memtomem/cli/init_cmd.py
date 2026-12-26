@@ -3881,43 +3881,6 @@ def _model_coupled_fields() -> dict[str, tuple[str, ...]]:
 _ROOT_LIST_FIELDS = ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs")
 
 
-def _environment_without_root_lists(environ: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
-    """*environ* with no variable setting an index root list, and the names of those that did.
-
-    A ``MEMTOMEM_INDEXING`` value loses only the three lists: its other fields
-    can decide whether a file's ``indexing`` section is usable at all. Of
-    several case spellings of that name the last is the one read, so only it
-    can be named.
-    """
-    section = "memtomem_indexing"
-    field_names = {f"{section}__{field}" for field in _ROOT_LIST_FIELDS}
-    bare: dict[str, str] = {}
-    names: list[str] = []
-    section_name: str | None = None
-    for name, value in environ.items():
-        lowered = name.lower()
-        if lowered in field_names:
-            names.append(name)
-            continue
-        if lowered == section:
-            section_name = None
-            try:
-                payload = json.loads(value)
-            except (ValueError, RecursionError):
-                payload = None
-            if isinstance(payload, dict):
-                kept = {
-                    key: item
-                    for key, item in payload.items()
-                    if key.lower() not in _ROOT_LIST_FIELDS
-                }
-                if len(kept) != len(payload):
-                    section_name = name
-                    value = json.dumps(kept)
-        bare[name] = value
-    return bare, names + ([section_name] if section_name else [])
-
-
 def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict) -> None:
     """Raise when a server could not use the config this run is about to save.
 
@@ -3950,6 +3913,7 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
         _config_d_path,
         _read_config_fragments,
         env_var_owning,
+        environment_without_indexing_fields,
         rejected_sections,
     )
     from memtomem.config_signature import _build_config
@@ -3988,7 +3952,7 @@ def _validate_init_candidate(config_path: Path, existing: dict, init_data: dict)
         memory_dirs=indexing["memory_dirs"],
         read_only_memory_dirs=cfg.indexing.read_only_memory_dirs,
     )
-    bare, root_variables = _environment_without_root_lists(os.environ)
+    bare, root_variables = environment_without_indexing_fields(os.environ, _ROOT_LIST_FIELDS)
     if not root_variables:
         return
     try:

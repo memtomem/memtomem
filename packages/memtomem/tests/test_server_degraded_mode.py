@@ -1382,7 +1382,7 @@ def _use_real_factory(monkeypatch) -> None:
     """Fake models behind the real ``create_embedder``, so each carries its identity (#4439)."""
     from memtomem.embedding import factory
 
-    monkeypatch.setattr(factory, "_build_embedder", lambda _config: _NarrowEmbedder())
+    monkeypatch.setattr(factory, "_build_embedder", lambda *_args: _NarrowEmbedder())
     monkeypatch.setattr("memtomem.runtime.components.create_embedder", factory.create_embedder)
 
 

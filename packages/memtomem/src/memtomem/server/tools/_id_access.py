@@ -9,9 +9,8 @@ binds it to an ``app``.
 
 from __future__ import annotations
 
-from uuid import UUID
-
 from pathlib import Path
+from uuid import UUID
 
 from memtomem.models import Chunk
 from memtomem.search.visibility import chunk_in_scope_boundary, resolve_visible_chunk
@@ -28,15 +27,39 @@ def not_found(chunk_id: str) -> str:
     return f"Chunk {chunk_id} not found."
 
 
-async def resolve_chunk(app, chunk_id: UUID) -> Chunk | None:
+class _UnresolvedBoundary:
+    """Sentinel for "no boundary handed in" in :func:`resolve_chunk`.
+
+    Distinct from ``None``, which is a real boundary: outside every registered
+    project, where only ``scope='user'`` chunks resolve.
+    """
+
+
+_UNRESOLVED = _UnresolvedBoundary()
+
+
+async def resolve_chunk(
+    app,
+    chunk_id: UUID,
+    *,
+    boundary: Path | None | _UnresolvedBoundary = _UNRESOLVED,
+) -> Chunk | None:
     """Fetch a chunk by id, or ``None`` if it is outside the caller's project.
 
     ``None`` covers both cases on purpose; render it with :func:`not_found`.
+
+    ``boundary`` is the caller's pre-resolved project context root. A tool
+    that screens more than one chunk in one call must resolve it once with
+    :func:`caller_boundary` and pass it here, so every chunk of the call is
+    judged against the same root (#4460). Omitted, it is resolved here — the
+    one-id callers keep their single-argument call site.
     """
+    if isinstance(boundary, _UnresolvedBoundary):
+        boundary = caller_boundary(app)
     return await resolve_visible_chunk(
         app.storage,
         chunk_id,
-        project_context_root=caller_boundary(app),
+        project_context_root=boundary,
     )
 
 
@@ -46,7 +69,9 @@ def caller_boundary(app) -> Path | None:
     Use with :func:`in_boundary` where a surface has already fetched the
     chunks (a relation listing, a window) and re-fetching through
     :func:`resolve_chunk` would double the queries or erase the distinction
-    between an absent row and a hidden one.
+    between an absent row and a hidden one. It is also the ``boundary`` a
+    multi-chunk call passes to :func:`resolve_chunk`, so that every chunk of
+    the call is screened against the one value (#4460).
 
     Resolved through ``server.tools.search``'s re-export, imported late: that
     is the patch point the MCP tools' tests have always used
