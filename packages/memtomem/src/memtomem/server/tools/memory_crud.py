@@ -19,7 +19,14 @@ from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import IndexingError, RetryableError, StorageError
 from memtomem.indexing.scope_guard import path_changed_detail, scope_held_notice
-from memtomem.memory_scope import NS_RETARGET_ATTEMPTS, MemoryScopeError, entry_is_link
+from memtomem.memory_scope import (
+    NS_RETARGET_ATTEMPTS,
+    MemoryScopeError,
+    entry_file_exists_refusal,
+    entry_is_link,
+    is_entry_file,
+    new_entry_token,
+)
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
@@ -101,6 +108,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from memtomem.models import Chunk, ChunkMetadata, IndexingStats
+    from memtomem.shared_entry import SharedEntryRules
     from memtomem.storage.base import StorageBackend
     from memtomem.tools.memory_writer import Appended, JudgedSource, PreImage, Rewrite
 
@@ -378,10 +386,11 @@ def _day_file_retarget(
     target: Path,
     day_base: Path | None,
     date_str: str,
+    token: str,
     effective_ns: str | None,
     scope: str,
 ) -> Path | None:
-    """Day file this write belongs in, if it is not ``target`` (issue #2005).
+    """Default file this write belongs in, if it is not ``target`` (issue #2005).
 
     Returns ``None`` when ``target`` is already right — including for every
     explicit ``file=`` target, which the caller chose and this never
@@ -393,16 +402,27 @@ def _day_file_retarget(
     and this reports the disagreement so it can re-acquire on the right
     one instead of appending to a file named for someone else's namespace.
 
+    ``token`` is the operation's own, drawn before its first target: an entry
+    file's name holds it (ADR-0051), so the same namespace names the same file
+    on every attempt.
+
     The new day file is judged where it resolves, like the first one (#2807):
     raises ``MemoryScopeError`` when it leaves ``day_base`` or ``scope``.
     """
     if day_base is None:
         return None
-    from memtomem.memory_scope import day_file_name, resolve_scope_target
+    from memtomem.memory_scope import default_write_file_name, resolve_scope_target
 
     desired = resolve_scope_target(
         day_base,
-        day_file_name(effective_ns, app.config.namespace.default_namespace, date_str=date_str),
+        default_write_file_name(
+            day_base,
+            scope,
+            effective_ns,
+            app.config.namespace.default_namespace,
+            date_str=date_str,
+            token=token,
+        ),
         scope=scope,
         project_memory_dirs=app.config.indexing.project_memory_dirs,
     )
@@ -438,6 +458,37 @@ async def _namespace_mix_refusal(
         override_hint=override_hint,
     )
     return f"Error: {err}" if err else None
+
+
+async def _shared_entry_rules(
+    app: AppContext, *, scope: str, project_root: Path | None, named: Path | None
+) -> SharedEntryRules:
+    """:func:`~memtomem.shared_entry.shared_entry_rules` for an add, before its guard.
+
+    ``named`` is the explicit ``file=`` target, if there is one. Otherwise the
+    project is ``project_root``, else the caller's, looked up as the default
+    target's own resolution looks it up later. A lookup that fails here is left
+    to that resolution, whose answer is the one the caller gets today.
+    """
+    from memtomem.memory_scope import project_tier_dir
+    from memtomem.server.tools.search import _resolve_project_context_root
+    from memtomem.shared_entry import shared_entry_rules
+
+    path = named
+    if path is None and scope == "project_shared":
+        root = project_root
+        if root is None:
+            try:
+                root = _resolve_project_context_root(app)
+            except (OSError, RuntimeError, ValueError):
+                root = None
+        path = None if root is None else project_tier_dir("project_shared", root)
+    return await shared_entry_rules(
+        path,
+        scope=scope,
+        config=app.config,
+        named_file=None if named is None else "file=",
+    )
 
 
 @asynccontextmanager
@@ -1458,6 +1509,7 @@ async def _mem_add_core(
     # leaves it ``None`` — that target is the caller's choice, not ours.
     day_base: Path | None = None
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    token = new_entry_token()
     if file:
         judged_file = _judge_explicit_file(app, file, scope, project_root_override)
         if isinstance(judged_file, str):
@@ -1497,6 +1549,20 @@ async def _mem_add_core(
                 "scope_inferred_from_path": effective_scope != scope,
             },
         )
+
+    # ADR-0051: a repository that keeps one file per write also names each
+    # entry's author, in a tag the guard below has to read.
+    try:
+        rules = await _shared_entry_rules(
+            app,
+            scope=effective_scope,
+            project_root=project_root_override,
+            named=target,
+        )
+    except MemoryScopeError as exc:
+        return await refused(f"Error: {exc}")
+    author_notice = rules.notice(tags)
+    tags = rules.tagged(tags)
 
     # Gate A (chokepoint). enforce_write_guard hard-refuses
     # ``force_unsafe=True`` when scope=='project_shared'.
@@ -1566,7 +1632,7 @@ async def _mem_add_core(
         # CLI/MCP divergence flagged in PR-D review.
         from memtomem.errors import ConfigError
         from memtomem.memory_scope import (
-            day_file_name,
+            default_write_file_name,
             is_project_tier_registered,
             project_tier_registration_error,
             require_user_base,
@@ -1602,9 +1668,8 @@ async def _mem_add_core(
                 return await refused(
                     f"Error: {project_tier_registration_error(base, effective_scope)}"
                 )
-        if file_name is not None:
-            name = file_name
-        else:
+        name = file_name
+        if name is None:
             # Issue #2005: a day file is shared by every write of the day, and
             # ``index_file`` stamps one namespace across the whole file — so two
             # namespaces in one day file lose one of them as soon as chunk
@@ -1612,15 +1677,22 @@ async def _mem_add_core(
             # The namespace here is only a *guess* (the authoritative one is
             # resolved inside the lock, #1991); the lock block re-targets if the
             # guess turns out wrong.
+            # A repository on entry files (ADR-0051) shares no file at all.
             day_base = base
             _, candidate_ns = await capture_session_and_namespace(app, namespace)
-            name = day_file_name(
-                candidate_ns, app.config.namespace.default_namespace, date_str=date_str
-            )
         # Judged where it resolves (#2807): a link at the target, or at a
         # component of ``file_name``, would carry the write out of ``base``,
         # past the scope the gates above were run for.
         try:
+            if name is None:
+                name = default_write_file_name(
+                    base,
+                    effective_scope,
+                    candidate_ns,
+                    app.config.namespace.default_namespace,
+                    date_str=date_str,
+                    token=token,
+                )
             target = resolve_scope_target(
                 base, name, scope=effective_scope, project_memory_dirs=pmdirs
             )
@@ -1699,6 +1771,7 @@ async def _mem_add_core(
                                 target=target,
                                 day_base=day_base,
                                 date_str=date_str,
+                                token=token,
                                 effective_ns=effective_ns,
                                 scope=effective_scope,
                             )
@@ -1739,11 +1812,10 @@ async def _mem_add_core(
                         )
                         if refusal is not None:
                             return await refused(refusal, effect_reported=True)
-                        if new_file_only and judged.existed:
-                            return await refused(
-                                f"Error: {target} already exists; nothing was written. "
-                                "Retry to write to a new file."
-                            )
+                        if judged.existed and (
+                            new_file_only or (day_base is not None and is_entry_file(target))
+                        ):
+                            return await refused(f"Error: {entry_file_exists_refusal(target)}")
                         # A file the preflight read already past the size the indexer
                         # reads would take an entry it never indexes (#3916). Ahead of
                         # the claim, like the refusals above; the append's own open
@@ -1865,6 +1937,8 @@ async def _mem_add_core(
                             fence_note := preexisting_open_fence_notice(judged, appended)
                         ):
                             result += f"\n- {fence_note}"
+                        if author_notice is not None:
+                            result += f"\n- {author_notice}"
                         # Fill in the won claim with the base result, under the lock. Only
                         # the deterministic base message is stored — the advisory tails
                         # below are non-deterministic and original-only. A complete failure
@@ -2853,6 +2927,7 @@ async def mem_batch_add(
     # Day-file base for the issue #2005 re-target, like ``_mem_add_core``.
     day_base: Path | None = None
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    token = new_entry_token()
     if file:
         judged_file = _judge_explicit_file(app, file, scope)
         if isinstance(judged_file, str):
@@ -2900,10 +2975,20 @@ async def mem_batch_add(
     # rejected batch).
     from memtomem.tools.memory_writer import entry_guard_text, entry_open_fence
 
+    # As in ``_mem_add_core`` (ADR-0051): one author for the batch, in each entry.
+    try:
+        rules = await _shared_entry_rules(
+            app, scope=effective_scope, project_root=None, named=target
+        )
+    except MemoryScopeError as exc:
+        return await refused(f"Error: {exc}")
+    author_notice = rules.notice(*[entry.get("tags") for entry in entries])
+
     def _entry_fields(entry: dict) -> tuple[str | None, str, list[str] | None]:
         """``(title, value, tags)`` as the block is written; the guard reads the same."""
         key = entry.get("key") or entry.get("title", "")
-        return key or None, entry.get("value") or entry.get("content", ""), entry.get("tags")
+        value = entry.get("value") or entry.get("content", "")
+        return key or None, value, rules.tagged(entry.get("tags"))
 
     # A block that leaves a fence open would make every block after it, and every
     # later entry in the file, code inside it (#3618). The whole batch is refused,
@@ -2992,7 +3077,7 @@ async def mem_batch_add(
         # the user-tier path.
         from memtomem.errors import ConfigError
         from memtomem.memory_scope import (
-            day_file_name,
+            default_write_file_name,
             is_project_tier_registered,
             project_tier_registration_error,
             require_user_base,
@@ -3031,8 +3116,13 @@ async def mem_batch_add(
         try:
             target = resolve_scope_target(
                 base,
-                day_file_name(
-                    candidate_ns, app.config.namespace.default_namespace, date_str=date_str
+                default_write_file_name(
+                    base,
+                    effective_scope,
+                    candidate_ns,
+                    app.config.namespace.default_namespace,
+                    date_str=date_str,
+                    token=token,
                 ),
                 scope=effective_scope,
                 project_memory_dirs=pmdirs,
@@ -3122,6 +3212,7 @@ async def mem_batch_add(
                                 target=target,
                                 day_base=day_base,
                                 date_str=date_str,
+                                token=token,
                                 effective_ns=effective_ns,
                                 scope=effective_scope,
                             )
@@ -3153,6 +3244,8 @@ async def mem_batch_add(
                         )
                         if refusal is not None:
                             return await refused(refusal, effect_reported=True)
+                        if judged.existed and day_base is not None and is_entry_file(target):
+                            return await refused(f"Error: {entry_file_exists_refusal(target)}")
                         # As in ``_mem_add_core`` (#3916): a file already past the size
                         # the indexer reads is refused before the claim. A batch of only
                         # empty entries writes nothing, so it is not refused.
@@ -3266,6 +3359,8 @@ async def mem_batch_add(
                             fence_note := preexisting_open_fence_notice(judged, appended)
                         ):
                             result += f"\n- {fence_note}"
+                        if author_notice is not None and appended.text:
+                            result += f"\n- {author_notice}"
                         # Fill in the won claim under the lock. A complete failure leaves the
                         # row pending (never released — the append is durable), so a retry
                         # replays/blocks instead of duplicating.

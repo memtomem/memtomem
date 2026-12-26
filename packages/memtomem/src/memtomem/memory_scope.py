@@ -8,6 +8,9 @@ canonical memory directory mapping. Used by:
 - ``mem_consolidate_apply`` summary writes (``server/tools/consolidation.py``)
 - ``mm context memory-migrate`` (``cli/context_cmd.py``)
 
+It also decides which file a write that names none goes to: a day file, or a
+file of its own in a repository that opted in to entry files (ADR-0051).
+
 Keeping the helper here (instead of inside ``cli/memory.py`` or
 ``server/tools/memory_crud.py``) avoids cross-importing CLI deps from
 server code (and vice versa) when the same resolution is needed on
@@ -19,6 +22,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import itertools
+import json
 import logging
 import os
 import re
@@ -27,9 +31,14 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from memtomem.config import TargetScope, classify_scope, resolve_registered_project_dir
+from memtomem.config import (
+    TargetScope,
+    _innermost_project_marker,
+    classify_scope,
+    resolve_registered_project_dir,
+)
 from memtomem.constants import InvalidNameError, validate_writable_namespace
 from memtomem.errors import ConfigError
 from memtomem.models import stored_namespace
@@ -830,6 +839,178 @@ def share_copy_file_name(namespace: str | None, default_namespace: str, *, date_
     day = day_file_name(namespace, default_namespace, date_str=date_str)
     token = uuid.uuid4().hex[:_SHARE_TOKEN_LEN]
     return f"{SHARE_COPY_DIR}/{day.removesuffix('.md')}-{token}.md"
+
+
+#: The file a repository commits to keep one file per ``project_shared`` write
+#: (ADR-0051), beside the tier directory in ``.memtomem``.
+SHARED_MEMORY_MARKER = "shared-memory.json"
+ENTRY_FILES_LAYOUT = "entry-files"
+_ENTRY_FILES_VERSION = 1
+_MARKER_MAX_BYTES = 4096
+
+#: What :func:`default_write_file_name` writes for an opted-in repository, below its
+#: ``{date}/`` directory: a day file's stem, ``-``, the token.
+_ENTRY_FILE_RE = re.compile(
+    r"(?P<date>\d{4}-\d{2}-\d{2})(?P<namespace>--.+)?-(?P<token>[0-9a-f]{%d})\.md"
+    % _SHARE_TOKEN_LEN
+)
+
+
+def shared_memory_marker_path(project_root: Path) -> Path:
+    """Where ``project_root``'s ADR-0051 marker is, whether or not it exists."""
+    return project_root / ".memtomem" / SHARED_MEMORY_MARKER
+
+
+def _marker_refusal(reason: str) -> MemoryScopeError:
+    # Names the file by its project-relative path and never quotes it: the
+    # checkout wrote it, and a web response carries this text.
+    return MemoryScopeError(
+        f".memtomem/{SHARED_MEMORY_MARKER} {reason}, so how this repository stores shared "
+        "memory is unknown; nothing was written. project_shared writes are refused until it is "
+        'fixed. A valid file holds {"layout": "entry-files", "version": 1}.'
+    )
+
+
+def project_uses_entry_files(project_root: Path) -> bool:
+    """Whether ``project_root`` committed the marker that asks for entry files (ADR-0051).
+
+    ``False`` only when there is no marker. One that cannot be read, or that
+    names a layout or version this code does not know, raises: the day file it
+    would otherwise fall back to is where merge conflicts come from, and
+    nothing would say that they are back.
+
+    Raises:
+        MemoryScopeError: The marker is there and does not say ``entry-files``,
+            version 1.
+    """
+    marker = shared_memory_marker_path(project_root)
+    try:
+        if not stat_mod.S_ISREG(marker.lstat().st_mode):
+            raise _marker_refusal("is not a regular file")
+        # ``O_NONBLOCK``: a FIFO put there since must not hold the write.
+        with open(
+            marker,
+            "rb",
+            opener=lambda path, flags: os.open(path, flags | getattr(os, "O_NONBLOCK", 0)),
+        ) as f:
+            data = f.read(_MARKER_MAX_BYTES + 1)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        raise _marker_refusal("could not be read") from None
+    if len(data) > _MARKER_MAX_BYTES:
+        raise _marker_refusal("is too large")
+    try:
+        # ``RecursionError``: deeply nested arrays, from a file the checkout wrote.
+        value = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise _marker_refusal("is not valid JSON") from None
+    if not isinstance(value, dict):
+        raise _marker_refusal("is not a JSON object")
+    version = value.get("version")
+    if value.get("layout") != ENTRY_FILES_LAYOUT or (type(version), version) != (
+        int,
+        _ENTRY_FILES_VERSION,
+    ):
+        raise _marker_refusal("names a layout or version this memtomem does not support")
+    return True
+
+
+def uses_entry_files(path: Path, scope: str) -> bool:
+    """Whether a ``scope`` write at or below ``path`` follows ADR-0051.
+
+    ``path`` is a tier directory, or a file in one; its own innermost
+    ``.memtomem/memories`` pair names the project whose marker is read, which
+    for a linked worktree is the registered checkout (ADR-0050). Only
+    ``project_shared`` can opt in, so no other scope looks for a marker: the
+    user tier's default directory is spelled like a project tier of ``$HOME``.
+
+    Raises:
+        MemoryScopeError: As :func:`project_uses_entry_files`.
+    """
+    if scope != "project_shared":
+        return False
+    found = _innermost_project_marker(path)
+    if found is None or found[0] != "project_shared":
+        return False
+    return project_uses_entry_files(found[1])
+
+
+def new_entry_token() -> str:
+    """The random part of an entry file's name (ADR-0051).
+
+    Drawn once per operation, before the target is resolved: the target is
+    named again inside the lock when the session's namespace changed (#2005),
+    and a token drawn there would never give the same name twice.
+    """
+    return uuid.uuid4().hex[:_SHARE_TOKEN_LEN]
+
+
+def default_write_file_name(
+    base: Path,
+    scope: str,
+    namespace: str | None,
+    default_namespace: str,
+    *,
+    date_str: str,
+    token: str,
+) -> str:
+    """The file, relative to ``base``, for a write that names none.
+
+    Every surface that can write to ``project_shared`` takes its default target
+    from here. It is the namespace's day file (:func:`day_file_name`), except in
+    the ``project_shared`` tier of a repository that opted in to entry files
+    (:func:`uses_entry_files`): there it is ``{date}/{day-file stem}-{token}.md``,
+    a file no other write shares. The writer must refuse an entry file that
+    exists rather than append to it (:func:`is_entry_file`). The name has the
+    shape of a share copy's, so :func:`day_file_declaration` reads its namespace
+    back in a rebuild.
+
+    ``base`` is the resolved tier directory and ``token`` comes from
+    :func:`new_entry_token`.
+
+    Raises:
+        MemoryScopeError: As :func:`project_uses_entry_files`.
+    """
+    day = day_file_name(namespace, default_namespace, date_str=date_str)
+    if not uses_entry_files(base, scope):
+        return day
+    return f"{date_str}/{day.removesuffix('.md')}-{token}.md"
+
+
+class EntryFileName(NamedTuple):
+    """The parts of an entry file's name (ADR-0051)."""
+
+    date: str
+    #: ``--{slug}-{digest}`` or ``--{digest}``, and ``""`` for the default namespace.
+    namespace_part: str
+    token: str
+
+    def successor(self, *, date_str: str, token: str) -> str:
+        """The tier-relative name of the file that replaces this one: same namespace part."""
+        return f"{date_str}/{date_str}{self.namespace_part}-{token}.md"
+
+
+def parse_entry_file(path: Path) -> EntryFileName | None:
+    """The parts of ``path``'s name, or ``None`` when it is not named like an entry file.
+
+    The directory is part of the name: a share copy and a file moved out of its
+    ``{date}/`` directory have the same basename and are not entry files.
+    """
+    m = _ENTRY_FILE_RE.fullmatch(path.name)
+    if m is None or path.parent.name != m["date"]:
+        return None
+    return EntryFileName(m["date"], m["namespace"] or "", m["token"])
+
+
+def is_entry_file(path: Path) -> bool:
+    """Whether ``path`` is named like a file :func:`default_write_file_name` gives a write."""
+    return parse_entry_file(path) is not None
+
+
+def entry_file_exists_refusal(target: Path) -> str:
+    """The refusal for a write whose own new file is already there."""
+    return f"{target} already exists; nothing was written. Retry to write to a new file."
 
 
 def is_consolidation_summary_file(path: Path) -> bool:

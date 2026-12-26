@@ -552,7 +552,8 @@ class MemtomemStore:
             from memtomem.errors import ConfigError
             from memtomem.memory_scope import (
                 MemoryScopeError,
-                day_file_name,
+                default_write_file_name,
+                new_entry_token,
                 require_user_base,
                 resolve_scope_target,
             )
@@ -571,16 +572,30 @@ class MemtomemStore:
             except ConfigError as exc:
                 return {"error": str(exc)}
             date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            # Only for naming the file (ADR-0051); the tier the gates use, and a
+            # refusal to name one, come from the resolved target below.
+            base_scope = _gate_scope_for(comp, base)
             # Issue #2005: one day file per namespace. The adapter resolves
             # its namespace before choosing the file (no session can change
             # it mid-write here), so no in-lock re-target is needed.
+            try:
+                name = default_write_file_name(
+                    base,
+                    base_scope if isinstance(base_scope, str) else "user",
+                    effective_namespace,
+                    default_ns,
+                    date_str=date_str,
+                    token=new_entry_token(),
+                )
+            except MemoryScopeError as exc:
+                return {"error": "shared_layout_refused", "detail": str(exc)}
             # Judged where it resolves (#2807): a link at the day file must not
             # carry the write out of the base. Containment only — the tier is
             # classified, and gated, by ``_gate_scope_for`` below.
             try:
                 target = resolve_scope_target(
                     base,
-                    day_file_name(effective_namespace, default_ns, date_str=date_str),
+                    name,
                     scope=None,
                     project_memory_dirs=comp.config.indexing.project_memory_dirs,
                 )
@@ -626,6 +641,27 @@ class MemtomemStore:
                 action="write",
                 audit_context={"namespace": effective_namespace},
             )
+
+        # ADR-0051: a repository that keeps one file per write also names each
+        # entry's author, in a tag the guard below has to read.
+        from memtomem.memory_scope import (
+            MemoryScopeError,
+            entry_file_exists_refusal,
+            is_entry_file,
+        )
+        from memtomem.shared_entry import shared_entry_rules
+
+        try:
+            rules = await shared_entry_rules(
+                target,
+                scope=effective_scope,
+                config=comp.config,
+                named_file="file=" if file else None,
+            )
+        except MemoryScopeError as exc:
+            return {"error": "shared_layout_refused", "detail": str(exc)}
+        author_notice = rules.notice(tags)
+        tags = rules.tagged(tags)
 
         # ADR-0011 §5 Gate A, now told which tier it is scanning for. It reads
         # the entry as it is written, title and tags included.
@@ -734,6 +770,12 @@ class MemtomemStore:
                 if refusal is not None:
                     comp.search_pipeline.invalidate_cache()
                     return {"error": "index_blocked", "detail": refusal, "written": False}
+                if judged.existed and not file and is_entry_file(target):
+                    return {
+                        "error": "index_blocked",
+                        "detail": f"Error: {entry_file_exists_refusal(target)}",
+                        "written": False,
+                    }
                 try:
                     appended = append_entry(target, content, title=title, tags=tags, judged=judged)
                 except SourceChangedError:
@@ -786,6 +828,8 @@ class MemtomemStore:
         warning = append_warning(stats, judged, appended)
         if warning is not None:
             result["warning"] = warning
+        if author_notice is not None:
+            result["note"] = author_notice
         return result
 
     async def get(self, chunk_id: str) -> dict | None:

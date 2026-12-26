@@ -235,33 +235,37 @@ async def _add(
     if fence is not None:
         raise click.ClickException(open_fence_refusal(fence))
 
-    # The entry as it is written: the title and tags go into the file too.
-    guard = privacy.enforce_write_guard(
-        entry_guard_text(content, title, tags),
-        surface="cli_mm_add",
-        force_unsafe=force_unsafe,
-        scope=scope,
-        audit_context={"file": file_name, "scope": scope},
-    )
-    if guard.decision == "blocked":
-        raise click.ClickException(
-            f"Content matches {len(guard.hits)} privacy pattern(s); write rejected. "
-            "Retry with --force-unsafe to bypass (audit-logged)."
+    def _guard_entry(entry_tags: list[str]) -> privacy.WriteGuardResult:
+        # The entry as it is written: the title and tags go into the file too.
+        guard = privacy.enforce_write_guard(
+            entry_guard_text(content, title, entry_tags),
+            surface="cli_mm_add",
+            force_unsafe=force_unsafe,
+            scope=scope,
+            audit_context={"file": file_name, "scope": scope},
         )
-    if guard.decision == "blocked_project_shared":
-        # ADR-0011 §5: ``force_unsafe=True`` is hard-refused on
-        # ``project_shared`` writes — git history is forever, so
-        # the bypass valve does not exist on this tier. The MCP
-        # surface enforces the same refusal; the CLI must mirror
-        # it or ``mm mem add --scope project_shared --force-unsafe``
-        # would still land flagged content in the git-tracked tier.
-        raise click.ClickException(
-            f"Content matches {len(guard.hits)} privacy pattern(s) and "
-            "--force-unsafe is not permitted on --scope project_shared "
-            "(git history is forever). Retry with --scope project_local "
-            "or --scope user to bypass; manually edit the canonical file "
-            "if a project_shared write is required."
-        )
+        if guard.decision == "blocked":
+            raise click.ClickException(
+                f"Content matches {len(guard.hits)} privacy pattern(s); write rejected. "
+                "Retry with --force-unsafe to bypass (audit-logged)."
+            )
+        if guard.decision == "blocked_project_shared":
+            # ADR-0011 §5: ``force_unsafe=True`` is hard-refused on
+            # ``project_shared`` writes — git history is forever, so
+            # the bypass valve does not exist on this tier. The MCP
+            # surface enforces the same refusal; the CLI must mirror
+            # it or ``mm mem add --scope project_shared --force-unsafe``
+            # would still land flagged content in the git-tracked tier.
+            raise click.ClickException(
+                f"Content matches {len(guard.hits)} privacy pattern(s) and "
+                "--force-unsafe is not permitted on --scope project_shared "
+                "(git history is forever). Retry with --scope project_local "
+                "or --scope user to bypass; manually edit the canonical file "
+                "if a project_shared write is required."
+            )
+        return guard
+
+    guard = _guard_entry(tags)
 
     async with cli_components() as comp:
         from memtomem.runtime.project_context import _resolve_project_context_root
@@ -303,9 +307,30 @@ async def _add(
             pmdirs = comp.config.indexing.project_memory_dirs
             if not is_project_tier_registered(base, pmdirs):
                 raise click.ClickException(project_tier_registration_error(base, scope))
+        from memtomem.shared_entry import shared_entry_rules
+
+        try:
+            rules = await shared_entry_rules(
+                base,
+                scope=scope,
+                config=comp.config,
+                named_file="--file" if file_name else None,
+            )
+        except MemoryScopeError as exc:
+            raise click.ClickException(str(exc)) from exc
+        author_notice = rules.notice(tags)
+        authored = rules.tagged(tags) or []
+        if authored != tags:
+            # The guard above ran before the project, and so its author tag,
+            # was known; the tag goes into the file too.
+            tags = authored
+            guard = _guard_entry(tags)
         from memtomem.memory_scope import (
-            day_file_name,
+            default_write_file_name,
+            entry_file_exists_refusal,
+            is_entry_file,
             namespace_mix_refusal,
+            new_entry_token,
             resolve_scope_target,
         )
 
@@ -315,7 +340,9 @@ async def _add(
             try:
                 return resolve_scope_target(
                     base,
-                    day_file_name(ns, default_ns, date_str=date_str),
+                    default_write_file_name(
+                        base, scope, ns, default_ns, date_str=date_str, token=token
+                    ),
                     scope=scope,
                     project_memory_dirs=comp.config.indexing.project_memory_dirs,
                 )
@@ -327,6 +354,7 @@ async def _add(
         # guess its name was built from (issue #2005).
         day_base: Path | None = None
         date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        token = new_entry_token()
         default_ns = comp.config.namespace.default_namespace
         if file_name:
             if file_name.startswith("/") or file_name.startswith("\\") or ".." in file_name:
@@ -467,6 +495,8 @@ async def _add(
                     )
                     if refusal is not None:
                         raise click.ClickException(refusal.removeprefix("Error: "))
+                    if judged.existed and day_base is not None and is_entry_file(target):
+                        raise click.ClickException(entry_file_exists_refusal(target))
                     try:
                         appended, cancelled = await settle_thread_write(
                             "memory append",
@@ -537,6 +567,8 @@ async def _add(
             }
             if warning is not None:
                 payload["warning"] = warning
+            if author_notice is not None:
+                payload["note"] = author_notice
             click.echo(json.dumps(payload))
         else:
             click.echo(f"Added to {target} ({stats.indexed_chunks} chunks indexed)")
@@ -546,6 +578,8 @@ async def _add(
                 click.echo(f"  Namespace: {effective_ns}")
             if warning is not None:
                 click.echo(f"Warning: {warning}", err=True)
+            if author_notice is not None:
+                click.echo(f"Note: {author_notice}", err=True)
 
 
 # See the note on ``SEARCH_EPILOG`` in ``cli/search.py`` for why ``\b`` is
