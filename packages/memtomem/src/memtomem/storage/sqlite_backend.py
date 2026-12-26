@@ -60,6 +60,12 @@ from memtomem.models import (
     ScopeFilter,
 )
 from memtomem.storage import fts_tokenizer as _fts
+from memtomem.storage.fts_tokenizer_record import (
+    fts_index_is_empty,
+    note_fts_rows_written,
+    read_fts_tokenizers,
+    replace_fts_tokenizers,
+)
 from memtomem.storage.sqlite_helpers import (
     decode_tags_column,
     deserialize_f32,
@@ -2233,6 +2239,8 @@ class SqliteBackend(
 
         # One tokenizer for the whole call, so a switch cannot split its rows.
         tokenizer = self._fts_tokenizer
+        # What the rows will really be written with, for the store's record.
+        written_with = _fts.usable_tokenizer(tokenizer)
         db = self._get_db()
         try:
             chunk_ids = [str(c.id) for c in chunks]
@@ -2341,6 +2349,8 @@ class SqliteBackend(
             ]
             to_insert = [c for c in chunks if str(c.id) not in existing_rowid_map]
 
+            fts_was_empty = False
+            fts_rows_written = False
             if to_update:
                 db.executemany(
                     """UPDATE chunks SET content=?, content_hash=?, source_file=?,
@@ -2378,7 +2388,7 @@ class SqliteBackend(
                         for c, _ in to_update
                     ],
                 )
-                db.executemany(
+                fts_updates = db.executemany(
                     "UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?",
                     [
                         (
@@ -2389,6 +2399,8 @@ class SqliteBackend(
                         for c, rowid in to_update
                     ],
                 )
+                # A chunk without its sidecar row matches nothing here.
+                fts_rows_written = fts_updates.rowcount > 0
                 vec_updates = [(c, rowid) for c, rowid in to_update if c.embedding]
                 if vec_updates and self._has_vec_table:
                     self._fence_vector_write(db)
@@ -2509,6 +2521,9 @@ class SqliteBackend(
                                 rowid_batch,
                             )
 
+                    # After the scrub above, which can remove the last row.
+                    fts_was_empty = fts_index_is_empty(db)
+                    fts_rows_written = True
                     db.executemany(
                         "INSERT INTO chunks_fts(rowid, content, source_file) VALUES (?,?,?)",
                         [
@@ -2526,6 +2541,9 @@ class SqliteBackend(
                             "INSERT INTO chunks_vec(rowid, embedding) VALUES (?,?)",
                             vec_inserts,
                         )
+
+            if fts_rows_written:
+                note_fts_rows_written(db, written_with, index_was_empty=fts_was_empty)
 
             if not self._in_transaction:
                 db.commit()
@@ -3550,6 +3568,9 @@ class SqliteBackend(
                     finally:
                         cursor.close()
                     if tokenizer == self._fts_tokenizer:
+                        replace_fts_tokenizers(
+                            conn, _fts.usable_tokenizer(tokenizer) if total else None
+                        )
                         conn.commit()
                         return total
                     conn.rollback()
@@ -3709,6 +3730,15 @@ class SqliteBackend(
         async with self._lease_read_db() as db:
             stored = await self._run_read_in_thread(db, _stored_statement)
         return stored is not None and " ".join(stored.split()) == LEGACY_CHUNKS_FTS_STORED_SQL
+
+    async def keyword_index_tokenizers(self) -> frozenset[str] | None:
+        """The tokenizers known to have written the keyword index, or ``None`` (#3404).
+
+        See :func:`read_fts_tokenizers`. Read from the store on every call:
+        another process can change it.
+        """
+        async with self._lease_read_db() as db:
+            return await self._run_read_in_thread(db, read_fts_tokenizers)
 
     async def get_dense_coverage(self, project_context_root: Path | None = None) -> dict[str, int]:
         """Return dense-vector coverage: ``{"total": N, "with_dense": M}``.

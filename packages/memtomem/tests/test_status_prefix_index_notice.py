@@ -56,7 +56,12 @@ def _replace_table(path: Path, statement: str | None) -> None:
 
 
 def _make_legacy(store: SqliteBackend) -> None:
-    _replace_table(Path(store._config.sqlite_path), _HISTORICAL_STATEMENT)
+    """The earlier table, and no tokenizer record: such a store predates that too (#3404)."""
+    path = Path(store._config.sqlite_path)
+    _replace_table(path, _HISTORICAL_STATEMENT)
+    with sqlite3.connect(path, timeout=10) as db:
+        db.execute("DELETE FROM _memtomem_meta WHERE key = 'fts_tokenizers'")
+    db.close()
 
 
 @pytest.fixture

@@ -4728,5 +4728,23 @@ class TestPrefixIndexNoticeDocs:
         )
 
 
+def test_the_tokenizer_mismatch_points_at_a_heading_that_exists() -> None:
+    import asyncio
+
+    from memtomem.server.tools import status_config
+
+    async def _recorded() -> frozenset[str]:
+        return frozenset({"kiwipiepy"})
+
+    storage = types.SimpleNamespace(
+        keyword_index_tokenizers=_recorded, fts_tokenizer_effective="unicode61"
+    )
+    warning = asyncio.run(status_config._keyword_index_tokenizer_warning("unicode61", storage))
+    assert warning is not None
+    assert warning["doc"] == "docs/guides/configuration.md#rebuild-the-keyword-index"
+    section = _read(_CONFIGURATION_GUIDE).split("\n### Rebuild the keyword index\n", 1)[1]
+    assert f"`{warning['kind']}`" in section.split("\n## ", 1)[0]
+
+
 async def _async_true() -> bool:
     return True
