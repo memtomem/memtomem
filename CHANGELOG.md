@@ -180,6 +180,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
+  `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
+  --help` and the guides advised `mm context sync` without `--include`. Run as printed, it pushed
+  none of the artifacts, and where `.memtomem/context.md` has sections it could replace the
+  `CLAUDE.md`, `AGENTS.md` and other instruction files it found. They now print, for example,
+  `mm context sync --include=agents --scope user`. `mm context migrate … --to project_local` no
+  longer advises a sync, because that tier has no runtime fan-out.
+
 - **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
   JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
   `Infinity` when a save of any setting kept it. Such a save now leaves the file as it is and names the

@@ -27,6 +27,7 @@ import errno
 import hashlib
 import os
 import pickle
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -315,7 +316,10 @@ def test_move_cross_project_shared_to_shared(two_projects):
     assert Lockfile.at(two_projects["a"]).read_entry("agents", "foo") is None
     # Exact follow-up sync command, cd-prefixed into the destination project.
     assert result.needs_sync is True
-    expected = f"cd {shlex.quote(str(two_projects['b']))} && mm context sync --scope project_shared"
+    expected = (
+        f"cd {shlex.quote(str(two_projects['b']))} "
+        "&& mm context sync --include=agents --scope project_shared"
+    )
     assert result.sync_command == expected
 
 
@@ -693,7 +697,7 @@ def test_copy_as_rename_dry_run_without_overrides_has_no_note(two_projects):
 def test_partial_move_message_project_local_omits_noop_sync_hint():
     """A ``project_local`` destination has no runtime fan-out (ADR-0011 §3),
     so the partial-move remediation must not tell the user to run the
-    NO_FANOUT no-op ``mm context sync --scope project_local`` — while the
+    NO_FANOUT no-op ``mm context sync --include=agents --scope project_local`` — while the
     real warning (stale-source fan-out) stays intact. Covers both the
     same-root (migrate wording) and cross-root (transfer wording) branches."""
     from memtomem.context.transfer import _partial_move_message
@@ -714,10 +718,10 @@ def test_partial_move_message_project_local_omits_noop_sync_hint():
             cross_root,
             None,
         )
-        assert "mm context sync --scope project_local" not in msg, msg
+        assert "--scope project_local" not in msg, msg
         assert "then run" not in msg, msg
         assert f"Remove {src} manually." in msg
-        assert "do NOT run `mm context sync --scope project_shared`" in msg
+        assert "do NOT run `mm context sync --include=agents --scope project_shared`" in msg
 
     # Fan-out-bearing destinations keep the follow-up instruction verbatim.
     kept = _partial_move_message(
@@ -729,9 +733,32 @@ def test_partial_move_message_project_local_omits_noop_sync_hint():
         "user",
         18,
         True,
-        "mm context sync --scope user",
+        "mm context sync --include=agents --scope user",
     )
-    assert "then run `mm context sync --scope user`" in kept
+    assert "then run `mm context sync --include=agents --scope user`" in kept
+
+
+@pytest.mark.parametrize("kind", ["agents", "commands", "skills"])
+@pytest.mark.parametrize("cross_root", [False, True])
+def test_partial_move_message_names_the_kind_in_every_command(kind, cross_root):
+    """Without ``--include`` a sync pushes no artifact and rewrites CLAUDE.md (#4499)."""
+    from memtomem.context.transfer import _partial_move_message
+
+    msg = _partial_move_message(
+        kind,
+        "foo",
+        Path("/src/foo"),
+        Path("/dst/foo"),
+        "project_shared",
+        "user",
+        18,
+        cross_root,
+        None,
+    )
+    assert re.findall(r"`(mm context sync[^`]*)`", msg) == [
+        f"mm context sync --include={kind} --scope user",
+        f"mm context sync --include={kind} --scope project_shared",
+    ]
 
 
 def test_copy_flat_layout_cross_project_as_rename(two_projects):
@@ -2036,7 +2063,8 @@ def test_exdev_src_cleanup_failure_cross_root_partial_error(two_projects, monkey
     assert message.startswith("Transfer agents/foo:")
     assert "in the source project" in message
     expected_cmd = (
-        f"cd {shlex.quote(str(two_projects['b']))} && mm context sync --scope project_shared"
+        f"cd {shlex.quote(str(two_projects['b']))} "
+        "&& mm context sync --include=agents --scope project_shared"
     )
     assert expected_cmd in message
     # What survives on the source side is the HOLDING entry, not a second
@@ -2106,7 +2134,7 @@ def test_copy_into_user_tier_sync_command(two_projects):
     )
 
     assert result.needs_sync is True
-    assert result.sync_command == "mm context sync --scope user"
+    assert result.sync_command == "mm context sync --include=agents --scope user"
     dst_manifest = _canonical_root(two_projects, "agents", "user", "a") / "foo" / "agent.md"
     assert dst_manifest.read_text(encoding="utf-8") == _AGENT_BODY_CLEAN
 

@@ -1762,7 +1762,7 @@ def receive_artifact_bundle(
 
     dst_store = canonical_artifact_dir(kind, to_scope, dst_project_root)
     dst_path = dst_store / dst_name
-    needs_sync, sync_command = _sync_followup(to_scope, dst_project_root)
+    needs_sync, sync_command = _sync_followup(kind, to_scope, dst_project_root)
     notes: list[str] = []
     if any(rel.startswith("overrides/") for rel, _, _ in bundle.payload) and renamed:
         notes.append(
