@@ -46,6 +46,7 @@ EXPECTED_COMMANDS = {
     "search",
     "serve",
     "session",
+    "setup",
     "shell",
     "status",
     "sync-doctor",

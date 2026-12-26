@@ -1767,7 +1767,7 @@ def _fall_back_when_model_unavailable(state: dict) -> None:
     if _saved_onnx_variant() != "fp32":
         return  # A quantized variant loads from its local artifact directory.
     model, dimension = state["model"], state["dimension"]
-    download = not state["non_interactive"]
+    download = not state["non_interactive"] or state.get("_download_model", False)
     if download and not _model_check.model_cached(model):
         from memtomem.embedding.aliases import approx_size_mb, format_size, resolve_embedder_id
 
@@ -5432,6 +5432,75 @@ def _override_from_flags(
         state["api_key"] = api_key
     if mcp_mode is not None:
         state["mcp_choice"] = _MCP_MODE_CHOICES.get(mcp_mode, 3)
+
+
+def save_embedding_identity(provider: str, model: str, dimension: int) -> None:
+    """Save only the embedding identity to an existing ``config.json``.
+
+    A settings save keeps the identity the file names on purpose, so changing it
+    takes init's own write: the candidate is loaded as the next start would load
+    it, and nothing is written when that is refused. Raises ``ConfigError`` or
+    ``ValueError`` then, and leaves every other setting as it is.
+    """
+    from memtomem.config import IndexingConfig, _atomic_write_json, _config_write_lock
+
+    config_path = Path.home() / ".memtomem" / "config.json"
+    with _config_write_lock(config_path):
+        existing, unusable = _read_init_base(config_path)
+        section, indexing = existing.get("embedding", {}), existing.get("indexing", {})
+        if unusable or not isinstance(section, dict) or not isinstance(indexing, dict):
+            raise ValueError(f"{config_path} cannot be used; run `mm init` to repair it")
+        identity = {"provider": provider, "model": model, "dimension": dimension}
+        roots = indexing.get("memory_dirs", [str(p) for p in IndexingConfig().memory_dirs])
+        candidate: dict[str, dict] = {name: {} for name in _model_coupled_fields()}
+        candidate |= {"embedding": identity, "indexing": {"memory_dirs": roots}}
+        _validate_init_candidate(config_path, existing, candidate)
+        existing["embedding"] = {**section, **identity}
+        _atomic_write_json(config_path, existing)
+
+
+def set_up_with_defaults(preset: str, memory_dir: str) -> dict:
+    """Write a new config from *preset* without questions, for ``mm setup``.
+
+    The scripted branch of :func:`init` with two differences: the model is
+    downloaded here rather than on first use, so a setup that says it finished
+    did, and every agent memory folder the wizard offers is included. Returns
+    the wizard state; the summary init prints is dropped, because ``mm setup``
+    goes on to do what it suggests.
+    """
+    import contextlib
+    import io
+
+    refusal = _default_db_path_refusal()
+    if refusal is not None:
+        raise click.UsageError(refusal)
+    _validate_env_config()
+    state: dict = {
+        "_profile": _runtime_profile(),
+        "non_interactive": True,
+        "_download_model": True,
+        "_db_path_flag": False,
+        "mcp_choice": _MCP_MODE_CHOICES["skip"],
+    }
+    _apply_preset(state, preset)
+    state["memory_dir"] = memory_dir
+    _resolve_provider_dirs_non_interactive(
+        state, preset, ("claude-memory", "claude-plans", "codex")
+    )
+    if not Path(memory_dir).expanduser().exists():
+        state["_scripted_memory_dir"] = memory_dir
+    _fall_back_when_model_unavailable(state)
+    previous_fts = _previous_fts_target()
+    summary = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(summary):
+            _write_config_and_summary(
+                state, after_config_save=lambda: _reconcile_indexes(state, previous_fts)
+            )
+    except BaseException:
+        click.echo(summary.getvalue())
+        raise
+    return state
 
 
 # ── CLI entry point ───────────────────────────────────────────────────

@@ -46,6 +46,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm setup` goes from an installed package to a memory an agent can find, without questions.** It
+  creates the store with the wizard's defaults, indexes the Claude Code and Codex memory files
+  `mm init` offers (or writes one first note), connects the coding agents it finds, and ends with a
+  real search; it exits 1 when that finds nothing. It prints one line per agent for Claude Code,
+  Codex CLI, Cursor, Antigravity CLI, OpenCode, Kimi Code, Hermes Agent and OpenClaw. An existing
+  store keeps its settings, and an agent that already has memtomem is left alone, so it can be run
+  again. `mm setup --undo` disconnects the agents it connected and keeps memories and settings.
+  When an earlier setup fell back to keyword search because the model was blocked, `mm setup` turns
+  semantic search on once the model can be loaded.
+
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
   `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and
   the other two used `shared:<worktree-name>`. They now ask the server which project the worktree

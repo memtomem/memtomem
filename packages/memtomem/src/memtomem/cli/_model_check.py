@@ -8,6 +8,7 @@ a store where every add and search fails, so setup asks here first.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 from pathlib import Path
@@ -41,6 +42,14 @@ def model_cached(model: str) -> bool:
         return model_snapshot_present(resolve_fastembed_cache_dir(), resolve_embedder_id(model))
     except Exception:
         return False
+
+
+def hide_download_bars() -> None:
+    """Stop the hub's progress bars, which also flash past for a cached model."""
+    with contextlib.suppress(ImportError):
+        from huggingface_hub.utils import disable_progress_bars
+
+        disable_progress_bars()
 
 
 def _load_model(model: str, dimension: int) -> None:
@@ -116,6 +125,8 @@ def local_model_problem(model: str, dimension: int, *, download: bool) -> str | 
         return None
     try:
         if download:
+            if model_cached(model):
+                hide_download_bars()
             _load_model(model, dimension)
         else:
             _probe_model_host(model)

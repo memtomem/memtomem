@@ -1,0 +1,287 @@
+"""``mm setup``: one command, no questions, and a real memory found at the end."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from memtomem.cli import _agent_connect, _first_note, _model_check, setup_cmd
+from memtomem.cli._agent_connect import Agent, Outcome
+from memtomem.cli._setup_state import read_setup_state, setup_state_path
+
+from .test_init_embedding_switch_next_steps import (
+    _store_state,
+    offline_embedder as offline_embedder,
+)
+from .test_init_fts_tokenizer_rebuild import _mm, home as home
+
+BLOCKED = "the model host answered HTTP 403"
+
+
+@pytest.fixture(autouse=True)
+def no_agents(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_agent_connect, "AGENTS", (_agent("none", Outcome("missing")),))
+
+
+def _agent(key: str, outcome: Outcome) -> Agent:
+    return Agent(key, key.title(), lambda: outcome.status != "missing", lambda: outcome)
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and ".db" not in path.name and path.suffix != ".lock"
+    }
+
+
+def _setup(*args: str):
+    return _mm("setup", "--preset", "minimal", *args)
+
+
+def test_an_empty_machine_ends_with_a_note_it_can_find(home: Path) -> None:
+    result = _setup()
+
+    assert result.exit_code == 0, result.output
+    note = home / "memories" / _first_note.FIRST_NOTE_NAME
+    assert "was installed on this computer on" in note.read_text(encoding="utf-8")
+    assert str(note) in result.output
+    assert "None  not installed" in result.output
+
+
+def test_a_second_run_changes_nothing(home: Path) -> None:
+    _setup()
+    before = _files(home)
+
+    result = _mm("setup")
+
+    assert result.exit_code == 0, result.output
+    assert "Store: already set up." in result.output
+    assert _files(home) == before
+
+
+def test_agent_memory_files_are_indexed_instead_of_a_first_note(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory = home / ".claude/projects/p/memory"
+    memory.mkdir(parents=True)
+    (memory / "db.md").write_text(
+        "---\nname: db\n---\nThe staging password rotates on Tuesday.\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        "memtomem.config._detect_provider_dirs",
+        lambda: {"claude-memory": [memory], "claude-plans": [], "codex": []},
+    )
+
+    result = _setup()
+
+    assert result.exit_code == 0, result.output
+    assert 'searched for "The staging password rotates on"' in result.output
+    assert not (home / "memories" / _first_note.FIRST_NOTE_NAME).exists()
+
+
+def test_a_secret_only_folder_still_ends_with_a_memory(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memories = home / "memories"
+    memories.mkdir()
+    (memories / "k.md").write_text("key " + "AKIA" + "IOSFODNN7EXAMPLE\n", encoding="utf-8")
+
+    result = _setup()
+
+    assert result.exit_code == 0, result.output
+    assert "look like they hold a secret" in result.output
+    assert "a first note was written" in result.output
+
+
+def test_a_search_that_finds_nothing_exits_nonzero(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def nothing() -> None:
+        return None
+
+    monkeypatch.setattr(setup_cmd, "_search_a_stored_memory", nothing)
+
+    result = _setup()
+
+    assert result.exit_code == 1
+    assert "found no memory" in result.output
+
+
+def test_a_store_an_agent_plugin_created_keeps_its_directory(home: Path) -> None:
+    """A plugin's server runs on built-in defaults and writes no config.json."""
+    _setup("--memory-dir", "~/.memtomem/memories")
+    (home / ".memtomem/config.json").unlink()
+
+    result = _mm("setup")
+
+    assert result.exit_code == 0, result.output
+    config = json.loads((home / ".memtomem/config.json").read_text(encoding="utf-8"))
+    assert config["indexing"]["memory_dirs"] == ["~/.memtomem/memories"]
+    assert config["embedding"]["provider"] == "none"
+    assert "already indexed" in result.output
+
+
+def test_fragment_only_settings_are_not_replaced(home: Path) -> None:
+    fragments = home / ".memtomem/config.d"
+    fragments.mkdir(parents=True)
+    (fragments / "a.json").write_text('{"search": {"default_top_k": 5}}', encoding="utf-8")
+
+    result = _mm("setup")
+
+    assert result.exit_code == 1
+    assert "nothing was changed" in result.output
+    assert not (home / ".memtomem/config.json").exists()
+
+
+# ── A model that could not be downloaded ──────────────────────────────
+
+
+def _blocked_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A store ``mm init`` set up for keyword search, with two notes in it."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+        args = ("init", "--non-interactive", "--provider", "onnx", "--model", "bge-m3")
+        assert _mm(*args, "--mcp", "skip").exit_code == 0
+    assert _mm("add", "purple walrus deploys").exit_code == 0
+
+
+def test_semantic_search_comes_on_when_the_model_loads(
+    home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
+) -> None:
+    _blocked_store(monkeypatch)
+    outside = home / "elsewhere.md"
+    outside.write_text("The kettle whistles at noon.\n", encoding="utf-8")
+    assert _mm("index", str(outside)).exit_code == 0
+
+    result = _mm("setup")
+
+    assert result.exit_code == 0, result.output
+    assert "Semantic search: on." in result.output
+    mismatch, coverage = _store_state()
+    assert mismatch is None
+    assert coverage == {"total": 2, "with_dense": 2}
+    assert not setup_state_path().exists()
+
+
+def test_a_model_that_is_still_blocked_changes_nothing(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _blocked_store(monkeypatch)
+    before = _files(home)
+    monkeypatch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+
+    result = _mm("setup")
+
+    assert result.exit_code == 0, result.output
+    assert f"still off, {BLOCKED}" in result.output
+    assert _files(home) == before
+
+
+def test_a_store_that_records_another_model_is_not_reset(
+    home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
+) -> None:
+    """Only a store stamped as holding no vectors may be stamped anew."""
+    import asyncio
+
+    from memtomem.cli.config_cmd import _fresh_effective_config
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    _blocked_store(monkeypatch)
+
+    async def restamp() -> None:
+        storage = SqliteBackend(_fresh_effective_config().storage, dimension=0)
+        await storage.initialize()
+        await storage.reset_embedding_meta(dimension=768, provider="ollama", model="nomic")
+        await storage.close()
+
+    asyncio.run(restamp())
+
+    result = _mm("setup")
+
+    assert "already records another model" in result.output
+    mismatch, _coverage = _store_state()
+    assert mismatch is not None and mismatch["stored"]["model"] == "nomic"
+
+
+def test_an_interrupted_switch_is_finished_by_the_next_run(
+    home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
+) -> None:
+    _blocked_store(monkeypatch)
+    real = setup_cmd._index
+
+    def interrupted(*_a, **_k):
+        raise RuntimeError("killed")
+
+    monkeypatch.setattr(setup_cmd, "_index", interrupted)
+    assert _mm("setup").exit_code == 1
+    assert "pending_model" in read_setup_state()
+    monkeypatch.setattr(setup_cmd, "_index", real)
+
+    result = _mm("setup")
+
+    assert "Semantic search: on." in result.output
+    assert _store_state()[1] == {"total": 1, "with_dense": 1}
+
+
+# ── Agents ────────────────────────────────────────────────────────────
+
+
+def test_one_line_per_agent_and_a_failure_does_not_fail_the_setup(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents = (
+        _agent("one", Outcome("connected", undo={"kind": "claude-plugin"})),
+        _agent("two", Outcome("already")),
+        _agent("three", Outcome("missing")),
+        _agent("four", Outcome("failed", "no network. Run: four add")),
+    )
+    monkeypatch.setattr(_agent_connect, "AGENTS", agents)
+
+    result = _setup()
+
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    start = lines.index("Agents:")
+    assert [" ".join(line.split()) for line in lines[start + 1 : start + 5]] == [
+        "One connected",
+        "Two already connected",
+        "Three not installed",
+        "Four failed: no network. Run: four add.",
+    ]
+    assert read_setup_state()["agents"] == {"one": {"kind": "claude-plugin"}}
+
+
+def test_undo_keeps_the_records_it_could_not_undo(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents = tuple(_agent(key, Outcome("connected", undo={"kind": key})) for key in ("a", "b"))
+    monkeypatch.setattr(_agent_connect, "AGENTS", agents)
+    _setup()
+    notes = _files(home / "memories")
+    monkeypatch.setattr(
+        _agent_connect, "undo", lambda record: "no network" if record["kind"] == "b" else None
+    )
+
+    result = _mm("setup", "--undo")
+
+    assert result.exit_code == 1
+    assert "A: disconnected" in result.output
+    assert "B: failed: no network" in result.output
+    assert read_setup_state()["agents"] == {"b": {"kind": "b"}}
+    assert _files(home / "memories") == notes
+
+
+def test_undo_with_nothing_recorded(home: Path) -> None:
+    result = _mm("setup", "--undo")
+
+    assert result.exit_code == 0
+    assert "Nothing to undo" in result.output
+
+
+def test_no_agents_leaves_them_alone(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_agent_connect, "connect", lambda _agent: pytest.fail("connected"))
+
+    assert _setup("--no-agents").exit_code == 0
