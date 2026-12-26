@@ -7,7 +7,8 @@ changes nothing and never adds a second server.
 
 Every change returns an ``undo`` record. A file edit is undone byte for byte
 while the file is still as it was written, and by removing only the entry after
-that.
+that. A server registered through an agent's CLI is removed only while its entry
+is the one that was added; otherwise undo names the command and leaves it.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 
 # Agent CLIs found on PATH, fixed arguments, no shell (B404).
@@ -56,8 +58,6 @@ class Agent:
     label: str
     installed: Callable[[], bool]
     connect: Callable[[], Outcome]
-    #: The file the agent's own CLI rewrites when it is connected, if it has one.
-    config_file: Callable[[], Path] | None = None
 
 
 # ── Running an agent's own CLI ────────────────────────────────────────
@@ -127,6 +127,21 @@ class _UnusableFile(Exception):
     pass
 
 
+def _replace_file(path: Path, new: bytes, *, read: bytes | None, mode: int) -> None:
+    """Write *new* to *path* unless it no longer holds *read*, the bytes it was made from."""
+    from memtomem.context._atomic import atomic_write_bytes
+
+    def unchanged() -> None:
+        try:
+            now = path.read_bytes()
+        except FileNotFoundError:
+            now = None
+        if now != read:
+            raise _UnusableFile("another program changed it at the same time")
+
+    atomic_write_bytes(path, new, mode=mode, before_replace=unchanged)
+
+
 def _read_object(path: Path) -> tuple[dict[str, Any], bytes | None]:
     """The JSON object in *path* and its bytes; an absent or empty file is ``{}``."""
     try:
@@ -161,8 +176,6 @@ def _names_memtomem(name: str, entry: object) -> bool:
 
 def _add_json_entry(path: Path, section: str, entry: dict[str, Any]) -> Outcome:
     """Add ``section.memtomem`` to the JSON file at *path*, keeping everything else."""
-    from memtomem.context._atomic import atomic_write_bytes
-
     shown = scrub_text(str(path))
     try:
         # Through a symlink to the real file: replacing the link would
@@ -185,8 +198,12 @@ def _add_json_entry(path: Path, section: str, entry: dict[str, Any]) -> Outcome:
             mode = target.stat().st_mode & 0o777
             backup = _back_up(target, raw)
         target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(target, text, mode=mode)
-    except OSError as exc:
+        _replace_file(target, text, read=raw, mode=mode)
+    except (OSError, _UnusableFile) as exc:
+        if backup is not None:
+            backup.unlink(missing_ok=True)
+        if isinstance(exc, _UnusableFile):
+            return Outcome("failed", f"{shown} was not changed: {exc}. Run mm setup again")
         return Outcome(
             "failed",
             f"{shown} could not be written ({exc.strerror or 'OS error'}). "
@@ -206,21 +223,24 @@ def _add_json_entry(path: Path, section: str, entry: dict[str, Any]) -> Outcome:
 
 
 def _undo_json(record: dict[str, Any]) -> str | None:
-    from memtomem.context._atomic import atomic_write_bytes
-
     path, section = Path(record["path"]), record["section"]
     backup = Path(record["backup"]) if record.get("backup") else None
     try:
-        raw = path.read_bytes()
+        # The record holds the resolved path, so a link there now is the user's.
+        if path.resolve() != path:
+            return f'{path}: it is a link now, so it was left. Remove its "memtomem" entry by hand'
+        data, raw = _read_object(path)
+        if raw is None:
+            return None  # The file is gone, and the entry with it.
+        mode = path.stat().st_mode & 0o777
         if _digest(raw) == record["written"]:
             if backup is None:
                 path.unlink()
                 return None
-            original = backup.read_bytes()
-            atomic_write_bytes(path, original, mode=path.stat().st_mode & 0o777)
-            backup.unlink()
-            return None
-        data, _raw = _read_object(path)
+            with contextlib.suppress(FileNotFoundError):
+                _replace_file(path, backup.read_bytes(), read=raw, mode=mode)
+                backup.unlink()
+                return None
         servers = data.get(section)
         if not isinstance(servers, dict) or "memtomem" not in servers:
             return None  # Already removed by hand.
@@ -230,11 +250,9 @@ def _undo_json(record: dict[str, Any]) -> str | None:
             )
         del servers["memtomem"]
         text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        atomic_write_bytes(path, text.encode("utf-8"), mode=path.stat().st_mode & 0o777)
+        _replace_file(path, text.encode("utf-8"), read=raw, mode=mode)
         return None
-    except FileNotFoundError:
-        return None
-    except (OSError, _UnusableFile) as exc:
+    except (OSError, RuntimeError, _UnusableFile) as exc:
         return f'{path}: {exc}. Remove its "memtomem" entry by hand'
 
 
@@ -261,6 +279,92 @@ def server_launch() -> tuple[str, list[str], dict[str, str]]:
 def _mcp_servers_entry() -> dict[str, Any]:
     command, args, env = server_launch()
     return {"command": command, "args": args, "env": env}
+
+
+# ── Agents connected through their own CLI ────────────────────────────
+
+
+def _config_files(client: str) -> list[Path]:
+    """The settings *client*'s CLI rewrites; the last one holds its MCP servers."""
+    if client == "claude":
+        folder = _claude_config_dir()
+        custom = os.environ.get("CLAUDE_CONFIG_DIR")
+        return [folder / "settings.json", (folder if custom else Path.home()) / ".claude.json"]
+    return {
+        "codex": lambda: [_codex_config()],
+        "agy": lambda: [Path.home() / ".gemini/config/mcp_config.json"],
+        "hermes": lambda: [_hermes_home() / "config.yaml"],
+        "openclaw": lambda: [Path.home() / ".openclaw/openclaw.json"],
+    }[client]()
+
+
+def _with_backups(files: Sequence[Path], change: Callable[[], Outcome]) -> Outcome:
+    """Copy *files*, run *change*, and keep the copies of those it rewrote.
+
+    Nothing is run when a copy cannot be made.
+    """
+    saved: list[tuple[Path, Path]] = []
+    try:
+        for path in files:
+            with contextlib.suppress(FileNotFoundError):
+                saved.append((path, _back_up(path, path.read_bytes())))
+    except OSError as exc:
+        for _path, backup in saved:
+            backup.unlink(missing_ok=True)
+        return Outcome(
+            "failed",
+            f"nothing was changed: {scrub_text(str(path))} could not be backed up "
+            f"({exc.strerror or 'OS error'}). Fix that, then run mm setup again",
+        )
+    outcome = change()
+    kept = []
+    for path, backup in saved:
+        if _same_bytes(path, backup):
+            backup.unlink()
+        else:
+            kept.append({"path": str(path), "backup": str(backup)})
+    if not kept:
+        return outcome
+    if outcome.undo is not None:
+        outcome.undo.setdefault("config_backups", []).extend(kept)
+        return outcome
+    names = ", ".join(scrub_text(item["backup"]) for item in kept)
+    return Outcome(outcome.status, f"{outcome.detail}. Its settings from before: {names}")
+
+
+def _same_bytes(path: Path, backup: Path) -> bool:
+    try:
+        return path.read_bytes() == backup.read_bytes()
+    except OSError:
+        return False
+
+
+def _undo_record(kind: str, **more: Any) -> dict[str, Any]:
+    client = kind.partition("-")[0]
+    record = {"kind": kind, "files": [str(path) for path in _config_files(client)], **more}
+    if kind.endswith("-mcp"):
+        with contextlib.suppress(_UnusableFile):
+            record["entry"] = _registered_servers(client).get("memtomem")
+    return record
+
+
+def _registered_servers(client: str) -> dict[str, Any]:
+    """The MCP servers *client* has now; raises when that cannot be told."""
+    if client == "openclaw":
+        ran = _run(("openclaw", "mcp", "list", "--json"))
+        if not ran.ok:
+            raise _UnusableFile(ran.reason)
+        try:
+            servers = json.loads(ran.stdout)
+        except ValueError as exc:
+            raise _UnusableFile("`openclaw mcp list --json` printed no JSON") from exc
+    elif client == "codex":
+        servers = _codex_settings().get("mcp_servers", {})
+    else:
+        servers = _read_object(_config_files(client)[-1])[0].get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise _UnusableFile("its MCP servers are not a table of names")
+    return servers
 
 
 # ── Claude Code ───────────────────────────────────────────────────────
@@ -307,6 +411,21 @@ def _install_plugin(
     The fallback uses the plugin's own launch command. The doctor accepts it:
     a plugin installed later is recognised as the same server.
     """
+    plugin_files = _config_files(client)[:1]
+    return _with_backups(
+        plugin_files,
+        lambda: _run_install(client, marketplace_added, add, install, fallback, plugin_files),
+    )
+
+
+def _run_install(
+    client: str,
+    marketplace_added: bool,
+    add: Sequence[str],
+    install: Sequence[str],
+    fallback: Sequence[str],
+    backed_up: Sequence[Path],
+) -> Outcome:
     ran = _run(add, timeout=_INSTALL_TIMEOUT_S) if add else _Ran(True)
     if ran.ok:
         ran = _run(install, timeout=_INSTALL_TIMEOUT_S)
@@ -316,19 +435,23 @@ def _install_plugin(
     if state is not None and state.status == "already":
         return Outcome(
             "connected",
-            undo={"kind": f"{client}-plugin", "marketplace": not marketplace_added},
+            undo=_undo_record(f"{client}-plugin", marketplace=not marketplace_added),
         )
     if state is not None:
         return state
-    manual = _run(fallback)
-    if manual.ok:
-        return Outcome(
-            "connected",
-            f"tools only, without the workflow skills: the plugin was not installed ({ran.reason})",
-            undo={"kind": f"{client}-mcp"},
-        )
-    commands = " && ".join(_command_line(argv) for argv in (add, install) if argv)
-    return Outcome("failed", f"{ran.reason}. Run: {commands}")
+
+    def register() -> Outcome:
+        if _run(fallback).ok:
+            return Outcome(
+                "connected",
+                "tools only, without the workflow skills: the plugin was not installed "
+                f"({ran.reason})",
+                undo=_undo_record(f"{client}-mcp"),
+            )
+        commands = " && ".join(_command_line(argv) for argv in (add, install) if argv)
+        return Outcome("failed", f"{ran.reason}. Run: {commands}")
+
+    return _with_backups([f for f in _config_files(client) if f not in backed_up], register)
 
 
 def _claude_marketplace_known() -> bool:
@@ -372,12 +495,20 @@ def _codex_config() -> Path:
     return _codex_home() / "config.toml"
 
 
-def _codex_marketplace_known() -> bool:
+def _codex_settings() -> dict[str, Any]:
     import tomllib
 
-    with contextlib.suppress(OSError, ValueError):
-        data = tomllib.loads(_codex_config().read_text(encoding="utf-8"))
-        return "memtomem" in data.get("marketplaces", {})
+    try:
+        return tomllib.loads(_codex_config().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise _UnusableFile("config.toml cannot be read") from exc
+
+
+def _codex_marketplace_known() -> bool:
+    with contextlib.suppress(_UnusableFile):
+        return "memtomem" in _codex_settings().get("marketplaces", {})
     return False
 
 
@@ -448,13 +579,40 @@ def _opencode_dir() -> Path:
     return (Path(base) if base else Path.home() / ".config") / "opencode"
 
 
+def _read_jsonc(path: Path) -> dict[str, Any]:
+    """The object in *path*, which may hold comments and trailing commas."""
+    try:
+        text = path.read_text(encoding="utf-8")
+        # Strings are matched first, so a // or a comma inside one is kept.
+        string = r'("(?:\\.|[^"\\])*")'
+        text = re.sub(string + r"|//[^\n]*|/\*.*?\*/", lambda m: m[1] or " ", text, flags=re.S)
+        text = re.sub(string + r"|,(?=\s*[}\]])", lambda m: m[1] or "", text)
+        data = json.loads(text) if text.strip() else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise _UnusableFile("it cannot be read as JSON") from exc
+    if not isinstance(data, dict):
+        raise _UnusableFile("it is not a JSON object")
+    return data
+
+
 def _connect_opencode() -> Outcome:
-    # OpenCode merges every one of these files; a commented one is only searched.
-    for name in ("config.json", "opencode.json", "opencode.jsonc"):
-        with contextlib.suppress(OSError, UnicodeDecodeError):
-            text = (_opencode_dir() / name).read_text(encoding="utf-8")
-            if "opencode-memtomem" in text or '"memtomem"' in text:
-                return Outcome("already")
+    for name in ("config.json", "opencode.json", "opencode.jsonc"):  # OpenCode merges them all.
+        path = _opencode_dir() / name
+        try:
+            data = _read_jsonc(path)
+        except _UnusableFile as exc:
+            return Outcome(
+                "failed",
+                f"{scrub_text(str(path))}: {exc}, so whether memtomem is registered is unknown. "
+                "Fix it, then run mm setup again",
+            )
+        servers = data.get("mcp")
+        if "opencode-memtomem" in json.dumps(data.get("plugin")) or (
+            isinstance(servers, dict) and any(_names_memtomem(k, v) for k, v in servers.items())
+        ):
+            return Outcome("already")
     command, args, env = server_launch()
     return _add_json_entry(
         _opencode_dir() / "opencode.json",
@@ -493,10 +651,14 @@ def _hermes_registered() -> bool:
 def _connect_hermes() -> Outcome:
     if _hermes_registered():
         return Outcome("already")
+    return _with_backups(_config_files("hermes"), _install_hermes)
+
+
+def _install_hermes() -> Outcome:
     install = ("hermes", "plugins", "install", "memtomem", "--enable")
     ran = _run(install, timeout=_INSTALL_TIMEOUT_S)
     if _hermes_registered():
-        return Outcome("connected", undo={"kind": "hermes-plugin"})
+        return Outcome("connected", undo=_undo_record("hermes-plugin"))
     return Outcome(
         "failed",
         f"{ran.reason or 'the plugin is not installed'}. "
@@ -507,13 +669,23 @@ def _connect_hermes() -> Outcome:
 def _connect_openclaw() -> Outcome:
     if (Path.home() / ".openclaw/extensions/memtomem").exists():
         return Outcome("already")
-    if _run(("openclaw", "mcp", "show", "memtomem", "--json")).ok:
+    try:
+        servers = _registered_servers("openclaw")
+    except _UnusableFile as exc:
+        return Outcome("failed", f"{exc}, so nothing was changed. Run: openclaw mcp doctor")
+    if any(_names_memtomem(name, value) for name, value in servers.items()):
         return Outcome("already")
+    return _with_backups(_config_files("openclaw"), _register_openclaw)
+
+
+def _register_openclaw() -> Outcome:
     entry = _mcp_servers_entry()
     entry["env"] |= {"PYTHON_DOTENV_DISABLED": "1"}
     ran = _run(("openclaw", "mcp", "set", "memtomem", json.dumps(entry)))
     if ran.ok:
-        return Outcome("connected", "restart the Gateway to load it", undo={"kind": "openclaw-mcp"})
+        return Outcome(
+            "connected", "restart the Gateway to load it", undo=_undo_record("openclaw-mcp")
+        )
     return Outcome("failed", f"{ran.reason}. Run: openclaw mcp doctor")
 
 
@@ -522,32 +694,14 @@ def _on_path(name: str) -> Callable[[], bool]:
 
 
 AGENTS: tuple[Agent, ...] = (
-    Agent(
-        "claude",
-        "Claude Code",
-        _on_path("claude"),
-        connect_claude,
-        lambda: _claude_config_dir() / "settings.json",
-    ),
-    Agent("codex", "Codex CLI", _on_path("codex"), _connect_codex, _codex_config),
+    Agent("claude", "Claude Code", _on_path("claude"), connect_claude),
+    Agent("codex", "Codex CLI", _on_path("codex"), _connect_codex),
     Agent("cursor", "Cursor", _cursor_installed, _connect_cursor),
     Agent("agy", "Antigravity CLI", _on_path("agy"), _connect_agy),
     Agent("opencode", "OpenCode", _on_path("opencode"), _connect_opencode),
     Agent("kimi", "Kimi Code", _kimi_installed, _connect_kimi),
-    Agent(
-        "hermes",
-        "Hermes Agent",
-        _on_path("hermes"),
-        _connect_hermes,
-        lambda: _hermes_home() / "config.yaml",
-    ),
-    Agent(
-        "openclaw",
-        "OpenClaw",
-        _on_path("openclaw"),
-        _connect_openclaw,
-        lambda: Path.home() / ".openclaw/openclaw.json",
-    ),
+    Agent("hermes", "Hermes Agent", _on_path("hermes"), _connect_hermes),
+    Agent("openclaw", "OpenClaw", _on_path("openclaw"), _connect_openclaw),
 )
 
 _UNDO_COMMANDS: dict[str, tuple[tuple[str, ...], ...]] = {
@@ -571,59 +725,52 @@ def connect(agent: Agent) -> Outcome:
     try:
         if not agent.installed():
             return Outcome("missing")
-        before = _read_bytes(agent.config_file)
-        outcome = agent.connect()
+        return agent.connect()
     except Exception as exc:
         return Outcome("failed", f"{type(exc).__name__}: {scrub_text(str(exc))[:200]}")
-    if outcome.undo is None or before is None or agent.config_file is None:
-        return outcome
-    path = agent.config_file()
-    if _read_bytes(agent.config_file) == before:
-        return outcome
-    with contextlib.suppress(OSError):
-        backup = _back_up(path, before)
-        outcome.undo["config_backup"] = {"path": str(path), "backup": str(backup)}
-    return outcome
-
-
-def _read_bytes(path_of: Callable[[], Path] | None) -> bytes | None:
-    if path_of is None:
-        return None
-    try:
-        return path_of().read_bytes()
-    except OSError:
-        return None
 
 
 def kept_backup(record: dict[str, Any]) -> str | None:
-    """Drop the config copy of an undone connection, or name it when it still differs.
+    """Drop the config copies of an undone connection, or name those that still differ.
 
     The agent's CLI removed the connection, which can leave the file worded
     differently from before. Only then is the copy worth keeping.
     """
-    saved = record.get("config_backup")
-    if not isinstance(saved, dict):
-        return None
-    backup = Path(saved["backup"])
-    try:
-        if backup.read_bytes() == Path(saved["path"]).read_bytes():
+    kept = []
+    for saved in record.get("config_backups", []):
+        backup = Path(saved["backup"])
+        if _same_bytes(Path(saved["path"]), backup):
             backup.unlink()
-            return None
-    except OSError:
-        pass
-    return str(backup) if backup.exists() else None
+        elif backup.exists():
+            kept.append(str(backup))
+    return ", ".join(kept) or None
 
 
 def undo(record: dict[str, Any]) -> str | None:
     """Reverse one recorded change; the reason when it could not be done."""
-    kind = record.get("kind")
+    kind = str(record.get("kind"))
     if kind == "json":
         return _undo_json(record)
-    commands = _UNDO_COMMANDS.get(str(kind))
+    commands = _UNDO_COMMANDS.get(kind)
     if commands is None:
-        return f"unknown record {scrub_text(str(kind))}"
-    if record.get("marketplace") and str(kind) in _MARKETPLACE_REMOVE:
-        commands = (*commands, _MARKETPLACE_REMOVE[str(kind)])
+        return f"unknown record {scrub_text(kind)}"
+    by_hand = f"so it was left. To remove it, run: {_command_line(commands[0])}"
+    client = kind.partition("-")[0]
+    if [str(path) for path in _config_files(client)] != record.get("files"):
+        return f"its settings are not in the folder mm setup connected it in, {by_hand}"
+    # A plugin id names its marketplace too. A server is only a name, which the
+    # user may have given to another one since.
+    if kind.endswith("-mcp"):
+        try:
+            servers = _registered_servers(client)
+        except _UnusableFile as exc:
+            return f"its MCP servers cannot be read ({exc}), {by_hand}"
+        if "memtomem" not in servers:
+            return None  # Already removed by hand.
+        if servers["memtomem"] != record.get("entry"):
+            return f'its "memtomem" entry was edited since, {by_hand}'
+    if record.get("marketplace") and kind in _MARKETPLACE_REMOVE:
+        commands = (*commands, _MARKETPLACE_REMOVE[kind])
     for argv in commands:
         ran = _run(argv, timeout=_INSTALL_TIMEOUT_S)
         if not ran.ok:

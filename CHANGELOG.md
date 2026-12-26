@@ -59,7 +59,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   real search; it exits 1 when that finds nothing. It prints one line per agent for Claude Code,
   Codex CLI, Cursor, Antigravity CLI, OpenCode, Kimi Code, Hermes Agent and OpenClaw. An existing
   store keeps its settings, and an agent that already has memtomem is left alone, so it can be run
-  again. `mm setup --undo` disconnects the agents it connected and keeps memories and settings.
+  again. `mm setup --undo` disconnects the agents it connected and keeps memories and settings; a
+  registration that was changed since is left, with the command that removes it.
   When an earlier setup fell back to keyword search because the model was blocked, `mm setup` turns
   semantic search on once the model can be loaded.
 
@@ -220,7 +221,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   on later. A store that already holds chunks under a model keeps its settings.
 
 - **`mm index <file>` and `mem_index` say so when a file's type is not indexed.** Naming a file
-  with an unsupported extension, such as `notes.jsonl`, printed `Indexed 1 file(s): 0 new` and
+  of a type no chunker takes, such as `notes.jsonl`, printed `Indexed 1 file(s): 0 new` and
   exited 0, although nothing in it could be found. It now prints `Not indexed`, with the setting
   that opts the extension in, and exits 1; `mem_index` returns an error. A directory still skips
   such files, and a debounced index reports them as skipped.
