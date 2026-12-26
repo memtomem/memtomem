@@ -1624,6 +1624,166 @@ class TestOffloadedValidationSupersession:
         )
         assert cfg_path.exists()
 
+    @pytest.mark.skipif(
+        os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="mode 000 must refuse a read",
+    )
+    async def test_restored_permission_get_does_not_overwrite_concurrent_runtime_patch(
+        self, home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        """#4448: chmod leaves the signature unchanged, so generation/error CAS must catch it."""
+        import memtomem.chunking.bounded as bounded
+
+        cfg_path = _write_config(home, {"search": {"default_top_k": 12}})
+        app.state.config = _hot_reload._build_fresh_config()
+        app.state.config_signature = _hot_reload.current_signature()
+        app.state.last_reload_error = None
+
+        _write_config(home, {"search": {"default_top_k": 14}})
+        cfg_path.chmod(0)
+        try:
+            err_resp = await client.get("/api/config")
+            assert err_resp.status_code == 200
+            assert err_resp.json()["config_reload_error"] is not None
+        finally:
+            cfg_path.chmod(0o600)
+
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        def _validate(*_args: object, **_kwargs: object) -> None:
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                assert release.wait(10), "test deadlock: release was never set"
+
+        monkeypatch.setattr(bounded, "validate_budget_configuration", _validate)
+
+        get_task = asyncio.create_task(client.get("/api/config"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10), "GET never reached validation"
+
+            patch_resp = await client.patch(
+                "/api/config?persist=false",
+                json={"search": {"default_top_k": 17}},
+            )
+            assert patch_resp.status_code == 200, patch_resp.text
+            assert app.state.config.search.default_top_k == 17
+        finally:
+            release.set()
+            get_resp = await get_task
+
+        assert get_resp.status_code == 200
+        assert len(calls) == 3  # GET reload + PATCH reload + PATCH apply_runtime_config_changes
+        assert _hot_reload.get_reload_error(app) is None
+        assert app.state.config.search.default_top_k == 17
+
+    @pytest.mark.skipif(
+        os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="mode 000 must refuse a read",
+    )
+    async def test_superseded_permission_recovery_failure_is_dropped(
+        self, home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A slower recovery that fails after another already succeeded must not re-raise 409."""
+        import memtomem.chunking.bounded as bounded
+
+        cfg_path = _write_config(home, {"search": {"default_top_k": 12}})
+        app.state.config = _hot_reload._build_fresh_config()
+        app.state.config_signature = _hot_reload.current_signature()
+        app.state.last_reload_error = None
+
+        _write_config(home, {"search": {"default_top_k": 14}})
+        cfg_path.chmod(0)
+        try:
+            assert (await client.get("/api/config")).json()["config_reload_error"] is not None
+        finally:
+            cfg_path.chmod(0o600)
+
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        def _validate(*_args: object, **_kwargs: object) -> None:
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                assert release.wait(10), "test deadlock: release was never set"
+                raise ValueError("stale recovery failure")
+
+        monkeypatch.setattr(bounded, "validate_budget_configuration", _validate)
+
+        get_task = asyncio.create_task(_hot_reload.reload_if_stale(app))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10), "A never reached validation"
+
+            patch_resp = await client.patch(
+                "/api/config?persist=false",
+                json={"search": {"default_top_k": 17}},
+            )
+            assert patch_resp.status_code == 200, patch_resp.text
+        finally:
+            release.set()
+            assert await get_task is False
+
+        assert len(calls) == 3  # task reload + PATCH reload + PATCH apply_runtime_config_changes
+        assert _hot_reload.get_reload_error(app) is None
+        assert app.state.config.search.default_top_k == 17
+
+    @pytest.mark.skipif(
+        os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="mode 000 must refuse a read",
+    )
+    async def test_superseded_permission_recovery_yields_to_newer_failure(
+        self, home: Path, app, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A slower recovery that fails or succeeds must not overwrite a newer failure."""
+        import memtomem.chunking.bounded as bounded
+
+        cfg_path = _write_config(home, {"search": {"default_top_k": 12}})
+        app.state.config = _hot_reload._build_fresh_config()
+        app.state.config_signature = _hot_reload.current_signature()
+        app.state.last_reload_error = None
+
+        _write_config(home, {"search": {"default_top_k": 14}})
+        cfg_path.chmod(0)
+        try:
+            assert await _hot_reload.reload_if_stale(app) is False
+            assert _hot_reload.get_reload_error(app) is not None
+        finally:
+            cfg_path.chmod(0o600)
+
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        def _validate(*_args: object, **_kwargs: object) -> None:
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                assert release.wait(10), "test deadlock: release was never set"
+                return
+            raise ValueError("newer recovery failure")
+
+        monkeypatch.setattr(bounded, "validate_budget_configuration", _validate)
+
+        task_a = asyncio.create_task(_hot_reload.reload_if_stale(app))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10), "A never reached validation"
+            assert await _hot_reload.reload_if_stale(app) is False
+            newer = _hot_reload.get_reload_error(app)
+            assert newer is not None and newer.message == "ValueError: newer recovery failure"
+        finally:
+            release.set()
+            assert await task_a is False
+
+        assert len(calls) == 2
+        current = _hot_reload.get_reload_error(app)
+        assert current is not None
+        assert current.message == "ValueError: newer recovery failure"
+        assert app.state.config.search.default_top_k == 12
+
 
 class TestReloadErrorReleaseIsCompositeAware:
     """A banner must be released by a fix in *any* layer the reload reads.
