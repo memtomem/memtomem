@@ -352,8 +352,8 @@ def test_header_row_takes_its_narrow_screen_alignment(
     assert header.evaluate(read) == ["center", _token(page, "--space-1", "margin-bottom")]
 
 
-def test_smallest_text_is_raised_in_settings_only(page: Page, mm_web_url: str) -> None:
-    """Connections shares the pane classes, and its content keeps its sizes."""
+def test_smallest_text_is_raised_in_the_two_pane_tabs_only(page: Page, mm_web_url: str) -> None:
+    """The classes are shared with tabs that keep their own sizes."""
     _boot(page, mm_web_url)
     sizes = page.evaluate(
         """() => { const read = parent => ['btn-xs', 'muted-sm', 'help-tip', 'tab-help-bar-dismiss']
@@ -367,8 +367,7 @@ def test_smallest_text_is_raised_in_settings_only(page: Page, mm_web_url: str) -
                   settings: read(pane('settings'))}; }"""
     )
     floor = _token(page, "--text-xs", "font-size")
-    assert sizes["settings"] == [floor] * 5
-    assert sizes["connections"] == sizes["shared"]
+    assert sizes["settings"] == sizes["connections"] == [floor] * 5
     assert sizes["shared"] != sizes["settings"]
 
 
@@ -550,7 +549,7 @@ def test_config_guide_clears_the_stuck_toolbar(
     assert stops[0]["top"] == pytest.approx(stops[1]["top"], abs=0.5)
 
 
-@pytest.mark.parametrize("width", [390, 1280])
+@pytest.mark.parametrize("width", [761, 1280])
 def test_connections_control_bar_sticks_to_the_top_of_the_pane(
     page: Page, mm_web_url: str, width: int
 ) -> None:

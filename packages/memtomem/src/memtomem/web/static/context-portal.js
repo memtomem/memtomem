@@ -355,7 +355,7 @@ function _ctxPortalRenderHeadingChips() {
 
   // rank 13: a legend decoding the two color/glyph systems used on each card —
   // the per-runtime traffic-light dots (color = install state) and the inventory
-  // emoji (glyph = artifact type). Reuses the app's ``.graph-legend`` language and
+  // icon (shape = artifact type). Reuses the app's ``.graph-legend`` language and
   // the EXACT ``.ctx-portal-row-light--*`` swatches so the colors match the row
   // dots 1:1. The runtime order behind the dots is already discoverable from the
   // Runtimes row above (Claude · Antigravity · Codex · Kimi via _ctxPortalRuntimeLabel).
@@ -365,7 +365,7 @@ function _ctxPortalRenderHeadingChips() {
     { state: 'registered', key: 'settings.ctx.portal_legend_registered' },
   ].map(d => `<span class="graph-legend-item"><span class="ctx-portal-row-light ctx-portal-row-light--${d.state}"></span>${escapeHtml(t(d.key))}</span>`).join('');
   const legendCounts = _CTX_PORTAL_COUNT_TYPES.map(c =>
-    `<span class="graph-legend-item"><span aria-hidden="true">${c.icon}</span>${escapeHtml(t(c.labelKey))}</span>`
+    `<span class="graph-legend-item">${_ctxPortalCountIcon(c)}${escapeHtml(t(c.labelKey))}</span>`
   ).join('');
 
   container.innerHTML = `
@@ -409,11 +409,15 @@ function _ctxPortalRenderHeadingChips() {
 }
 
 const _CTX_PORTAL_COUNT_TYPES = [
-  { key: 'skills', icon: '🧩', labelKey: 'settings.nav.ctx_skills' },
-  { key: 'commands', icon: '⌘', labelKey: 'settings.nav.ctx_commands' },
-  { key: 'agents', icon: '🤖', labelKey: 'settings.nav.ctx_agents' },
-  { key: 'mcp-servers', icon: '🔌', labelKey: 'settings.nav.ctx_mcp_servers' },
+  { key: 'skills', icon: 'puzzle', labelKey: 'settings.nav.ctx_skills' },
+  { key: 'commands', icon: 'command', labelKey: 'settings.nav.ctx_commands' },
+  { key: 'agents', icon: 'bot', labelKey: 'settings.nav.ctx_agents' },
+  { key: 'mcp-servers', icon: 'plug', labelKey: 'settings.nav.ctx_mcp_servers' },
 ];
+
+function _ctxPortalCountIcon(ct) {
+  return typeof window.uiIcon === 'function' ? window.uiIcon(ct.icon, 'ui-icon-sm') : '';
+}
 
 function _ctxPortalTotalCount(scope) {
   if (!scope || !scope.counts) return 0;
@@ -900,7 +904,7 @@ function _ctxPortalCountsHtml(scope) {
   const chips = _CTX_PORTAL_COUNT_TYPES.map(ct => {
     const n = scope.counts[ct.key] || 0;
     const title = escapeHtml(t(ct.labelKey));
-    return `<span class="ctx-portal-count" title="${title}">${ct.icon} ${n}</span>`;
+    return `<span class="ctx-portal-count" title="${title}">${_ctxPortalCountIcon(ct)}<span class="sr-only">${title}</span> ${n}</span>`;
   }).join('');
   return `<div class="ctx-portal-counts">${chips}</div>`;
 }
