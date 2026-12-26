@@ -107,6 +107,7 @@
     ".diff-add { background: rgba(76, 175, 125, 0.15) }": 1,
     ".diff-del { background: rgba(224, 90, 90, 0.15) }": 1,
     ".diff-view { font-size: 0.78rem }": 1,
+    ".dirty-badge { font-size: 0.72rem }": 1,
     ".doc-chunk-block { border-radius: 4px }": 1,
     ".doc-chunk-block { font-size: 0.82rem }": 1,
     ".doc-chunk-edit-btn { font-size: 0.7rem }": 1,

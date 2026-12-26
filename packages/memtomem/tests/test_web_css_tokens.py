@@ -18,77 +18,95 @@ import re
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
+import tinycss2
 
 import memtomem.web
 
 STYLE = Path(memtomem.web.__file__).with_name("static") / "style.css"
 LISTED = Path(__file__).with_name("web_css_literals.json")
 
-HEX = re.compile(r"#[0-9a-f]{3,8}\b")
-COLOR_FUNCTION = re.compile(r"(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(")
-LENGTH = re.compile(
-    r"(?<![\w.#-])(?:\d+\.?\d*|\.\d+)(?:[a-z]+|%)"
-    r"|(?<![\w-])(?:xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)(?![\w-])"
-)
-NUMBER = re.compile(r"(?<![\w-])(?:\d+\.?\d*|\.\d+)")
 FONT = re.compile(r"font(-size)?")
 RADIUS = re.compile(r"border(-[a-z]+)*-radius")
 # A pill and a circle are shapes, not sizes.
 SHAPES = {"999px", "50%"}
+SIZE_WORDS = set("xx-small x-small small medium large x-large xx-large smaller larger".split())
+COLOR_FUNCTIONS = set("rgb rgba hsl hsla hwb lab lch oklab oklch color".split())
 # The blocks that define the tokens, and nothing that only starts like them.
 TOKEN_BLOCK = re.compile(r"(?:@[^|]+ \| )?:root(?:\[[^\]]*\])?")
-# Comments, strings and unquoted URLs: what is inside them is not syntax.
-OPAQUE = re.compile(r"""/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\([^"')]*\)""", re.S)
+# At-rules whose body is a list of rules; the body of the others is declarations.
+NESTING = {"media", "supports", "container", "layer", "keyframes", "-webkit-keyframes"}
 
 
-def _declarations(css: str) -> Iterator[tuple[str, str, str]]:
-    """Yield (rule, property, value), with the enclosing at-rules in ``rule``."""
-    css = OPAQUE.sub(
-        lambda m: " " if m[0].startswith("/*") else re.sub(r"[{};:#]|/\*|\*/", "_", m[0]), css
-    )
-    stack: list[str] = []
-    text = ""
-    for part in re.split(r"([{};])", css):
-        if part not in {"{", "}", ";"}:
-            text = " ".join(part.split())
-            continue
-        if part == "{":
-            stack.append(text)
-        else:
-            name, colon, value = text.partition(":")
-            if stack and colon:
-                yield " | ".join(stack), name.strip().lower(), value.strip().lower()
-            if part == "}":
-                stack.pop()
-        text = ""
-    assert not stack, "unbalanced braces"
+def _text(nodes: list[Any]) -> str:
+    return " ".join(tinycss2.serialize(nodes).split())
 
 
-def _color_functions(value: str) -> Iterator[str]:
-    """Color functions with their own channels; ``rgba(var(--accent-rgb), .1)`` has none."""
-    for start in COLOR_FUNCTION.finditer(value):
-        depth, end = 1, start.end()
-        while depth and end < len(value):
-            depth += {"(": 1, ")": -1}.get(value[end], 0)
-            end += 1
-        call = value[start.start() : end]
-        if len(NUMBER.findall(re.sub(r"var\([^()]*\)", "", call))) > 1:
-            yield call
+def _declarations(nodes: list[Any], outer: tuple[str, ...] = ()) -> Iterator[tuple[str, Any]]:
+    """Yield (rule, declaration), with the enclosing at-rules in ``rule``."""
+    for node in nodes:
+        assert node.type != "error", f"line {node.source_line}: {node.message}"
+        if node.type == "declaration":
+            yield " | ".join(outer), node
+        elif node.type == "at-rule" and node.content is not None:
+            name = f"@{node.lower_at_keyword} {_text(node.prelude)}".strip()
+            parse = (
+                tinycss2.parse_rule_list
+                if node.lower_at_keyword in NESTING
+                else tinycss2.parse_blocks_contents
+            )
+            inner = parse(node.content, skip_comments=True, skip_whitespace=True)
+            yield from _declarations(inner, (*outer, name))
+        elif node.type == "qualified-rule":
+            inner = tinycss2.parse_blocks_contents(
+                node.content, skip_comments=True, skip_whitespace=True
+            )
+            yield from _declarations(inner, (*outer, _text(node.prelude)))
+
+
+def _own_channels(arguments: list[Any]) -> int:
+    """Numbers a color function states itself; ``rgba(var(--accent-rgb), .1)`` has one."""
+    count = 0
+    for node in arguments:
+        if node.type in {"number", "percentage", "dimension"}:
+            count += 1
+        elif node.type == "function":
+            count += _own_channels(node.arguments)
+        elif node.type == "() block":
+            count += _own_channels(node.content)
+    return count
+
+
+def _hits(nodes: list[Any], *, font: bool, radius: bool) -> Iterator[str]:
+    for node in nodes:
+        text = _text([node]).lower()
+        if node.type == "hash":
+            yield text
+        elif node.type == "function":
+            if node.lower_name in COLOR_FUNCTIONS and _own_channels(node.arguments) > 1:
+                yield text
+            else:
+                yield from _hits(node.arguments, font=font, radius=radius)
+        elif node.type == "() block":
+            yield from _hits(node.content, font=font, radius=radius)
+        elif node.type in {"dimension", "percentage"}:
+            if font or (radius and text not in SHAPES):
+                yield text
+        elif node.type == "ident" and font and node.lower_value in SIZE_WORDS:
+            yield text
 
 
 def _literals(css: str) -> Counter[str]:
     found: Counter[str] = Counter()
-    for rule, name, value in _declarations(css):
+    sheet = tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True)
+    for rule, declaration in _declarations(sheet):
+        name = declaration.lower_name
         if name.startswith("--") and TOKEN_BLOCK.fullmatch(rule):
             continue
-        hits = HEX.findall(value) + list(_color_functions(value))
-        if FONT.fullmatch(name):
-            hits += LENGTH.findall(value)
-        elif RADIUS.fullmatch(name):
-            hits += [hit for hit in LENGTH.findall(value) if hit not in SHAPES]
-        for hit in hits:
+        font, radius = bool(FONT.fullmatch(name)), bool(RADIUS.fullmatch(name))
+        for hit in _hits(declaration.value, font=font, radius=radius):
             found[f"{rule} {{ {name}: {hit} }}"] += 1
     return found
 
@@ -111,7 +129,7 @@ def _check(css: str) -> None:
 
 def test_every_literal_is_listed() -> None:
     css = STYLE.read_text(encoding="utf-8")
-    assert sum(1 for _ in _declarations(css)) > 5000
+    assert sum(1 for _ in _declarations(tinycss2.parse_stylesheet(css, True, True))) > 5000
     _check(css)
 
 
@@ -133,6 +151,10 @@ def test_every_literal_is_listed() -> None:
         pytest.param("", ".new { color: color(display-p3 1 0 0) }", id="color-function"),
         pytest.param("", ".new { color: rgb(calc(255 - 1) 0 0) }", id="nested-function"),
         pytest.param("", ".new { color: rgba(0, 0, 0, var(--a)) }", id="own-channels"),
+        pytest.param(
+            "", ".new { color: rgba(var(--accent-rgb, 255, 0, 0), .12) }", id="channel-fallback"
+        ),
+        pytest.param("", ".new { color: #abc", id="unclosed-rule"),
         pytest.param("", ":root .new { --mine: #abc }", id="below-root"),
         pytest.param("", ":root, .new { --mine: #abc }", id="root-and-more"),
         pytest.param("", ".new { font-size: 50% }", id="size-like-a-shape"),
@@ -154,5 +176,6 @@ def test_tokens_and_shapes_are_not_literals() -> None:
     css = """:root { --text-xs: 0.786rem; --accent: #4f46e5 }
       .a { font-size: var(--text-xs); border-radius: 999px; color: rgba(var(--accent-rgb), 0.1);
            border-radius: 0; padding: 3px; font: inherit }
-      .b::before { content: "#abc"; background: url(data:image/svg+xml;fill=#abc) }"""
+      .b::before { content: "#abc"; background: url(data:image/svg+xml;fill=#abc) }
+      .c { font: var(--text-xs) "Small"; background: URL(data:image/svg+xml,%3Csvg%3E#abc) }"""
     assert _literals(css) == Counter()

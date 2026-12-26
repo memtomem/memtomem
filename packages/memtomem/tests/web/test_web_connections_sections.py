@@ -8,6 +8,9 @@ control, and text and controls that stay readable and inside the pane.
 
 from __future__ import annotations
 
+import copy
+import re
+
 import pytest
 from playwright.sync_api import Page, expect
 
@@ -327,21 +330,56 @@ def test_focus_ring_is_drawn_inside_the_box(
     assert [r for r in rings if r["style"] == "none" or r["width"] < 2 or not r["inside"]] == []
 
 
-def test_drop_target_and_deep_link_marks_are_drawn_inside_the_group(
-    page: Page, mm_web_url: str
-) -> None:
+def test_drop_mark_shows_inside_the_group_while_dragging(page: Page, mm_web_url: str) -> None:
     _start(page, mm_web_url)
     _show(page, "ctx-skills")
-    offset, width, shadows = page.evaluate(
-        """() => { const head = document.querySelector('.ctx-scope-summary');
-          head.classList.add('ctx-drop-target--over');
-          const cs = getComputedStyle(head), card = document.querySelector('.ctx-card');
-          card.classList.add('ctx-card--highlight');
-          return [parseFloat(cs.outlineOffset), parseFloat(cs.outlineWidth),
-                  card.getAnimations()[0].effect.getKeyframes().map(k => k.boxShadow)]; }"""
+    page.locator(".ctx-list-show-all input").check()
+    target = page.locator('.ctx-scope-group[data-scope-id="alpha"] > .ctx-scope-summary')
+    expect(target).to_be_visible()
+    page.locator('.ctx-card[draggable="true"]').first.hover()
+    page.mouse.down()
+    target.hover()
+    target.hover()  # the first move only starts the drag
+    expect(target).to_have_class(re.compile("ctx-drop-target--over"))
+    style, width, offset = target.evaluate(
+        "el => { const cs = getComputedStyle(el);"
+        " return [cs.outlineStyle, parseFloat(cs.outlineWidth), parseFloat(cs.outlineOffset)]; }"
     )
-    assert width == 2 and offset <= -width
+    assert (style, width) == ("dashed", 2) and offset <= -width
+    page.mouse.move(2, 798)
+    page.mouse.up()
+    expect(target).not_to_have_class(re.compile("ctx-drop-target--over"))
+
+
+def test_deep_link_pulse_is_drawn_inside_the_group(page: Page, mm_web_url: str) -> None:
+    _start(page, mm_web_url)
+    page.goto(f"{mm_web_url}/?section=ctx-skills&artifact=triage-bug")
+    page.evaluate("() => { activateTab('context-gateway'); switchSettingsSection('ctx-skills'); }")
+    card = page.locator(".ctx-card--highlight")
+    expect(card).to_have_attribute("data-name", "triage-bug")
+    shadows = card.evaluate(
+        "el => el.getAnimations().flatMap(a => a.effect.getKeyframes().map(k => k.boxShadow))"
+    )
     assert len(shadows) == 3 and all("inset" in shadow for shadow in shadows)
+    expect(card).to_have_count(0)
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_bar_of_a_focused_card_stands_clear_of_the_ring(
+    page: Page, mm_web_url: str, forced: bool
+) -> None:
+    if forced:
+        page.emulate_media(forced_colors="active")
+    _start(page, mm_web_url)
+    _show(page, "ctx-skills")
+    page.locator(".ctx-card").first.click()
+    ring, bar = page.evaluate(
+        """() => { const card = document.querySelector('.ctx-card.active');
+          document.activeElement.blur(); card.focus({focusVisible: true});
+          const cs = getComputedStyle(card);
+          return [-parseFloat(cs.outlineOffset), parseFloat(getComputedStyle(card, '::before').left)]; }"""
+    )
+    assert ring == 2 and bar > ring
 
 
 def test_first_shown_card_has_no_line_above_it(page: Page, mm_web_url: str) -> None:
@@ -496,3 +534,49 @@ def test_missing_project_is_readable(page: Page, mm_web_url: str, theme: str) ->
     )
     assert (opacity, edge) == ("1", "dashed")
     assert all(_contrast_ratio(text, back) >= 4.5 for text, back in colors)
+
+
+LONG = "a_name_without_any_place_to_break_it_" * 4
+
+
+@pytest.mark.parametrize("width", [1280, 521, 320])
+def test_long_names_wrap(page: Page, mm_web_url: str, width: int) -> None:
+    """The list boxes clip, so what does not wrap cannot be read."""
+    _start(page, mm_web_url)
+    skills, library, scopes = (copy.deepcopy(body) for body in (SKILLS, GLOBAL, SCOPES))
+    skills["skills"][0]["name"] = LONG
+    library["pull_drift"]["rows"][0]["name"] = library["pull_drift"]["rows"][1]["reason"] = LONG  # type: ignore[index]
+    scopes["scopes"][0]["label"] = LONG  # type: ignore[index]
+    detail = {"name": LONG, "canonical_path": "x", "content": "a", "mtime_ns": "1", "files": []}
+    for pattern, body in {
+        "**/api/context/skills**": skills,
+        "**/api/context/skills/*": detail,
+        "**/api/context/status-global**": library,
+        "**/api/context/projects**": scopes,
+    }.items():
+        page.route(pattern, lambda route, _request, body=body: route.fulfill(json=body))
+    seen = {}
+    for section, names in {
+        "ctx-projects": [".ctx-portal-label"],
+        "ctx-global": [".ctx-global-row-name", ".ctx-global-row-reason"],
+        "ctx-skills": [".ctx-scope-summary-label", ".ctx-card-name", ".ctx-detail-name"],
+    }.items():
+        page.set_viewport_size({"width": 1280, "height": 800})
+        _show(page, section)
+        if section == "ctx-skills":
+            page.locator(".ctx-card").first.click()
+            expect(page.locator(".ctx-detail-name")).to_be_visible()
+        page.set_viewport_size({"width": width, "height": 800})
+        for name in names:
+            seen[name] = page.evaluate(
+                """name => { const el = [...document.querySelectorAll(name)].find(e => e.textContent.includes('a_name_'));
+                  const text = document.createRange(); text.selectNodeContents(el);
+                  const r = text.getBoundingClientRect(), edge = el.closest('.settings-content').getBoundingClientRect().right;
+                  const beside = [...document.querySelectorAll('.ctx-detail-header-actions')].filter(e => e.checkVisibility())
+                    .map(e => e.getBoundingClientRect())
+                    .some(b => b.left < r.right && r.left < b.right && b.top < r.bottom && r.top < b.bottom);
+                  return {fits: r.right <= edge, covered: name === '.ctx-detail-name' && beside}; }""",
+                name,
+            )
+    assert seen == {name: {"fits": True, "covered": False} for name in seen}
+    assert len(seen) == 6
