@@ -62,6 +62,14 @@ def test_readmes_give_the_command_for_each_system(readme: str) -> None:
     assert f'"irm {base}/install.ps1 | iex"\n' in text
 
 
+def test_the_windows_script_takes_its_arguments_only_from_the_command_line() -> None:
+    """An inherited variable could carry ``--undo``, and could not carry a path with a space."""
+    script = _PS1.read_text(encoding="utf-8")
+
+    assert "SETUP_ARGS" not in script
+    assert script.endswith("\nif ($true) { Install-Memtomem @args }\n")
+
+
 # ── The shell script, with stand-ins ──────────────────────────────────
 
 
@@ -93,7 +101,13 @@ class _Machine:
         return subprocess.run(
             ["sh", "-s", "--", *args],
             input=script,
-            env={"HOME": str(self.home), "PATH": path, "TMPDIR": str(self.home), **env},
+            env={
+                "HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+                "PATH": path,
+                "TMPDIR": str(self.home),
+                **env,
+            },
             capture_output=True,
             text=True,
             timeout=60,
@@ -166,9 +180,9 @@ def test_a_download_with_another_checksum_is_not_used(machine: _Machine) -> None
 def test_a_truncated_script_runs_nothing(machine: _Machine) -> None:
     machine.with_uv()
     script = _SH.read_text(encoding="utf-8")
-    call = script.rindex('main "$@"')
+    call = script.rindex('{ main "$@"')
 
-    for end in [*range(0, call, 400), call, call + 2]:
+    for end in [*range(0, call, 400), *range(call, len(script.rstrip()))]:
         machine.run(script[:end])
 
     assert machine.calls() == []

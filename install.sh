@@ -14,8 +14,8 @@
 #   MEMTOMEM_EXTRAS    extras to install (default: all)
 #   HTTPS_PROXY        used for every download, like https_proxy
 #
-# The whole script is one function called on the last line, so a download that
-# stops half way runs nothing.
+# The whole script is functions called on the last line, inside braces: a download
+# that stops anywhere before the closing one is a syntax error and runs nothing.
 
 main() {
     set -eu
@@ -200,4 +200,4 @@ sha256() {
     fi
 }
 
-main "$@"
+{ main "$@"; }

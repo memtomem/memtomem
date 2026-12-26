@@ -7,18 +7,22 @@
 # administrator rights, writes only under your user profile, and can be run again at
 # any time.
 #
+# Arguments go to `mm setup`:
+#
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/memtomem/memtomem/main/install.ps1))) --preset minimal
+#
 # Environment:
 #   MEMTOMEM_VERSION     install this release instead of the pinned one
 #   MEMTOMEM_WHEEL       install this local wheel file instead of a release
 #   MEMTOMEM_EXTRAS      extras to install (default: all)
-#   MEMTOMEM_SETUP_ARGS  arguments for `mm setup`, separated by spaces
 #   HTTPS_PROXY          used for every download
 #
-# The whole script is one function called on the last line, so a download that
-# stops half way runs nothing. It throws instead of calling `exit`, which would
+# The whole script is one function called on the last line, inside braces: a download
+# that stops before the closing one is a syntax error and runs nothing. It throws instead of calling `exit`, which would
 # close the window of a person who ran it with `iex`.
 
 function Install-Memtomem {
+    $setupArguments = @($args | Where-Object { $null -ne $_ })
     $ErrorActionPreference = 'Stop'
     # Windows PowerShell 5.1 draws a progress bar that slows a download many times over.
     $ProgressPreference = 'SilentlyContinue'
@@ -120,13 +124,11 @@ function Install-Memtomem {
         $env:Path = "$toolBin;$env:Path"
     }
 
-    $setup = @('setup')
-    if ($env:MEMTOMEM_SETUP_ARGS) { $setup += $env:MEMTOMEM_SETUP_ARGS -split '\s+' | Where-Object { $_ } }
     Write-Host ''
-    if ((Invoke-Native $mm $setup) -ne 0) {
+    if ((Invoke-Native $mm (@('setup') + $setupArguments)) -ne 0) {
         throw "memtomem install: memtomem is installed, but its setup did not finish (see above). Run: mm setup"
     }
     if ($newTerminal) { Write-Host "Open a new terminal to use 'mm' and to start your agents." }
 }
 
-Install-Memtomem
+if ($true) { Install-Memtomem @args }
