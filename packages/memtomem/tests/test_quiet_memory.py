@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -891,6 +892,34 @@ def test_an_edit_in_another_project_shows_nothing(saved: Sandbox, tmp_path: Path
     assert _edit(saved, path, _CODE, "x\n", session="s4", cwd=str(linked)) != {}
 
 
+def test_a_turn_that_edited_another_project_saves_no_conclusion(
+    box: Sandbox, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    box.git("init", "-q", cwd=other)
+    text = "The root cause was a stale lock in `private_b_lock`."
+    _edit(box, str(other / "b.py"), "a", "b", session="s1")
+    assert box.note(text) == {}
+    assert box.files() == []
+    # The next turn starts afresh, and an edit in the session's own project changes nothing.
+    box.ask("ok, go on", session="s1")
+    _edit(box, "a.py", "a", "b", session="s1")
+    assert "saved a decision" in box.note(text)["systemMessage"]
+
+
+def test_a_folder_without_git_is_not_part_of_an_unrelated_project(
+    box: Sandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plain, inside, outside = tmp_path / "plain", tmp_path / "plain/deep", tmp_path / "plainer"
+    inside.mkdir(parents=True)
+    outside.mkdir()
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(plain))
+    assert qm.find_project(str(inside))[1] == qm.find_project(str(plain))[1]
+    assert qm.find_project(str(plain))[1] == os.path.realpath(plain)
+    assert qm.find_project(str(outside))[1] == os.path.realpath(outside)
+
+
 def test_a_prompt_with_a_secret_leaves_no_trace(saved: Sandbox) -> None:
     saved.note("The cause was `push_gate`.", session="s2")
     saved.ask(_WEAK_ASK)
@@ -922,6 +951,14 @@ def test_a_secret_that_appears_once_marks_are_removed_is_not_saved(
 ) -> None:
     box.note(f"The cause was {label}={_wide_token()} in take_lock.py.")
     assert box.files() == []
+
+
+def test_a_secret_label_in_emphasis_keeps_a_commit_out(box: Sandbox) -> None:
+    value = "meadow_" + "river_42"
+    box.commit("notes.md", f"**password**: {value}\n", _SUBJECT, _BODY)
+    assert box.committed() == {}
+    assert box.files() == []
+    assert "save skipped" in box.log()
 
 
 def test_a_hand_written_secret_is_never_shown_listed_or_indexed(saved: Sandbox) -> None:
@@ -1293,6 +1330,60 @@ def test_undo_stops_a_memory_and_restore_brings_it_back(saved: Sandbox) -> None:
     assert not (saved.home / ".memtomem/memories").exists()
 
 
+def test_undo_takes_back_what_this_session_just_saved_elsewhere(
+    saved: Sandbox, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    saved.git("init", "-q", cwd=other)
+    saved.note("The cause was `push_gate`.", session="s9", cwd=str(other))
+    # Another session's save in another project is not this session's to undo.
+    assert "commit-" in saved.files()[0].name + saved.files()[1].name
+    saved.commit("b.py", _CODE, "fix: release the lock file on exit", _BODY, cwd=other)
+    saved.committed(command=f'git -C "{other}" commit -m x')
+    assert len(saved.files()) == 3
+    undone = saved.run("undo")
+    assert "release the lock file" in undone and "Undone: 1 memory" in undone
+    assert _SUBJECT in saved.run("undo")
+    assert "Nothing to undo" in saved.run("undo")
+    assert len(saved.files()) == 1
+
+
+@pytest.mark.parametrize("command", ["undo", "restore"])
+def test_undo_and_restore_wait_for_a_busy_index_and_say_when_it_stayed_busy(
+    saved: Sandbox, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    index = saved.index()
+    if command == "restore":
+        saved.run("undo")
+    monkeypatch.setenv("HOME", str(saved.home))
+    monkeypatch.setenv("USERPROFILE", str(saved.home))
+    db = sqlite3.connect(index, isolation_level=None, check_same_thread=False)
+
+    def run() -> str:
+        if command == "undo":
+            project = qm.find_project(str(saved.repo))[1]
+            return qm.command_undo(str(saved.data), project, "s1", [])
+        return qm.command_restore(str(saved.data))
+
+    db.execute("BEGIN IMMEDIATE")
+    timer = threading.Timer(0.3, lambda: db.execute("ROLLBACK"))
+    timer.start()
+    assert "index was busy" not in run()
+    timer.join()
+    saved.run("restore" if command == "undo" else "undo")
+    monkeypatch.setattr(qm, "INDEX_WAIT_S", 0.05)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        assert "index was busy" in run()
+        if command == "undo":
+            assert saved.ask(session="s5") == ""
+    finally:
+        db.execute("ROLLBACK")
+        db.close()
+    assert (_BODY in saved.ask(session="s6")) is (command == "restore")
+
+
 @pytest.mark.parametrize("folded", [False, True])
 def test_undo_leaves_no_words_in_the_index_file(saved: Sandbox, folded: bool) -> None:
     index, folder = saved.index(), saved.files()[0].parent
@@ -1351,6 +1442,22 @@ def test_the_commands_run_the_bundled_script_and_only_the_user_starts_them() -> 
         assert command and re.search(rf'quiet_memory\.py" .*\b{action}\b', command.group(1))
         assert f"/memtomem-automation:{name}" in readme
     assert qm.UNDO_COMMAND == "/memtomem-automation:undo"
+
+
+def test_the_readme_lists_the_files_whose_changes_are_not_read(tmp_path: Path) -> None:
+    readme = " ".join((_PLUGIN / "README.md").read_text(encoding="utf-8").split())
+    listed = re.search(r"It does not cover (.+?), or changes beyond", readme)
+    assert listed
+    names = [name.replace("*", "x") for name in re.findall(r"`([^`]+)`", listed.group(1))]
+    assert "npm-shrinkwrap.json" in names and "x.lock" in names
+    for name in names:
+        assert re.search(qm._LOCK_FILE, f"deep/{name}"), name
+
+
+def test_the_readme_says_which_words_of_a_prompt_are_kept() -> None:
+    readme = " ".join((_PLUGIN / "README.md").read_text(encoding="utf-8").split())
+    assert "Nothing you type is saved" not in readme
+    assert "up to three matching words of your prompt" in readme
 
 
 def test_an_abbreviation_does_not_cut_a_sentence(tmp_path: Path) -> None:

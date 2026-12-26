@@ -87,6 +87,7 @@ MAX_FILE_BYTES = 65_536  # a larger Markdown file is left out of the index
 INLINE_SYNC_BYTES = 200_000  # like INLINE_SYNC_FILES, for the size of the changed files
 PUBLISH_WAIT_S = 0.05  # for the project's lock, in a hook; a command waits longer
 COMMAND_WAIT_S = 5.0
+INDEX_WAIT_S = 2.0  # for the index, in a command; a hook waits LOCK_WAIT_S
 GIT_DEADLINE_S = 1.0
 
 INDEX_VERSION = "4"
@@ -444,9 +445,11 @@ def has_secret(*parts: str) -> bool:
     return any(re.search(pattern, text) for pattern in SECRET_PATTERNS)
 
 
-def _unsafe(raw: str, text: str) -> bool:
-    """Whether a note, as stored or as it reads without emphasis marks, looks like a secret."""
-    return has_secret(raw, text, re.sub(r"[*`]+", "", text))
+def _unsafe(*parts: str) -> bool:
+    """Whether text looks like a secret, as it is or as it reads without emphasis marks."""
+    text = "\n".join(parts)
+    plain = re.sub(r"[*`]+", "", text)
+    return has_secret(text) or (plain != text and has_secret(plain))
 
 
 def _safe(text: Any) -> str:
@@ -549,6 +552,7 @@ class Store:
         self.index = index
         self.log: Any = lambda message: None
         self.trash = ""  # where undone memories go; one that is there is not saved again
+        self.wait = LOCK_WAIT_S
         self.inline_sync = True  # False on the prompt path: big updates go to a detached run
         self._db: Optional[sqlite3.Connection] = None
 
@@ -562,7 +566,7 @@ class Store:
         return self._db
 
     def _open_index(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.index, timeout=LOCK_WAIT_S, isolation_level=None)
+        db = sqlite3.connect(self.index, timeout=self.wait, isolation_level=None)
         try:
             version = None
             if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone():
@@ -954,7 +958,7 @@ _TRAILER = (
     r"|^(?:signed-off-by|reviewed|cc|backport|pr-url|cherry[- ]picked).*$"
 )
 _LOCK_FILE = (
-    r"(?i)(?:^|/)(?:package-lock\.json|[^/]*\.lock|[^/]*-lock\.ya?ml|go\.sum|[^/]*\.min\.(?:js|css)"
+    r"(?i)(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|[^/]*\.lock|[^/]*-lock\.ya?ml|go\.sum|[^/]*\.min\.(?:js|css)"
     r"|[^/]*\.(?:svg|snap|map|ipynb))$"
 )
 
@@ -1041,7 +1045,7 @@ def capture_commit(
     text = _commit_text(subject, body)
     # The whole message and every code line used below are checked, not only what is stored:
     # names and fingerprints are taken from them too.
-    if has_secret(subject, body, "\n".join(code), "\n".join(files)):
+    if _unsafe(subject, body, "\n".join(code), "\n".join(files)):
         store.log("save skipped: the commit contains something that looks like a secret")
         return []
     per_file: Dict[int, List[str]] = {}
@@ -1492,7 +1496,12 @@ def find_project(start: str) -> Tuple[str, str, Optional[str]]:
                 return current, current, admin
         parent = os.path.dirname(current)
         if parent == current:
-            root = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or start)
+            root = os.path.realpath(start)
+            session = os.environ.get("CLAUDE_PROJECT_DIR")
+            if session:  # the session's folder, but only for what lies in it
+                folder = os.path.normcase(os.path.join(os.path.realpath(session), ""))
+                if os.path.normcase(os.path.join(root, "")).startswith(folder):
+                    root = os.path.realpath(session)
             return root, root, None
         current = parent
 
@@ -1537,20 +1546,21 @@ class Session:
             session_id if re.match(r"[A-Za-z0-9_-]{1,64}$", session_id) else _digest(session_id, 8)
         )
         self.folder = os.path.join(data, "quiet", "sessions", safe, project)
-        self.marker = os.path.join(os.path.dirname(self.folder), "command")
+        self.turn = os.path.dirname(self.folder)
 
-    def after_command(self) -> bool:
-        """Whether this turn began with one of the memory commands."""
-        return os.path.exists(self.marker)
+    # Facts about the turn that keep Stop from saving: "command", it began with a memory command,
+    # and Claude then repeats the notes; "elsewhere", it edited a file of another project.
 
-    def set_command(self, on: bool) -> None:
-        """Note at each prompt whether it is a memory command. Claude then repeats the notes."""
+    def marked(self, fact: str) -> bool:
+        return os.path.exists(os.path.join(self.turn, fact))
+
+    def mark(self, fact: str, on: bool) -> None:
         if on:
-            os.makedirs(os.path.dirname(self.marker), mode=0o700, exist_ok=True)
-            with open(self.marker, "w", encoding="utf-8"):
+            os.makedirs(self.turn, mode=0o700, exist_ok=True)
+            with open(os.path.join(self.turn, fact), "w", encoding="utf-8"):
                 pass
-        elif self.after_command():
-            os.unlink(self.marker)
+        elif self.marked(fact):
+            os.unlink(os.path.join(self.turn, fact))
 
     def seen(self) -> Set[str]:
         try:
@@ -1854,7 +1864,8 @@ class Hook:
             return
         store = self.store(find_project(self.cwd)[1])
         try:
-            self.session.set_command(bool(re.search(_COMMAND, prompt[-400:])))
+            self.session.mark("command", bool(re.search(_COMMAND, prompt[-400:])))
+            self.session.mark("elsewhere", False)
         except OSError:
             pass
         # Not typed by the user: agent reports and messages between sessions.
@@ -1862,7 +1873,7 @@ class Hook:
             return
         if not os.path.isdir(store.folder):
             return
-        command = self.session.after_command()
+        command = self.session.marked("command")
         # A prompt with a secret leaves no trace: no lookup, no reason, no record. One too long to
         # check in time is treated the same.
         if len(prompt) > MAX_CODE_CHARS or _unsafe(prompt, prompt):
@@ -1888,6 +1899,7 @@ class Hook:
         path = os.path.join(self.cwd, os.path.expanduser(tool_input["file_path"]))
         root, project, _ = find_project(os.path.dirname(path))
         if project != find_project(self.cwd)[1]:
+            self.session.mark("elsewhere", True)
             return  # another project's notes do not belong in this conversation
         before = ""
         response = self.payload.get("tool_response")
@@ -1948,7 +1960,7 @@ class Hook:
             return
         store = self.store(find_project(self.cwd)[1])
         try:
-            if not self.session.after_command():
+            if not (self.session.marked("command") or self.session.marked("elsewhere")):
                 self._saved(capture_conclusions(store, message, self.session_id, self.event))
         finally:
             store.close()
@@ -2098,7 +2110,12 @@ def command_undo(data: str, project: str, session: str, words: List[str]) -> str
         wanted = words[1] if len(words) > 1 else session
         rows = [row for row in _load(_projects()) if wanted and row[2].get("session") == wanted]
     elif what == "last":
-        rows = _load(here)
+        # A commit in another project is announced here too, so this session's saves count there.
+        rows = [
+            row
+            for row in _load(_projects())
+            if row[0] in here or session and row[2].get("session") == session
+        ]
         rows = [row for row in rows if _event(row[2], row[1]) == _event(rows[0][2], rows[0][1])]
     else:  # ids are the same in two projects that share a commit
         rows = _load(_projects() if "all" in words else here)
@@ -2106,34 +2123,40 @@ def command_undo(data: str, project: str, session: str, words: List[str]) -> str
     if not rows:
         return "Nothing to undo."
     batch, moved = move_to_trash([(folder, name) for folder, name, _, _ in rows], "undo")
-    _unindex(data, rows)
+    in_step = _update_index(data, [(folder, name) for folder, name, _, _ in rows])
     out = [f"Undone: {moved} {'memory' if moved == 1 else 'memories'}. They will not be shown."]
     out += [f"- {_shorten(text, 120)}" for _, _, _, text in rows[:20]]
     if len(rows) > 20:
         out.append(f"- and {len(rows) - 20} more")
+    if not in_step:
+        out.append("The index was busy: their words stay in it until a later prompt cleans it up.")
     out.append(f"Bring them back with /memtomem-automation:restore. Kept in {batch}")
     return "\n".join(out)
 
 
-def _unindex(data: str, rows: List[Tuple[str, str, Dict[str, Any], str]]) -> None:
-    """Take undone notes out of the index now, their words included."""
-    for folder in dict.fromkeys(row[0] for row in rows):
+def _update_index(data: str, files: List[Tuple[str, str]]) -> bool:
+    """Bring moved notes in step now, the words of undone ones included. False if that failed."""
+    done = True
+    for folder in dict.fromkeys(folder for folder, _ in files):
         store = Store(folder, _index_path(data, os.path.basename(folder)))
+        store.wait = INDEX_WAIT_S
         if data and os.path.exists(store.index):
             try:
-                store.update([row[1] for row in rows if row[0] == folder])
-                store._connect().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                store.update([name for where, name in files if where == folder])
+                busy = store._connect().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                done = done and not busy
             except sqlite3.Error:
-                pass  # busy or damaged: the next prompt brings the index in step
+                done = False  # the next prompt tries again
             finally:
                 store.close()
+    return done
 
 
 def _event(meta: Dict[str, Any], name: str) -> str:
     return str(meta.get("event") or name)
 
 
-def command_restore() -> str:
+def command_restore(data: str) -> str:
     try:
         batches = sorted(name for name in os.listdir(trash_root()) if name.endswith("-undo"))
     except OSError:
@@ -2141,17 +2164,20 @@ def command_restore() -> str:
     if not batches:
         return "Nothing to restore."
     batch = os.path.join(trash_root(), batches[-1])
-    moved, kept = 0, 0
+    moved: List[Tuple[str, str]] = []
+    kept = 0
     for project in Store(batch, "").folders():
         source, target = os.path.join(batch, project), os.path.join(memory_root(), project)
         with locked(target, COMMAND_WAIT_S):
             for name in Store(source, "").names():
                 if _place(os.path.join(source, name), os.path.join(target, name)):
-                    moved += 1
+                    moved.append((target, name))
                 else:
                     kept += 1
         _remove_empty(source)
-    out = f"Restored: {moved} {'memory' if moved == 1 else 'memories'}."
+    out = f"Restored: {len(moved)} {'memory' if len(moved) == 1 else 'memories'}."
+    if not _update_index(data, moved):
+        out += " The index was busy: they can be found again after a later prompt."
     if kept:
         aside = batch[: -len("undo")] + "kept"
         os.rename(batch, aside)
@@ -2196,13 +2222,13 @@ def main(argv: List[str]) -> int:
     # Always exit 0: a failing command would hide its own message from the user.
     try:
         if data and options["--session"]:
-            Session(data, options["--session"], "").set_command(True)
+            Session(data, options["--session"], "").mark("command", True)
         if action == "list":
             print(command_list(data, project, "--all" in words or "all" in words))
         elif action == "undo":
             print(command_undo(data, project, options["--session"], words))
         elif action == "restore":
-            print(command_restore())
+            print(command_restore(data))
         else:
             print(main.__doc__)
     except OSError as exc:
