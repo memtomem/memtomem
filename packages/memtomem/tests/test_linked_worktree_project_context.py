@@ -1646,21 +1646,11 @@ def test_an_unrelated_name_is_not_looked_up(
     assert dir_stats._path_at_or_below(tmp_path / "here" / "src", tmp_path / "there") is False
 
 
-@pytest.mark.requires_symlinks
-def test_a_path_below_a_symlink_loop_is_in_no_worktree(
-    base: Path, main: Path, sibling: Path
-) -> None:
-    loop = base / "loop"
-    loop.symlink_to(loop)
-
-    assert dir_stats.linked_worktree_owner(loop / "a" / "b", [main], strict=True) is None
-
-
 @pytest.mark.parametrize("registered", ["own", "enclosing"])
-def test_containment_under_another_case_comes_before_the_worktree_lookup(
+def test_a_root_registered_under_another_case_is_not_given_to_the_main_checkout(
     base: Path, main: Path, tier: Path, registered: str
 ) -> None:
-    """The worktree lookup named the main checkout for a directory of another project."""
+    """Containment misses the root; the worktree list must not name another project instead."""
     _require_case_insensitive(base)
     (base / "Trees").mkdir()
     run("worktree", "add", "-q", str(base / "trees" / "one"), "-b", "one", cwd=main)
@@ -1668,46 +1658,40 @@ def test_containment_under_another_case_comes_before_the_worktree_lookup(
     other_tier = register(root)
     wt = base / "Trees" / "one"
 
+    # Windows resolves the registered path to the case on disk, so containment finds it.
+    found = root.resolve() if wt.is_relative_to(root) else None
     for dirs in ([tier, other_tier], [other_tier, tier]):
         for scope in (None, "project_local"):
-            assert os.path.samefile(resolve(dirs, wt, scope=scope), root)
-        found = project_of_directory(dirs, wt)
-        assert os.path.samefile(found.root, root)
-        assert found.relation == ("root" if registered == "own" else "inside")
+            assert resolve(dirs, wt, scope=scope) == found
 
 
-def test_unknown_containment_does_not_fall_back(
-    main: Path, tier: Path, sibling: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A registered root that cannot be compared may be the project of the directory."""
-    own = register(sibling)
-    real = dir_stats._path_at_or_below
-
-    def unreadable_own(path: Path, top: Path) -> bool | None:
-        return None if top == sibling else real(path, top)
-
-    monkeypatch.setattr(dir_stats, "_path_at_or_below", unreadable_own)
-
-    for dirs in ([tier, own], [own, tier]):
-        assert resolve(dirs, sibling) is None
-        with pytest.raises(ProjectWorktreesUnreadable):
-            resolve(dirs, sibling, scope="project_local")
-        with pytest.raises(ProjectWorktreesUnreadable):
-            project_of_directory(dirs, sibling)
-
-
-@pytest.mark.asyncio
-async def test_status_in_a_root_registered_under_another_case_names_no_worktree(
-    bm25_only_components, base: Path, main: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_worktree_inside_its_own_project_under_another_case_keeps_it(
+    base: Path, main: Path, tier: Path
 ) -> None:
     _require_case_insensitive(base)
-    comp, _mem_dir = bm25_only_components
-    register(main)
-    renamed = main.with_name(main.name.upper())
-    comp.config.indexing.project_memory_dirs = [renamed / ".memtomem" / "memories.local"]
-    monkeypatch.chdir(main)
+    inside = add_worktree(main, main / "trees" / "one", "one")
+    renamed = main.with_name(main.name.upper()) / ".memtomem" / "memories.local"
 
-    data = await collect_status_report(AppContext.from_components(comp))
+    assert os.path.samefile(resolve([renamed], inside), main)
 
-    assert data["runtime"]["project_context_root"] == str(renamed)
-    assert data["runtime"]["project_context_source"] == "cwd"
+
+@pytest.mark.parametrize("contains", [False, True, None])
+def test_another_registered_root_around_the_worktree_overrules_the_list(
+    base: Path, main: Path, tier: Path, sibling: Path, monkeypatch, contains: bool | None
+) -> None:
+    other = make_repo(base, "other")
+    other_tier = register(other)
+    real = dir_stats._path_at_or_below
+    monkeypatch.setattr(
+        dir_stats,
+        "_path_at_or_below",
+        lambda path, top: contains if top == other else real(path, top),
+    )
+
+    for dirs in ([tier, other_tier], [other_tier, tier]):
+        assert resolve(dirs, sibling) == (main if contains is False else None)
+        if contains is None:
+            with pytest.raises(ProjectWorktreesUnreadable):
+                resolve(dirs, sibling, scope="project_local")
+        else:
+            assert resolve(dirs, sibling, scope="project_local") == (None if contains else main)

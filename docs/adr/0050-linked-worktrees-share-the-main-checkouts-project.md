@@ -20,11 +20,11 @@ own (which keeps its own project and its own review-coverage set, ADR-0040),
 and a registered directory that happens to contain another repository's
 worktree.
 
-One case is added (#4490). A registered root whose spelling differs from the
-path in letter case or Unicode form only is compared on disk, as D2 does for a
-worktree. Otherwise D2 would answer for a directory that has a registered
-project of its own. When the disk cannot tell, the answer is unknown and D5
-applies.
+Containment compares spellings, so it misses a root registered under another
+letter case or Unicode form than the path (#4490). D2 does not answer for such
+a directory either: it belongs to the project containment missed, not to a main
+checkout elsewhere. The answer stays "no project", as before this decision.
+When the disk cannot tell whether it is that root, D5 applies.
 
 ### D2. A path no registered root contains may be a listed worktree
 

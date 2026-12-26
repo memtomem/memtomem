@@ -122,21 +122,13 @@ def project_of_directory(project_memory_dirs, directory: Path) -> DirectoryProje
     Raises :class:`~memtomem.errors.ProjectWorktreesUnreadable` when that
     cannot be told.
     """
-    from memtomem.errors import ProjectWorktreesUnreadable
-    from memtomem.indexing.dir_stats import _path_at_or_below
-
     root = _resolve_project_context_from_dirs(
         project_memory_dirs, anchor=directory, strict_worktrees=True
     )
     if root is None:
         return DirectoryProject(None, "none")
-    if len(root.parts) == len(directory.parts):
-        # The lookup can find the root under another letter case (#4490).
-        same = _path_at_or_below(directory, root)
-        if same is None:
-            raise ProjectWorktreesUnreadable()
-        if same:
-            return DirectoryProject(root, "root")
+    if root == directory:
+        return DirectoryProject(root, "root")
     if is_linked_worktree_top(directory, root):
         return DirectoryProject(root, "linked_worktree")
     return DirectoryProject(root, "inside")
@@ -193,10 +185,7 @@ def _resolve_project_context_from_dirs(
     directory that does not exist yet still counts by its spelling, and one
     that cannot be resolved for another ``OSError`` is still skipped.
 
-    Containment is judged first and decides whenever it finds a root. A root
-    whose spelling differs from the path in letter case only is compared on disk
-    (#4490); when that cannot be done, and no deeper root contains the path, the
-    answer is unknown, as for an unreadable worktree list below. Only
+    Containment is judged first and decides whenever it finds a root. Only
     when no registered root contains the path does a linked git worktree
     count: a registered project that is its repository's main checkout also
     answers for the worktrees that repository lists
@@ -204,7 +193,10 @@ def _resolve_project_context_from_dirs(
     worktree beside the main checkout shares its project memory (#3948). The
     order keeps every answer containment gives, a worktree with a tier of its
     own included, and a path under a worktree is judged by its spelling the
-    way a path under a registered root is. ``link_worktrees=False`` asks for
+    way a path under a registered root is. Another registered root that holds the
+    path under a different letter case or Unicode form is missed by containment
+    and still comes first: the answer is then ``None``, not the main checkout
+    (#4490). ``link_worktrees=False`` asks for
     containment alone; ``mm memory verify`` judges git's main worktree that way.
 
     A registered repository whose worktree list is there and cannot be read
@@ -224,8 +216,7 @@ def _resolve_project_context_from_dirs(
     cannot be resolved is the state a bind is the remedy for (#4050).
     """
     from memtomem.config import resolve_registered_project_dir
-    from memtomem.errors import ProjectContextUnresolved, ProjectWorktreesUnreadable
-    from memtomem.indexing.dir_stats import _path_at_or_below
+    from memtomem.errors import ProjectContextUnresolved
 
     project_dirs = list(project_memory_dirs)
     if not project_dirs:
@@ -247,7 +238,6 @@ def _resolve_project_context_from_dirs(
         return None
     best_root: Path | None = None
     best_depth = -1
-    unknown_depth = -1
     project_roots: list[Path] = []
     for resolved in registered:
         # ``resolved`` is expected to be ``<root>/.memtomem/memories``
@@ -257,21 +247,20 @@ def _resolve_project_context_from_dirs(
             continue
         project_root = resolved.parent.parent
         project_roots.append(project_root)
+        try:
+            cwd.relative_to(project_root)
+        except ValueError:
+            continue
         depth = len(project_root.parts)
-        contains = _path_at_or_below(cwd, project_root)
-        if contains is None:
-            unknown_depth = max(unknown_depth, depth)
-        elif contains and depth > best_depth:
+        if depth > best_depth:
             best_depth = depth
             best_root = project_root
-    if unknown_depth > best_depth:
-        if names_project_tier or strict_worktrees:
-            raise ProjectWorktreesUnreadable()
-        return None
     if best_root is None and link_worktrees and project_roots:
+        from memtomem.errors import ProjectWorktreesUnreadable
         from memtomem.indexing.dir_stats import (
             WorktreeListUnreadable,
             WorktreeOwnerAmbiguous,
+            _path_at_or_below,
             linked_worktree_main_root,
         )
 
@@ -283,6 +272,16 @@ def _resolve_project_context_from_dirs(
             raise ProjectWorktreesUnreadable(ambiguous=True) from None
         except WorktreeListUnreadable:
             raise ProjectWorktreesUnreadable() from None
+        if best_root is not None:
+            # Containment compares spellings. A root it missed for its letter case
+            # comes before the worktree list, so the list's answer does not hold.
+            around = [_path_at_or_below(cwd, root) for root in project_roots if root != best_root]
+            if None in around and True not in around:
+                if names_project_tier or strict_worktrees:
+                    raise ProjectWorktreesUnreadable()
+                return None
+            if True in around:
+                return None
     return best_root
 
 
