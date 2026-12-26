@@ -2881,9 +2881,10 @@ function renderEmbMismatchBanner() {
     text += ` ${t('banner.emb_restart_required')}`;
   }
   msgEl.textContent = text;
-  // The server refuses a reset while the configured identity is incomplete. A
-  // server older than the store's stamp would apply the settings it started
-  // with and delete the vectors built since.
+  // The server refuses a reset while a config file cannot be used, the
+  // configured identity is incomplete, or the embedder needs a restart. A server
+  // older than the store's stamp would apply the settings it started with and
+  // delete the vectors built since.
   const resetBtn = qs('emb-reset-btn');
   if (resetBtn) resetBtn.hidden = _embResetBlocked(data);
 }
