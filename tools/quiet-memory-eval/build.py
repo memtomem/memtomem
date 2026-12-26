@@ -59,6 +59,7 @@ STOP_REPOS, STOP_TASKS, MAX_TRIED, MAX_CJK = 14, 240, 60, 3
 MAX_HUNKS = 60
 MAX_FILE_LINES, MAX_COMMIT_LINES, MAX_LINE = 400, 4000, 500
 MAX_NEEDED_COMMITS = 5
+PROMPT_LEAD = 600  # seconds the issue text must predate the PR by, its last edit included
 GQL_RESERVE = 700
 
 
@@ -325,8 +326,10 @@ def commit_files(diff: list[str]) -> list[dict]:
         added = [t[:MAX_LINE] for h in f["hunks"] for tag, t in h if tag == "+"]
         removed = [t[:MAX_LINE] for h in f["hunks"] for tag, t in h if tag == "-"]
         cap = 0 if GENERATED.search(f["path"]) else min(MAX_FILE_LINES, budget)
-        added, removed = added[:cap], removed[:cap]
-        budget -= max(len(added), len(removed))
+        added = added[:cap]
+        budget -= len(added)
+        removed = removed[: min(cap, budget)]
+        budget -= len(removed)
         out.append({"path": f["path"], "added": added, "removed": removed})
     return out
 
@@ -564,50 +567,72 @@ def build_repo(meta: dict, work: Path, asof: str = ASOF, head: str | None = None
                 t = text.get(c)
                 if t:
                     texts.append(("commit", t["subject"] + "\n" + t["body"]))
+            own: dict[int, list[tuple[str, str]]] = {}
             for i in issues:
-                if human(i["author"]):
-                    texts.append(("issue", i["title"] + "\n" + (i["body"] or "")))
-                texts += [
+                own[i["number"]] = [
                     ("issue_comment", QUOTE.sub("", c["body"]))
                     for c in comments.get(str(i["number"]), [])
                     if c and human(c["author"])
                 ]
-            found = [(k, r, e, where) for where, t in texts for k, r, e in find_refs(t, repo)]
-            if not found:
+                if human(i["author"]):
+                    first_post = i["title"] + "\n" + (i["body"] or "")
+                    own[i["number"]].insert(0, ("issue", first_post))
+
+            def citations(texts: list[tuple[str, str]]) -> list[tuple[str, str, str, str]]:
+                return [(k, r, e, where) for where, t in texts for k, r, e in find_refs(t, repo)]
+
+            shared = citations(texts)
+            cited = {n: shared + citations(t) for n, t in own.items()}
+            if not any(cited.values()):
                 continue
             info["cited"] = info.get("cited", 0) + 1
             if not got:
                 drop("fix not resolvable in window")
                 continue
-            fix_at, fix_commits = got
+            fix_at, _ = got
             start = min(ts(pr["createdAt"]), lands[fix_at]["time"])
-            needed: dict[str, dict] = {}
-            titles = []
-            for kind, ref, quote, where in found:
-                hit = resolve(ref)
-                if not hit:
-                    continue
-                at, shas, title = hit
-                shas = [c for c in shas if text.get(c, {}).get("files")]  # not "retrigger CI"
-                if at >= fix_at or lands[at]["time"] >= start:
-                    continue
-                if RELEASE.search(title) or not shas or len(shas) > MAX_NEEDED_COMMITS:
-                    continue
-                subjects = [title, *(text[c]["subject"] for c in shas)]
-                titles += [re.sub(r"\s*\(#\d+\)$", "", t).strip() for t in subjects]
-                for c in shas:
-                    needed.setdefault(c, {"kind": kind, "where": where, "ref": ref, "quote": quote})
-            if not needed:
+
+            def usable(found: list[tuple[str, str, str, str]]) -> tuple[dict, list[str]]:
+                """The earlier commits these citations name, and their titles."""
+                needed: dict[str, dict] = {}
+                titles = []
+                for kind, ref, quote, where in found:
+                    hit = resolve(ref)
+                    if not hit:
+                        continue
+                    at, shas, title = hit
+                    shas = [c for c in shas if text.get(c, {}).get("files")]  # not "retrigger CI"
+                    if at >= fix_at or lands[at]["time"] >= start:
+                        continue
+                    if RELEASE.search(title) or not shas or len(shas) > MAX_NEEDED_COMMITS:
+                        continue
+                    subjects = [title, *(text[c]["subject"] for c in shas)]
+                    titles += [re.sub(r"\s*\(#\d+\)$", "", t).strip() for t in subjects]
+                    e = {"kind": kind, "where": where, "ref": ref, "quote": quote}
+                    for c in shas:
+                        needed.setdefault(c, e)
+                return needed, titles
+
+            # The first issue that qualifies and has evidence of its own: what the PR and its
+            # commits say, plus what that issue says, never what another closed issue says.
+            by_issue = {n: usable(found) for n, found in cited.items()}
+            if not any(needed for needed, _ in by_issue.values()):
                 drop("cited change not a usable earlier commit")
                 continue
-            issue = next(
-                (i for i in issues if human(i["author"]) and i["number"] not in used
-                 and ts(i["createdAt"]) < start - 600
-                 and not (i["lastEditedAt"] and ts(i["lastEditedAt"]) >= start)), None,
-            )  # fmt: skip
-            if not issue:
+            old_enough = [
+                i for i in issues
+                if human(i["author"]) and i["number"] not in used
+                and max(ts(i["createdAt"]), ts(i["lastEditedAt"] or i["createdAt"]))
+                < start - PROMPT_LEAD
+            ]  # fmt: skip
+            if not old_enough:
                 drop("no human issue text older than the fix")
                 continue
+            issue = next((i for i in old_enough if by_issue[i["number"]][0]), None)
+            if not issue:
+                drop("citation belongs to another closed issue")
+                continue
+            needed, titles = by_issue[issue["number"]]
             prompt = scrub(issue["title"] + "\n\n" + (issue["body"] or ""), titles + [pr["title"]])
             if len(prompt) < 40:
                 drop("prompt too short")
