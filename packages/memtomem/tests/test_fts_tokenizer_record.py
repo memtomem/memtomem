@@ -246,9 +246,7 @@ class TestOnlyWrittenRowsCount:
         await store.upsert_chunks([_chunk("a.md")])  # same row under another id
         assert await store.keyword_index_tokenizers() == _KIWI
 
-    async def test_a_call_that_writes_no_row_does_not_load_kiwi(
-        self, open_store, monkeypatch
-    ) -> None:
+    async def test_an_ignored_insert_does_not_load_kiwi(self, open_store, monkeypatch) -> None:
         """Loading it can turn the whole process to the fallback."""
         store = await open_store("unicode61")
         await store.upsert_chunks([_chunk("a.md")])
@@ -303,6 +301,8 @@ class TestTheRecordSharesTheTransaction:
         store = await open_store("kiwipiepy")
         await store.upsert_chunks([_chunk("a.md")])
 
+        # Told apart from what a rebuild writes, whichever tokenizer it uses.
+        _sql(store, "UPDATE chunks_fts SET content='as it was'")
         real = sqlite_backend.replace_fts_tokenizers
 
         def _fail_after_writing(conn, tokenizer):
@@ -313,6 +313,8 @@ class TestTheRecordSharesTheTransaction:
         with pytest.raises(RuntimeError, match="disk full"):
             await store.rebuild_fts(tokenizer="unicode61")
         assert await store.keyword_index_tokenizers() == _KIWI
+        rows = store._get_db().execute("SELECT content FROM chunks_fts").fetchall()
+        assert [row[0] for row in rows] == ["as it was"]
 
     @pytest.mark.parametrize("existing", [True, False], ids=["update", "insert"])
     async def test_rows_kept_after_a_caught_failure_are_recorded(
@@ -353,7 +355,7 @@ class TestTheRecordSharesTheTransaction:
 class TestWithoutKiwi:
     @pytest.mark.parametrize("text", ["the harbour note", ""], ids=["text", "empty-text"])
     async def test_the_tokenizer_that_ran_is_recorded(self, open_store, monkeypatch, text) -> None:
-        """Settled before the first call, so an empty text cannot claim kiwipiepy."""
+        """Settled by loading Kiwi, so an empty text cannot claim kiwipiepy."""
         monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
         monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
         monkeypatch.setitem(sys.modules, "kiwipiepy", None)
@@ -477,7 +479,7 @@ async def test_a_writer_that_waited_for_the_lock_sees_the_other_writers_rows(
             ready.set()
             assert go.wait(30)
             backend._get_db().set_trace_callback(
-                lambda sql: at_the_lock.set() if "INTO chunks\n" in sql else None
+                lambda sql: at_the_lock.set() if "INTO chunks (" in " ".join(sql.split()) else None
             )
             await backend.upsert_chunks([_chunk("b.md")])
         finally:

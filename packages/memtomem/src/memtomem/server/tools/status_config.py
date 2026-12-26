@@ -771,8 +771,8 @@ async def collect_status_report(app: AppContext) -> dict:
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
         )
-    # Awaited before the backend's tokenizer is looked at, so both warnings
-    # below describe one moment. An advisory: a failed read reports nothing.
+    # Awaited before the backend's tokenizer is looked at, so no switch on this
+    # event loop lands between the two warnings below. An advisory: a failed read reports nothing.
     recorded_tokenizers = None
     try:
         recorded_tokenizers = await app.storage.keyword_index_tokenizers()
