@@ -454,12 +454,99 @@ def test_a_plain_title_is_enough_from_four_words_on() -> None:
     assert not qm.worth_saving("Refactor line building", "")
 
 
-def test_a_command_that_made_no_commit_saves_nothing(box: Sandbox) -> None:
+@pytest.mark.parametrize(
+    "command",
+    ["git commit --dry-run -m x", "git commit -qm x || true", "git log --grep=commit"],
+)
+def test_a_command_that_made_no_commit_saves_nothing(box: Sandbox, command: str) -> None:
     box.env["GIT_COMMITTER_DATE"] = "2020-01-01T00:00:00Z"
     box.commit("src/http_header.py", _CODE, _SUBJECT, _BODY)
     # The newest commit is old, so this `git commit` failed or was a dry run.
-    assert box.committed(command="git commit --dry-run") == {}
+    assert box.committed(command=command) == {}
     assert box.files() == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
+@pytest.mark.parametrize("cwd", ["repo", "parent"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git add . && git commit -q -F - <<'E' && git log --oneline -1\n{subject}\n\n{body}\nE",
+        "git add . && git commit -q -F - <<'E'\n{subject}\n\n{body}\nE\ngit log --oneline -1",
+        "git add .; git commit -q -m '{subject}' -m '{body}'; git status --short | head -3",
+        "git add . && git commit -q -m '{subject}' -m '{body}' 2>&1 | tail -2 || echo failed",
+        "git add . && git commit -qam '{subject}' -m '{body}' && git log --oneline -1 | cat",
+        "git add . && git commit -q -m \"$(cat <<'E'\n{subject}\n\n{body}\nE\n)\"; echo done",
+        "git add . && git commit -m '{subject}' -m '{body}' | grep -v 'nothing'",
+        "git -C '{repo}' add . ; git -C '{repo}' commit -q -m '{subject}' -m '{body}'",
+        "git add . && git -c core.abbrev=9 -C '{repo}' commit -q -m '{subject}' -m '{body}'",
+    ],
+)
+def test_a_quiet_commit_inside_a_compound_command_is_saved(
+    box: Sandbox, command: str, cwd: str
+) -> None:
+    (box.repo / "http_header.py").write_text(_CODE, encoding="utf-8")
+    command = command.format(subject=_SUBJECT, body=_BODY, repo=box.repo)
+    where = box.repo
+    if cwd == "parent":
+        where = box.repo.parent
+        command = f"cd {where} && true\ncd ./{box.repo.name} && {command}"
+    start = time.monotonic()
+    done = subprocess.run(
+        ["sh", "-c", command], cwd=where, env=box.env, check=True, capture_output=True, text=True
+    )
+    spent = (time.monotonic() - start) * 1000
+    out = box.committed(
+        command=command, cwd=str(where), duration_ms=spent, tool_response=_reply(done.stdout)
+    )
+    assert "saved a fix from the commit" in out["systemMessage"]
+    (path,) = box.files()
+    assert qm.parse_memory(path.read_text(encoding="utf-8"))[1] == f"{_SUBJECT}. {_BODY}"
+    assert path.parent.name == qm.project_name(os.path.realpath(box.repo))
+
+
+def test_only_commits_the_checkout_gained_as_commits_are_taken(box: Sandbox) -> None:
+    def gained() -> list[str]:
+        git_dir = str(box.repo / ".git")
+        return [box.git("log", "-1", "--format=%s", sha) for sha, _ in qm.made_commits(git_dir, 0)]
+
+    box.commit("a.py", "a = 1\n", "fix: the first one")
+    main = box.git("branch", "--show-current")
+    box.git("checkout", "-q", "-b", "side")
+    box.commit("b.py", "b = 1\n", "fix: one on the side")
+    box.git("checkout", "-q", main)
+    box.commit("c.py", "c = 1\n", "fix: another on main")
+    expected = ["fix: the first one", "fix: one on the side", "fix: another on main"]
+    assert gained() == expected
+    box.git("cherry-pick", "side")
+    box.git("reset", "-q", "--hard", "HEAD~1")
+    box.git("merge", "-q", "--no-edit", "side")
+    box.git("reset", "-q", "--hard", "HEAD~1")
+    box.git("rebase", "-q", "side")
+    box.git("pull", "-q", "--no-rebase", str(box.repo), "side")
+    assert gained() == expected
+    # An amended commit counts once, as it is in the end, with every commit it stands for.
+    before = box.git("rev-parse", "HEAD")
+    for title in ("fix: amended once", "fix: amended twice"):
+        box.git("commit", "-q", "--amend", "-m", title)
+    (*_, last) = qm.made_commits(str(box.repo / ".git"), 0)
+    assert last[0] == box.git("rev-parse", "HEAD")
+    assert last[1][0] == before and len(last[1]) == 2
+    for number in range(20):
+        box.git("commit", "-q", "--allow-empty", "-m", f"fix: number {number}")
+    assert gained()[-1] == "fix: number 19" and len(gained()) == qm.MAX_COMMITS
+
+
+def test_commits_in_two_repositories_are_both_saved(box: Sandbox, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    box.git("init", "-q", cwd=other)
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)
+    box.commit("a.py", _CODE, "fix: release the lock file on exit", _BODY, cwd=other)
+    out = box.committed(command=f"git commit -qm x && cd {other} && git commit -qm y")
+    assert _SUBJECT in out["systemMessage"] and "release the lock" in out["systemMessage"]
+    assert len({path.parent for path in box.files()}) == 2
+    assert "Undone: 2 memories" in box.run("undo")
 
 
 def test_commit_in_another_directory_belongs_to_that_project(box: Sandbox, tmp_path: Path) -> None:
@@ -1317,41 +1404,6 @@ def test_claude_repeating_an_undone_note_does_not_save_it_again(box: Sandbox) ->
     # The next ordinary turn saves again.
     box.hook("UserPromptSubmit", prompt="ok, go on")
     box.hook("Stop", last_assistant_message="The root cause was `other_lock`.")
-    assert len(box.files()) == 1
-
-
-@pytest.mark.parametrize(
-    ("command", "fields"),
-    [
-        ("git commit --dry-run -m x", {}),
-        ("git commit -m x || true", {"tool_response": _reply("nothing to commit")}),
-        ("git commit -m x", {"tool_response": _reply("On branch main\nnothing to commit")}),
-        ("git commit -qm x || true", {"tool_response": _reply("")}),
-        ("git commit -qm x", {"tool_response": {**_reply(""), "interrupted": True}}),
-        ("git commit -m x", {"duration_ms": None}),
-        ("git log --grep=commit", {}),
-    ],
-)
-def test_a_commit_someone_else_just_made_is_not_saved(
-    box: Sandbox, command: str, fields: dict
-) -> None:
-    box.commit("a.py", _CODE, _SUBJECT, _BODY)  # a moment ago, in another terminal
-    assert box.committed(command=command, **fields) == {}
-    assert box.files() == []
-
-
-def test_only_the_commit_that_git_printed_is_saved(box: Sandbox) -> None:
-    box.commit("a.py", _CODE, "fix: someone else changed the parser", _BODY)
-    sha = box.commit("b.py", _CODE, _SUBJECT, _BODY)
-    message = "git commit -m 'support --dry-run; fix it'"
-    box.committed(command=message, tool_response=_reply(f"[main {sha[:7]}] {_SUBJECT}\n 1 file"))
-    (path,) = box.files()
-    assert sha[:16] in path.name
-
-
-def test_a_quiet_commit_is_saved_when_nothing_is_in_doubt(box: Sandbox) -> None:
-    box.commit("a.py", _CODE, _SUBJECT, _BODY)
-    box.committed(command="git add . && git commit -qm x", tool_response=_reply(""))
     assert len(box.files()) == 1
 
 

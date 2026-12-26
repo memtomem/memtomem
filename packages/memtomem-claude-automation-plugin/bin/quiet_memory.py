@@ -95,6 +95,7 @@ PUBLISH_WAIT_S = 0.05  # for the project's lock, in a hook; a command waits long
 COMMIT_LOCK_WAIT_S = 1.0  # after a commit nobody is waiting for an answer
 COMMAND_WAIT_S = 5.0
 INDEX_WAIT_S = 2.0  # for the index, in a command; a hook waits LOCK_WAIT_S
+MAX_COMMITS = 8  # taken from one command, the newest ones
 GIT_DEADLINE_S = 5.0  # for all git calls after one command; the hook itself has 12 seconds
 
 INDEX_VERSION = "4"
@@ -1700,54 +1701,24 @@ def start_sync(store: Store) -> None:
 
 
 def _commit_dirs(command: str, cwd: str) -> List[str]:
-    """Directories a shell command may have committed in, most explicit first."""
-    dirs = []
-    for match in re.finditer(r"""\bgit\s+-C\s+("[^"]+"|'[^']+'|\S+)""", command):
-        dirs.append(match.group(1))
-    match = re.match(r"""\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)""", command)
-    if match:
-        dirs.append(match.group(1))
-    out = [os.path.join(cwd, os.path.expanduser(d.strip("\"'"))) for d in dirs] + [cwd]
-    return [d for d in dict.fromkeys(out) if os.path.isdir(d)]
+    """Folders a shell command may have committed in: its own, and those it names."""
+    base, dirs = cwd, [cwd]
+    named = r"""(?:^|[\s;&|(])(cd|-C)\s+("[^"]+"|'[^']+'|[^\s;&|)]+)"""
+    for word, path in re.findall(named, command):
+        path = os.path.join(base, os.path.expanduser(path.strip("\"'")))
+        if os.path.isdir(path):
+            dirs.append(path)
+            if word == "cd":
+                base = path
+    return list(dict.fromkeys(dirs))
 
 
-def _unquoted(command: str) -> str:
-    """The command without here-documents and quoted text, where a message could name an option."""
-    command = re.sub(r"(?s)<<-?\s*(['\"]?)(\w+)\1.*?\n\s*\2\b", " ", command)
-    return re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", command)
+def made_commits(git_dir: str, since: float) -> List[Tuple[str, List[str]]]:
+    """(sha, the shas it replaced) of the commits this checkout gained after *since*, oldest first.
 
-
-def made_commits(git_dir: str, command: str, payload: Dict[str, Any]) -> List[Tuple[str, str]]:
-    """(sha, replaced sha or "") of the commits this tool call made, oldest first.
-
-    HEAD's log says what was committed and when. What git printed says which of those this call
-    made. A quiet commit prints nothing; it is taken only when the time and the number of commits
-    leave no doubt. Missing a commit is better than saving someone else's.
+    HEAD's log says so, whatever the command looked like and printed. Merges, rebases, picks,
+    pulls and resets are other kinds of entries, and a commit that failed leaves none.
     """
-    command = _unquoted(command.replace("\\\n", " ")).strip()
-    parts = re.split(r"&&|\|\||[;|&\n]", command)
-    parts = [part for part in parts if re.search(r"\bgit\b.*\scommit(?:\s|$)", part)]
-    parts = [part for part in parts if not re.search(r"\s--(?:dry-run|short|porcelain)\b", part)]
-    response = payload.get("tool_response")
-    response = response if isinstance(response, dict) else {}
-    if not parts or response.get("interrupted"):
-        return []
-    printed = re.findall(
-        r"(?m)^\[[^\]\n]*?\b([0-9a-f]{7,64})\] ", str(response.get("stdout") or "")[-20_000:]
-    )
-    quiet = any(re.search(r"\s(?:--quiet\b|-[a-zA-Z]*q)|[>`]|\$\(", part) for part in parts)
-    spent = payload.get("duration_ms")
-    if isinstance(spent, bool) or not isinstance(spent, (int, float)):
-        spent = 60_000 if printed else None
-    if spent is None:
-        return []
-    if not printed:
-        # With one of these in the command, a commit that failed could still look like success.
-        if "stdout" in response and not quiet or re.search(r"\|\||[;|\n]", command):
-            return []
-    # The log keeps whole seconds, and a busy machine starts the hook late. Without a printed sha
-    # the time is the evidence, so there it is strict.
-    since = int(time.time() - spent / 1000) - (60 if printed else 2)
     path = os.path.join(git_dir, "logs", "HEAD")
     try:
         with open(path, "rb") as handle:
@@ -1755,18 +1726,21 @@ def made_commits(git_dir: str, command: str, payload: Dict[str, Any]) -> List[Tu
             tail = handle.read().decode("utf-8", "replace")
     except OSError:
         return []
-    out = []
+    out: List[Tuple[str, List[str]]] = []
     for line in tail.split("\n"):
         match = re.search(
-            r"([0-9a-f]{40,64}) ([0-9a-f]{40,64}) .*> (\d+) [+-]\d{4}\tcommit(?: \((\w+)\))?:", line
+            r"([0-9a-f]{40,64}) ([0-9a-f]{40,64}) .*> (\d+) [+-]\d{4}"
+            r"\tcommit(?: \((initial|amend)\))?:",
+            line,
         )
-        if match and int(match.group(3)) >= since and match.group(4) != "merge":
-            old, new = match.group(1), match.group(2)
-            if not printed or new.startswith(tuple(printed)):
-                out.append((new, old if match.group(4) == "amend" else ""))
-    if not printed and len(out) > len(parts):
-        return []
-    return out[-3:]
+        if not match or int(match.group(3)) < since:
+            continue
+        old, new, _, kind = match.groups()
+        replaced: List[str] = []
+        if kind == "amend":  # the commit as it was before is not worth a note any more
+            replaced = [*(out.pop()[1] if out and out[-1][0] == old else []), old]
+        out.append((new, replaced))
+    return out[-MAX_COMMITS:]
 
 
 def _git(
@@ -2023,17 +1997,22 @@ class Hook:
     def shell(self) -> None:
         tool_input = self.payload.get("tool_input")
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
-        if not isinstance(command, str) or not re.search(r"\bgit\b[^|;&\n]*\scommit\b", command):
+        if not isinstance(command, str) or "commit" not in command:
             return
+        spent = self.payload.get("duration_ms")
+        # The log keeps whole seconds, and this hook starts a little after the command ended.
+        since = int(time.time() - (spent / 1000 if isinstance(spent, (int, float)) else 0)) - 2
+        until = time.monotonic() + GIT_DEADLINE_S
+        done = set()
         for directory in _commit_dirs(command, self.cwd):
             _, project, git_dir = find_project(directory)
-            commits = made_commits(git_dir, command, self.payload) if git_dir else []
+            commits = made_commits(git_dir, since) if git_dir and git_dir not in done else []
+            done.add(git_dir)
             if not commits:
                 continue
             store = self.store(project)
             saved: List[Memory] = []
             store.publish_wait = COMMIT_LOCK_WAIT_S
-            until = time.monotonic() + GIT_DEADLINE_S
             try:
                 own = own_email(directory, until)
                 for sha, replaced in commits:
@@ -2045,19 +2024,18 @@ class Hook:
                     if own == commit["author"] == commit["committer"]:
                         saved += capture_commit(store, commit, self.session_id, self.event)
                     if replaced and not store.gave_up:
-                        self._replace(store, f"commit-{replaced[:16]}.md")
+                        self._replace(store, [f"commit-{old[:16]}.md" for old in replaced])
                     if store.gave_up:
                         self.log("a commit was not saved: another session was saving")
                         store.gave_up, store.publish_wait = False, 0.0  # waited long enough
             finally:
                 self._saved(saved)
                 store.close()
-            return
 
-    def _replace(self, store: Store, name: str) -> None:
+    def _replace(self, store: Store, names: List[str]) -> None:
         """Take the note of an amended commit away, once the new commit has been dealt with."""
         try:
-            move_to_trash([(store.folder, name)], "amended", store.publish_wait)
+            move_to_trash([(store.folder, name) for name in names], "amended", store.publish_wait)
         except Busy:
             self.log("an amended commit's old note was left: another session was saving")
 

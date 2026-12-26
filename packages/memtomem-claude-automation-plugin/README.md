@@ -64,9 +64,11 @@ While it is on, the search on every prompt stops and this happens instead:
 | Claude runs `git commit` | One or two sentences of the commit message, unless it is routine (a merge, a version bump, a very short title), with the commit's files, the names it touched and hashes of the lines it added |
 | A response ends | At most two sentences that state a cause or a decision and name a file or an identifier |
 
-Only commits that this Claude Code command made are taken, and only when both the
-author and the committer are the user the repository is configured for. A commit is
-skipped when that is not certain. After a turn that edited a file outside the
+Every commit the checkout gained while Claude's command ran is taken, at most the last
+eight, when both the author and the committer are the user the repository is configured
+for. Another session of yours that commits in the same checkout at that moment is
+included. Commits that a merge, rebase, cherry-pick or pull made are not, and neither
+are commits made in the background or by a command that then failed. After a turn that edited a file outside the
 session's project, no cause or decision is saved from the response. Other decisions
 are missed too. No note is made from what you type: a rule that Claude should always
 follow belongs in `CLAUDE.md`.
