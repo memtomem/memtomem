@@ -187,6 +187,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
   LF, CRLF or CR, as the parser counts it.
 
+- **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
+  JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
+  `Infinity` when a save of any setting kept it. Such a save now leaves the file as it is and names the
+  setting, or the section of an unknown key, also when the file already holds `Infinity` or `NaN`; the
+  file still loads. Correct the setting with `mm config set`, or remove it with `mm config unset` or in
+  the file. A new edit of `decay.half_life_days` to `inf` or `nan` is refused; a saved one still loads.
+
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
   the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
