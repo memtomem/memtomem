@@ -183,6 +183,19 @@ class EmbeddingIdentity:
     dimension: int
     policy_fingerprint: str
 
+    @property
+    def artifact_digest(self) -> str | None:
+        """The quantized artifact's manifest hash, or None when the policy names none.
+
+        ``embedding_policy_fingerprint`` ends a quantized policy with
+        ``:{variant}:{manifest sha256}``.
+        """
+        from memtomem.embedding.profiles import CPU_VARIANTS
+
+        parts = self.policy_fingerprint.split(":")
+        quantized = parts[0] == "onnx" and len(parts) >= 2 and parts[-2] in CPU_VARIANTS[1:]
+        return parts[-1] if quantized else None
+
     @classmethod
     def from_config(cls, config: EmbeddingConfig) -> EmbeddingIdentity:
         """Raises ``ValueError`` when a quantized artifact's manifest is unreadable."""

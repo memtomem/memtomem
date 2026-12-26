@@ -327,10 +327,22 @@ def apply_e5_defaults(config: Mem2MemConfig) -> None:
     type(config.indexing).model_validate(config.indexing.model_dump())
 
 
-def artifact_manifest(directory: str, model: str, variant: str) -> dict[str, object]:
-    """Validate a locally exported artifact before trusting its identity."""
+class ArtifactChangedError(ValueError):
+    """The artifact's manifest is not the one the caller took its identity from."""
+
+
+def artifact_manifest(
+    directory: str, model: str, variant: str, *, expected_digest: str | None = None
+) -> dict[str, object]:
+    """Validate a locally exported artifact before trusting its identity.
+
+    *expected_digest* is a :func:`variant_identity` result the manifest must still have.
+    """
     root = expand_setting_path("embedding.onnx_artifact_path", directory).resolve()
-    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    raw = (root / "manifest.json").read_bytes()
+    if expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ArtifactChangedError("ONNX artifact manifest changed")
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("ONNX artifact manifest must be a JSON object")
     if data.get("model") != model or data.get("variant") != variant:

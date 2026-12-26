@@ -32,9 +32,20 @@ from memtomem.embedding.identity import (
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
-from memtomem.errors import TransactionOwnedError
+from memtomem.decision_record import project_slug
+from memtomem.errors import (
+    ProjectContextUnresolved,
+    ProjectDirUnavailable,
+    ProjectWorktreesUnreadable,
+    TransactionOwnedError,
+)
 from memtomem.generation import ComponentGeneration
 from memtomem.runtime.components import prune_settled_generations
+from memtomem.runtime.project_context import (
+    one_line_path,
+    project_of_directory,
+    resolve_directory_argument,
+)
 from memtomem.server import mcp
 from memtomem.server.client_paths import client_cwd_of
 from memtomem.server.context import CtxType, _get_app_initialized
@@ -1432,22 +1443,69 @@ async def format_status_report(app: AppContext) -> str:
 @tool_handler
 async def mem_status(
     ctx: CtxType = None,
+    project_dir: str | None = None,
 ) -> str:
     """Show indexing statistics and current configuration summary.
 
-    Reports storage backend, embedding info, chunk/source counts, and warns
-    about orphaned source files (indexed but gone from disk — run
-    mem_cleanup_orphans).
+    Reports storage, embedding and index counts, and warns about orphaned
+    source files (gone from disk — run mem_cleanup_orphans).
 
     Configuration drift adds a ``Warnings`` block. Each entry has ``kind``
-    (an open enum — tolerate unrecognised values rather than erroring),
-    ``fix`` and an optional ``doc`` link. Some kinds add their own keys:
-    embedding mismatches carry ``stored``/``configured``;
-    ``concurrent_server_writers`` may carry ``same_parent``. These keys are
-    stable across versions, so probes can pattern-match on them.
+    (an open enum — tolerate unrecognised values), ``fix`` and an optional
+    ``doc`` link. Some kinds add keys: embedding mismatches carry
+    ``stored``/``configured``; ``concurrent_server_writers`` may carry
+    ``same_parent``. Keys are stable across versions.
+
+    Args:
+        project_dir: Absolute path; adds its project and whether this server uses it.
     """
     app = await _get_app_initialized(ctx)
-    return await format_status_report(app)
+    if project_dir is None:
+        return await format_status_report(app)
+    try:
+        directory = resolve_directory_argument(project_dir, "project_dir")
+    except ValueError as invalid:
+        return f"Error: {invalid}"
+    return f"{await format_status_report(app)}\n\n{_directory_project_block(app, directory)}"
+
+
+def _directory_project_block(app: AppContext, directory: Path) -> str:
+    """Which project ``directory`` belongs to, for the workflows that name one by it.
+
+    Paths are absolute here, not shortened as in the report: the workflows
+    compare them. ``server_project`` compares with the project this server's
+    project-scoped calls use, which a binding or another working directory can
+    make a different one. It is judged as strictly as a project-scoped read
+    judges it, so ``same`` is never said where that read would be refused.
+
+    Every value stays on its line. ``directory`` has no line break
+    (:func:`resolve_directory_argument`); a registered root that has one is
+    printed escaped (:func:`one_line_path`).
+    """
+    from memtomem.runtime.project_context import _resolve_project_context_root
+
+    lines = ["Project for directory", "---------------------", f"project_dir: {directory}"]
+    try:
+        found = project_of_directory(app.config.indexing.project_memory_dirs, directory)
+    except (ProjectDirUnavailable, ProjectWorktreesUnreadable) as unknown:
+        return "\n".join([*lines, "project_root: unknown", f"reason: {unknown}"])
+    if found.root is None:
+        return "\n".join([*lines, "project_root: none", "relation: none"])
+    lines += [f"project_root: {one_line_path(found.root)}", f"relation: {found.relation}"]
+    slug = project_slug(found.root.name)
+    if slug is not None:
+        lines.append(f"project_slug: {slug}")
+    try:
+        server_root = _resolve_project_context_root(app, scope="project_local")
+    except (ProjectContextUnresolved, ProjectDirUnavailable) as unresolved:
+        return "\n".join([*lines, "server_project: unknown", f"reason: {unresolved}"])
+    if server_root is None:
+        lines.append("server_project: none")
+    elif server_root == found.root:
+        lines.append("server_project: same")
+    else:
+        lines.append(f"server_project: different ({one_line_path(server_root)})")
+    return "\n".join(lines)
 
 
 class _ConfigSectionSnapshot:
@@ -2318,6 +2376,16 @@ async def mem_embedding_reset(
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
         applied = EmbeddingIdentity.from_config(config.embedding)
+        # The live embedder keeps the artifact it was built on, so a stamp taken
+        # from replaced files would describe vectors it does not make (#4445).
+        built_on = getattr(app.embedder, "expected_artifact", None)
+        if isinstance(built_on, str) and applied.artifact_digest != built_on:
+            raise ConfigError(
+                "Embedding reset refused; nothing was changed. The ONNX artifact files changed "
+                "after this server started, and its embedder was built for the earlier ones. "
+                "Restart the MCP server; if it then reports an embedding mismatch, run the reset "
+                "there."
+            )
         await app.storage.reset_embedding_meta(
             dimension=applied.dimension,
             provider=applied.provider,

@@ -15176,7 +15176,8 @@ class TestRetainedModelSettingsValidation:
 
     def test_only_variables_that_set_a_root_list_are_set_aside(self) -> None:
         """Of two spellings of the section variable the later is the one read."""
-        from memtomem.cli.init_cmd import _environment_without_root_lists
+        from memtomem.cli.init_cmd import _ROOT_LIST_FIELDS
+        from memtomem.config import environment_without_indexing_fields
 
         environ = {
             "PATH": "/bin",
@@ -15185,7 +15186,7 @@ class TestRetainedModelSettingsValidation:
             "MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS": "[]",
             "MEMTOMEM_INDEXING__MAX_CHUNK_TOKENS": "256",
         }
-        bare, names = _environment_without_root_lists(environ)
+        bare, names = environment_without_indexing_fields(environ, _ROOT_LIST_FIELDS)
         assert names == ["MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS"]
         assert bare == {
             "PATH": "/bin",
@@ -15195,13 +15196,12 @@ class TestRetainedModelSettingsValidation:
         }
 
         environ["MEMTOMEM_INDEXING"] = '{"Read_Only_Memory_Dirs": [], "max_chunk_tokens": 512}'
-        bare, names = _environment_without_root_lists(environ)
+        bare, names = environment_without_indexing_fields(environ, _ROOT_LIST_FIELDS)
         assert names == ["MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS", "MEMTOMEM_INDEXING"]
         assert bare["MEMTOMEM_INDEXING"] == '{"max_chunk_tokens": 512}'
-        assert _environment_without_root_lists({"MEMTOMEM_INDEXING": "[1]"}) == (
-            {"MEMTOMEM_INDEXING": "[1]"},
-            [],
-        )
+        assert environment_without_indexing_fields(
+            {"MEMTOMEM_INDEXING": "[1]"}, _ROOT_LIST_FIELDS
+        ) == ({"MEMTOMEM_INDEXING": "[1]"}, [])
 
     def test_section_variable_is_judged_with_its_other_fields_kept(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
