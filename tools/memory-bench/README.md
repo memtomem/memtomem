@@ -83,6 +83,24 @@ This is the common case of work agreed in one session and done in another. It al
 memory tool, because the deciding record names the same problem. So `thread` and `decision` are
 always reported apart, and a claim made from `thread` tasks has to say so.
 
+### Amendment 2, 2026-12-27, before any screening run
+
+Reading candidates to judge whether a record decides them is slow and subjective, and some tasks
+that were picked that way could not be solved with the record in hand. `screen.py` replaces the
+judgement for `thread` tasks with a measurement:
+
+1. Every validated fix qualifies whose one linked issue has a maintainer's comment (80 characters
+   or more, not by the reporter) from before the fix PR was opened. The prompt is the issue text as
+   reported; issues edited after that comment are out.
+2. Round one runs `none` and `oracle` once. A task goes on if `oracle` passes and `none` fails.
+3. Round two runs both twice more. A task is selected if `oracle` passed at least 2 of 3 and `none`
+   at most 1 of 3.
+4. All arms, `none` and `oracle` included, are then run afresh on the selected tasks. Screening runs
+   are thrown away, because a task picked for a failing `none` run looks better there than it is.
+
+No memory tool takes part in the selection. The result describes tasks on which the discussion
+matters, not all tasks: report how many candidates were screened beside it.
+
 ## Known limits
 
 - The memory is made of project records, not of an agent's own past sessions.
