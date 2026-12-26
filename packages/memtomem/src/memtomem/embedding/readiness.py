@@ -83,6 +83,12 @@ from memtomem.embedding.embeddinggemma import (
 )
 from memtomem.embedding.fastembed_cache import fastembed_offline
 from memtomem.embedding.gte_reranker import GTE_MULTILINGUAL_RERANKER, GTE_REVISION, GTE_SHA256
+from memtomem.embedding.memtomem_small import (
+    MEMTOMEM_SMALL_HUB_REPO,
+    MEMTOMEM_SMALL_HUB_REVISION,
+    MEMTOMEM_SMALL_SHA256,
+    is_memtomem_small,
+)
 
 # Files a snapshot needs besides its model files, by how the model is loaded.
 #
@@ -159,6 +165,13 @@ def _pinned_spec(model_id: str) -> _CacheSpec | None:
             EMBEDDINGGEMMA2_MODEL,
             EMBEDDINGGEMMA2_REVISION,
             tuple(EMBEDDINGGEMMA2_SHA256),
+            markers=(),
+        )
+    if is_memtomem_small(model_id) and MEMTOMEM_SMALL_HUB_REPO is not None:
+        return _CacheSpec(
+            MEMTOMEM_SMALL_HUB_REPO,
+            MEMTOMEM_SMALL_HUB_REVISION,
+            tuple(MEMTOMEM_SMALL_SHA256),
             markers=(),
         )
     if model_id.lower() == GTE_MULTILINGUAL_RERANKER:
@@ -244,6 +257,9 @@ def model_snapshot_present(cache_dir: Path, model_id: str) -> bool:
     Filesystem and catalog errors propagate; the readiness endpoint catches
     them and reports the cache as absent.
     """
+    if is_memtomem_small(model_id) and MEMTOMEM_SMALL_HUB_REPO is None:
+        # Read from a local directory only, so a load of it is never a download.
+        return True
     spec = _cache_spec(model_id)
     if _hf_snapshot_present(cache_dir, spec):
         return True

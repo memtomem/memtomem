@@ -1036,11 +1036,17 @@ def validate_budget_configuration(config: Any, previous: Any = None) -> None:
     if not config.indexing.hard_max_chunk_tokens:
         return
     budget = TokenBudget(config.indexing)  # fail before any component/state mutation
+    from memtomem.embedding.memtomem_small import MEMTOMEM_SMALL_SHA256, is_memtomem_small
     from memtomem.embedding.profiles import E5_TOKENIZER_SHA256, is_e5
 
     if config.embedding.provider.lower() == "onnx" and is_e5(config.embedding.model):
         if budget.fingerprint != E5_TOKENIZER_SHA256:
             raise ValueError("E5 chunk tokenizer checksum differs from its pinned model tokenizer")
+    if config.embedding.provider.lower() == "onnx" and is_memtomem_small(config.embedding.model):
+        if budget.fingerprint != MEMTOMEM_SMALL_SHA256["tokenizer.json"]:
+            raise ValueError(
+                "memtomem-embed-small chunk tokenizer checksum differs from its pinned model tokenizer"
+            )
     if (
         config.embedding.provider.lower() == "onnx"
         and config.embedding.max_sequence_tokens > 0

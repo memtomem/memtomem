@@ -26,6 +26,14 @@ from memtomem.embedding.embeddinggemma import (
 from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
 from memtomem.embedding.hub_locks import prepare_hub_locks
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
+from memtomem.embedding.memtomem_small import (
+    DOCUMENT_PREFIX as SMALL_DOCUMENT_PREFIX,
+    QUERY_PREFIX as SMALL_QUERY_PREFIX,
+    MemtomemSmall,
+    is_memtomem_small,
+    memtomem_small_contract_error,
+    memtomem_small_snapshot,
+)
 from memtomem.embedding.ort_telemetry import disable_ort_telemetry
 from memtomem.errors import EmbeddingError, Mem2MemError, SearchDeadlineExceeded
 from memtomem.embedding.profiles import E5_MODEL, e5_contract_error, is_e5, is_minilm
@@ -312,6 +320,8 @@ def _role_prefix(model: str, *, query: bool) -> str:
         return "query: " if query else "passage: "
     if is_embeddinggemma2(model):
         return QUERY_PREFIX if query else DOCUMENT_PREFIX
+    if is_memtomem_small(model):
+        return SMALL_QUERY_PREFIX if query else SMALL_DOCUMENT_PREFIX
     return ""
 
 
@@ -440,10 +450,19 @@ class OnnxEmbedder:
                 # The validator enforces this at construction; a field
                 # assigned afterwards skips it and must not load E5 under
                 # another model's dimension or budget (#2602).
-                contract_error = e5_contract_error(
-                    self._config.model, self._config.dimension, self._config.max_sequence_tokens
-                ) or embeddinggemma2_contract_error(
-                    self._config.model, self._config.dimension, self._config.onnx_variant
+                contract_error = (
+                    e5_contract_error(
+                        self._config.model, self._config.dimension, self._config.max_sequence_tokens
+                    )
+                    or embeddinggemma2_contract_error(
+                        self._config.model, self._config.dimension, self._config.onnx_variant
+                    )
+                    or memtomem_small_contract_error(
+                        self._config.model,
+                        self._config.dimension,
+                        self._config.max_sequence_tokens,
+                        self._config.onnx_variant,
+                    )
                 )
                 if contract_error:
                     raise EmbeddingError.vetted(contract_error)
@@ -535,6 +554,17 @@ class OnnxEmbedder:
                 if is_embeddinggemma2(self._config.model):
                     model = EmbeddingGemma2(
                         embeddinggemma2_snapshot(cache_dir),
+                        cache_dir,
+                        threads=threads,
+                        enable_cpu_mem_arena=self._config.onnx_cpu_mem_arena,
+                    )
+                elif is_memtomem_small(self._config.model):
+                    try:
+                        snapshot = memtomem_small_snapshot(self._config.onnx_artifact_path)
+                    except ValueError as exc:
+                        raise EmbeddingError.vetted(str(exc)) from exc
+                    model = MemtomemSmall(
+                        snapshot,
                         cache_dir,
                         threads=threads,
                         enable_cpu_mem_arena=self._config.onnx_cpu_mem_arena,
@@ -647,7 +677,8 @@ class OnnxEmbedder:
         # vector for the prefix.
         if truncated and refuse_truncation:
             raise EmbeddingError.vetted(
-                f"E5 input exceeds 512 tokens including its role prefix ({len(truncated)} inputs); "
+                f"{'E5' if is_e5(self._config.model) else self._config.model} input exceeds "
+                f"512 tokens including its role prefix ({len(truncated)} inputs); "
                 "split/reindex the source using the model chunk profile"
             )
         if truncated:
@@ -710,9 +741,11 @@ class OnnxEmbedder:
         # per batch, so moved boundaries could shift float results) and a
         # concurrent ``set_onnx_batch_size`` applies to the next call only.
         batch_size = self._onnx_batch_size
+        # Both models' chunkers keep passages inside 512 tokens.
+        chunk_profile = is_e5(self._config.model) or is_memtomem_small(self._config.model)
         sub = (
             max(batch_size, (8 // batch_size) * batch_size)
-            if is_e5(self._config.model)
+            if chunk_profile
             else self._subbatch_for(batch_size)
         )
 
@@ -803,7 +836,7 @@ class OnnxEmbedder:
                             source_path,
                             slice_indices,
                             batch_size=batch_size,
-                            refuse_truncation=is_e5(self._config.model) and not (_query or _probe),
+                            refuse_truncation=chunk_profile and not (_query or _probe),
                             **({"deadline": _deadline} if _deadline is not None else {}),
                         ),
                     )

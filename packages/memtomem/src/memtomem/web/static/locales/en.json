@@ -1954,7 +1954,7 @@
   "settings.config.guide.embedding.item.onnx_variant.label": "ONNX precision variant",
   "settings.config.guide.embedding.item.onnx_variant.text": "FP32 is the initial CPU profile. Quantized variants require a verified artifact and explicit index migration; restart required.",
   "settings.config.guide.embedding.item.onnx_artifact_path.label": "Quantized model directory",
-  "settings.config.guide.embedding.item.onnx_artifact_path.text": "Local directory containing model files and a checksummed manifest.json. Used only for explicit quantized variants.",
+  "settings.config.guide.embedding.item.onnx_artifact_path.text": "Local directory containing model files and a checksummed manifest.json. Used only for explicit quantized variants, and for memtomem-embed-small, which needs model.onnx and tokenizer.json there and no manifest.",
   "settings.import.projects": "Restore project memories",
   "settings.import.map_hint": "Map original project folders to registered folders on this computer.",
   "settings.import.map_add": "Add project mapping",

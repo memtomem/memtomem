@@ -3824,6 +3824,11 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
     """
     from memtomem._file_access import expand_setting_path
     from memtomem.embedding.aliases import resolve_embedder_id
+    from memtomem.embedding.memtomem_small import (
+        MEMTOMEM_SMALL_HUB_REPO,
+        is_memtomem_small,
+        memtomem_small_snapshot,
+    )
     from memtomem.embedding.profiles import (
         artifact_manifest,
         is_tokenizer_identifier,
@@ -3839,6 +3844,14 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
             resolve_embedder_id(cfg.embedding.model),
             cfg.embedding.onnx_variant,
         )
+    if onnx and is_memtomem_small(cfg.embedding.model):
+        # Without a directory it can only refuse, unless the model is published.
+        if (
+            expand_setting_path("embedding.onnx_artifact_path", artifact).is_absolute()
+            if artifact
+            else MEMTOMEM_SMALL_HUB_REPO is None
+        ):
+            memtomem_small_snapshot(artifact)
     if not cfg.indexing.hard_max_chunk_tokens:
         return
     if onnx and 0 < cfg.embedding.max_sequence_tokens < cfg.indexing.chunk_model_tokens:

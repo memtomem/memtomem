@@ -1954,7 +1954,7 @@
   "settings.config.guide.embedding.item.onnx_variant.label": "ONNX 정밀도 옵션",
   "settings.config.guide.embedding.item.onnx_variant.text": "CPU 기본값은 FP32입니다. 양자화를 사용하려면 검증된 모델 파일을 준비하고 인덱스를 직접 전환하세요. 변경 사항은 다시 시작한 뒤 적용됩니다.",
   "settings.config.guide.embedding.item.onnx_artifact_path.label": "양자화 모델 경로",
-  "settings.config.guide.embedding.item.onnx_artifact_path.text": "모델 파일과 체크섬을 기록한 manifest.json이 있는 로컬 경로입니다. 양자화 옵션을 명시한 경우에만 사용합니다.",
+  "settings.config.guide.embedding.item.onnx_artifact_path.text": "모델 파일과 체크섬을 기록한 manifest.json이 있는 로컬 경로입니다. 양자화 옵션을 명시한 경우와 memtomem-embed-small에만 사용합니다. memtomem-embed-small은 manifest.json 없이 model.onnx와 tokenizer.json만 있으면 됩니다.",
   "settings.import.projects": "프로젝트 기억 복원",
   "settings.import.map_hint": "원래 프로젝트 폴더를 이 컴퓨터에 등록된 프로젝트 폴더에 연결하세요.",
   "settings.import.map_add": "프로젝트 매핑 추가",

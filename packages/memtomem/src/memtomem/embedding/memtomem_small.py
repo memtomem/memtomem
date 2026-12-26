@@ -1,0 +1,183 @@
+"""memtomem's own small multilingual model: its pins, where it loads from, and its adapter.
+
+Everything a new set of weights changes is in the block below. The export ships only
+``model.onnx`` and ``tokenizer.json``, so FastEmbed's own loader, which needs a
+``tokenizer_config.json``, cannot open it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from memtomem._file_access import expand_setting_path
+
+MEMTOMEM_SMALL_MODEL = "memtomem-embed-small"
+# Where the files are published. Not decided yet: with ``None`` they load only from
+# ``embedding.onnx_artifact_path``. Set both together; the revision is a commit id.
+MEMTOMEM_SMALL_HUB_REPO: str | None = None
+MEMTOMEM_SMALL_HUB_REVISION: str | None = None
+# SHA-256 of both files. They are part of the embedding policy, so new weights never
+# share an index with vectors of the old ones.
+MEMTOMEM_SMALL_SHA256 = {
+    "model.onnx": "f47e6c033c8c03302cdb3a12529032ccc358f2172749c36e2e015062ae726ca6",
+    "tokenizer.json": "9fb762c62954d937fcdaf57b659ba188c7a8a55073b91792f42b82d2821e5cbe",  # gitleaks:allow
+}
+
+MEMTOMEM_SMALL_DIMENSION = 384
+MEMTOMEM_SMALL_MAX_TOKENS = 512
+# The role prefixes and pooling shape the vector space too: a change here must change
+# ``memtomem_small_policy``.
+QUERY_PREFIX = "query: "
+DOCUMENT_PREFIX = "passage: "
+# How ``indexing.chunk_tokenizer_path`` names the published tokenizer.
+MEMTOMEM_SMALL_TOKENIZER = f"model:{MEMTOMEM_SMALL_MODEL}"
+
+_PAD = "<pad>"
+
+
+def is_memtomem_small(model: str) -> bool:
+    return model.lower() == MEMTOMEM_SMALL_MODEL
+
+
+def memtomem_small_contract_error(
+    model: str, dimension: int, max_sequence_tokens: int, variant: str
+) -> str | None:
+    """Why an ONNX configuration of this model cannot load, or ``None``.
+
+    Shared by ``EmbeddingConfig``'s validator and the loader, because a field
+    assigned after construction skips the validator.
+    """
+    if not is_memtomem_small(model):
+        return None
+    if dimension != MEMTOMEM_SMALL_DIMENSION:
+        return f"{MEMTOMEM_SMALL_MODEL} requires dimension={MEMTOMEM_SMALL_DIMENSION}"
+    if max_sequence_tokens != MEMTOMEM_SMALL_MAX_TOKENS:
+        return f"{MEMTOMEM_SMALL_MODEL} requires max_sequence_tokens={MEMTOMEM_SMALL_MAX_TOKENS}"
+    if variant != "fp32":
+        return (
+            f"{MEMTOMEM_SMALL_MODEL} has one set of weights, already int8; "
+            "leave onnx_variant at its default"
+        )
+    return None
+
+
+def memtomem_small_policy() -> str:
+    """The part of the embedding policy fingerprint this model adds."""
+    return (
+        f":{MEMTOMEM_SMALL_MODEL}={MEMTOMEM_SMALL_SHA256['model.onnx']}"
+        f":tokenizer={MEMTOMEM_SMALL_SHA256['tokenizer.json']}"
+        ":mean:l2:query-passage:v1"
+    )
+
+
+def memtomem_small_snapshot(artifact_path: str) -> Path:
+    """The directory holding both files, each checked against its pin.
+
+    Raises ``ValueError`` with a message that names settings, never a path, so a
+    caller may show it as is.
+    """
+    from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
+    from memtomem.embedding.profiles import pinned_snapshot, verify_pinned_files
+
+    if not artifact_path:
+        if MEMTOMEM_SMALL_HUB_REPO is None or MEMTOMEM_SMALL_HUB_REVISION is None:
+            raise ValueError(
+                f"{MEMTOMEM_SMALL_MODEL} is not published for download yet. Set "
+                "embedding.onnx_artifact_path to a local directory that holds its model.onnx "
+                "and tokenizer.json, or choose another embedding.model."
+            )
+        return pinned_snapshot(
+            MEMTOMEM_SMALL_HUB_REPO,
+            MEMTOMEM_SMALL_HUB_REVISION,
+            MEMTOMEM_SMALL_SHA256,
+            resolve_fastembed_cache_dir(),
+        )
+    root = expand_setting_path("embedding.onnx_artifact_path", artifact_path).resolve()
+    missing = [name for name in MEMTOMEM_SMALL_SHA256 if not (root / name).is_file()]
+    if missing:
+        raise ValueError(
+            f"embedding.onnx_artifact_path has no {' or '.join(missing)}; "
+            f"{MEMTOMEM_SMALL_MODEL} needs both model.onnx and tokenizer.json there"
+        )
+    try:
+        verify_pinned_files(root, MEMTOMEM_SMALL_SHA256)
+    except ValueError as exc:
+        raise ValueError(
+            f"the files in embedding.onnx_artifact_path are not the {MEMTOMEM_SMALL_MODEL} "
+            "files this memtomem version expects (checksum mismatch); use the files released "
+            "for this version"
+        ) from exc
+    return root
+
+
+@lru_cache(maxsize=1)
+def _text_embedding_class() -> Any:
+    """Build the FastEmbed subclass on first load; FastEmbed is an optional extra."""
+    from fastembed.common.model_description import (  # type: ignore[import-untyped]
+        DenseModelDescription,
+        ModelSource,
+        PoolingType,
+    )
+    from fastembed.text.custom_text_embedding import (  # type: ignore[import-untyped]
+        CustomTextEmbedding,
+    )
+    from tokenizers import Tokenizer
+
+    class MemtomemSmallTextEmbedding(CustomTextEmbedding):  # type: ignore[misc]
+        # Its own registries: the inherited ones are shared by every custom model.
+        SUPPORTED_MODELS: list[Any] = []
+        POSTPROCESSING_MAPPING: dict[str, Any] = {}
+
+        def _load_tokenizer(self, model_dir: Path) -> None:
+            tokenizer = Tokenizer.from_file(str(Path(model_dir) / "tokenizer.json"))
+            tokenizer.enable_truncation(max_length=MEMTOMEM_SMALL_MAX_TOKENS)
+            tokenizer.enable_padding(pad_id=tokenizer.token_to_id(_PAD), pad_token=_PAD)
+            self.tokenizer = tokenizer
+            self.special_token_to_id = {
+                token.content: token_id
+                for token_id, token in tokenizer.get_added_tokens_decoder().items()
+                if token.special
+            }
+
+    MemtomemSmallTextEmbedding.add_model(
+        DenseModelDescription(
+            model=MEMTOMEM_SMALL_MODEL,
+            # Required by FastEmbed, never fetched: the files come from a verified directory.
+            sources=ModelSource(hf=MEMTOMEM_SMALL_MODEL),
+            dim=MEMTOMEM_SMALL_DIMENSION,
+            model_file="model.onnx",
+            description="memtomem small multilingual embedder",
+            license="",
+            size_in_GB=0.047,
+        ),
+        pooling=PoolingType.MEAN,
+        normalization=True,
+    )
+    return MemtomemSmallTextEmbedding
+
+
+class MemtomemSmall:
+    """Stands in for ``fastembed.TextEmbedding``, which keeps its model at ``.model``."""
+
+    def __init__(self, snapshot: Path, cache_dir: Path, **options: Any) -> None:
+        self.model = _text_embedding_class()(
+            model_name=MEMTOMEM_SMALL_MODEL,
+            cache_dir=str(cache_dir),
+            specific_model_path=str(snapshot),
+            # Dynamic int8 weights are a CPU format.
+            providers=["CPUExecutionProvider"],
+            **options,
+        )
+
+    def embed(self, documents: list[str], batch_size: int = 1) -> Iterable[Any]:
+        """One text per run, whatever *batch_size* asks for.
+
+        Dynamic int8 picks one activation scale per run, so in a larger batch a
+        text's vector would depend on the texts beside it. Measured on 280 mixed texts,
+        batches of 4 to 32 moved vectors by 0.003 cosine on average and changed 15% of
+        the five nearest neighbours; one per run was not slower.
+        """
+        yield from self.model.embed(documents, batch_size=1)
