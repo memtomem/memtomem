@@ -507,6 +507,7 @@ class TestSingleBoundaryPerCall:
             chunk_id=str(anchor.id), ctx=StubCtx(AppContext.from_components(comp))
         )
 
+        assert result.startswith("## Expand: chunk 1/1 in "), result
         assert "zqanchor" in result
         assert "zqforeign" not in result
         assert resolutions == [None]
@@ -567,7 +568,7 @@ class TestSingleBoundaryPerCall:
         with monkeypatch.context() as patched:
             patched.setattr("memtomem.server.tools.search._resolve_project_context_root", boom)
             failed = await share()
-        assert failed.startswith("Error:"), failed
+        assert failed.startswith("Error:") and "project dir unavailable" in failed, failed
         assert list(mem_dir.rglob("*.md")) == []
 
         _pin_context(monkeypatch, None)
