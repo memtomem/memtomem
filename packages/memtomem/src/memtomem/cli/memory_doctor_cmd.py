@@ -277,9 +277,9 @@ class IndexEntry:
 class ParsedIndex:
     """Parsed index file: pointer entries plus every other (preserved) line.
 
-    ``other_lines`` keeps prose / comments / blanks verbatim with their line
-    numbers so a future write phase can round-trip the file; Tier 1 only reads
-    them for the budget measurement.
+    ``other_lines`` keeps prose / comments / blanks with their line numbers,
+    without their terminators, so the file cannot be rebuilt from them
+    (:func:`_splice_lines`).
 
     ``unresolved_syntax_lines`` holds the 1-based numbers of lines that meant a
     pointer the parser could not resolve to a link (an unclosed ``[B](b.md``).
@@ -740,6 +740,24 @@ def _own_inlines(body: list[Token]) -> list[Token]:
     return inlines
 
 
+# What markdown-it ends a source line at: its normalize step folds these to
+# ``\n`` and the source map counts nothing else.
+_INDEX_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+")
+
+
+def _index_lines(text: str, *, keepends: bool = False) -> list[str]:
+    """Split *text* into the lines a parser ``line_no`` counts.
+
+    ``str.splitlines`` also ends a line at U+2028, U+0085, ``\\x0c`` and five
+    other characters, so after one of those every number named an earlier line,
+    and ``--fix --apply`` removed a live pointer (#4469).
+    ``chunking.base.split_source_lines`` does not fit either: it does not end a
+    line at a lone ``\\r``, which the parser does.
+    """
+    lines = _INDEX_LINE_RE.findall(text)
+    return lines if keepends else [line.rstrip("\r\n") for line in lines]
+
+
 def _item_is_one_line(body: list[Token], inline: Token) -> bool:
     """Whether a list item is exactly the one line its pointer sits on.
 
@@ -784,7 +802,7 @@ def parse_memory_index(text: str) -> ParsedIndex:
     line ``--fix`` splices by (ADR-0020 §2), and reference definitions resolve
     because the document is read as one.
     """
-    lines = text.splitlines()
+    lines = _index_lines(text)
     entries: list[IndexEntry] = []
     unresolved_syntax: set[int] = set()
     multiline: set[int] = set()
@@ -2535,7 +2553,7 @@ def _analyze_index_file(
     # beside a live ``[A](a.md)`` is the same pointer-hiding-behind-its-company
     # shape as above, and the line yields no --fix candidate to surface it
     # either.
-    raw_lines = text.splitlines()
+    raw_lines = _index_lines(text)
     for line_no in sorted(parsed.unresolved_syntax_lines):
         ambiguous_items.append(f"L{line_no} [unreadable link syntax] {raw_lines[line_no - 1]}")
         ambiguous_line_nos.add(line_no)
@@ -3092,16 +3110,16 @@ def _splice_lines(original_text: str, remove_line_nos: set[int]) -> str:
     """Return *original_text* with the given 1-based lines removed, byte-exact.
 
     ADR-0020 §2: every surviving line keeps its exact end-of-line terminator
-    (LF vs CRLF) and the file's trailing-newline state is untouched. The
-    mechanism is a *splice* of the original text — ``splitlines(keepends=True)``
-    has the same 1-based line indexing as the parser's terminator-stripped
-    ``splitlines()``, so a parser ``line_no`` maps directly to an index here —
-    NOT a reconstruction from ``IndexEntry.raw`` / ``other_lines`` (which are
-    terminator-stripped and could not round-trip CRLF or the EOF newline).
+    (LF vs CRLF), so the file ends as its last surviving line did. The
+    mechanism is a *splice* of the original text — :func:`_index_lines` ends a
+    line where the parser does, so a parser ``line_no`` maps directly to an
+    index here — NOT a reconstruction from ``IndexEntry.raw`` / ``other_lines``
+    (which are terminator-stripped and could not round-trip CRLF or the EOF
+    newline).
     """
     return "".join(
         line
-        for i, line in enumerate(original_text.splitlines(keepends=True), start=1)
+        for i, line in enumerate(_index_lines(original_text, keepends=True), start=1)
         if i not in remove_line_nos
     )
 
