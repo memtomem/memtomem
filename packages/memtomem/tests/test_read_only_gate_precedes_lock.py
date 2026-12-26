@@ -89,7 +89,8 @@ _MUST_GATE = {
     ("server/tools/session.py", "_write_summary_archive"),
     ("tools/header_migration.py", "apply_header_migrations"),
     ("tools/entry_replacement.py", "prepare"),
-    ("server/tools/memory_crud.py", "_create_batch_entry"),
+    ("server/tools/memory_crud.py", "_batch_add_entry_files"),
+    ("server/tools/memory_crud.py", "_save_batch_entry"),
 }
 
 #: Acquires that are deliberately ungated, each with the reason.

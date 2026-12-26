@@ -1280,6 +1280,11 @@ async def delete_chunk(
                         scope_held = stats.scope_held
                         excluded = bool(stats.excluded_files)
 
+                    if replacement is not None and await storage.list_chunks_by_source(source):
+                        # The retired file holds no memory whatever the re-index
+                        # did, and what the delete left lives in the new file: no
+                        # row of the old one may stay searchable beside it.
+                        await storage.delete_by_source(source)
                     # A single-file index can report an error in IndexingStats instead
                     # of raising (for example, an embedding failure), or can finish with
                     # zero work after a read error.  Verify the target row rather than

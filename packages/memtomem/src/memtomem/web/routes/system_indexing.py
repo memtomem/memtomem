@@ -762,7 +762,6 @@ async def add_memory(
     server_project_root=Depends(get_project_root),
     search_pipeline=Depends(get_search_pipeline),
 ) -> AddMemoryResponse:
-    from datetime import datetime, timezone
 
     from memtomem import privacy
 
@@ -817,10 +816,9 @@ async def add_memory(
     from memtomem.memory_scope import (
         MemoryScopeError,
         entry_file_exists_refusal,
-        is_entry_file,
         project_tier_dir,
     )
-    from memtomem.shared_entry import shared_entry_rules
+    from memtomem.shared_entry import write_layout
 
     shared_tier: Path | None = None
     if req.scope == "project_shared":
@@ -832,7 +830,7 @@ async def add_memory(
             shared_root = None
         shared_tier = project_tier_dir("project_shared", shared_root or Path(server_project_root))
     try:
-        rules = await shared_entry_rules(
+        layout = await write_layout(
             shared_tier,
             scope=req.scope,
             config=config,
@@ -840,9 +838,9 @@ async def add_memory(
         )
     except MemoryScopeError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    author_notice = rules.notice(req.tags)
-    entry_tags = rules.tagged(req.tags)
-    retired = rules.refusal(req.content, req.title, entry_tags)
+    author_notice = layout.notice(req.tags)
+    entry_tags = layout.tagged(req.tags)
+    retired = layout.refusal(req.content, req.title, entry_tags)
     if retired is not None:
         raise HTTPException(status_code=422, detail=retired)
 
@@ -983,29 +981,10 @@ async def add_memory(
         # has no session-derived namespace, so unlike the CLI/MCP paths the
         # name is final here and needs no in-lock re-target.
         # A repository on entry files (ADR-0051) gives the entry a file of its own.
-        from memtomem.memory_scope import (
-            default_write_file_name,
-            new_entry_token,
-            resolve_scope_target,
-        )
-
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         # Judged where it resolves (#2807): a link at the day file must not
         # carry the write past the scope Gate B was run for.
         try:
-            target = resolve_scope_target(
-                base,
-                default_write_file_name(
-                    base,
-                    req.scope,
-                    req.namespace,
-                    config.namespace.default_namespace,
-                    date_str=date_str,
-                    token=new_entry_token(),
-                ),
-                scope=req.scope,
-                project_memory_dirs=config.indexing.project_memory_dirs,
-            )
+            target = layout.target(base, req.namespace, config, scope=req.scope)
         except MemoryScopeError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1031,6 +1010,11 @@ async def add_memory(
         async with async_writable_memory_file_lock(
             target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
         ):
+            if not req.file:
+                try:
+                    layout.recheck(base)
+                except MemoryScopeError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
             # #2488: an excluded target would take the append and then re-index
             # to zeroed stats. Ahead of the overridable mix refusal.
             if index_engine.is_excluded(target):
@@ -1133,7 +1117,7 @@ async def add_memory(
             blocker = preflight.blocker("add", target.name, needs_valve=needs_valve)
             if blocker is not None:
                 raise index_blocked_http(blocker)
-            if judged.existed and not req.file and is_entry_file(target):
+            if judged.existed and not req.file and layout.entry_files:
                 raise HTTPException(status_code=409, detail=entry_file_exists_refusal(target))
             # Counted from the bytes the preflight judged, not a later read that
             # would follow a link put at the path since (#3289), and in the lines

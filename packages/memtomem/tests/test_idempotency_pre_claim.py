@@ -591,6 +591,14 @@ def _mentions(node: ast.AST, name: str) -> bool:
     return any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(node))
 
 
+def _hands_over(value: ast.expr | None) -> bool:
+    """``return await other(..., refused=refused)``: the rest of the call, claim included."""
+    call = value.value if isinstance(value, ast.Await) else None
+    return isinstance(call, ast.Call) and any(
+        k.arg == "refused" and _mentions(k.value, "refused") for k in call.keywords
+    )
+
+
 def _unrouted_refusals(func: ast.AsyncFunctionDef) -> list[int]:
     """Lines of returns between the fast-path lookup and the claim not via ``refused``.
 
@@ -608,7 +616,11 @@ def _unrouted_refusals(func: ast.AsyncFunctionDef) -> list[int]:
     returns = [n for n in nodes if isinstance(n, ast.Return)]
     replays = [n for n in returns if get < n.lineno < opened]
     assert len(replays) == 1 and _mentions(replays[0], "_REPLAY_MARKER"), func.name
-    bad = [n.lineno for n in returns if opened < n.lineno < claim and not _is_refused(n.value)]
+    bad = [
+        n.lineno
+        for n in returns
+        if opened < n.lineno < claim and not (_is_refused(n.value) or _hands_over(n.value))
+    ]
     retarget = [
         n
         for n in nodes
@@ -638,6 +650,14 @@ class TestPositionalGuard:
     def test_every_pre_claim_return_goes_through_refused(self, name):
         source = inspect.getsource(memory_crud)
         assert _unrouted_refusals(_function(source, name)) == []
+
+    def test_the_batch_of_entry_files_routes_its_own_refusals(self):
+        """``mem_batch_add`` hands it the rest of the call (ADR-0051)."""
+        func = _function(inspect.getsource(memory_crud), "_batch_add_entry_files")
+        nodes = list(_own_scope(func))
+        (claim,) = [n.lineno for n in nodes if _calls_attr(n, "idempotency_claim")]
+        early = [n for n in nodes if isinstance(n, ast.Return) and n.lineno < claim]
+        assert early and all(_is_refused(n.value) for n in early)
 
     _WITNESS = textwrap.dedent(
         """

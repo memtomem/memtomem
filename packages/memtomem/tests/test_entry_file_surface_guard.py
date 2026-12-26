@@ -20,7 +20,7 @@ import memtomem
 SRC = Path(memtomem.__file__).parent
 
 #: Can write to project_shared: takes its default name from the one helper, and
-#: the author and the refusals from ``shared_entry_rules``.
+#: the author and the refusals from ``shared_entry.write_layout``.
 SHARED = "shared"
 #: Its base is ``require_user_base``, which refuses a project tier.
 USER_ONLY = "user-only"
@@ -30,7 +30,6 @@ PLUMBING = "plumbing"
 ENTRY_WRITERS = {
     "cli/agent_cmd.py::_run_share": USER_ONLY,
     "cli/memory.py::_add": SHARED,
-    "cli/memory.py::_day_file": PLUMBING,
     "cli/review_cmd.py::_decide": USER_ONLY,
     "cli/shell.py::_cmd_add": USER_ONLY,
     "integrations/langgraph.py::add": SHARED,
@@ -43,12 +42,12 @@ ENTRY_WRITERS = {
     # Names its own unique file and hands it to ``_mem_add_core``.
     "server/tools/consolidation.py::_consolidate_apply_held": PLUMBING,
     "server/tools/memory_crud.py::_append_entries": PLUMBING,
-    "server/tools/memory_crud.py::_batch_add_entry_files": PLUMBING,
-    "server/tools/memory_crud.py::_create_batch_entry": PLUMBING,
-    "server/tools/memory_crud.py::_day_file_retarget": PLUMBING,
+    "server/tools/memory_crud.py::_save_batch_entry": PLUMBING,
     "server/tools/memory_crud.py::_mem_add_core": SHARED,
+    "server/tools/memory_crud.py::_write_layout": PLUMBING,
     "server/tools/memory_crud.py::mem_batch_add": SHARED,
     "server/tools/multi_agent.py::mem_agent_share": PLUMBING,
+    "shared_entry.py::target": PLUMBING,
     "tools/entry_replacement.py::_create": PLUMBING,
     "tools/memory_writer.py::append_entry": PLUMBING,
     "web/routes/scratch.py::promote_scratch": USER_ONLY,
@@ -75,6 +74,8 @@ NAMERS = {
     "default_write_file_name",
     "share_copy_file_name",
     "consolidation_file_name",
+    "write_layout",
+    "_write_layout",
 }
 APPENDERS = {"append_entry", "append_blocks", "format_entry_block"}
 IN_PLACE = {
@@ -171,9 +172,8 @@ def test_every_in_place_rewriter_is_classified():
 def test_a_shared_surface_uses_the_one_name_and_the_shared_rules(key):
     fn = _function(key)
     names = _names(fn)
-    assert "default_write_file_name" in names
-    assert names & {"shared_entry_rules", "_shared_entry_rules"}
-    assert "is_entry_file" in names, "an entry file that exists must be refused, not appended to"
+    assert names & {"write_layout", "_write_layout"}
+    assert {"target", "entry_files", "recheck"} <= names or "_day_file_retarget" in names
     assert "day_file_name" not in names
     assert not any(map(_builds_a_dated_markdown_name, ast.walk(fn)))
 

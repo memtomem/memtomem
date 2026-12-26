@@ -14,14 +14,19 @@ text, the new one, or both, and never neither.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from memtomem._settlement import settle_thread_write
+from memtomem.chunking.markdown import MarkdownChunker
 from memtomem.memory_scope import (
     RETIRED_ENTRY_LINE,
     RETIRED_LINE_REFUSAL,
@@ -31,9 +36,10 @@ from memtomem.memory_scope import (
     holds_retired_line,
     new_entry_token,
     parse_entry_file,
-    resolve_scope_target,
+    resolve_entry_target,
     uses_entry_files,
 )
+from memtomem.shared_entry import author_tag_in
 from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
     READ_ONLY_TARGET_DETAIL,
@@ -42,7 +48,6 @@ from memtomem.source_provenance import (
     UnsupportedSourceError,
 )
 from memtomem.tools.memory_writer import (
-    Appended,
     PreImage,
     Rewrite,
     SourceChangedError,
@@ -57,7 +62,139 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_REPLACES = "> replaces:"
+# The header lines ``memory_writer`` and this module generate. Only an exact one is
+# taken for generated: a quotation the author opens with is text.
+_CREATED_RE = re.compile(r"> created: \d{4}-\d{2}-\d{2}T[0-9:.+Z-]+")
+_REPLACES_RE = re.compile(r"> replaces: [0-9a-f]{12}")
+_TAGS = "> tags: "
+
+
+@dataclass(frozen=True, slots=True)
+class CreatedEntry:
+    """An entry file this process created: what may be removed again, and nothing else.
+
+    ``identity`` comes off the descriptor of the exclusive create.
+    """
+
+    path: Path
+    identity: tuple[int, int] | None
+    text: str
+
+    def remove(self) -> bool:
+        """Remove the file; whether it is gone.
+
+        Only the created file, holding the bytes written to it or, after a write
+        that failed, their beginning. One somebody has replaced or added to is
+        theirs, and one the filesystem gave no identity is not provably ours.
+        """
+        try:
+            info = self.path.lstat()
+            if self.identity is None or (info.st_dev, info.st_ino) != self.identity:
+                return False
+            # As the text-mode write put it on disk.
+            written = self.text.replace("\n", os.linesep).encode("utf-8")
+            if not written.startswith(self.path.read_bytes()):
+                return False
+            self.path.unlink()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            logger.warning("Could not remove the new entry file %s", self.path, exc_info=True)
+            return False
+        return True
+
+
+def is_written_entry(data: bytes, content: str, title: str | None, tags: list[str] | None) -> bool:
+    """Whether an entry file holds the entry ``append_entry`` writes for these arguments.
+
+    Its creation time, and an untitled entry's heading, are taken from the file.
+    A retired one counts: the entry was written, and changed since. The author is
+    not compared, as another setting can apply by now.
+    """
+    from memtomem.indexing.redaction_exemption import indexer_text
+    from memtomem.tools.memory_writer import _render_entry_block
+
+    text = indexer_text(data, errors="replace")
+    if holds_retired_line(text):
+        return True
+    lines = text.split("\n")
+    heading, at, end = _entry_head(lines)
+    created = next((r for r in lines[at:end] if _CREATED_RE.fullmatch(r)), None)
+    if created is None:
+        return False
+    in_file = MarkdownChunker._extract_section_blockquote_tags("\n".join(lines[at:]))[0]
+    author = author_tag_in(in_file)
+    # The caller's tags, with the author the file names in the author's place.
+    kept = [author if author_tag_in([tag]) else tag for tag in tags or []]
+    if author is not None and author not in kept:
+        kept.append(author)
+    expected = _render_entry_block(
+        content,
+        title,
+        [tag for tag in kept if tag is not None],
+        created=created.removeprefix("> created: "),
+        untitled_heading=lambda: lines[heading],
+    )
+    return indexer_text(expected.encode("utf-8", errors="replace"), errors="replace") == text
+
+
+def _entry_head(lines: list[str]) -> tuple[int, int, int]:
+    """``(heading, header, end)`` rows of a file's first entry.
+
+    ``heading`` is the row of its heading, or ``header`` without one. ``header``
+    to ``end`` is the generated blockquote header, empty when there is none.
+    """
+
+    def past_blank(at: int) -> int:
+        while at < len(lines) and not lines[at].strip():
+            at += 1
+        return at
+
+    at = past_blank(0)
+    if at < len(lines) and lines[at] == "---" and "---" in lines[at + 1 :]:
+        # Frontmatter someone added by hand has to stay the first thing in the file.
+        at = past_blank(lines.index("---", at + 1) + 1)
+    heading = at
+    if at < len(lines) and lines[at].startswith("#"):
+        at = past_blank(at + 1)
+    end = at
+    if at < len(lines) and (_CREATED_RE.fullmatch(lines[at]) or _REPLACES_RE.fullmatch(lines[at])):
+        while end < len(lines) and lines[end].startswith(">"):
+            end += 1
+    return heading, at, end
+
+
+def successor_text(edited: str, old: str, token: str, author_tag: str | None) -> str:
+    """The text of the file that replaces ``old``, from the ``edited`` text of its entry.
+
+    The one place a successor's header is made. It is the edited one, and always
+    says which file it replaces (``token``), when the entry was created, and who
+    wrote it: an edit that replaced the heading and header, or a delete that took
+    the lines they were on, does not change those facts. A delete that took the
+    heading gets it back, since the rest is still that memory.
+    """
+    old_lines, lines = old.split("\n"), edited.split("\n")
+    old_heading, old_at, old_end = _entry_head(old_lines)
+    heading, at, end = _entry_head(lines)
+    header = [row for row in lines[at:end] if not _REPLACES_RE.fullmatch(row)]
+    if not any(_CREATED_RE.fullmatch(row) for row in header):
+        header[:0] = [row for row in old_lines[old_at:old_end] if _CREATED_RE.fullmatch(row)][:1]
+    header.insert(1 if header and _CREATED_RE.fullmatch(header[0]) else 0, f"> replaces: {token}")
+    if author_tag is not None:
+        row = next((i for i, text in enumerate(header) if text.startswith(_TAGS)), None)
+        tags = [] if row is None else MarkdownChunker._parse_tags_value(header[row][7:], [])
+        if author_tag_in(tags) is None:
+            line = _TAGS + json.dumps([*tags, author_tag], ensure_ascii=False)
+            header[
+                len(header) if row is None else row : len(header) if row is None else row + 1
+            ] = [line]
+    before = lines[:at]
+    if heading == at and old_heading != old_at:
+        before += [old_lines[old_heading], ""]
+    after = lines[end:]
+    if after and after[0].strip():
+        after.insert(0, "")
+    return "\n".join([*before, *header, *after])
 
 
 class EntryReplacementIncompleteError(RewriteRefusedError):
@@ -67,62 +204,6 @@ class EntryReplacementIncompleteError(RewriteRefusedError):
     file is not rolled back, which here would write to a file this edit never
     changed.
     """
-
-
-def with_replaced_token(text: str, token: str) -> str:
-    """``text`` with ``> replaces: <token>`` in its first entry's header.
-
-    The header is the blockquote after the file's first heading, the one
-    ``memory_writer.format_entry_block`` writes; its other lines stay as they
-    are. An earlier ``replaces`` line gives way: it named the file before the
-    one being replaced. A text without a header, as an edit that replaced it
-    leaves, gets one that holds only this line.
-    """
-    line = f"{_REPLACES} {token}"
-    lines = text.split("\n")
-    at = next((i for i, row in enumerate(lines) if row.strip()), len(lines))
-    if at < len(lines) and lines[at] == "---" and "---" in lines[at + 1 :]:
-        # Frontmatter someone added by hand has to stay the first thing in the file.
-        at = lines.index("---", at + 1) + 1
-        while at < len(lines) and not lines[at].strip():
-            at += 1
-    if at < len(lines) and lines[at].startswith("#"):
-        at += 1
-        while at < len(lines) and not lines[at].strip():
-            at += 1
-    end = at
-    while end < len(lines) and lines[end].startswith(">"):
-        end += 1
-    header = [row for row in lines[at:end] if not row.startswith(_REPLACES)]
-    if not header:
-        return "\n".join([*lines[:at], line, "", *lines[end:]])
-    created = next((i for i, row in enumerate(header) if row.startswith("> created:")), -1)
-    header.insert(created + 1, line)
-    return "\n".join([*lines[:at], *header, *lines[end:]])
-
-
-def remove_created_entry(created: Appended) -> bool:
-    """Remove an entry file this process just created; whether it is gone.
-
-    Only the file that was written: the same inode, holding what was written to
-    it or, after a write that failed, its beginning. One somebody has replaced or
-    added to since is theirs.
-    """
-    path = created.source.source_path
-    try:
-        info = path.lstat()
-        if created.source.identity not in (None, (info.st_dev, info.st_ino)):
-            return False
-        held = path.read_bytes().replace(b"\r\n", b"\n")
-        if not created.text.encode("utf-8").startswith(held):
-            return False
-        path.unlink()
-    except FileNotFoundError:
-        return True
-    except OSError:
-        logger.warning("Could not remove the new entry file %s", path, exc_info=True)
-        return False
-    return True
 
 
 class EntryReplacement:
@@ -146,7 +227,7 @@ class EntryReplacement:
         deletes: bool = False,
     ) -> None:
         self._deletes = deletes
-        self._written: Appended | None = None
+        self._written: CreatedEntry | None = None
         self._engine = index_engine
         self._source_file = source_file
         self._name = name
@@ -173,7 +254,9 @@ class EntryReplacement:
             return None
         if holds_retired_line(edited):
             raise RewriteRefusedError(RETIRED_LINE_REFUSAL)
-        result = with_replaced_token(edited, self._name.token)
+        result = successor_text(
+            edited, self._base, self._name.token, author_tag_in(self._chunk.metadata.tags)
+        )
         self._line_shift = result.count("\n") - edited.count("\n")
         return result
 
@@ -201,10 +284,9 @@ class EntryReplacement:
         date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         name = self._name.successor(date_str=date_str, token=new_entry_token())
         try:
-            target = resolve_scope_target(
+            target = resolve_entry_target(
                 self._source_file.parent.parent,
                 name,
-                scope="project_shared",
                 project_memory_dirs=self._project_memory_dirs,
             )
         except MemoryScopeError as exc:
@@ -254,24 +336,32 @@ class EntryReplacement:
         blocker = preflight.blocker("edit", target.name, needs_valve=False)
         if blocker is not None:
             raise RewriteRefusedError(blocker.removeprefix("Error: "))
+
+        def _own(source: WrittenSource) -> None:
+            self._written = CreatedEntry(source.source_path, source.identity, text)
+
         try:
             appended, cancelled = await settle_thread_write(
-                "memory entry replacement", append_blocks, target, [text], judged=judged
+                "memory entry replacement",
+                append_blocks,
+                target,
+                [text],
+                judged=judged,
+                on_created=_own,
             )
-        except (SourceChangedError, UnsupportedSourceError) as exc:
-            raise RewriteRefusedError(str(exc)) from exc
-        except OSError as exc:
-            # A full disk, say: the file can be there with part of the text.
-            partial = Appended(text, WrittenSource(target, None))
-            if await asyncio.to_thread(remove_created_entry, partial):
-                raise RewriteRefusedError(
-                    f"{target} could not be written, so nothing was changed. Retry."
+        except (SourceChangedError, UnsupportedSourceError, OSError) as exc:
+            # The old file is as it was; what may be left is part of the new one.
+            if self._written is not None and not await asyncio.to_thread(self._written.remove):
+                raise EntryReplacementIncompleteError(
+                    f"{target} could not be written completely, so nothing was changed and "
+                    f"{self._source_file} keeps the earlier text. Delete the new file."
                 ) from exc
-            raise EntryReplacementIncompleteError(
-                f"{target} could not be written completely, so nothing was changed and "
-                f"{self._source_file} keeps the earlier text. Delete the new file."
-            ) from exc
-        self._written = appended
+            detail = (
+                str(exc)
+                if isinstance(exc, (SourceChangedError, UnsupportedSourceError))
+                else (f"{target} could not be written, so nothing was changed. Retry.")
+            )
+            raise RewriteRefusedError(detail) from exc
         self.created = target
         if cancelled is not None:
             raise cancelled
@@ -338,11 +428,11 @@ class EntryReplacement:
                 intact = indexer_text(self._source_file.read_bytes()) == self._base
             except (OSError, UnicodeDecodeError):
                 return False
-            return intact and remove_created_entry(created)
+            return intact and created.remove()
 
         if not await asyncio.to_thread(_undo):
             return False
-        await storage.delete_by_source(created.source.source_path)
+        await storage.delete_by_source(created.path)
         self.created = self._written = None
         return True
 

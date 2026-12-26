@@ -22,7 +22,9 @@ A repository opts in by committing `.memtomem/shared-memory.json`:
 
 Without that file nothing in this ADR applies, and every write produces the bytes it produces today. The marker
 governs `project_shared` only. A marker that cannot be read, or that names an unknown layout or version, refuses
-`project_shared` writes: falling back to the day file would bring the conflicts back without a message. The marker is
+`project_shared` writes: falling back to the day file would bring the conflicts back without a message. The layout
+is decided once per write, before its target is chosen, and asked again under the target's lock: a marker that arrived or
+left while the write waited refuses it, and a retry uses the new layout. The marker is
 read from the project the write lands in, which for a linked worktree is the registered checkout (ADR-0050).
 
 ### 1. A write creates a file
@@ -32,8 +34,10 @@ digits, chosen once per operation before the target is resolved, so a namespace 
 This is the name ADR-0043 already decodes for a share copy, so a rebuild restores the namespace in released versions
 too, with the limits a day file's name has today (long or unusual namespaces do not decode). The write refuses a file
 that exists, and never appends to one. A batch creates one file per item: when several items shared a file,
-two people changing different items merged into garbled or doubled text. The caller still sees all or nothing, since a
-batch that fails removes the files it created. An entry file therefore holds one entry. An explicit `file=` for `project_shared` is
+two people changing different items merged into garbled or doubled text. An entry file therefore holds one entry. A batch
+that fails removes the files it created, so the caller sees all or nothing. A process that dies halfway cannot do that.
+With an idempotency key, the tokens follow from the key and the entries, so repeating the call finds the files that were
+written, checks them and completes the rest. **Without a key, an interrupted batch leaves a visible part of itself.** An explicit `file=` for `project_shared` is
 refused: two writers naming one file is the conflict this layout removes.
 
 ### 2. A change retires the old file
@@ -60,10 +64,12 @@ So in an opted-in repository:
 - **Delete** writes the line. When the chunk was only part of a long memory, the rest first goes to a new entry file, as
   an edit's text does.
 - **Edit** writes the file's whole edited text to a new entry file and indexes it, then writes the line to the old one.
-  The new file records the old one's token in its header (`> replaces: <token>`).
+  The new file records the old one's token in its header (`> replaces: <token>`), and keeps when the entry was created
+  and who wrote it even if the edit replaced the header.
 - **An entry file that holds the line, anywhere in it, is retired** and indexes to no chunks. This applies only to a
   file with an entry-file name in an opted-in `project_shared` tier. Every index pass and check takes its chunks from one
-  function, so the rule is there; other readers work from stored chunks. An entry whose own text holds the line is
+  function, so the rule is there; other readers work from stored chunks. For such a file the index receipt includes that the
+  tier opted in, because the marker is not in the file; every other receipt is unchanged. An entry whose own text holds the line is
   refused when it is written.
 - **A retired file is left as git merged it.** Rewriting it to the line alone would change files in a checkout whose
   owner did not ask for it.
@@ -76,7 +82,8 @@ Removing old retired files is a later, separate command.
 ### 3. An entry names its author
 
 The entry carries the tag `author:<handle>`. The handle is `memory.author` when configured, otherwise
-`git config user.name`, reduced to one bounded line. The email address is never used. With neither, the write goes
+`git config user.name`, reduced to one bounded line. The email address is never used, and a name from either place that
+contains one counts as no name. With neither, the write goes
 ahead without the tag and says so in its result.
 
 A tag needs no new header line, chunker rule or column. Released versions read it, `tag_filter` finds it, a change to
@@ -88,13 +95,16 @@ of the searchable text only in some entries. The author is what the writer's mac
 
 `mm mem init --scope project_shared --entry-files` writes the marker, an ignore rule for `.*.lock` files, and
 `.memtomem/memories/** merge=union` for the day files that older versions still append to. A teammate runs
-`mm mem init --scope project_shared` once after cloning. Finding a marker never registers a directory by itself:
+`mm mem init --scope project_shared` once after cloning. Setup asks Git whether the rules take effect for an entry and a
+lock file, and does not write the marker when another rule overrules them. Finding a marker never registers a directory by itself:
 registration stays an explicit act of trust (ADR-0011).
 
 ## Limits
 
 - **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not
   there.
+- **Cherry-picking a change that both branches made is an empty pick.** Two deletes of one memory are the same change, and
+  git stops to ask what to do with a commit that changes nothing.
 - **An edit keeps the original author tag.** The tag names who wrote the entry, not who last changed it.
 - **The change after a squash merge relies on `merge=union`**, which setup writes to `.gitattributes`. Without that rule
   the merge conflicts.

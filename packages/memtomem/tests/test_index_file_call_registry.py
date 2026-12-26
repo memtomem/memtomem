@@ -42,7 +42,7 @@ REGISTRY = {
     "server/tools/memory_crud.py::_mutate_file_and_reindex": "modify",
     "server/tools/memory_crud.py::_mem_add_core": "modify",
     "server/tools/memory_crud.py::mem_batch_add": "modify",
-    "server/tools/memory_crud.py::_create_batch_entry": "modify",
+    "server/tools/memory_crud.py::_save_batch_entry": "modify",
     "tools/entry_replacement.py::_create": "modify",
     "tools/memory_mutation.py::mutate_source_and_reindex": "modify",
     "web/routes/chunks.py::delete_chunk": "modify",

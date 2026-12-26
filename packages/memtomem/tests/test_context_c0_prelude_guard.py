@@ -826,10 +826,21 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "sidecar acquire could FAIL it outright wherever the directory is "
         "simply absent, such as an unmounted store.",
     ),
-    ("server/tools/memory_crud.py", "_create_batch_entry", 0, "async_writable_memory_file_lock"): (
+    ("server/tools/memory_crud.py", "_save_batch_entry", 0, "async_writable_memory_file_lock"): (
         MEMORY_L2,
         "",
         "Memory file (L2), one new entry file of a batch (ADR-0051).",
+    ),
+    (
+        "server/tools/memory_crud.py",
+        "_batch_add_entry_files",
+        0,
+        "async_writable_memory_file_lock",
+    ): (
+        MEMORY_L2,
+        "",
+        "Not a memory file: a name of its own beside them, one per keyed batch, held "
+        "outside that batch's entry files so that a repeat waits for a running call.",
     ),
     ("server/tools/memory_crud.py", "_undo_created_entries", 0, "async_memory_file_lock"): (
         MEMORY_L2,

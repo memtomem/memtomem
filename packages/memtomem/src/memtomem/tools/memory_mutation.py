@@ -255,7 +255,8 @@ async def mutate_source_and_reindex(
     ``prepare`` runs after every gate and before ``mutate``, on the same
     pre-image: what an edit writes elsewhere before ``source_file`` may change
     (``tools/entry_replacement.py``, ADR-0051). Its refusals wrote nothing to
-    ``source_file`` and are answered as ``mutate``'s are.
+    ``source_file``, so nothing is restored after them: a restore would undo
+    what another writer did to the file meanwhile.
     """
     if index_engine.is_excluded(source_file):
         raise ExcludedSourceError(str(source_file))
@@ -307,10 +308,10 @@ async def mutate_source_and_reindex(
     if mutate is None:
         await asyncio.to_thread(explain_read_only_span, pre_image.data)
         raise AssertionError("explain_read_only_span returned")
+    if prepare is not None:
+        await prepare(pre_image)
     mutation_completed = False
     try:
-        if prepare is not None:
-            await prepare(pre_image)
         written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
         mutation_completed = True
         if cancelled is not None:
@@ -341,9 +342,6 @@ async def mutate_source_and_reindex(
         if isinstance(exc, RewriteRefusedError) and not mutation_completed:
             # Refused at the rewrite's own read or before its write (#3843, #3985).
             # Restoring the pre-image would overwrite what another writer put there.
-            raise
-        if isinstance(exc, PrivacyRejection) and exc.mutation_outcome == "not_written":
-            # ``prepare`` judged the edited text before anything was written.
             raise
         if isinstance(exc, SourceChangedError) and not mutation_completed:
             # The write refused before putting a byte on disk (#2367), so there

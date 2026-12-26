@@ -516,9 +516,9 @@ class MemtomemStore:
         """
         namespace = writable_namespace_arg(namespace)  # #2933, before any write
         comp = await self._ensure_init()
-        from datetime import datetime, timezone
-
         from memtomem import privacy
+        from memtomem.memory_scope import MemoryScopeError, entry_file_exists_refusal
+        from memtomem.shared_entry import write_layout
         from memtomem.tools.memory_writer import append_entry
 
         # Apply template
@@ -528,7 +528,6 @@ class MemtomemStore:
             content = render_template(template, content, title=title)
 
         effective_namespace = self._resolve_add_namespace(namespace)
-        default_ns = comp.config.namespace.default_namespace
 
         # ADR-0011 §5 (#2321): resolve the target before scanning the content.
         # The guard used to run twelve lines above this block, which left both
@@ -550,13 +549,7 @@ class MemtomemStore:
             effective_scope = resolved
         else:
             from memtomem.errors import ConfigError
-            from memtomem.memory_scope import (
-                MemoryScopeError,
-                default_write_file_name,
-                new_entry_token,
-                require_user_base,
-                resolve_scope_target,
-            )
+            from memtomem.memory_scope import require_user_base
 
             try:
                 # ``allow_project_tier``: this adapter gates the derived
@@ -571,21 +564,17 @@ class MemtomemStore:
                 )
             except ConfigError as exc:
                 return {"error": str(exc)}
-            date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            # Only for naming the file (ADR-0051); the tier the gates use, and a
-            # refusal to name one, come from the resolved target below.
-            base_scope = _gate_scope_for(comp, base)
             # Issue #2005: one day file per namespace. The adapter resolves
             # its namespace before choosing the file (no session can change
-            # it mid-write here), so no in-lock re-target is needed.
+            # it mid-write here), so no in-lock re-target is needed. The base's
+            # tier only picks the layout (ADR-0051); the tier the gates use, and
+            # a refusal to name one, come from the resolved target below.
+            base_scope = _gate_scope_for(comp, base)
             try:
-                name = default_write_file_name(
+                layout = await write_layout(
                     base,
-                    base_scope if isinstance(base_scope, str) else "user",
-                    effective_namespace,
-                    default_ns,
-                    date_str=date_str,
-                    token=new_entry_token(),
+                    scope=base_scope if isinstance(base_scope, str) else "user",
+                    config=comp.config,
                 )
             except MemoryScopeError as exc:
                 return {"error": "shared_layout_refused", "detail": str(exc)}
@@ -593,12 +582,7 @@ class MemtomemStore:
             # carry the write out of the base. Containment only — the tier is
             # classified, and gated, by ``_gate_scope_for`` below.
             try:
-                target = resolve_scope_target(
-                    base,
-                    name,
-                    scope=None,
-                    project_memory_dirs=comp.config.indexing.project_memory_dirs,
-                )
+                target = layout.target(base, effective_namespace, comp.config, scope=None)
             except MemoryScopeError as exc:
                 return {"error": "target_outside_memory_dir", "detail": str(exc)}
             # Resolved the same way an explicit target is, not assumed.
@@ -644,25 +628,16 @@ class MemtomemStore:
 
         # ADR-0051: a repository that keeps one file per write also names each
         # entry's author, in a tag the guard below has to read.
-        from memtomem.memory_scope import (
-            MemoryScopeError,
-            entry_file_exists_refusal,
-            is_entry_file,
-        )
-        from memtomem.shared_entry import shared_entry_rules
-
-        try:
-            rules = await shared_entry_rules(
-                target,
-                scope=effective_scope,
-                config=comp.config,
-                named_file="file=" if file else None,
-            )
-        except MemoryScopeError as exc:
-            return {"error": "shared_layout_refused", "detail": str(exc)}
-        author_notice = rules.notice(tags)
-        tags = rules.tagged(tags)
-        retired = rules.refusal(content, title, tags)
+        if file:
+            try:
+                layout = await write_layout(
+                    target, scope=effective_scope, config=comp.config, named_file="file="
+                )
+            except MemoryScopeError as exc:
+                return {"error": "shared_layout_refused", "detail": str(exc)}
+        author_notice = layout.notice(tags)
+        tags = layout.tagged(tags)
+        retired = layout.refusal(content, title, tags)
         if retired is not None:
             return {"error": "shared_layout_refused", "detail": retired}
 
@@ -735,6 +710,11 @@ class MemtomemStore:
             async with async_writable_memory_file_lock(
                 target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
             ):
+                if not file:
+                    try:
+                        layout.recheck(base)
+                    except MemoryScopeError as exc:
+                        return {"error": "shared_layout_refused", "detail": str(exc)}
                 # #2488: an excluded target would take the append and re-index
                 # to zeroed stats. Ahead of the mix refusal, like the other adds.
                 if comp.index_engine.is_excluded(target):
@@ -773,7 +753,7 @@ class MemtomemStore:
                 if refusal is not None:
                     comp.search_pipeline.invalidate_cache()
                     return {"error": "index_blocked", "detail": refusal, "written": False}
-                if judged.existed and not file and is_entry_file(target):
+                if judged.existed and not file and layout.entry_files:
                     return {
                         "error": "index_blocked",
                         "detail": f"Error: {entry_file_exists_refusal(target)}",

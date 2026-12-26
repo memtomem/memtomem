@@ -56,6 +56,7 @@ from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint,
 from memtomem.memory_scope import (
     holds_retired_line,
     is_retired_entry,
+    keeps_entry_file,
     project_tier_dir,
     project_tier_is_relinked,
 )
@@ -3488,6 +3489,11 @@ class IndexEngine:
         ):
             receipt_policy = digest(
                 {
+                    # Only for a file named like an entry file in a tier that
+                    # keeps them (ADR-0051): whether the retired line counts
+                    # there depends on the repository's marker, which is not in
+                    # the file. Every other receipt is what it was.
+                    **({"entry_files": True} if keeps_entry_file(decision_path, scope_val) else {}),
                     "version": 2,  # Stored state pins content_hash in place of the chunk body.
                     # Code identity. Without it a receipt hit returns before
                     # ``chunk_content`` ever runs, so a chunker fix shipped in

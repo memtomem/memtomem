@@ -2,9 +2,9 @@
 
 A repository that keeps one file per write (``memory_scope.uses_entry_files``)
 also has each entry name its author, as the tag ``author:<handle>``. Every
-surface that can write there asks :func:`shared_entry_rules` before its privacy
+surface that can write there asks :func:`write_layout` before its privacy
 guard, so the guard scans the tag with the rest of the entry. Everywhere else
-the answer changes nothing.
+the answer is the day file, and changes nothing.
 """
 
 from __future__ import annotations
@@ -19,13 +19,18 @@ import time
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from memtomem.memory_scope import (
     RETIRED_LINE_REFUSAL,
     MemoryScopeError,
+    default_write_file_name,
     holds_retired_line,
+    new_entry_token,
+    resolve_entry_target,
+    resolve_scope_target,
     uses_entry_files,
 )
 
@@ -66,11 +71,18 @@ def bounded_handle(raw: str) -> str:
     return " ".join("".join(kept).split())[:AUTHOR_MAX_CHARS].rstrip()
 
 
+def _author_handle(raw: str) -> str:
+    """:func:`bounded_handle`, or ``""`` for a name that holds an email address.
+
+    An address must not reach a file the project commits, whichever setting it is in.
+    """
+    return "" if _EMAIL_RE.search(raw) else bounded_handle(raw)
+
+
 def _git_user_name(project_root: Path) -> str:
     """``git config user.name`` in ``project_root``, or ``""``.
 
-    Only that key is asked for. A name that is itself an email address counts as
-    none, so an address never reaches a file the project commits.
+    Only that key is asked for, never ``user.email``.
     """
     git = shutil.which("git")
     if git is None:
@@ -90,8 +102,7 @@ def _git_user_name(project_root: Path) -> str:
         return ""
     if result.returncode != 0:
         return ""
-    name = result.stdout.decode("utf-8", errors="replace").strip()
-    return "" if _EMAIL_RE.search(name) else name
+    return result.stdout.decode("utf-8", errors="replace").strip()
 
 
 def _author_from_git(project_root: Path) -> str:
@@ -105,83 +116,153 @@ def _author_from_git(project_root: Path) -> str:
     known = _git_names.get(project_root)
     if known is not None and now < known[0]:
         return known[1]
-    name = bounded_handle(_git_user_name(project_root))
+    name = _author_handle(_git_user_name(project_root))
     if name:
         _git_names[project_root] = (now + _GIT_NAME_TTL_S, name)
     return name
 
 
-def _names_author(tags: Iterable[object] | None) -> bool:
-    return any(
-        isinstance(tag, str) and tag.strip().casefold().startswith(AUTHOR_TAG_PREFIX)
-        for tag in tags or ()
-    )
+def author_tag_in(tags: Iterable[object] | None) -> str | None:
+    """The first ``author:`` tag among ``tags``."""
+    for tag in tags or ():
+        if isinstance(tag, str) and tag.strip().casefold().startswith(AUTHOR_TAG_PREFIX):
+            return tag
+    return None
 
 
 @dataclass(frozen=True, slots=True)
-class SharedEntryRules:
-    """How one write's entries are written: unchanged, unless the tier opted in."""
+class WriteLayout:
+    """Where one write goes and what it adds, decided once before its target is chosen.
 
-    entry_files: bool = False
+    ``token=None`` is every write outside a tier that opted in: a day file, the
+    caller's tags as given, nothing refused.
+    """
+
+    scope: str
+    date_str: str
+    #: The random part of the entry file's name, one per operation (#2005): the target
+    #: is named again under the lock when the session's namespace changed.
+    token: str | None = None
     #: ``author:<handle>``, or ``None`` when no name was found.
     author_tag: str | None = None
 
+    @property
+    def entry_files(self) -> bool:
+        return self.token is not None
+
+    def target(
+        self,
+        base: Path,
+        namespace: str | None,
+        config: Mem2MemConfig,
+        *,
+        scope: str | None,
+        token: str | None = None,
+    ) -> Path:
+        """The default target under ``base``, judged where it resolves (#2807).
+
+        ``scope`` is ``resolve_scope_target``'s, for a day file. ``token`` names
+        another entry of the same operation.
+
+        Raises:
+            MemoryScopeError: The path leads out of the tier or, for an entry
+                file, through any link.
+        """
+        name = default_write_file_name(
+            namespace,
+            config.namespace.default_namespace,
+            date_str=self.date_str,
+            token=(token or self.token) if self.entry_files else None,
+        )
+        dirs = config.indexing.project_memory_dirs
+        if self.entry_files:
+            return resolve_entry_target(base, name, project_memory_dirs=dirs)
+        return resolve_scope_target(base, name, scope=scope, project_memory_dirs=dirs)
+
+    def recheck(self, base: Path) -> None:
+        """Refuse a write whose tier opted in or out since this was decided.
+
+        Asked under the target's lock: a ``git pull`` can bring the marker while a
+        write waits, and the entry would have been prepared for the other layout.
+
+        Raises:
+            MemoryScopeError: The marker changed, or cannot be used any more.
+        """
+        if uses_entry_files(base, self.scope) != self.entry_files:
+            raise MemoryScopeError(
+                "How this repository stores shared memory changed while the write waited; "
+                "nothing was written. Retry."
+            )
+
     def tagged(self, tags: list[str] | None) -> list[str] | None:
         """``tags`` with the author, unless the caller named one or there is none to add."""
-        if self.author_tag is None or _names_author(tags):
+        if self.author_tag is None or author_tag_in(tags):
             return tags
         return [*(tags or []), self.author_tag]
 
     def refusal(self, content: str, title: str | None, tags: list[str] | None) -> str | None:
-        """Why this entry cannot be written to an entry file, or ``None``."""
+        """Why this entry cannot be written to an entry file, or ``None``.
+
+        Judged on the block as it will be written: the writer strips the content,
+        and a tag is quoted.
+        """
         if not self.entry_files:
             return None
-        from memtomem.indexing.redaction_exemption import indexer_text
+        from memtomem.tools.memory_writer import entry_block_view
 
-        parts = "\n".join([content, title or "", *(tags or [])])
-        text = indexer_text(parts.encode("utf-8", "replace"))
-        return RETIRED_LINE_REFUSAL if holds_retired_line(text) else None
+        return (
+            RETIRED_LINE_REFUSAL
+            if holds_retired_line(entry_block_view(content, title, tags))
+            else None
+        )
 
     def notice(self, *tag_lists: Sequence[str] | None) -> str | None:
         """What the result says when an entry with one of ``tag_lists`` has no author."""
         if not self.entry_files or self.author_tag is not None:
             return None
-        return None if all(map(_names_author, tag_lists)) else NO_AUTHOR_NOTICE
+        return None if all(map(author_tag_in, tag_lists)) else NO_AUTHOR_NOTICE
 
 
-_UNCHANGED = SharedEntryRules()
-
-
-async def shared_entry_rules(
+async def write_layout(
     path: Path | None,
     *,
     scope: str,
     config: Mem2MemConfig,
     named_file: str | None = None,
-) -> SharedEntryRules:
-    """The rules for a ``scope`` write at or below ``path``, a tier directory or a file in it.
+) -> WriteLayout:
+    """The layout of a ``scope`` write at or below ``path``, a tier directory or a file in it.
 
     ``path=None`` is a caller that has no project; its own resolver says so.
     ``config`` is read for ``memory.author`` once the tier is known to have opted
-    in. ``named_file`` is how the caller spells the
-    argument that named the target, when one did: two writers naming one file is
-    the conflict entry files remove, so it is refused.
+    in. ``named_file`` is how the caller spells the argument that named the
+    target, when one did: two writers naming one file is the conflict entry files
+    remove, so it is refused.
 
     Raises:
         MemoryScopeError: The project's marker cannot be used, or ``named_file``
             was given for a tier that keeps one file per write.
     """
-    if path is None or not await asyncio.to_thread(uses_entry_files, path, scope):
-        return _UNCHANGED
+    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if (
+        path is None
+        or scope != "project_shared"
+        or not await asyncio.to_thread(uses_entry_files, path, scope)
+    ):
+        return WriteLayout(scope, date_str)
     if named_file is not None:
         raise MemoryScopeError(
             f"This repository keeps one file per shared memory (.memtomem/shared-memory.json), "
             f"so {named_file} cannot be used for a project_shared write; nothing was written. "
             f"Leave {named_file} out and the entry gets a file of its own."
         )
-    handle = bounded_handle(config.memory.author)
+    handle = _author_handle(config.memory.author)
     if not handle:
         # ``uses_entry_files`` found ``path`` under ``<root>/.memtomem/memories``.
         root = next(p for p in (path, *path.parents) if p.name == ".memtomem").parent
         handle = await asyncio.to_thread(_author_from_git, root)
-    return SharedEntryRules(True, f"{AUTHOR_TAG_PREFIX}{handle}" if handle else None)
+    return WriteLayout(
+        scope,
+        date_str,
+        token=new_entry_token(),
+        author_tag=f"{AUTHOR_TAG_PREFIX}{handle}" if handle else None,
+    )

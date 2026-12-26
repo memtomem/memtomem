@@ -24,7 +24,8 @@ The command registers the tier on your machine and writes:
 | `.gitignore` | `.memtomem/memories/**/.*.lock`, for the lock file each write leaves beside its entry |
 | `.gitattributes` | `.memtomem/memories/** merge=union`, so that a change made after a squash merge stays made, and for the day files that older versions still append to |
 
-Run it again whenever you like: it keeps what those files hold and adds only what is missing.
+Run it again whenever you like: it keeps what those files hold and adds only what is missing. If another rule in
+the repository overrules one of these, the command says which check failed and does not turn the setup on.
 Add `--dry-run` to see the state first, and `--dry-run --json` for one JSON object.
 
 ## Join from a clone, once per machine
@@ -62,7 +63,8 @@ mm index .memtomem/memories
 
 Each entry carries the tag `author:<name>`, so `mm recall --tag-filter "author:Jay Kim"` lists one
 person's memories. The name is [`memory.author`](configuration.md#memory) when you set it, otherwise
-`git config user.name` in that repository. The email address is not used. With neither, the entry is
+`git config user.name` in that repository. The email address is not used, and a name that contains one is
+skipped. With neither, the entry is
 saved without the tag and the result says so. The tag records what the writer's machine was set to;
 it does not prove who wrote the entry.
 
@@ -82,17 +84,23 @@ where they are.
 | Both delete it | It is gone |
 
 This holds for `git merge`, `git rebase`, `git merge --squash` and `git cherry-pick`; a test runs
-every row with each of them.
+every row with each of them. When both branches deleted the same memory, a cherry-picked delete has nothing
+left to change, and Git asks what to do: `git cherry-pick --skip` drops it.
 
 If an edit stops halfway, the message names the file that holds the edited text and the file that
 may still hold the earlier one. The edited text is saved, so do not send the edit again: delete the
-entry you do not want. A batch that fails is undone as a whole.
+entry you do not want.
+
+A batch that fails is undone as a whole. If its process is killed halfway, what was saved stays. Repeat the
+same `mem_batch_add` with the same `idempotency_key` and it completes the batch; without a key, check what is
+there before you send it again.
 
 ## Limits
 
 - **Picking only an edit can conflict.** `git cherry-pick` of an edit onto a branch that never had the
   memory stops with a conflict. Pick the commit that added the memory first.
-- **An edit keeps the original author.** The tag says who wrote the entry, not who last changed it.
+- **An edit keeps the original author.** The tag says who wrote the entry, not who last changed it. An edit
+  that names another `author:` itself is taken as given.
 - **After a squash merge, a replaced file can hold old text beside the line.** memtomem ignores the whole
   file. A memory whose own text has that line on a line of its own is refused when you save it.
 - **Text stays in git history**, as every committed file does. The privacy guard scans a shared entry
@@ -104,6 +112,7 @@ entry you do not want. A batch that fails is undone as a whole.
 - **A memtomem without this feature keeps appending to the day file.** The union rule keeps both
   sides' lines without conflict markers, and it can interleave two entries. It also shows a replaced
   file as one comment line. Upgrade everyone to avoid both.
+- **A pull that turns the setup on or off while a save waits refuses that save.** Send it again.
 - **A damaged `shared-memory.json` refuses shared writes** until it is fixed, instead of going back
   to the day file without saying so.
 

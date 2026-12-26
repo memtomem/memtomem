@@ -2154,7 +2154,7 @@ registry and stores local absolute paths.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MEMTOMEM_MEMORY__AUTHOR` | (empty) | The name in the `author:<name>` tag of the entries you write to a repository that keeps [one file per shared memory](team-shared-memory.md). Empty uses `git config user.name` in that repository. A running server uses a changed Git name within a minute. It is written as one line of at most 64 characters: control characters are removed and commas become spaces. Other writes carry no author tag. Set it in `config.json` (`{"memory": {"author": "Jay"}}`) or with this variable; `mm config set` and `mem_config` do not change it |
+| `MEMTOMEM_MEMORY__AUTHOR` | (empty) | The name in the `author:<name>` tag of the entries you write to a repository that keeps [one file per shared memory](team-shared-memory.md). Empty uses `git config user.name` in that repository. A running server uses a changed Git name within a minute. It is written as one line of at most 64 characters: control characters are removed and commas become spaces. A name that contains an email address is not used. Other writes carry no author tag. Set it in `config.json` (`{"memory": {"author": "Jay"}}`) or with this variable; `mm config set` and `mem_config` do not change it |
 
 ## Advanced / operator environment variables
 

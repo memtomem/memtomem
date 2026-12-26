@@ -307,10 +307,10 @@ async def _add(
             pmdirs = comp.config.indexing.project_memory_dirs
             if not is_project_tier_registered(base, pmdirs):
                 raise click.ClickException(project_tier_registration_error(base, scope))
-        from memtomem.shared_entry import shared_entry_rules
+        from memtomem.shared_entry import write_layout
 
         try:
-            rules = await shared_entry_rules(
+            layout = await write_layout(
                 base,
                 scope=scope,
                 config=comp.config,
@@ -318,9 +318,9 @@ async def _add(
             )
         except MemoryScopeError as exc:
             raise click.ClickException(str(exc)) from exc
-        author_notice = rules.notice(tags)
-        authored = rules.tagged(tags) or []
-        retired = rules.refusal(content, title, authored)
+        author_notice = layout.notice(tags)
+        authored = layout.tagged(tags) or []
+        retired = layout.refusal(content, title, authored)
         if retired is not None:
             raise click.ClickException(retired)
         if authored != tags:
@@ -329,26 +329,15 @@ async def _add(
             tags = authored
             guard = _guard_entry(tags)
         from memtomem.memory_scope import (
-            default_write_file_name,
             entry_file_exists_refusal,
-            is_entry_file,
             namespace_mix_refusal,
-            new_entry_token,
-            resolve_scope_target,
         )
 
         def _day_file(ns: str | None) -> Path:
             # Judged where it resolves (#2807): a link at the day file must not
             # carry the write past the scope the confirmation below is asked for.
             try:
-                return resolve_scope_target(
-                    base,
-                    default_write_file_name(
-                        base, scope, ns, default_ns, date_str=date_str, token=token
-                    ),
-                    scope=scope,
-                    project_memory_dirs=comp.config.indexing.project_memory_dirs,
-                )
+                return layout.target(base, ns, comp.config, scope=scope)
             except MemoryScopeError as exc:
                 raise click.ClickException(str(exc)) from exc
 
@@ -356,9 +345,6 @@ async def _add(
         # rebuilt under when the in-lock namespace disagrees with the pre-lock
         # guess its name was built from (issue #2005).
         day_base: Path | None = None
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        token = new_entry_token()
-        default_ns = comp.config.namespace.default_namespace
         if file_name:
             if file_name.startswith("/") or file_name.startswith("\\") or ".." in file_name:
                 raise click.ClickException("File path must be relative and must not contain '..'")
@@ -454,6 +440,10 @@ async def _add(
                     # namespace rules in charge, which is the pre-#1991 behavior.
                     effective_ns = namespace or await resolve_session_write_namespace(comp.storage)
                     if day_base is not None:
+                        try:
+                            layout.recheck(day_base)
+                        except MemoryScopeError as exc:
+                            raise click.ClickException(str(exc)) from exc
                         desired = _day_file(effective_ns)
                         if desired != target:
                             # The session changed namespaces while we waited;
@@ -498,7 +488,7 @@ async def _add(
                     )
                     if refusal is not None:
                         raise click.ClickException(refusal.removeprefix("Error: "))
-                    if judged.existed and day_base is not None and is_entry_file(target):
+                    if judged.existed and day_base is not None and layout.entry_files:
                         raise click.ClickException(entry_file_exists_refusal(target))
                     try:
                         appended, cancelled = await settle_thread_write(

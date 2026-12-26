@@ -76,7 +76,7 @@ _NOT_BY_ID = {
     ("web/upload_quarantine.py", "promote_no_overwrite"): "an upload's destination",
     ("web/routes/scratch.py", "promote_scratch"): "the file a promoted scratch entry lands in",
     ("server/tools/memory_crud.py", "_batch_add_entry_files"): "the new files a batch creates",
-    ("server/tools/memory_crud.py", "_create_batch_entry"): "a new file a batch creates",
+    ("server/tools/memory_crud.py", "_save_batch_entry"): "a new file a batch creates",
     ("tools/entry_replacement.py", "prepare"): "the new file an edit of an entry file writes",
     ("tools/header_migration.py", "discover_migration_candidates"): (
         "files discovered under writable configured roots or an explicit caller path"

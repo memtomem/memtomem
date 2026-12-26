@@ -947,35 +947,19 @@ def new_entry_token() -> str:
 
 
 def default_write_file_name(
-    base: Path,
-    scope: str,
-    namespace: str | None,
-    default_namespace: str,
-    *,
-    date_str: str,
-    token: str,
+    namespace: str | None, default_namespace: str, *, date_str: str, token: str | None
 ) -> str:
-    """The file, relative to ``base``, for a write that names none.
+    """The file, relative to a tier directory, for a write that names none.
 
-    Every surface that can write to ``project_shared`` takes its default target
-    from here. It is the namespace's day file (:func:`day_file_name`), except in
-    the ``project_shared`` tier of a repository that opted in to entry files
-    (:func:`uses_entry_files`): there it is ``{date}/{day-file stem}-{token}.md``,
-    a file no other write shares. The writer must refuse an entry file that
-    exists rather than append to it (:func:`is_entry_file`). The name has the
-    shape of a share copy's, so :func:`day_file_declaration` reads its namespace
-    back in a rebuild.
-
-    ``base`` is the resolved tier directory and ``token`` comes from
-    :func:`new_entry_token`.
-
-    Raises:
-        MemoryScopeError: As :func:`project_uses_entry_files`.
+    Without a ``token`` it is the namespace's day file (:func:`day_file_name`).
+    With one it is an entry file, ``{date}/{day-file stem}-{token}.md``, which no
+    other write shares (ADR-0051). ``shared_entry.WriteLayout`` decides which, and
+    every surface that can write to ``project_shared`` takes its target from there.
+    The name has the shape of a share copy's, so :func:`day_file_declaration` reads
+    its namespace back in a rebuild.
     """
     day = day_file_name(namespace, default_namespace, date_str=date_str)
-    if not uses_entry_files(base, scope):
-        return day
-    return f"{date_str}/{day.removesuffix('.md')}-{token}.md"
+    return day if token is None else f"{date_str}/{day.removesuffix('.md')}-{token}.md"
 
 
 class EntryFileName(NamedTuple):
@@ -1003,8 +987,31 @@ def parse_entry_file(path: Path) -> EntryFileName | None:
     return EntryFileName(m["date"], m["namespace"] or "", m["token"])
 
 
+def resolve_entry_target(
+    base: Path, name: str, *, project_memory_dirs: Sequence[Path | str]
+) -> Path:
+    """:func:`resolve_scope_target` for an entry file, refusing any link on ``name``.
+
+    The directory is part of what makes a file an entry file. A ``{date}`` linked to
+    another directory of the tier stays inside it, but later edits and the index
+    would see an ordinary file there.
+
+    Raises:
+        MemoryScopeError: As :func:`resolve_scope_target`, or ``name`` leads elsewhere.
+    """
+    target = resolve_scope_target(
+        base, name, scope="project_shared", project_memory_dirs=project_memory_dirs
+    )
+    if target.parts != (base.resolve() / name).parts:
+        raise MemoryScopeError(
+            f"{base / name} resolves to {target}; nothing was written. Replace the link on that "
+            "path with a regular directory."
+        )
+    return target
+
+
 def is_entry_file(path: Path) -> bool:
-    """Whether ``path`` is named like a file :func:`default_write_file_name` gives a write."""
+    """Whether ``path`` is named like an entry file."""
     return parse_entry_file(path) is not None
 
 
@@ -1025,20 +1032,28 @@ def holds_retired_line(text: str) -> bool:
     return f"\n{RETIRED_ENTRY_LINE}\n" in f"\n{text}\n"
 
 
-def is_retired_entry(path: Path, scope: str, text: str) -> bool:
-    """Whether ``text``, read from ``path``, is a replaced or deleted entry file.
+def keeps_entry_file(path: Path, scope: str) -> bool:
+    """Whether ``path`` is an entry file of a tier that opted in, as the index reads it.
 
-    Wherever the line is: a union merge can leave the old text above or below
-    it. Only for a file named like an entry file, in a ``project_shared`` tier
-    that opted in; anywhere else the line is ordinary text. A marker that cannot
-    be read does not bring the text back.
+    A marker that cannot be read counts as one: losing it must not bring retired
+    text back.
     """
-    if scope != "project_shared" or not holds_retired_line(text) or not is_entry_file(path):
+    if scope != "project_shared" or not is_entry_file(path):
         return False
     try:
         return uses_entry_files(path, scope)
     except MemoryScopeError:
         return True
+
+
+def is_retired_entry(path: Path, scope: str, text: str) -> bool:
+    """Whether ``text``, read from ``path``, is a replaced or deleted entry file.
+
+    Wherever the line is: a union merge can leave the old text above or below
+    it. Only in a file :func:`keeps_entry_file` names; anywhere else the line is
+    ordinary text.
+    """
+    return holds_retired_line(text) and keeps_entry_file(path, scope)
 
 
 def entry_file_exists_refusal(target: Path) -> str:

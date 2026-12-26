@@ -288,16 +288,17 @@ async def test_a_namespace_change_under_the_lock_converges_on_one_file(opted_in,
 
 @every_surface
 async def test_a_file_already_at_the_name_is_not_appended_to(opted_in, surface):
-    import memtomem.memory_scope as memory_scope
+    import memtomem.shared_entry as shared_entry
     from memtomem.server.tools import memory_crud
 
     taken = opted_in.tier / _today() / f"{_today()}-{TOKEN}.md"
     taken.parent.mkdir()
     taken.write_text("someone else's\n", encoding="utf-8")
-    for module in (memory_scope, memory_crud):
+    for module in (shared_entry, memory_crud):
         opted_in.monkeypatch.setattr(module, "new_entry_token", lambda: TOKEN)
     result = await SURFACES[surface](opted_in, "must not be appended")
-    assert result.startswith("Error") and "already exists" in result, result
+    said = "there already" if surface == "mcp_batch_add" else "already exists"
+    assert result.startswith("Error") and said in result, result
     assert taken.read_text(encoding="utf-8") == "someone else's\n"
 
 
@@ -338,13 +339,13 @@ async def test_a_batch_that_fails_halfway_keeps_nothing(opted_in, fails):
     create, index_file = memory_writer.append_blocks, engine.index_file
     calls = {"append": 0, "index": 0}
 
-    def _append(path, blocks, *, judged):
+    def _append(path, blocks, *, judged, on_created):
         calls["append"] += 1
         if calls["append"] == 3 and fails == "partly written":
-            path.write_text(blocks[0][:20], encoding="utf-8")
+            create(path, [blocks[0][:20]], judged=judged, on_created=on_created)
         if calls["append"] == 3 and fails in ("append", "partly written"):
             raise OSError("disk full")
-        return create(path, blocks, judged=judged)
+        return create(path, blocks, judged=judged, on_created=on_created)
 
     async def _index(path, **kw):
         calls["index"] += 1
@@ -388,7 +389,9 @@ async def test_a_failed_batch_names_a_file_it_may_not_remove(opted_in):
     result = await _batch_of(opted_in, "a", "b", key="k")
     assert result.startswith("Error") and str(seen[0]) in result and str(seen[1]) not in result
     assert _memories(opted_in.tier) == [seen[0]]
-    assert "in progress" in await _batch_of(opted_in, "a", "b", key="k")
+    opted_in.monkeypatch.setattr(engine, "index_file", index_file)
+    again = await _batch_of(opted_in, "a", "b", key="k")
+    assert str(seen[0]) in again and "not as this entry was written" in again, again
 
 
 @every_surface
@@ -414,20 +417,20 @@ async def test_a_replayed_key_creates_no_second_file(opted_in):
 
 @pytest.mark.parametrize("namespace", [None, "default", "shared:proj", "프로젝트", "a" * 200])
 def test_an_entry_file_declares_what_its_day_file_declares(tmp_path, namespace):
-    root = tmp_path / "p"
-    tier = root / ".memtomem" / "memories"
-    _write_marker(root)
     day = day_file_name(namespace, "default", date_str="2026-01-02")
-    name = default_write_file_name(
-        tier, "project_shared", namespace, "default", date_str="2026-01-02", token=TOKEN
-    )
+    name = default_write_file_name(namespace, "default", date_str="2026-01-02", token=TOKEN)
     assert name == f"2026-01-02/{day.removesuffix('.md')}-{TOKEN}.md"
-    assert day_file_declaration(tier / name) == day_file_declaration(tier / day)
-    parsed = parse_entry_file(tier / name)
+    assert day_file_declaration(tmp_path / name) == day_file_declaration(tmp_path / day)
+    parsed = parse_entry_file(tmp_path / name)
     assert parsed is not None and parsed.token == TOKEN
     again = parsed.successor(date_str="2026-03-04", token="ba9876543210")
-    assert parse_entry_file(tier / again) == ("2026-03-04", parsed.namespace_part, "ba9876543210")
-    assert not is_entry_file(tier / day)
+    assert parse_entry_file(tmp_path / again) == (
+        "2026-03-04",
+        parsed.namespace_part,
+        "ba9876543210",
+    )
+    assert default_write_file_name(namespace, "default", date_str="2026-01-02", token=None) == day
+    assert not is_entry_file(tmp_path / day)
 
 
 @pytest.mark.parametrize(

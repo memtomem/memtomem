@@ -19,7 +19,7 @@ from memtomem.memory_scope import (
 )
 from memtomem.server.context import AppContext
 from memtomem.tools import entry_replacement as entry_replacement_module
-from memtomem.tools.entry_replacement import with_replaced_token
+from memtomem.tools.entry_replacement import successor_text
 from memtomem.tools.memory_writer import SourceRemovedError
 from test_entry_files import MARKER, _mcp_add, _memories, _today, _write_marker
 from test_entry_files import opted_in, project  # noqa: F401  (fixtures)
@@ -319,34 +319,55 @@ async def test_an_edit_the_guard_refuses_writes_no_file(opted_in, surface):  # n
 # ── the header line ──────────────────────────────────────────────────────
 
 T = "0123456789ab"
+WHEN = "> created: 2026-01-02T03:04:05+00:00"
+OLD = f"""\n## Old title\n\n{WHEN}\n> tags: ["a", "author:Jay"]\n\nold body\n"""
 
 
 @pytest.mark.parametrize(
-    ("text", "expected"),
+    ("edited", "expected"),
     [
         (
-            '\n## A\n\n> created: x\n> tags: ["a"]\n\nbody\n\n## B\n\n> created: y\n\nmore\n',
-            f'\n## A\n\n> created: x\n> replaces: {T}\n> tags: ["a"]\n\nbody\n\n## B\n\n> created: y\n\nmore\n',
+            OLD.replace("old body", "new body"),
+            f"""\n## Old title\n\n{WHEN}\n> replaces: {T}\n> tags: ["a", "author:Jay"]\n\nnew body\n""",
         ),
         (
-            "## A\n\n> created: x\n> replaces: ffffffffffff\n\nbody\n",
-            f"## A\n\n> created: x\n> replaces: {T}\n\nbody\n",
+            OLD.replace(WHEN, f"{WHEN}\n> replaces: ffffffffffff"),
+            OLD.replace(WHEN, f"{WHEN}\n> replaces: {T}"),
         ),
-        ("## A\nbody\n", f"## A\n> replaces: {T}\n\nbody\n"),
-        ("## A\n", f"## A\n\n> replaces: {T}\n"),
-        ("body\n", f"> replaces: {T}\n\nbody\n"),
+        # The heading and header were replaced by the edit.
         (
-            "---\ntags: [x]\n---\n\n## A\n\n> created: x\n\nbody\n",
-            f"---\ntags: [x]\n---\n\n## A\n\n> created: x\n> replaces: {T}\n\nbody\n",
+            "## A\n\nbody\n",
+            f"""## A\n\n{WHEN}\n> replaces: {T}\n> tags: ["author:Jay"]\n\nbody\n""",
         ),
+        # A quotation is text, whatever it says.
         (
-            "## A\n\nbody\n\n> replaces: a quotation\n",
-            f"## A\n\n> replaces: {T}\n\nbody\n\n> replaces: a quotation\n",
+            "## A\n\n> replaces: the old way\n\nbody\n",
+            f"""## A\n\n{WHEN}\n> replaces: {T}\n> tags: ["author:Jay"]\n\n> replaces: the old way\n\nbody\n""",
+        ),
+        # The opening was deleted, and the heading with it.
+        (
+            "the rest\n",
+            f"""## Old title\n\n{WHEN}\n> replaces: {T}\n> tags: ["author:Jay"]\n\nthe rest\n""",
+        ),
+        # Somebody added frontmatter by hand; it stays first.
+        (
+            f"---\ntags: [x]\n---\n{OLD}",
+            f"---\ntags: [x]\n---\n{OLD}".replace(WHEN, f"{WHEN}\n> replaces: {T}"),
+        ),
+        # An author the edit names is the caller's.
+        (
+            f"""## A\n\n{WHEN}\n> tags: ["author:Kim"]\n\nbody\n""",
+            f"""## A\n\n{WHEN}\n> replaces: {T}\n> tags: ["author:Kim"]\n\nbody\n""",
         ),
     ],
 )
-def test_the_replaced_token_goes_into_the_first_header(text, expected):
-    assert with_replaced_token(text, T) == expected
+def test_the_header_of_a_successor(edited, expected):
+    assert successor_text(edited, OLD, T, "author:Jay") == expected
+
+
+def test_a_successor_without_a_known_author_names_none():
+    old = OLD.replace('\n> tags: ["a", "author:Jay"]', "")
+    assert successor_text(old, old, T, None) == old.replace(WHEN, f"{WHEN}\n> replaces: {T}")
 
 
 # ── two clones ───────────────────────────────────────────────────────────

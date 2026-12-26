@@ -451,6 +451,11 @@ def _has_rule(data: bytes, rule: str) -> bool:
     return rule.encode() in (line.strip() for line in data.splitlines())
 
 
+# What the rules are for, asked of Git about paths like the ones the writers use.
+_SAMPLE_ENTRY = ".memtomem/memories/2000-01-01/2000-01-01-000000000000.md"
+_SAMPLE_LOCK = ".memtomem/memories/2000-01-01/.2000-01-01-000000000000.md.lock"
+
+
 def _entry_files_state(root: Path) -> dict[str, bool]:
     """Which parts of the entry-files setup ``root`` has. Raises for one that cannot be used."""
     try:
@@ -462,11 +467,41 @@ def _entry_files_state(root: Path) -> dict[str, bool]:
     return state
 
 
+def _entry_files_conflict(root: Path) -> str | None:
+    """What in the repository keeps the setup from working, as Git answers it.
+
+    A rule that is written can still be overruled, by a later line or a file in a
+    subdirectory. ``None`` as well when Git cannot be asked.
+    """
+    merge = _git_answer(root, "check-attr", "merge", "--", _SAMPLE_ENTRY)
+    if merge is not None and merge.stdout.strip() != f"{_SAMPLE_ENTRY}: merge: union".encode():
+        return (
+            "Git does not merge shared memory with `merge=union`. Another rule in a "
+            ".gitattributes file, or in .git/info/attributes, overrules the one in .gitattributes. "
+            f"`git check-attr merge -- {_SAMPLE_ENTRY}` shows what Git uses."
+        )
+    ignored = {
+        name: _git_answer(root, "check-ignore", "--quiet", "--no-index", "--", name)
+        for name in (f".memtomem/{SHARED_MEMORY_MARKER}", _SAMPLE_ENTRY, _SAMPLE_LOCK)
+    }
+    for name, answer in ignored.items():
+        if answer is None or answer.returncode not in (0, 1):
+            continue
+        if (answer.returncode == 0) != (name == _SAMPLE_LOCK):
+            what = (
+                "Git does not ignore the lock files beside shared memory"
+                if name == _SAMPLE_LOCK
+                else "Git ignores shared memory, so it would not be committed"
+            )
+            return f"{what}. `git check-ignore -v --no-index -- {name}` names the rule, if any."
+    return None
+
+
 def _write_entry_files_setup(root: Path) -> None:
     """Write what ``--entry-files`` adds and is missing, the marker last.
 
-    Until the marker is there nothing changes, so a run that stops halfway leaves
-    a repository that works as before and a second run finishes the setup.
+    Until the marker is there nothing changes, so a run that stops halfway, or
+    that finds a rule in the way, leaves a repository that works as before.
     """
     from memtomem.context._atomic import atomic_write_text
 
@@ -480,6 +515,11 @@ def _write_entry_files_setup(root: Path) -> None:
             with open(root / name, "ab") as fh:
                 fh.write(f"{lead}{why}\n{rule}\n".encode())
             click.secho(f"  Added `{rule}` to {name}", fg="green")
+        conflict = _entry_files_conflict(root)
+        if conflict is not None:
+            raise click.ClickException(
+                f"{conflict} Fix that and run this again; until then the setup is not complete."
+            )
         if not state[SHARED_MEMORY_MARKER]:
             atomic_write_text(shared_memory_marker_path(root), _ENTRY_FILES_MARKER_TEXT)
             click.secho(f"  Wrote .memtomem/{SHARED_MEMORY_MARKER}", fg="green")
@@ -494,25 +534,17 @@ def _write_entry_files_setup(root: Path) -> None:
             f"  Commit .memtomem/{SHARED_MEMORY_MARKER}, .gitignore and .gitattributes. After "
             "cloning, each teammate runs `mm mem init --scope project_shared` once."
         )
-    if _git_ignores(root, f".memtomem/{SHARED_MEMORY_MARKER}"):
-        click.secho(
-            f"  Warning: Git ignores .memtomem/{SHARED_MEMORY_MARKER}, so it and the shared "
-            "memories would not be committed. `git check-ignore -v "
-            f".memtomem/{SHARED_MEMORY_MARKER}` names the rule.",
-            fg="yellow",
-            err=True,
-        )
 
 
-def _git_ignores(root: Path, name: str) -> bool:
-    """Whether Git says ``name`` under ``root`` is ignored; ``False`` when it cannot say."""
+def _git_answer(root: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
+    """What ``git -C root`` answers, or ``None`` when it cannot be asked."""
     git = shutil.which("git")
     if git is None:
-        return False
+        return None
     env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARIABLES}
     try:
-        result = subprocess.run(  # nosec B603
-            [git, "-C", str(root), "check-ignore", "--quiet", "--", name],
+        return subprocess.run(  # nosec B603
+            [git, "-C", str(root), *args],
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -520,8 +552,7 @@ def _git_ignores(root: Path, name: str) -> bool:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
+        return None
 
 
 def _keeps_entry_files(root: Path) -> bool:
@@ -534,14 +565,20 @@ def _keeps_entry_files(root: Path) -> bool:
 
 
 def _shared_entries_on_disk(tier_dir: Path) -> int:
-    """How many Markdown files with a memory the tier holds, for the note after a clone."""
-    return sum(
-        1
-        for f in tier_dir.rglob("*.md")
-        if f.is_file()
-        and (text := f.read_text(encoding="utf-8", errors="replace")).strip()
-        and not is_retired_entry(f, "project_shared", text)
-    )
+    """How many Markdown files with a memory the tier holds, for the note after a clone.
+
+    Read as the index reads them: regular files up to its size limit, and no link.
+    """
+    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
+
+    count = 0
+    for path in tier_dir.rglob("*.md"):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_INDEX_FILE_BYTES:
+            continue
+        text = (_read_regular_file_nofollow(path) or b"").decode("utf-8", errors="replace")
+        count += bool(text.strip()) and not is_retired_entry(path, "project_shared", text)
+    return count
 
 
 def _echo_entries_to_index(tier_dir: Path) -> None:
@@ -654,6 +691,9 @@ def _inspect_init(
             report.entry_files = _entry_files_state(root)
         except click.ClickException as exc:
             return report.refuse("entry_files_blocked", exc.message)
+        conflict = _entry_files_conflict(root) if all(report.entry_files.values()) else None
+        if conflict is not None:
+            return report.refuse("entry_files_overruled", conflict)
 
     try:
         canonical_project_tier_dir(tier_dir)
