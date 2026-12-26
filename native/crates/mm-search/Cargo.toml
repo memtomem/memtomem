@@ -1,0 +1,16 @@
+[package]
+name = "mm-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mm-core.workspace = true
+mm-store.workspace = true
+anyhow.workspace = true
+fancy-regex = "0.22"
+getrandom = "0.3"
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true

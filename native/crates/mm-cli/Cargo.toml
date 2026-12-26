@@ -1,0 +1,24 @@
+[package]
+name = "mm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mm-core.workspace = true
+mm-store.workspace = true
+mm-search.workspace = true
+mm-embed.workspace = true
+mm-index.workspace = true
+mm-mcp.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+rusqlite.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[[bin]]
+name = "mm"
+path = "src/main.rs"

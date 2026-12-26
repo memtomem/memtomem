@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.8.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/memtomem/memtomem"
+
+[workspace.dependencies]
+mm-core = { path = "crates/mm-core" }
+mm-store = { path = "crates/mm-store" }
+mm-search = { path = "crates/mm-search" }
+mm-embed = { path = "crates/mm-embed" }
+mm-index = { path = "crates/mm-index" }
+mm-grammars = { path = "crates/mm-grammars" }
+mm-mcp = { path = "crates/mm-mcp" }
+mm-watch = { path = "crates/mm-watch" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-normalization = "0.1.26"
+sha2 = "0.10.9"
+libc = "0.2.191"
+# The tag the Python package's `tokenizers` 0.23.3 wheel was built from. crates.io stops at 0.23.2,
+# which truncates a query and document that are both over the limit differently.
+tokenizers = { git = "https://github.com/huggingface/tokenizers.git", rev = "301277072263fb3830eb66eec7e47adadf76f1dc", default-features = false, features = ["fancy-regex"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions", "window"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Code that runs once per download or per compiled pattern.
+[profile.release.package]
+http.opt-level = "s"
+httparse.opt-level = "s"
+regex-syntax.opt-level = "s"
+rustls.opt-level = "s"
+ureq.opt-level = "s"
+ureq-proto.opt-level = "s"
+
+[profile.dev]
+debug = "line-tables-only"

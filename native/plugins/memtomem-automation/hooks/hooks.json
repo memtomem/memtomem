@@ -1,0 +1,68 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "memtomem-hook",
+            "args": [
+              "SessionStart"
+            ],
+            "timeout": 8,
+            "statusMessage": "memtomem · checking automation"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "memtomem-hook",
+            "args": [
+              "UserPromptSubmit"
+            ],
+            "timeout": 8,
+            "statusMessage": "memtomem · searching relevant memories"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "memtomem-hook",
+            "args": [
+              "PostToolUse"
+            ],
+            "timeout": 12,
+            "statusMessage": "memtomem · queueing changed file"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "memtomem-hook",
+            "args": [
+              "Stop"
+            ],
+            "timeout": 12,
+            "statusMessage": "memtomem · flushing index queue"
+          }
+        ]
+      }
+    ]
+  }
+}

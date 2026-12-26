@@ -1,0 +1,16 @@
+[package]
+name = "mm-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mm-core.workspace = true
+libsqlite3-sys = "0.41"
+rusqlite = { workspace = true, features = ["array", "blob"] }
+serde_json.workspace = true
+sha2.workspace = true
+
+[build-dependencies]
+cc = "1"

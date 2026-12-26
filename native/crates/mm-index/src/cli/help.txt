@@ -1,0 +1,50 @@
+Usage: {prog} index [OPTIONS] [PATH]
+
+  Index files at PATH into the knowledge base.
+
+  The debounce flags (``--debounce-window`` / ``--flush`` / ``--status``) are
+  mutually exclusive with each other; ``--debounce-window`` and the plain
+  index path are also mutually exclusive — pick recording for a later drain or
+  indexing now.
+
+Options:
+  --recursive / --no-recursive  Recurse into subdirectories
+  --force                       Re-embed every chunk (use for embedding
+                                changes, index recovery, or scope re-
+                                resolution). Stored namespaces are preserved —
+                                use --reassign-namespaces to apply changed
+                                namespace rules.
+  --reassign-namespaces         Re-resolve every file's namespace through the
+                                current path rules, overwriting the namespace
+                                its chunks are stored under (agent session
+                                namespaces included). Implies --force, so
+                                every chunk is re-embedded.
+  -n, --namespace TEXT          Target namespace
+  --debounce-window SECONDS     Record PATH in the debounce queue and drain
+                                entries that have been silent at least
+                                SECONDS. Designed for hook callers
+                                (PostToolUse[Write]); rapid consecutive writes
+                                restart the window so a burst is indexed once
+                                at the end.  [x>=0.0]
+  --flush                       Synchronously drain the debounce queue. Blocks
+                                until every queued file has been indexed (or
+                                recorded as an error). Worst-case latency ≈
+                                queue depth × per-file index cost.
+  --status                      Print a snapshot of the debounce queue (depth,
+                                oldest entry). Race-prone: concurrent hooks
+                                may modify the queue between this read and any
+                                later action; for correctness use --flush, not
+                                status-then-flush.
+  --json                        Emit one JSON line of the result (works with
+                                --debounce-window/--flush/--status).
+  --force-unsafe                Bypass the redaction gate for this bulk index
+                                — index files that trip secret-class patterns
+                                anyway (audit-logged). Off by default; the
+                                gate otherwise skips secret-bearing files and
+                                reports them (ADR-0006).
+  -h, --help                    Show this message and exit.
+
+  Examples:
+
+    mm index ./notes --recursive
+    mm index ./notes --force --namespace shared

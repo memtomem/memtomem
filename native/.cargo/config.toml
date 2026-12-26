@@ -1,0 +1,20 @@
+# The macOS version and the Windows C runtime match native/tools/build-onnxruntime.sh, whose
+# library is linked into the program.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"
+# Nothing unwinds through the C libraries, so the musl builds leave their tables out.
+CFLAGS_x86_64_unknown_linux_musl = "-fno-asynchronous-unwind-tables -fno-unwind-tables"
+CFLAGS_aarch64_unknown_linux_musl = "-fno-asynchronous-unwind-tables -fno-unwind-tables"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# musl gives a C++ thread 128 KiB of stack unless the program says otherwise; glibc gives 8 MiB.
+# The other two take 2 MB of tables out of the program: relocations in the packed form, which
+# musl's start code reads, and unwind tables of Rust code, which aborts on a panic.
+[target.'cfg(target_env = "musl")']
+rustflags = [
+    "-C", "link-arg=-Wl,-z,stack-size=8388608",
+    "-C", "link-arg=-Wl,-z,pack-relative-relocs",
+    "-C", "force-unwind-tables=no",
+]

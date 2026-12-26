@@ -1,0 +1,79 @@
+table	_memtomem_meta	key,value
+table	source_index_receipts	source_file,source_hash,policy,state_hash,keyed_by_pass
+table	held_sources	source_file,first_seen_at,last_checked_at,reason
+table	pending_source_checks	source_file,queued_at
+table	deferred_reindexes	path,token,deferred_at
+table	source_visibility_generations	source_file,generation
+table	chunks	id,content,content_hash,source_file,heading_hierarchy,chunk_type,start_line,end_line,language,tags,namespace,created_at,updated_at,access_count,use_count,last_accessed_at,overlap_before,overlap_after,importance_score,valid_from_unix,valid_to_unix,scope,project_root,origin,source_span_hash,retrieval_context,redaction_count,source_read_only
+trigger	invalidate_receipt_on_chunk_update	
+trigger	invalidate_receipt_on_chunk_insert	
+table	chunks_fts	content,source_file
+index	idx_chunks_unique_content	
+index	idx_chunks_source	
+index	idx_chunks_source_start	
+index	idx_chunks_hash	
+index	idx_chunks_namespace	
+index	idx_chunks_created_at	
+index	idx_chunks_access_count	
+index	idx_chunks_importance	
+index	idx_chunks_scope	
+index	idx_chunks_project_root	
+index	idx_chunks_policy_source	
+table	access_log	id,chunk_id,action,query_hash,created_at
+index	idx_access_log_chunk	
+index	idx_access_log_created	
+table	query_history	id,query_text,query_embedding,result_chunk_ids,result_scores,run_id,observation_json,result_snapshot_json,project_key,effective_scope_json,legacy_unscoped,created_at
+index	idx_query_history_created	
+index	idx_query_history_project_created	
+index	idx_query_history_run_id	
+table	search_feedback	id,run_id,chunk_id,judgment,created_at,updated_at
+index	idx_search_feedback_run_chunk	
+table	eval_cases	case_id,name,query_text,top_k,filters_json,source_run_id,promoted_profile_fingerprint,promoted_corpus_fingerprint,promoted_index_fingerprint,promotion_snapshot_json,version,status,created_at,updated_at
+index	idx_eval_cases_name	
+table	eval_case_labels	id,case_id,chunk_id,content_hash,judgment,created_at
+index	idx_eval_case_labels_case_hash	
+table	namespace_metadata	namespace,description,color,created_at,updated_at
+table	sessions	id,agent_id,started_at,ended_at,summary,metadata,namespace
+index	idx_sessions_agent	
+index	idx_sessions_started	
+table	session_events	id,session_id,event_type,content,chunk_ids,created_at,metadata
+index	idx_session_events_session	
+table	working_memory	key,value,session_id,created_at,expires_at,promoted
+index	idx_working_session_created	
+index	idx_working_expires	
+table	idempotency_ledger	tool,key,result,created_at,expires_at
+index	idx_idempotency_expires	
+table	chunk_relations	source_id,target_id,relation_type,created_at
+index	idx_relations_source	
+index	idx_relations_target	
+table	chunk_links	source_id,target_id,link_type,namespace_target,created_at
+index	idx_chunk_links_source	
+index	idx_chunk_links_namespace	
+table	chunk_entities	id,chunk_id,entity_type,entity_value,confidence,position,created_at
+index	idx_entities_chunk	
+index	idx_entities_type	
+index	idx_entities_type_value	
+index	idx_entities_unique	
+table	memory_candidates	id,session_id,kind,operation,destination,content,evidence,matched_existing_ids,confidence,sensitivity,proposed_diff,status,extractor_version,fingerprint,reviewer,decision_reason,created_at,expires_at,decided_at,claim_started_at
+index	idx_memory_candidates_status	
+index	idx_memory_candidates_stale_claim	
+table	memory_candidate_transitions	id,candidate_id,from_status,to_status,actor,reason,created_at
+index	idx_memory_candidate_transitions_candidate	
+table	canonical_entities	id,canonical_name,entity_type,aliases,created_at
+table	memory_assertions	id,subject_entity_id,predicate,object_value,source_chunk_id,recorded_at,valid_from,valid_to,status,confidence,extractor_version
+index	idx_memory_assertions_lookup	
+index	idx_memory_assertions_source_chunk	
+table	assertion_edges	source_assertion_id,target_assertion_id,edge_type,created_at
+table	memory_policies	id,name,policy_type,config,enabled,namespace_filter,last_run_at,created_at,updated_at
+table	maintenance_runs	id,kind,policy_name,source,status,started_at,completed_at,affected_count,namespaces_json,summary_json,error
+index	idx_maintenance_runs_kind	
+index	idx_maintenance_runs_policy	
+index	idx_maintenance_runs_started	
+table	update_review_coverage	project_root,sha,run_id,reviewed_at
+index	idx_update_review_coverage_reviewed	
+table	health_snapshots	id,tier,check_name,value_json,status,created_at
+index	idx_health_snap_name	
+table	schedules	id,cron_expr,job_kind,params_json,enabled,created_at,last_run_at,last_run_status,last_run_error,last_run_result,job_state
+index	idx_schedules_enabled	
+table	hermes_mirror_entries	owner,target,entry_key,content,ts,tombstone
+table	hermes_mirror_targets	owner,target,revision,rendered_revision,render_pending,purged_at,updated_at

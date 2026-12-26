@@ -1,0 +1,126 @@
+# Builds and tries the native program on hosted macOS and Windows machines. It runs only for this
+# test branch, signs nothing, publishes nothing and uses no secret.
+name: Native test build
+
+on:
+  push:
+    branches: [ci/native-clean-machines]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-test-build
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/cache/onnxruntime
+          key: ort-${{ matrix.target }}-${{ hashFiles('native/tools/build-onnxruntime.sh', 'native/tools/onnxruntime-ops.config') }}
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: native/release/build.sh --target "$TARGET" --out dist --cache "$RUNNER_TEMP/cache"
+      - run: native/release/smoke.sh "$PWD"/dist/mm-*/mm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  windows:
+    name: build x86_64-pc-windows-msvc
+    runs-on: windows-2022
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}\cache\onnxruntime
+          key: ort-windows-${{ hashFiles('native/tools/build-onnxruntime.sh', 'native/tools/onnxruntime-ops.config') }}
+      - name: Build
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          native\release\build.ps1 -Out dist -Cache "$env:RUNNER_TEMP\cache"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: x86_64-pc-windows-msvc
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  windows-tests:
+    name: tests on Windows, without the model runtime
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: cargo test --workspace --no-fail-fast
+
+  try:
+    needs: [mac, windows]
+    if: always()
+    name: try ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-14, target: aarch64-apple-darwin }
+          - { runner: windows-2022, target: x86_64-pc-windows-msvc }
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.target }}
+      - if: runner.os == 'macOS'
+        run: tar -xzf mm-*.tar.gz && shasum -a 256 -c mm-*.sha256 && native/release/smoke.sh "$PWD"/mm-*/mm
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive (Get-Item mm-*.zip) out
+          $mm = (Get-ChildItem out -Recurse -Filter mm.exe | Select-Object -First 1).FullName
+          & $mm --version; if ($LASTEXITCODE) { throw "--version: $LASTEXITCODE" }
+          $h = Join-Path $env:RUNNER_TEMP 'home'; $env:USERPROFILE = $h; $env:HOME = $h
+          New-Item -ItemType Directory "$h\notes", "$h\.memtomem" | Out-Null
+          Set-Content "$h\notes\a.md" "# Deploy`n`nThe canary window is forty minutes."
+          Set-Content "$h\.memtomem\config.json" '{"indexing": {"auto_discover": false, "memory_dirs": ["~/notes"]}, "embedding": {"provider": "none", "model": "", "dimension": 0}}'
+          & $mm index "$h\notes"; if ($LASTEXITCODE) { throw "index: $LASTEXITCODE" }
+          $found = & $mm search 'canary window' --format json; if ($LASTEXITCODE) { throw "search: $LASTEXITCODE" }
+          $found; if (-not ($found -match 'forty minutes')) { throw 'the note was not found' }
