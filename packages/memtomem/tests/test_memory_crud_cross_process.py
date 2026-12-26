@@ -823,6 +823,7 @@ async def test_watcher_flush_batch_requeues_only_timed_out(monkeypatch, tmp_path
     retried next window) and drops the ones that succeeded."""
     from memtomem.config import IndexingConfig
     from memtomem.indexing.watcher import FileWatcher
+    from memtomem.models import IndexingStats
 
     ok = tmp_path / "ok.md"
     stuck = tmp_path / "stuck.md"
@@ -832,16 +833,11 @@ async def test_watcher_flush_batch_requeues_only_timed_out(monkeypatch, tmp_path
             if path == stuck:
                 raise TimeoutError("sidecar held")
 
-            class _Stats:
-                indexed_chunks = 1
-                skipped_chunks = 0
-                deleted_chunks = 0
-
-            return _Stats()
+            return IndexingStats(1, 1, 1, 0, 0, 0.0, current_files=1)
 
     watcher = FileWatcher(_Engine(), IndexingConfig(memory_dirs=[tmp_path]))
-    retry = await watcher._flush_batch({ok, stuck})
-    assert retry == {stuck}
+    retry = await watcher._flush_batch({str(ok), str(stuck)})
+    assert retry == {str(stuck)}
 
 
 # ============================================================ E. sidecar hygiene

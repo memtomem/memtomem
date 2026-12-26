@@ -34,6 +34,7 @@ from memtomem.storage.sqlite_helpers import (
     is_under_any_root,
     norm_path,
     resolve_path,
+    root_relative_path,
     stored_key_moved,
 )
 
@@ -396,18 +397,20 @@ class FileWatcher:
             config.watcher_debounce_ms if debounce_ms is None else debounce_ms
         ) / 1000.0
         self._max_wait_s = config.watcher_max_wait_ms / 1000.0
-        self._retry_attempts: dict[Path, int] = {}
-        self._retry_after: dict[Path, float] = {}
+        # Keep the event spelling through retry, persistence and replay.
+        # WindowsPath equality can merge two distinct case-sensitive names.
+        self._retry_attempts: dict[str, int] = {}
+        self._retry_after: dict[str, float] = {}
         # Passes per path that returned ``stats.retryable_errors`` (#4218),
         # bounded by ``_BACKFILL_MAX_ATTEMPTS``: such a pass may have called an
         # embedding provider, so an outage is not retried forever.
-        self._stats_retry_attempts: dict[Path, int] = {}
+        self._stats_retry_attempts: dict[str, int] = {}
         # What the processor has taken off the queue and not settled. Replaced
         # per run and only changed in place, so ``stop`` can read it (#4047).
-        self._pending: set[Path] = set()
+        self._pending: set[str] = set()
         # Token of the ``deferred_reindexes`` row this watcher last wrote or
         # read per path. A row is deleted only by its token.
-        self._deferred_tokens: dict[Path, str] = {}
+        self._deferred_tokens: dict[str, str] = {}
         self._observer: BaseObserver | None = None
         # Track what the live observer actually is instead of deriving it from
         # ``_config``: callers may replace or mutate the config before asking
@@ -470,10 +473,12 @@ class FileWatcher:
         # ``_rescan_attempts`` counts retryable failures per root, not drops.
         # ``_dropped_paths`` holds the dropped paths themselves per root, taken
         # together with ``_rescan_due`` and replayed as events (#2532).
-        self._rescan_due: dict[Path, int] = {}
-        self._dropped_paths: dict[Path, set[Path]] = {}
-        self._rescanning: Path | None = None
-        self._rescan_attempts: dict[Path, int] = {}
+        # WindowsPath folds names even on case-sensitive directories. Use
+        # the event spelling through rescan, replay and retry bookkeeping.
+        self._rescan_due: dict[str, int] = {}
+        self._dropped_paths: dict[str, set[str]] = {}
+        self._rescanning: str | None = None
+        self._rescan_attempts: dict[str, int] = {}
         # Serializes every change to the observer/handler/task triple:
         # ``start``, ``stop`` and ``reconfigure``. It used to guard only
         # ``reconfigure``, which was enough while the only start and stop
@@ -658,7 +663,9 @@ class FileWatcher:
         Only the first drop per root per episode is a warning; the rest are
         debug lines, since the rescan covers them all.
         """
-        roots = [r for r in self._configured_roots() if path.is_relative_to(r)]
+        roots = [
+            r for r in self._configured_roots() if root_relative_path(str(path), str(r)) is not None
+        ]
         if not roots:
             # The root was removed after the event fired; nothing to recover.
             logger.warning(
@@ -666,10 +673,10 @@ class FileWatcher:
                 path,
             )
             return
-        root = max(roots, key=lambda r: len(r.parts))
+        root = str(max(roots, key=lambda r: len(r.parts)))
         drops = self._rescan_due.get(root, 0)
         self._rescan_due[root] = drops + 1
-        self._dropped_paths.setdefault(root, set()).add(path)
+        self._dropped_paths.setdefault(root, set()).add(str(path))
         if drops == 0:
             logger.warning(
                 "File watcher queue full, dropping event for %s; will rescan %s "
@@ -864,7 +871,7 @@ class FileWatcher:
                         logger.debug("Could not restore file watch for %s", path, exc_info=True)
                         continue
                     root_ids[path] = identity
-                    self._rescan_due.setdefault(Path(path), 0)
+                    self._rescan_due.setdefault(path, 0)
                     logger.info("Restored file watching for %s; queued a catch-up scan", path)
 
     async def _replay_pending_checks(self) -> None:
@@ -939,14 +946,14 @@ class FileWatcher:
                 if not any(is_root_candidate(path, root) for root in roots):
                     continue
                 # An edit deferred since the rows were read has a newer token.
-                self._deferred_tokens.setdefault(path, token)
+                self._deferred_tokens.setdefault(str(path), token)
                 await self._queue.put(path)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Could not replay the edits deferred before this start")
 
-    async def _write_deferred(self, record: Iterable[Path], settled: dict[Path, str]) -> None:
+    async def _write_deferred(self, record: Iterable[str], settled: dict[str, str]) -> None:
         """Record edits for a retry after a restart, and drop the settled ones (#4047).
 
         ``settled`` maps a path to the token its row had when the pass that
@@ -962,8 +969,10 @@ class FileWatcher:
             return
         try:
             async with storage.transaction(wait=WRITER_WAIT_S):
-                token = await storage.defer_reindexes(record)
-                await storage.clear_deferred_reindexes(settled.items())
+                token = await storage.defer_reindexes(Path(key) for key in record)
+                await storage.clear_deferred_reindexes(
+                    (Path(key), old) for key, old in settled.items()
+                )
         except Exception as exc:
             if record:
                 logger.warning(
@@ -988,7 +997,8 @@ class FileWatcher:
             queued.append(self._queue.get_nowait())
         for path in queued:
             self._queue.put_nowait(path)
-        await self._write_deferred({*self._pending, *queued} - {_STOP_SENTINEL}, {})
+        unsettled = self._pending.union(str(path) for path in queued if path != _STOP_SENTINEL)
+        await self._write_deferred(unsettled, {})
 
     async def _journal_relinked_keys(self) -> None:
         """Journal each stored key whose file became a symlink while no watcher ran (#2904).
@@ -1367,7 +1377,7 @@ class FileWatcher:
                 self._watches = replacement_watches
                 self._watch_root_ids = root_ids
                 for path in recovered:
-                    self._rescan_due.setdefault(Path(path), 0)
+                    self._rescan_due.setdefault(path, 0)
                 handler._supported = self._active_extensions(config)
                 self._config = config
                 self._recheck_wakeup.set()
@@ -1406,7 +1416,7 @@ class FileWatcher:
                 root_ids[path] = self._watch_root_ids.get(path, root_ids[path])
             for path in added:
                 if path in self._watch_root_ids:
-                    self._rescan_due.setdefault(Path(path), 0)
+                    self._rescan_due.setdefault(path, 0)
             self._watch_root_ids = root_ids
             handler._supported = self._active_extensions(config)
             self._config = config
@@ -1496,7 +1506,7 @@ class FileWatcher:
                     "A file deleted meanwhile is not purged while its path stays missing: "
                     "review such files with `mm gc orphan-sources`, and add `--apply` only "
                     "once the deletions are confirmed",
-                    ", ".join(str(r) for r in unfinished),
+                    ", ".join(unfinished),
                 )
             if self._observer:
                 self._observer.stop()
@@ -1709,7 +1719,7 @@ class FileWatcher:
         overflow is rescanned at the same point, after the batch (#2530), and
         its dropped paths join ``pending`` for the next window (#2532).
         """
-        pending: set[Path] = set()
+        pending: set[str] = set()
         self._pending = pending
         loop = asyncio.get_running_loop()
         first: float | None = None
@@ -1755,11 +1765,12 @@ class FileWatcher:
                 if first is None:
                     first = loop.time()
                 last = loop.time()
-                pending.add(file_path)
+                key = str(file_path)
+                pending.add(key)
                 # A new edit must not inherit an old generation's backoff.
-                self._retry_after.pop(file_path, None)
-                self._retry_attempts.pop(file_path, None)
-                self._stats_retry_attempts.pop(file_path, None)
+                self._retry_after.pop(key, None)
+                self._retry_attempts.pop(key, None)
+                self._stats_retry_attempts.pop(key, None)
             except TimeoutError:
                 now = loop.time()
                 ready = {p for p in pending if self._retry_after.get(p, 0) <= now}
@@ -1792,7 +1803,7 @@ class FileWatcher:
                 first = loop.time() if pending else None
                 last = loop.time()
 
-    async def _rescan_overflowed_roots(self, pending: set[Path]) -> None:
+    async def _rescan_overflowed_roots(self, pending: set[str]) -> None:
         """Walk roots after a queue overflow (#2530) or a restored watch (#2857).
 
         Each root is taken off ``_rescan_due`` as its walk starts, so drops
@@ -1815,7 +1826,7 @@ class FileWatcher:
             dropped = self._dropped_paths.pop(root, set())
             # Per root, not once per pass: a reconfigure can remove a root
             # while an earlier root's walk is awaited.
-            if root not in self._configured_roots():
+            if not any(root_relative_path(root, str(r)) == "" for r in self._configured_roots()):
                 self._rescan_attempts.pop(root, None)
                 logger.info("Skipped rescan of %s: no longer a configured root", root)
                 continue
@@ -1828,7 +1839,7 @@ class FileWatcher:
             attempt = self._rescan_attempts.get(root, 0) + 1
             self._rescanning = root
             # Left set if this is cancelled, so ``stop`` can name the root.
-            failure = await self._rescan_root(root, drops, len(dropped))
+            failure = await self._rescan_root(Path(root), drops, len(dropped))
             self._rescanning = None
             if failure is None:
                 self._rescan_attempts.pop(root, None)
@@ -1887,7 +1898,7 @@ class FileWatcher:
             return "; ".join(stats.retryable_errors)
         return None
 
-    async def _flush_batch(self, pending: set[Path]) -> set[Path]:
+    async def _flush_batch(self, pending: set[str]) -> set[str]:
         """Reindex every file in *pending*; return the set to retry next window.
 
         ``_reindex`` returns a path when its sidecar acquire timed out (a CRUD
@@ -1905,15 +1916,15 @@ class FileWatcher:
         """
         batch = list(pending)
         tokens = {p: self._deferred_tokens[p] for p in batch if p in self._deferred_tokens}
-        current: set[Path] = set()
+        current: set[str] = set()
         results = await asyncio.gather(
-            *(self._reindex(p, current) for p in batch),
+            *(self._reindex(Path(p), current) for p in batch),
             return_exceptions=True,
         )
-        retry: set[Path] = set()
-        for path, result in zip(batch, results):
+        retry: set[str] = set()
+        for result in results:
             if isinstance(result, Path):
-                retry.add(result)
+                retry.add(str(result))
             elif isinstance(result, BaseException) and not isinstance(result, Exception):
                 # Re-raise CancelledError / KeyboardInterrupt / SystemExit —
                 # ``return_exceptions=True`` captured them but they must not be
@@ -1966,7 +1977,7 @@ class FileWatcher:
             return False
         return True
 
-    async def _reindex(self, file_path: Path, current: set[Path] | None = None) -> Path | None:
+    async def _reindex(self, file_path: Path, current: set[str] | None = None) -> Path | None:
         """Reindex one changed file. Returns ``file_path`` when the reindex
         timed out acquiring the file's cross-process sidecar, or was refused by
         the redaction guard without its older chunks being held, or is now a
@@ -2017,25 +2028,26 @@ class FileWatcher:
                     logger.exception("Could not settle watcher check outside roots: %s", file_path)
             return None
 
+        key = str(file_path)
         relink_settled = await self._hold_relinked_leaf(file_path)
         try:
-            if self._stats_retry_attempts.get(file_path, 0) >= _BACKFILL_MAX_ATTEMPTS:
+            if self._stats_retry_attempts.get(key, 0) >= _BACKFILL_MAX_ATTEMPTS:
                 # The bound was reached on a pass whose relink hold had also
                 # failed, so only the hold is retried: indexing again would
                 # call the embedding provider past the bound.
                 if not relink_settled:
                     return file_path
-                self._stats_retry_attempts.pop(file_path, None)
+                self._stats_retry_attempts.pop(key, None)
                 return None
             stats = await self._engine.index_file(file_path)
             self._invalidate_if_mutated(stats)
             if current is not None and getattr(stats, "current_files", False):
-                current.add(file_path)
+                current.add(key)
             retryable = tuple(getattr(stats, "retryable_errors", ()))
             if retryable:
-                attempt = self._stats_retry_attempts.get(file_path, 0) + 1
+                attempt = self._stats_retry_attempts.get(key, 0) + 1
                 if attempt < _BACKFILL_MAX_ATTEMPTS:
-                    self._stats_retry_attempts[file_path] = attempt
+                    self._stats_retry_attempts[key] = attempt
                     logger.warning(
                         "Auto-reindex deferred for %s: %s; will retry (attempt %d/%d)",
                         file_path.name,
@@ -2045,7 +2057,7 @@ class FileWatcher:
                     )
                     return file_path
                 if current is not None:
-                    current.discard(file_path)
+                    current.discard(key)
                 logger.error(
                     "Auto-reindex of %s still failing retryably after %d attempt(s): %s; "
                     "it is retried at the next start if it was recorded, or run `mm index -- %s`",
@@ -2055,11 +2067,11 @@ class FileWatcher:
                     _hint_quote(file_path),
                 )
                 if not relink_settled:
-                    self._stats_retry_attempts[file_path] = attempt
+                    self._stats_retry_attempts[key] = attempt
                     return file_path
-                self._stats_retry_attempts.pop(file_path, None)
+                self._stats_retry_attempts.pop(key, None)
                 return None
-            self._stats_retry_attempts.pop(file_path, None)
+            self._stats_retry_attempts.pop(key, None)
             if (
                 stats.mutated
                 and not stats.deleted_chunks
