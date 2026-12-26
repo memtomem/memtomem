@@ -1631,7 +1631,7 @@ class TestOffloadedValidationSupersession:
     async def test_restored_permission_get_does_not_overwrite_concurrent_runtime_patch(
         self, home: Path, app, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
     ):
-        """#4448: chmod leaves the signature unchanged, so generation/error CAS must catch it."""
+        """#4448: chmod leaves the signature unchanged, so the generation CAS must catch it."""
         import memtomem.chunking.bounded as bounded
 
         cfg_path = _write_config(home, {"search": {"default_top_k": 12}})
