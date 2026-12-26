@@ -435,10 +435,10 @@ def test_count_chip_names_its_kind_in_text(page: Page, mm_web_url: str, lang: st
     assert {row["icon"] for row in seen} == {"true"}
     if lang == "ko":
         assert names[0] != "Skills"
-    # What a screen reader gets, which hidden text would not reach.
-    heard = page.locator(".ctx-portal-counts").first.aria_snapshot()
-    for name, count in zip(names, counts, strict=True):
-        assert f"{name} {count}" in heard
+    # What a screen reader gets, which hidden text would not reach. Late replies
+    # repaint the rows, and a snapshot of a replaced row is empty, so this retries.
+    heard = " ".join(f"{name} {count}" for name, count in zip(names, counts, strict=True))
+    expect(page.locator(".ctx-portal-counts").first).to_match_aria_snapshot(f"- text: {heard}")
 
 
 def test_count_chip_shows_its_kind_without_the_icon_script(page: Page, mm_web_url: str) -> None:
