@@ -1875,6 +1875,14 @@ class SqliteBackend(
             ) from exc
         self._transaction_owner = task
         try:
+            # Check under the write lock before dropping chunks_vec: if another
+            # process restamped the store after this backend opened (or after a
+            # prior reset/revert), applying this process's older config would
+            # delete the newer vectors (#4465).
+            if self._stamp_left_baseline(self._read_stamp_rows(db)):
+                raise EmbeddingPolicyChangedError.vetted(
+                    f"Embedding reset refused; nothing was changed. To fix it, {STALE_PROCESS_FIX}."
+                )
             db.execute("DROP TABLE IF EXISTS chunks_vec")
             db.execute("DROP TABLE IF EXISTS chunks_vec_info")
             self._dimension = dimension

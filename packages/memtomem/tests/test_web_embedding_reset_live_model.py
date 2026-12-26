@@ -351,9 +351,22 @@ async def test_a_provider_adopted_from_the_store_is_not_the_embedders(site, monk
         )
         assert "still embeds with ollama/model-b (8d)" in detail
 
-        # The config now names what the embedder really runs.
+        # The config now names what the embedder really runs, yet the store was
+        # restamped by another process after this server opened it (#4465), so
+        # resetting here is still refused until restart.
         site.configure(OLLAMA_B)
         await _reload(server)
+        resp = await server.client.post("/api/embedding-reset")
+        assert (resp.status_code, _stamp(server), _vectors(server)) == (
+            409,
+            ("openai", "model-b", DIM, "openai:v1"),
+            [],
+        ), resp.text
+        assert "nothing was changed" in resp.json()["detail"]
+        assert "restart this process" in resp.json()["detail"]
+
+    monkeypatch.setattr(web_app, "_acquire_instance_registration_settled", real_register)
+    async with site.serve() as server:
         resp = await server.client.post("/api/embedding-reset")
         assert resp.status_code == 200, resp.text
         assert _stamp(server) == ("ollama", "model-b", DIM, "ollama:v1")
@@ -484,3 +497,89 @@ async def test_a_stamp_that_changed_under_the_server_is_reported(site) -> None:
         assert status["changed_while_open"] is True
         assert status["missing_setting"] is None
         assert (status["stored"]["model"], status["configured"]["model"]) == ("model-b", "model-a")
+
+
+async def _peer_reset_and_reindex(site, embedding: dict, policy: str) -> None:
+    """Reset the store and re-index a vector from a separate backend process."""
+    other = SqliteBackend(
+        StorageConfig(sqlite_path=site.db),
+        dimension=embedding["dimension"],
+        embedding_provider=embedding["provider"],
+        embedding_model=embedding["model"],
+        embedding_policy_fingerprint=policy,
+    )
+    await other.initialize()
+    try:
+        await other.reset_embedding_meta(
+            dimension=embedding["dimension"],
+            provider=embedding["provider"],
+            model=embedding["model"],
+            policy_fingerprint=policy,
+        )
+        await other.upsert_chunks(
+            [
+                make_chunk(
+                    "peer note",
+                    embedding=_vector(embedding["model"], embedding["dimension"]),
+                    source=str(site.note),
+                )
+            ]
+        )
+    finally:
+        await other.close()
+
+
+@pytest.mark.parametrize("recorded", [False, True], ids=["search-only", "after-refused-write"])
+async def test_a_reset_from_a_server_older_than_the_last_reset_is_refused(
+    site, recorded: bool
+) -> None:
+    """``POST /api/embedding-reset`` refuses when another process restamped the store (#4465)."""
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+        await _peer_reset_and_reindex(site, OLLAMA_B, "ollama:v1")
+        if recorded:
+            with pytest.raises(EmbeddingPolicyChangedError):
+                await server.storage.upsert_chunks(
+                    [make_chunk("late", embedding=_vector("model-a", DIM), source="late.md")]
+                )
+        else:
+            # A process that only searched has no mismatch recorded yet.
+            assert server.storage.embedding_mismatch is None
+            search_resp = await server.client.get("/api/search?q=peer")
+            assert search_resp.status_code == 200
+            assert server.storage.embedding_mismatch is None
+
+        expected_vectors = _vectors(server)
+        assert expected_vectors == [_stored_vector("model-b")]
+        resp = await server.client.post("/api/embedding-reset")
+        assert (resp.status_code, _stamp(server), _vectors(server)) == (
+            409,
+            ("ollama", "model-b", DIM, "ollama:v1"),
+            expected_vectors,
+        ), resp.text
+        detail = resp.json()["detail"]
+        assert "nothing was changed" in detail
+        assert "restart this process" in detail
+
+
+async def test_a_peer_reset_while_waiting_for_the_writer_is_refused(site, monkeypatch) -> None:
+    """Even after ``wait_for_writer``, the check under ``BEGIN IMMEDIATE`` sees the peer reset."""
+    from memtomem.web.routes import system_config
+
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        await _index(server, site)
+
+        async def _peer_during_wait(*_args, **_kwargs) -> None:
+            await _peer_reset_and_reindex(site, OLLAMA_B, "ollama:v1")
+
+        monkeypatch.setattr(system_config, "wait_for_writer", _peer_during_wait)
+        resp = await server.client.post("/api/embedding-reset")
+        assert (resp.status_code, _stamp(server), _vectors(server)) == (
+            409,
+            ("ollama", "model-b", DIM, "ollama:v1"),
+            [_stored_vector("model-b")],
+        ), resp.text
+        assert "nothing was changed" in resp.json()["detail"]
+        assert "restart this process" in resp.json()["detail"]

@@ -15,6 +15,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import sqlite_vec
@@ -877,3 +878,143 @@ def test_every_reader_of_the_record_is_classified():
     assert sorted(found) == sorted(READERS)
     for name, (_kind, needs) in READERS.items():
         assert needs is None or needs in found[name], name
+
+
+# ---------------------------------------------------------------------------
+# #4465: ``apply_current`` / ``reset_embedding_meta`` refuses from a stale process.
+# ---------------------------------------------------------------------------
+
+
+class TestStaleProcessResetRefusal:
+    @pytest.mark.parametrize("recorded", [False, True], ids=["search-only", "after-refused-write"])
+    async def test_apply_current_refuses_after_another_process_switched(self, home, recorded: bool):
+        db_path = home / ".memtomem" / "memtomem.db"
+        await _seed(db_path, OLD)
+        comp = await create_components()
+        try:
+            app = AppContext.from_components(comp)
+            ctx = _StubCtx(app)
+            _peer_switches(db_path, NEW)
+            if recorded:
+                await _refused_write(comp.storage)
+            else:
+                # A process that only searches has no mismatch recorded on the backend.
+                comp.search_pipeline._embedder.embed_query = AsyncMock(return_value=VEC)
+                assert comp.storage.embedding_mismatch is None
+                _, stats = await comp.search_pipeline.search("alpha note")
+                assert stats.dense_suppressed_mismatch is True
+                assert comp.storage.embedding_mismatch is None
+
+            before = await comp.storage.read_embedding_stamp_fresh()
+            assert (before["model"], before["vectors"]) == ("model-new", 3)
+
+            out = await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+
+            assert out.startswith("Error: ")
+            assert "nothing was changed" in out
+            assert RESTART in out
+            assert await comp.storage.read_embedding_stamp_fresh() == before
+        finally:
+            await close_components(comp)
+
+    async def test_apply_current_refuses_when_open_mismatch_later_moved(self, home):
+        db_path = home / ".memtomem" / "memtomem.db"
+        await _seed(db_path, NEW)
+        comp = await create_components()
+        try:
+            assert comp.storage.embedding_mismatch is not None
+            assert comp.storage.embedding_mismatch["changed_while_open"] is False
+            _peer_switches(db_path, THIRD)
+            before = await comp.storage.read_embedding_stamp_fresh()
+
+            ctx = _StubCtx(AppContext.from_components(comp))
+            out = await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+
+            assert out.startswith("Error: ")
+            assert RESTART in out
+            assert await comp.storage.read_embedding_stamp_fresh() == before
+        finally:
+            await close_components(comp)
+
+    async def test_apply_current_succeeds_for_open_mismatch_when_stamp_unchanged(self, home):
+        db_path = home / ".memtomem" / "memtomem.db"
+        await _seed(db_path, NEW)
+        comp = await create_components()
+        try:
+            ctx = _StubCtx(AppContext.from_components(comp))
+            out = await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+
+            assert not out.startswith("Error:")
+            after = await comp.storage.read_embedding_stamp_fresh()
+            assert (after["model"], after["vectors"]) == ("model-old", 0)
+        finally:
+            await close_components(comp)
+
+    async def test_reset_embedding_meta_refuses_and_leaves_backend_state_intact(self, opened):
+        db_path, storage = opened
+        _peer_switches(db_path, NEW)
+        before = await storage.read_embedding_stamp_fresh()
+
+        with pytest.raises(EmbeddingPolicyChangedError) as raised:
+            await storage.reset_embedding_meta(
+                dimension=OLD.dimension,
+                provider=OLD.provider,
+                model=OLD.model,
+                policy_fingerprint=OLD.policy_fingerprint,
+            )
+
+        assert raised.value.public_message == str(raised.value)
+        assert RESTART in str(raised.value)
+        assert await storage.read_embedding_stamp_fresh() == before
+        assert storage._get_db().in_transaction is False
+        assert storage._stamp_baseline["embedding_model"] == "model-old"
+
+    async def test_reset_embedding_meta_refuses_even_after_reverting_back_to_baseline(self, opened):
+        db_path, storage = opened
+        _peer_switches(db_path, NEW)
+        await _refused_write(storage)
+        _peer_switches(db_path, OLD)
+        before = await storage.read_embedding_stamp_fresh()
+
+        with pytest.raises(EmbeddingPolicyChangedError):
+            await storage.reset_embedding_meta(
+                dimension=OLD.dimension,
+                provider=OLD.provider,
+                model=OLD.model,
+                policy_fingerprint=OLD.policy_fingerprint,
+            )
+
+        assert await storage.read_embedding_stamp_fresh() == before
+
+    def test_cli_embedding_reset_refuses_if_stamp_changed_during_prompt(self, home, monkeypatch):
+        import asyncio
+
+        import click
+        from click.testing import CliRunner
+
+        from memtomem.cli import cli
+
+        db_path = home / ".memtomem" / "memtomem.db"
+        asyncio.run(_seed(db_path, NEW))
+
+        def confirm_after_peer_switch(*_args, **_kwargs) -> bool:
+            _peer_switches(db_path, THIRD)
+            return True
+
+        monkeypatch.setattr(click, "confirm", confirm_after_peer_switch)
+        result = CliRunner().invoke(cli, ["embedding-reset", "--mode", "apply-current"])
+
+        assert result.exit_code == 1
+        assert "nothing was changed" in result.output
+        assert RESTART in result.output
+
+        async def _read_stamp():
+            checker = _backend(db_path, OLD)
+            await checker.initialize()
+            try:
+                return await checker.read_embedding_stamp_fresh()
+            finally:
+                await checker.close()
+
+        stamp = asyncio.run(_read_stamp())
+        assert (stamp["model"], stamp["vectors"]) == ("model-third", 3)

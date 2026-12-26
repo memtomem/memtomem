@@ -43,7 +43,12 @@ from memtomem.embedding.identity import (
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
-from memtomem.errors import ConfigError, RetryableError, TransactionOwnedError
+from memtomem.errors import (
+    ConfigError,
+    EmbeddingPolicyChangedError,
+    RetryableError,
+    TransactionOwnedError,
+)
 from memtomem.search.reranker.factory import create_reranker, load_reranker
 from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
@@ -1986,13 +1991,16 @@ async def reset_embedding(
         raise HTTPException(
             status_code=409, detail=_live_embedder_differs_detail(identity, live_identity)
         )
-    await storage.reset_embedding_meta(
-        dimension=identity.dimension,
-        provider=identity.provider,
-        model=identity.model,
-        policy_fingerprint=identity.policy_fingerprint,
-        max_sequence_tokens=config.embedding.max_sequence_tokens,
-    )
+    try:
+        await storage.reset_embedding_meta(
+            dimension=identity.dimension,
+            provider=identity.provider,
+            model=identity.model,
+            policy_fingerprint=identity.policy_fingerprint,
+            max_sequence_tokens=config.embedding.max_sequence_tokens,
+        )
+    except EmbeddingPolicyChangedError as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message or str(exc)) from exc
     # The check above ignores spelling (the provider's case); searches compare
     # the stamp verbatim, so the live embedder takes the spelling just stamped.
     # The vectors are already gone here, so a missing embedder must not fail the reset.
