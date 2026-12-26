@@ -1462,6 +1462,9 @@ class Mem2MemConfig(BaseSettings):
     # that loses it rebuilds a config from a dump (``quality/profiles.py``);
     # nothing reads diagnostics off that transient stack.
     _load_diagnostics: list[ConfigLoadDiagnostic] = PrivateAttr(default_factory=list)
+    _override_sets_memory_dirs: bool = PrivateAttr(default=False)
+    # ``memory_dirs`` as a deferred ``auto_discover`` migration left it in memory.
+    _deferred_memory_dirs: tuple[Path, ...] | None = PrivateAttr(default=None)
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
@@ -2607,6 +2610,9 @@ def _reset_load_diagnostics(config: object, layer: Literal["config.json", "confi
     ``load_config_overrides`` on any given object (verified across all call
     sites), so neither ordering loses a live entry.
     """
+    if layer == "config.json" and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
+        config._deferred_memory_dirs = None
     diagnostics = getattr(config, "_load_diagnostics", None)
     if diagnostics is None:
         return
@@ -3138,6 +3144,8 @@ def _apply_override_snapshot(
             # representation semantics, as the config.d loader does.
             _log.warning("%s", scrub_text(msg % args))
 
+    if report and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
     path = snapshot.path
     if not snapshot.exists:
         return False
@@ -3295,6 +3303,12 @@ def _apply_override_snapshot(
                 )
             else:
                 setattr(config, section_name, validated_section)
+                if (
+                    section_name == "indexing"
+                    and "memory_dirs" in applied_keys
+                    and isinstance(config, Mem2MemConfig)
+                ):
+                    config._override_sets_memory_dirs = True
                 for w in caught:
                     # The captured message may describe an auto-migration (e.g.
                     # "migrating rerank.top_k to min_pool"), but this validation
@@ -4146,6 +4160,14 @@ def _canonical_provider_dirs() -> list[Path]:
     return [d for cat in PROVIDER_DIR_CATEGORIES for d in grouped[cat]]
 
 
+def _has_ignored_fragment_for_indexing(config: object) -> bool:
+    """Whether a ``config.d`` fragment's ``indexing`` values (or whole file) were ignored."""
+    return any(
+        entry.layer == "config.d" and entry.section in (None, "indexing")
+        for entry in getattr(config, "load_diagnostics", ())
+    )
+
+
 def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     """One-shot migration from legacy ``indexing.auto_discover`` to explicit
     ``memory_dirs`` entries.
@@ -4189,6 +4211,16 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     new_dirs = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
 
     config.indexing.memory_dirs.extend(new_dirs)
+    if not getattr(
+        config, "_override_sets_memory_dirs", False
+    ) and _has_ignored_fragment_for_indexing(config):
+        # A config.d fragment's indexing section (or whole file) was ignored and
+        # config.json did not supply memory_dirs. Keep discovered directories in
+        # memory for this load, but leave auto_discover set and skip writing
+        # config.json so the default list does not shadow the fragment once it
+        # is fixed (#4436). A later save compares with the list kept here.
+        config._deferred_memory_dirs = tuple(config.indexing.memory_dirs)
+        return
     config.indexing.auto_discover = False
 
     # Persist the full post-migration memory_dirs list (factory default + any
@@ -4737,6 +4769,14 @@ def save_config_overrides(
         live_view = config.model_copy(deep=True)
         live_view.embedding = rebase_embedding(identity, config.embedding)
         fill_e5_defaults(live_view)
+        # Directories that a deferred migration added are nobody's edit. Saved, the
+        # list would hide the ignored fragment's once that is fixed (#4436).
+        if (
+            requested is None
+            and config._deferred_memory_dirs == tuple(config.indexing.memory_dirs)
+            and "memory_dirs" not in existing.get("indexing", {})
+        ):
+            live_view.indexing.memory_dirs = list(comparand.indexing.memory_dirs)
 
         # Union with dedicated-endpoint fields (memory_dirs). No exemption —
         # env-dependent factory output is already part of the comparand, so
