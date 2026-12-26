@@ -20,13 +20,21 @@ own (which keeps its own project and its own review-coverage set, ADR-0040),
 and a registered directory that happens to contain another repository's
 worktree.
 
+Containment compares spellings, so it misses a root registered under another
+letter case or Unicode form than the path (#4490). D2 does not answer for such
+a directory either: it belongs to the project containment missed, not to a main
+checkout elsewhere. The answer stays "no project", as before this decision.
+When the disk cannot tell whether it is that root, D5 applies.
+
 ### D2. A path no registered root contains may be a listed worktree
 
 Only when containment finds nothing: for each registered project root `R`
 whose `R/.git` is a directory, git's own list of that repository's linked
 worktrees is read — `R/.git/worktrees/<name>/gitdir`, one file per worktree,
 naming the worktree's `.git` file. The path belongs to `R` when it is at or
-below such a worktree's top **and** the worktree's `.git` file names that same
+below such a worktree's top (matched by literal prefix, or by filesystem
+identity of the prefix at the worktree's depth when letter case or Unicode
+form differs on the volume) **and** the worktree's `.git` file names that same
 administration directory. The deepest matching worktree top wins.
 
 The first half is the authority. It is a file inside the registered project's
@@ -77,6 +85,8 @@ could not be read might change the answer:
 
 - the list, a record, or the directory a record names — the worktree cannot
   be placed, so it may be the one the caller is in;
+- whether a registered root or a worktree's top that differs from the path in
+  letter case or Unicode form only is the same directory;
 - the `.git` file of a worktree that holds the caller's directory and is
   deeper than the deepest worktree confirmed.
 
@@ -159,6 +169,13 @@ checkout it was saved in, and resume asks before acting on another one's.
    binding carrying where it came from.
 2. **`mm mem init` inside a linked worktree.** It registers a tier there,
    which D1 then prefers, splitting the memory per worktree.
+
+## Known limits
+
+- **Hand-edited `commondir` files.** The lookup checks `R/.git/worktrees/<name>/gitdir`
+  and the worktree's `.git` file without reading `<admin>/commondir`. A worktree
+  of `A` whose `commondir` was edited by hand to name `B/.git` is still
+  attributed to `A` rather than to `B` (#4490).
 
 ## Alternatives considered
 
