@@ -67,12 +67,11 @@ _REDACTION_BLOCKED_RE = re.compile(
 
 
 def _collect_seed_scale(memory_dir: Path, memory_dirs: Sequence[Path] = ()) -> tuple[int, int]:
-    """Count ``.md`` files and total bytes under ``memory_dir``, recursive.
+    """Count indexable files and total bytes under ``memory_dir``, recursive.
 
     Decision input for :func:`_maybe_seed_initial_index`'s seed-or-skip
-    threshold gate (file-count + size axis). ``.md`` only — other supported
-    extensions (``.json``, ``.py``, etc.) exist but the dominant wizard
-    workflow seeds human-written markdown memos. The progress-bar length is
+    threshold gate (file-count + size axis): files of the types indexed by
+    default, exclusion rules not applied. The progress-bar length is
     no longer derived here; the engine emits a ``discovery`` event with the
     actual file count it plans to process (issue #743). Silent on
     stat/permission errors: a dir the user can't read is one the index
@@ -85,6 +84,7 @@ def _collect_seed_scale(memory_dir: Path, memory_dirs: Sequence[Path] = ()) -> t
     """
     if not memory_dir.exists():
         return 0, 0
+    from memtomem.config import DEFAULT_SUPPORTED_EXTENSIONS
     from memtomem.indexing.engine import WorktreeMemo, _under_nested_worktree
 
     count = 0
@@ -92,7 +92,9 @@ def _collect_seed_scale(memory_dir: Path, memory_dirs: Sequence[Path] = ()) -> t
     roots = list(memory_dirs) or [memory_dir]
     worktree_cache: WorktreeMemo = {}
     try:
-        for f in memory_dir.rglob("*.md"):
+        for f in memory_dir.rglob("*"):
+            if f.suffix.lower() not in DEFAULT_SUPPORTED_EXTENSIONS or not f.is_file():
+                continue
             if _under_nested_worktree(f, roots, worktree_cache):
                 # A nested worktree is a copy of a tree already counted; it
                 # would inflate the seed-or-skip threshold (#2474).

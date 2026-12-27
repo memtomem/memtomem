@@ -3331,7 +3331,7 @@ def _seed_with_progress(paths: list[Path]) -> bool | None:
     ``False``. The wizard already succeeded at writing config.json so a
     seed-only failure must not abort the overall flow.
 
-    ``None`` means the run finished and the files hold no text to search.
+    ``None`` means the run finished without error and found nothing to search.
 
     Streaming + bar lifecycle live in :mod:`memtomem.cli._index_progress`
     (shared with ``mm index`` since #656); this function owns the
@@ -3383,9 +3383,7 @@ def _seed_with_progress(paths: list[Path]) -> bool | None:
         return False
 
     if agg["total_files"] == 0:
-        # No files discovered by the stream — shouldn't happen given the
-        # callers already ensured file_count > 0, but handle defensively.
-        return False
+        return None  # Only files the index rules leave out.
 
     click.echo()
     # ADR-0006 PR-A: surface the redaction-blocked files and non-redaction
@@ -3416,7 +3414,7 @@ def _seed_with_progress(paths: list[Path]) -> bool | None:
     print_index_errors(
         agg["errors"],
         retryable_errors=agg["retryable_errors"],
-        retry_hint=f"resume with {resume_hint} once the chunk store is reachable.",
+        retry_hint=f"resume with {resume_hint} once the cause is gone.",
     )
 
     # Defensive: if the stream processed files but landed zero chunks
@@ -3433,7 +3431,7 @@ def _seed_with_progress(paths: list[Path]) -> bool | None:
             # Fully explained by the redaction gate — the blocked summary
             # above is the diagnosis; the upsert/embedder hints would point
             # the wrong way.
-            return False
+            return None
         if not agg["errors"]:
             click.echo(f"  None of the {agg['total_files']} file(s) found holds text to search.")
             return None
@@ -3467,7 +3465,7 @@ def _offer_first_note(notes_dir: Path) -> bool:
     click.echo()
     try:
         wanted = click.confirm(
-            f"  Nothing to index yet. Write a first note in {scrub_text(str(notes_dir))}, "
+            f"  There is nothing to search yet. Write a first note in {scrub_text(str(notes_dir))}, "
             "so a search finds something?",
             default=True,
         )
@@ -3479,7 +3477,7 @@ def _offer_first_note(notes_dir: Path) -> bool:
     if note is None:
         click.secho("  The note could not be written there.", fg="yellow")
         return False
-    return bool(_seed_with_progress([notes_dir]))
+    return bool(_seed_with_progress([note]))
 
 
 def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
