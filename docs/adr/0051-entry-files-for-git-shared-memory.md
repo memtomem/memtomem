@@ -170,7 +170,9 @@ and the append is a commit of its own.
     commit replays the revert, which restores the original text. Merging first does not help when the branch is
     rebased later, because the rebase drops the merge.
 - **Text that contains the line `<!-- memtomem: replaced -->` on a line of its own cannot be saved**, by an add or by an edit:
-  the save is refused and nothing is written. So is an entry that is only a heading, which no search would find.
+  the save is refused and nothing is written. So is an entry that is only a heading, which no search would find, and a save
+  with a line break other than LF, CR or CRLF (such as U+2028): every chunk of that file would be read-only. An edit turns such a
+  character into LF.
 - **Another program that changes the same file in the same instant is not excluded.** The locks bind memtomem's own writers. An editor
   that removes the new file after it was read back and before the old one is retired leaves neither text in the working tree. The
   answer then names both files. Edits in a day file have the same limit. A program that changes the new file while it is indexed, and
@@ -178,6 +180,13 @@ and the append is a commit of its own.
 - **A `.gitattributes` rule added later is not noticed until setup runs again.** Setup asks Git about the names it writes and about
   the files that are there.
 - **A memory of several chunks cannot be deleted with `mem_delete`.** Write the line to its file and index the file.
+- **A memory that the index split to fit its size limit can be neither edited nor deleted by the tools**, as in every tier with or
+  without this layout: its chunks are read-only. Measured with one entry: under the 384-token budget of the `multilingual-e5-small`
+  profile from between 800 and 1,000 Korean characters, or 1,500 and 1,800 English ones, in one line or many; without a budget, a single
+  line from about 2,000. Save the new text as a new memory, then write the line to the old file and index it. Refusing long memories at
+  the save was rejected: they can be found and read, and the day file takes them too.
+- **An edit or a delete in a day file rewrites that file in place**, truncating it and then writing the rest, with or without this
+  layout. If the machine stops between the two steps, the file can be left cut off, and Git has the last committed version.
 - **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not
   there.
 - **Cherry-picking a change that both branches made is an empty pick.** Two deletes of one memory are the same change, and

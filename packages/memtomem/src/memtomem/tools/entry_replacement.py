@@ -28,9 +28,7 @@ from memtomem.chunking.markdown import MarkdownChunker
 from memtomem.errors import IndexingError
 from memtomem.indexing.redaction_exemption import indexer_text
 from memtomem.memory_scope import (
-    NO_TEXT_REFUSAL,
     RETIRED_ENTRY_LINE,
-    RETIRED_LINE_REFUSAL,
     EntryFileName,
     MemoryScopeError,
     entry_file_exists_refusal,
@@ -46,7 +44,7 @@ from memtomem.shared_entry import (
     certainly_absent,
     entry_confirmed,
     entry_head,
-    has_searchable_text,
+    entry_text_refusal,
     still_holds,
 )
 from memtomem.source_provenance import (
@@ -249,10 +247,9 @@ class EntryReplacement:
         """The new file's text."""
         edited = self._edit(base)
         result = successor_text(edited, base, author_tag_in(self._chunk.metadata.tags))
-        if holds_retired_line(result):
-            raise RewriteRefusedError(RETIRED_LINE_REFUSAL)
-        if not has_searchable_text(result):
-            raise RewriteRefusedError(NO_TEXT_REFUSAL)
+        refusal = entry_text_refusal(result)
+        if refusal is not None:
+            raise RewriteRefusedError(refusal)
         self._line_shift = result.count("\n") - edited.count("\n")
         return result
 

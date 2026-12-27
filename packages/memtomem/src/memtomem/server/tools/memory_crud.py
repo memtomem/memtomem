@@ -2711,7 +2711,7 @@ async def _delete_chunk(
         assert stats is not None
         if replacement is not None:
             return (
-                f"Memory deleted: {meta.source_file}\n"
+                f"Memory deleted from {meta.source_file}\n"
                 "- The file stays in the repository as one line so that other changes to it merge"
             ) + _rewrite_notices("delete", stats, meta.source_file)
         return (

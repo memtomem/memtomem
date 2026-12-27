@@ -250,6 +250,32 @@ def has_searchable_text(text: str) -> bool:
     return any(chunk.content.strip() for chunk in chunks)
 
 
+def entry_text_refusal(text: str) -> str | None:
+    """Why ``text`` cannot be an entry file, or ``None``. Every save and edit asks this.
+
+    A line break other than LF makes every chunk of a file read-only, so the
+    memory could be saved and then neither edited nor deleted.
+    """
+    from memtomem.indexing.redaction_exemption import indexer_text
+    from memtomem.tools.memory_writer import NonLfLineBreakError, require_lf_line_breaks
+
+    try:
+        # The index reads CR and CRLF as LF, so they are no obstacle.
+        require_lf_line_breaks(
+            indexer_text(text.encode("utf-8", errors="replace"), errors="replace")
+        )
+    except NonLfLineBreakError as exc:
+        return (
+            f"The text holds {', '.join(exc.separators)}, which the index does not count as a line "
+            "break, so the shared memory could not be edited or deleted later; nothing was written. "
+            "Replace it with an ordinary line break, or with an escape where it is part of a "
+            "value, and retry."
+        )
+    if holds_retired_line(text):
+        return RETIRED_LINE_REFUSAL
+    return None if has_searchable_text(text) else NO_TEXT_REFUSAL
+
+
 @dataclass(frozen=True, slots=True)
 class WriteLayout:
     """Where one write goes and what it adds, decided once before its target is chosen.
@@ -334,10 +360,7 @@ class WriteLayout:
             return None
         from memtomem.tools.memory_writer import entry_block_view
 
-        block = entry_block_view(content, title, tags)
-        if holds_retired_line(block):
-            return RETIRED_LINE_REFUSAL
-        return None if has_searchable_text(block) else NO_TEXT_REFUSAL
+        return entry_text_refusal(entry_block_view(content, title, tags))
 
     def notice(self, *tag_lists: Sequence[str] | None) -> str | None:
         """What the result says when an entry with one of ``tag_lists`` has no author."""

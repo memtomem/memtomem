@@ -101,6 +101,11 @@ Only a whole memory can be deleted. A long memory is stored as several parts, an
 refused. To remove a part, edit it. To delete the whole long memory, replace everything in its file with the line
 `<!-- memtomem: replaced -->` and run `mm index` on the file.
 
+A memory over the index's size limit can be neither edited nor deleted by the tools, in this tier or any other. With the
+`multilingual-e5-small` profile, that was the case from about 1,000 Korean or 1,800 English characters. To change
+one, save the new text as a new memory, then replace everything in the old file with the line above and run `mm index` on it.
+Short memories of one fact each avoid this.
+
 `mem_dedup_remove` does not work on shared memories here. Read both copies and delete the one you do not want.
 
 | On two branches | After the merge |
@@ -204,6 +209,8 @@ alike in both cases, so read it. If you need the text, save it again as a new me
 - **After a squash merge, a replaced file can hold old text beside the line.** memtomem ignores the whole
   file. A memory whose own text has that line on a line of its own is refused when you save it.
 - **A memory that is only a heading is refused**, because no search would find it. Add a line of text.
+- **A save with an unusual line break, such as U+2028, is refused**, because the memory could not be changed
+  later. The answer names the character. Replace it with an ordinary line break.
 - **Text stays in git history**, as every committed file does. The privacy guard scans a shared entry
   before it is written, and `force_unsafe` does not apply to this tier.
 - **Hand edits are ordinary edits.** When two people change the same lines of one memory file in an editor, the

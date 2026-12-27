@@ -1011,3 +1011,72 @@ def test_a_hashtag_on_the_first_line_is_no_heading():
     created = "> created: 2026-01-02T03:04:05+00:00"
     assert entry_head(["# urgent", "", created, "", "text"]) == (0, 2, 3)
     assert entry_head(["#urgent", "", created, "", "text"]) == (0, 0, 0)
+
+
+# Not CR: the index reads it as LF.
+_OTHER_LINE_BREAKS = "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+@every_surface
+async def test_a_text_that_could_not_be_edited_later_is_refused(opted_in, surface):
+    """Its chunks would be read-only: saved, and then neither edited nor deleted."""
+    for char in _OTHER_LINE_BREAKS:
+        result = await SURFACES[surface](opted_in, f"first{char}second")
+        assert result.startswith("Error") and f"U+{ord(char):04X}" in result, result
+    assert _memories(opted_in.tier) == []
+
+
+@every_surface
+async def test_without_a_marker_other_line_breaks_are_saved_as_before(project, surface):
+    result = await SURFACES[surface](project, "first\u2028second")
+    assert not result.startswith("Error") and len(_memories(project.tier)) == 1, result
+
+
+@surfaces
+async def test_an_edit_with_other_line_breaks_can_be_edited_again(opted_in, surface):
+    """The rewrite turns them into LF, as in a day file."""
+    path, chunk = await _added(opted_in)
+    ok, answer = await _edit(opted_in, chunk, f"first{_OTHER_LINE_BREAKS}second", surface)
+    assert ok, answer
+    (new,) = set(_memories(opted_in.tier)) - {path}
+    assert not set(_OTHER_LINE_BREAKS) & set(new.read_text(encoding="utf-8"))
+    (chunk,) = await opted_in.comp.storage.list_chunks_by_source(new)
+    ok, answer = await _edit(opted_in, chunk, chunk.content + "\nthird", surface)
+    assert ok, answer
+
+
+@surfaces
+async def test_a_memory_the_index_had_to_split_is_changed_by_hand(opted_in, surface):
+    """The guide's way: save the new text, write the line to the old file, index it."""
+    assert not (await SURFACES["mcp_add"](opted_in, "a long line " * 400)).startswith("Error")
+    (path,) = _memories(opted_in.tier)
+    before = path.read_bytes()
+    rows = await opted_in.comp.storage.list_chunks_by_source(path)
+    assert len(rows) > 1
+    for change in (_edit(opted_in, rows[0], "short", surface), _delete(opted_in, rows[0], surface)):
+        ok, answer = await change
+        assert not ok and "cannot be rewritten" in answer, answer
+    assert _memories(opted_in.tier) == [path] and path.read_bytes() == before
+
+    path.write_bytes(RETIRED)
+    await opted_in.comp.index_engine.index_file(path)
+    assert await opted_in.comp.storage.list_chunks_by_source(path) == []
+
+
+@surfaces
+async def test_a_text_with_carriage_returns_can_be_edited_and_deleted(opted_in, surface):
+    assert not (await SURFACES["mcp_add"](opted_in, "first\r\nsecond\rthird")).startswith("Error")
+    (path,) = _memories(opted_in.tier)
+    (chunk,) = await opted_in.comp.storage.list_chunks_by_source(path)
+    ok, answer = await _edit(opted_in, chunk, chunk.content + "\nfourth", surface)
+    assert ok, answer
+    (new,) = set(_memories(opted_in.tier)) - {path}
+    (chunk,) = await opted_in.comp.storage.list_chunks_by_source(new)
+    ok, answer = await _delete(opted_in, chunk, surface)
+    assert ok and new.read_bytes() == RETIRED, answer
+
+
+async def test_a_delete_answers_in_the_released_words(opted_in):
+    path, chunk = await _added(opted_in)
+    ok, answer = await _delete(opted_in, chunk)
+    assert ok and answer.startswith(f"Memory deleted from {path}\n"), answer
