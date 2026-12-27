@@ -271,3 +271,21 @@ def test_unrelated_key_says_nothing_even_with_remote_config(home: Path) -> None:
     output = _set("search.default_top_k", "12")
     assert "Remote inference:" not in output
     assert "Running MCP servers" not in output
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("http://[fe80::1%이더넷]/v1", id="zone"),
+        pytest.param("https://h.example/" + "한" * 7400 + "/v1", id="over-long"),
+    ],
+)
+def test_a_base_url_that_cannot_be_read_does_not_block_a_save(home: Path, url: str) -> None:
+    _write(home, {"llm": {"enabled": True, "provider": "openai", "base_url": url}})
+    assert "Remote inference:" not in _set("search.default_top_k", "12")
+    saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
+    assert saved["search"]["default_top_k"] == 12
+    assert _remote_lines(_set("indexing.auto_summarize", "true")) == [
+        "Remote inference: indexing.auto_summarize sends note text to llm provider "
+        "openai at an unreadable URL."
+    ]

@@ -230,6 +230,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   exited 0, although nothing in it could be found. It now prints `Not indexed`, with the setting
   that opts the extension in, and exits 1; `mem_index` returns an error. A directory still skips
   such files, and a debounced index reports them as skipped.
+- **`mm memory doctor --fix --apply` no longer removes a live pointer line when the index holds a
+  Unicode line separator (#4469).** After a U+2028, U+2029, U+0085, vertical tab, form feed or
+  U+001C to U+001E, the command counted one line more than the Markdown parser does. The number of
+  a dead pointer then named an earlier line, so that line was removed and the dead one stayed. The
+  `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
+  LF, CRLF or CR, as the parser counts it.
 
 - **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
   JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
@@ -418,6 +424,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the API key and note text would be sent there. Such an endpoint is now listed as "an unreadable
   URL", still as remote, and the embedding and LLM clients refuse the URL before they connect. The
   same goes for a host with a character that no host name has, as in `https://host\token`.
+- **A provider `base_url` that cannot be read no longer ends the status report (#4510).** An IPv6
+  zone with a name outside ASCII, as in `http://[fe80::1%이더넷]/v1`, or, for an
+  OpenAI-compatible provider, a URL with a part that is too long for httpx once it is
+  percent-encoded made `mm status`, `mem_status`, `mm init`, `mm config set` and the Web UI's
+  endpoint list fail with an error that did not name the setting. The endpoint is now listed as "an
+  unreadable URL", as remote, and the rest of the report is shown.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback

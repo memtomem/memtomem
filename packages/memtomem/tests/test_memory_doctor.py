@@ -45,6 +45,7 @@ from memtomem.cli.memory_doctor_cmd import (
     _REINDEX_TAG_NOTE,
     _apply_fix,
     _gather_reports,
+    _index_lines,
     _missing_target_entries,
     _partition_candidates,
     _splice_lines,
@@ -68,6 +69,13 @@ def _fail_the_open(monkeypatch, path: Path, error: OSError) -> None:
         return real_open(target, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", opening)
+
+
+# Where ``str.splitlines`` ends a line and the Markdown parser does not (#4469).
+_NON_BREAKING_SEPARATORS = [
+    pytest.param(chr(cp), id=f"U+{cp:04X}")
+    for cp in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029)
+]
 
 
 # ── Pure: parser ────────────────────────────────────────────────────
@@ -104,7 +112,7 @@ class TestParser:
 
     def test_crlf_line_numbers_stay_aligned(self):
         # Entry line numbers come from markdown-it's source maps, but --fix
-        # splices by `splitlines(keepends=True)` index. The two counters agree
+        # splices by `_index_lines(keepends=True)` index. The two counters agree
         # on CRLF only because both treat \r\n as one break — if they ever
         # diverged, every splice on a Windows-authored index would cut the
         # wrong line, and TestSpliceRoundTrip can't see it (it's handed line
@@ -118,6 +126,25 @@ class TestParser:
             (3, "b.md"),
         ]
         assert parsed.entries[1].raw == "- [Dead](gone.md) — y"  # terminator-stripped
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    def test_a_separator_the_parser_reads_through_moves_no_line(self, sep):
+        head, dead = f"head{sep}er", f"- [Dead](gone.md) — y{sep}z"
+        parsed = parse_memory_index(f"{head}\n\n- [A](a.md) — x\n{dead}\nprose\n")
+        assert [(e.line_no, e.raw) for e in parsed.entries] == [(3, "- [A](a.md) — x"), (4, dead)]
+        assert parsed.other_lines == ((1, head), (2, ""), (5, "prose"))
+
+    def test_every_ending_the_parser_counts_ends_a_line(self):
+        # A lone \r is one of them, so ``split_source_lines`` would not do here.
+        text = "# h\r\r\n\n- [A](a.md)\r- [B](b.md)\r\n- [C](c.md)\n- [D](d.md)"
+        parsed = parse_memory_index(text)
+        assert [(e.line_no, e.raw) for e in parsed.entries] == [
+            (4, "- [A](a.md)"),
+            (5, "- [B](b.md)"),
+            (6, "- [C](c.md)"),
+            (7, "- [D](d.md)"),
+        ]
+        assert parsed.other_lines == ((1, "# h"), (2, ""), (3, ""))
 
     def test_every_link_on_a_line_is_an_entry(self):
         # #1757 defect 1/2: a line-anchored, match-once parser saw only ``a``,
@@ -1543,6 +1570,25 @@ async def test_unread_pointer_is_reported_beside_a_good_link(tmp_path, monkeypat
 
     assert by["ambiguous_index_line"].severity == "warn"
     assert "[B](b.md" in by["ambiguous_index_line"].items[0]
+
+
+@pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+def test_an_unread_pointer_is_quoted_from_its_own_line(tmp_path, monkeypatch, sep):
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-quoted" / "memory"
+    _write(mem_dir / "a.md", "# a\n")
+    _write(mem_dir / "MEMORY.md", f"head{sep}er\n\n- [A](a.md) — x\n- [B](b.md\n")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "quoted.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
+
+    assert by["ambiguous_index_line"].items == ["L4 [unreadable link syntax] - [B](b.md"]
 
 
 @pytest.mark.asyncio
@@ -3877,6 +3923,8 @@ class TestSpliceRoundTrip:
             "- [A](a.md)\r\n- [B](b.md)\r\n- [C](c.md)",  # CRLF, no trailing
             "",  # empty file
             "\n\n",  # blank lines only
+            "a\r\r\n\n\rb\nc\r\n \t",  # mixed endings, whitespace-only tail
+            "a\u2028b\x85\n\x0c",  # separators that end no line
         ],
     )
     def test_no_removal_is_byte_identity(self, text):
@@ -3903,6 +3951,12 @@ class TestSpliceRoundTrip:
     def test_remove_first_of_no_trailing(self):
         text = "- [A](a.md)\n- [B](b.md)"
         assert _splice_lines(text, {1}) == "- [B](b.md)"
+
+    def test_mixed_endings_are_split_where_the_parser_does(self):
+        text = "a\r\r\n\n\rb\nc\r\n \t"
+        kept = ["a\r", "\r\n", "\n", "\r", "b\n", "c\r\n", " \t"]
+        assert _index_lines(text, keepends=True) == kept
+        assert _index_lines(text) == ["a", "", "", "", "b", "c", " \t"]
 
 
 # ── Tier 2: missing_target-only subtractive guard (ADR-0020 §1) ───────
@@ -4001,6 +4055,33 @@ class TestApplyFix:
         raw = index.read_bytes()
         # Survivor keeps CRLF; the dropped line is gone; no LF normalization.
         assert raw == b"- [Ok](exists.md) \xe2\x80\x94 keep\r\n"
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    @pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"], ids=["LF", "CRLF", "CR"])
+    def test_a_separator_above_or_in_the_dead_line_moves_no_removal(self, tmp_path, sep, eol):
+        # #4469: the live pointer went and the dead one stayed.
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        dead = f"- [Dead](gone.md) — b{sep}c"
+        before = f"head{sep}er{eol}{eol}- [Ok](exists.md) — a{eol}"
+        after = f"- [Ok](exists.md) — d{sep}{eol}tail{sep}"
+        text = f"{before}{dead}{eol}{after}"
+        index.write_bytes(text.encode("utf-8"))
+        assert _apply_fix(index, root, _analysis(text, root)) == ([(4, dead)], [])
+        assert index.read_bytes() == (before + after).encode("utf-8")
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    def test_an_edit_after_a_separator_spares_the_line(self, tmp_path, sep):
+        # The guard compares whole lines, so an edit past the separator counts.
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        snapshot = _analysis(f"- [Dead](gone.md) — a{sep}old\n", root)
+        fresh = f"- [Dead](gone.md) — a{sep}NEW"
+        index.write_bytes(f"{fresh}\n".encode("utf-8"))
+        removed, skipped = _apply_fix(index, root, snapshot)
+        assert removed == []
+        assert [(n, raw) for n, raw, _ in skipped] == [(1, fresh)]
+        assert index.read_bytes() == f"{fresh}\n".encode("utf-8")
 
     def test_no_trailing_newline_preserved(self, tmp_path):
         root = self._setup(tmp_path)
@@ -4402,6 +4483,23 @@ class TestFixCli:
         assert "Removed" in result.output
         out = (mem_dir / "MEMORY.md").read_text(encoding="utf-8")
         assert out == "- [Ok](exists.md) — keep\n"
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    def test_a_separator_in_the_index_does_not_change_which_line_goes(
+        self, tmp_path, monkeypatch, sep
+    ):
+        config, mem_dir = _fix_env(tmp_path, monkeypatch, body="")
+        self._patch_loader(monkeypatch, config)
+        index = mem_dir / "MEMORY.md"
+        kept = f"head{sep}er\n\n- [Ok](exists.md) — keep\n"
+        _write(index, f"{kept}- [Dead](gone.md) — drop\n")
+
+        for args in ([], ["--apply"]):
+            result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--json", *args])
+            assert json.loads(result.output)["files"][0]["removed"] == [
+                {"line": 4, "text": "- [Dead](gone.md) — drop"}
+            ]
+        assert index.read_bytes() == kept.encode("utf-8")
 
     def test_apply_without_fix_errors(self, tmp_path, monkeypatch):
         config, _ = _fix_env(tmp_path, monkeypatch, body=self._BODY)
