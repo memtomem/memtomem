@@ -105,7 +105,8 @@ def prepare(root):
             ensure_ascii=False,
             indent=2,
         )
-        + "\n"
+        + "\n",
+        encoding="utf-8",
     )
     lines = [
         "# 중요 질의 20건 검토 초안",
@@ -131,7 +132,7 @@ def prepare(root):
         if not query["candidates"]:
             lines.append("- 후보 없음: 자동으로 ‘정답 없음’ 처리하지 않습니다.")
         lines.extend(["", "검토: ", ""])
-    (root / "critical-query-review.md").write_text("\n".join(lines))
+    (root / "critical-query-review.md").write_text("\n".join(lines), encoding="utf-8")
     print(
         json.dumps(
             {

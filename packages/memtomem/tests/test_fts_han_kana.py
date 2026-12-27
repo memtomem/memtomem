@@ -256,7 +256,7 @@ def test_the_transition_review_tool_finds_split_rows(tmp_path):
         module.prepare(tmp_path)
     finally:
         os.umask(umask)
-    rows = json.loads((tmp_path / "queries.json").read_text())["queries"]
+    rows = json.loads((tmp_path / "queries.json").read_text(encoding="utf-8"))["queries"]
     found = {row["text"]: [c["chunk_id"] for c in row["candidates"]] for row in rows}
     assert found["Redis設定"] == ["c1"]
 
