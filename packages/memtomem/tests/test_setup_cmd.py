@@ -169,6 +169,79 @@ def test_a_store_an_agent_plugin_created_keeps_its_directory(home: Path) -> None
     assert "already indexed" in result.output
 
 
+@pytest.mark.usefixtures("onnx_extra")
+def test_a_store_without_settings_keeps_its_model_and_directory_over_the_flags(
+    home: Path, offline_embedder: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: None)
+    _setup("--memory-dir", "~/.memtomem/memories")
+    (home / ".memtomem/config.json").unlink()
+
+    result = _mm("setup", "--preset", "english", "--memory-dir", "~/other")
+
+    assert result.exit_code == 0, result.output
+    assert "were not applied" in result.output
+    config = json.loads((home / ".memtomem/config.json").read_text(encoding="utf-8"))
+    assert config["embedding"]["provider"] == "none"
+    assert config["indexing"]["memory_dirs"] == ["~/.memtomem/memories"]
+    assert _mm("add", "purple walrus").exit_code == 0
+
+
+def test_a_store_with_vectors_but_no_settings_is_left_alone(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup()
+    (home / ".memtomem/config.json").unlink()
+    monkeypatch.setattr(
+        _model_check, "model_of_stored_vectors", lambda _db: ("onnx", "multilingual-e5-small")
+    )
+
+    result = _mm("setup")
+
+    assert result.exit_code == 1
+    assert "holds vectors of onnx/multilingual-e5-small" in result.output
+    assert not (home / ".memtomem/config.json").exists()
+
+
+def test_a_model_mismatch_is_not_reported_as_success(home: Path, offline_embedder: None) -> None:
+    _setup()
+    path = home / ".memtomem/config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["embedding"] = {"provider": "onnx", "model": "bge-m3", "dimension": 1024}
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    result = _mm("setup")
+
+    assert result.exit_code == 1
+    assert "mm embedding-reset --mode status" in result.output
+
+
+def test_an_interrupted_first_indexing_is_finished_by_the_next_run(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem.cli import _index_progress
+
+    memories = home / "memories"
+    memories.mkdir()
+    (memories / "a.md").write_text("The kettle whistles.\n", encoding="utf-8")
+    real = _index_progress.run_with_progress
+
+    async def interrupted(paths, **kwargs):
+        await real([memories / "a.md"], **kwargs)
+        (memories / "b.md").write_text("The walrus is purple.\n", encoding="utf-8")
+        raise KeyboardInterrupt
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_index_progress, "run_with_progress", interrupted)
+        assert _setup().exit_code == 1
+    assert "purple" not in _mm("search", "walrus").output
+
+    result = _mm("setup")
+
+    assert result.exit_code == 0, result.output
+    assert "purple" in _mm("search", "walrus").output
+
+
 def test_fragment_only_settings_are_not_replaced(home: Path) -> None:
     fragments = home / ".memtomem/config.d"
     fragments.mkdir(parents=True)
@@ -205,7 +278,7 @@ def test_a_blocked_model_ends_with_keyword_search_and_the_commands_for_later(
     # The offline embedder stands in for BGE-M3 only.
     commands[0] += ["--model", "bge-m3"]
     for command in commands:
-        done = _mm(*command)
+        done = _mm(*command, input="y\n")
         assert done.exit_code == 0, (command, done.output)
     assert _store_state() == (None, {"total": 1, "with_dense": 1})
 

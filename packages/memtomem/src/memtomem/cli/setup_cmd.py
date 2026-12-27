@@ -103,7 +103,7 @@ def _set_up(preset: str | None, memory_dir: str | None, with_agents: bool) -> No
     else:
         state = _create_store(preset, memory_dir)
     _model_check.hide_download_bars()
-    _seed_empty_store()
+    _seed_store()
 
     statuses: set[str] = set()
     if with_agents:
@@ -163,12 +163,19 @@ def _configured() -> bool:
 def _create_store(preset: str | None, memory_dir: str | None) -> dict[str, Any]:
     from memtomem.cli.init_cmd import set_up_with_defaults
 
-    home = _config_path().parent
-    if (home / "memtomem.db").exists():
+    db_path = _config_path().parent / "memtomem.db"
+    if db_path.exists():
         # An agent's plugin has been using the built-in defaults: keep its store
         # as it is, notes directory and keyword search included.
-        preset = preset or "minimal"
-        memory_dir = memory_dir or "~/.memtomem/memories"
+        if stored := _model_check.model_of_stored_vectors(db_path):
+            used = scrub_text("/".join(stored)) if all(stored) else "a model that could not be read"
+            raise click.ClickException(
+                f"The store holds vectors of {used} but has no "
+                "config.json, so nothing was changed. Run `mm init` and choose that model."
+            )
+        if preset or memory_dir:
+            click.echo("Store: already there, so --preset and --memory-dir were not applied.")
+        preset, memory_dir = "minimal", "~/.memtomem/memories"
     if preset is None:
         preset = "english" if importlib.util.find_spec("fastembed") else "minimal"
     elif preset == "english" and not importlib.util.find_spec("fastembed"):
@@ -200,17 +207,22 @@ def _index(paths: list[Path]) -> dict[str, Any]:
     return agg
 
 
-def _seed_empty_store() -> None:
-    """Index what is there, or one first note, when the store holds nothing."""
+def _seed_store() -> None:
+    """Index what is there, or one first note when that leaves the store empty.
+
+    A populated store is indexed too: an earlier run may have been interrupted.
+    """
 
     async def _read() -> tuple[int, IndexingConfig]:
         async with _open_components() as comp:
+            if comp.storage.embedding_mismatch is not None:
+                raise click.ClickException(
+                    "The store was made with another embedding model than the settings name, so "
+                    "nothing can be added to it. Run `mm embedding-reset --mode status`."
+                )
             return (await comp.storage.get_stats())["total_chunks"], comp.config.indexing
 
     chunks, indexing = asyncio.run(_read())
-    if chunks:
-        click.echo(f"Memories: {chunks} chunks already indexed.")
-        return
     roots = [Path(path).expanduser() for path in indexing.all_index_roots()]
     existing = [root for root in roots if root.exists()]
     if existing:
@@ -227,6 +239,9 @@ def _seed_empty_store() -> None:
         if agg["indexed"]:
             click.echo(f"Memories: indexed {agg['total_files']} files ({agg['indexed']} chunks).")
             return
+    if chunks:
+        click.echo(f"Memories: {chunks} chunks already indexed.")
+        return
     from memtomem.cli._first_note import write_first_note
     from memtomem.memory_scope import require_user_base
 

@@ -828,6 +828,7 @@ READERS: dict[str, tuple[str, str | None]] = {
     # there at open.
     "cli/embedding_cmd.py::_run_initialized": ("opens", None),
     "cli/init_cmd.py::_check_embedding_mismatch": ("opens", None),
+    "cli/setup_cmd.py::_seed_store._read": ("opens", None),
     # Print no remedy: a gate, a flag, or the startup snapshot.
     "quality/state.py::nondeterministic_stages": ("silent", None),
     "runtime/components.py::create_components": ("silent", None),
