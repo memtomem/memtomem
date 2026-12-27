@@ -76,8 +76,8 @@ Decisions that no commit message states are missed. No note is made from what yo
 or Claude answers: a rule that Claude should always follow belongs in `CLAUDE.md`.
 
 A note is shown when your prompt shares enough rare words, names or file names with it.
-A prompt made mostly of words that none of the project's notes know needs more; Korean
-words do not count for this, because notes are mostly in English. After an
+A prompt made mostly of words that none of the project's notes know needs more. Such
+words in Korean do not count for this, because notes are mostly in English. After an
 edit Claude made, three things count together: the note is about that file, the edit
 replaces lines or uses names from that change, and your last request pointed at the
 note. An edit in another project than the session's shows nothing. Among similar notes

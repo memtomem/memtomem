@@ -954,6 +954,7 @@ def test_the_first_line_of_a_prompt_weighs_more_than_the_rest(tmp_path: Path) ->
         ("어제 진행하던 일을 이어서 살펴보고 원인을 자세히 적은 다음 고쳐줘", ["commit-0"]),
         # Words in English that no note knows still count against a match.
         ("quokka zebra lantern biscuit walrus pelican trombone gazebo", []),
+        ("어제 하던 일을 살펴봐줘 quokka zebra lantern biscuit walrus pelican trombone gazebo", []),
     ],
 )
 def test_korean_words_do_not_make_a_match_with_english_notes_harder(
@@ -965,6 +966,14 @@ def test_korean_words_do_not_make_a_match_with_english_notes_harder(
     store = _notes(tmp_path, note, *others)
     found = qm.recall(store, prompt=f"{first_line}\nfrob_zebu")
     assert [item.memory_id for item in found] == shown
+
+
+def test_korean_words_that_notes_know_make_a_match_easier(tmp_path: Path) -> None:
+    others = [{"text": f"Keep the order of part{n}", "created": _day(1)} for n in range(297)]
+    notes = [{"text": f"정산 환불 반올림 오차 part{n}", "created": _day(9)} for n in range(4)]
+    store = _notes(tmp_path, *notes, *others)
+    found = qm.recall(store, prompt="확인해줘\n정산 환불 반올림 오차")
+    assert {item.memory_id for item in found} == {f"commit-{n}" for n in range(4)}
 
 
 def test_a_line_counts_for_the_last_change_that_added_it(tmp_path: Path) -> None:
