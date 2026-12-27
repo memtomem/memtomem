@@ -236,7 +236,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   forms now load the whole configuration, also when `config.json` holds a `project_memory_dirs`
   list, and exit 1 when it does not load. So a repeated run in a tier that is registered and
   protected is refused instead of "Already initialized". A `config.json` that an earlier run already
-  changed is not repaired: remove the project directory from its `project_memory_dirs`.
+  changed is not repaired: remove the writable directory that the error names from its
+  `project_memory_dirs`.
 
 - **The `auto_discover` migration leaves out protected directories (#4524).** The first start with a
   `config.json` that did not set `indexing.auto_discover` added every provider directory it found to

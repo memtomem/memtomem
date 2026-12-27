@@ -1,8 +1,8 @@
 """``mm mem init`` against ``indexing.read_only_memory_dirs`` (#4525).
 
 A project root that overlaps a protected directory is refused by the configuration, so
-registering one could keep memtomem from starting. ``_both`` asks the dry run and the
-command the same question and compares the whole sandbox (HOME and project).
+registering one could keep memtomem from starting. ``_refused`` and ``_failed`` ask the dry
+run and the command the same question and compare the whole sandbox (HOME and project).
 """
 
 from __future__ import annotations
@@ -266,6 +266,16 @@ def test_unrelated_saved_overlap_hidden_by_a_variable(
     message = _failed(home, scope)
     assert READ_ONLY in message
     assert "Nothing was changed" in message
+
+
+def test_overlap_in_use_is_reported_before_a_hidden_load_that_fails(
+    home: Path, project: Path, scope: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _save(home, {"read_only_memory_dirs": ["~/vault"], "memory_dirs": ["~/vault/notes"]})
+    monkeypatch.setenv(READ_ONLY, '["~/work"]')
+    assert WORK in _refused(home, scope)["refusal"]["message"]
+    monkeypatch.setenv(READ_ONLY, "[]")
+    _failed(home, scope)
 
 
 @pytest.mark.parametrize("content", ["{", "[]"])
