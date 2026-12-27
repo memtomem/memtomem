@@ -128,6 +128,22 @@ At most 40 validated tasks of one repository are screened: the first 40 by the S
 id. One repository had 153 of 427 tasks and would have decided the result. The same cap holds for
 the held-out repositories.
 
+### Amendment 6, 2026-12-28, before any model ran on a held-out task
+
+- **Supply:** 437 validated `thread` tasks in 25 of the 26 held-out repositories (320 in 20 recent
+  ones, 117 in 6 old ones, one gave none), mined by a separate agent. Whoever tuned memtomem saw
+  counts only. "Recent" and "old" describe a repository, not the date of a task.
+- **Prompt line:** every held-out repository gets the line that most tuning repositories had, for
+  every arm: "Dependencies are installed; run tests with `python -m pytest <files>`. The full suite
+  takes many minutes; run only the test files you need."
+- **Version:** memtomem at commit 5cd160680 (search before changing code, up to 2,000 characters of
+  each result, keyword search without an embedding model). It is not changed after this point.
+- **Final run:** `none`, that version, `claude-md`, `notes-folder`, `auto-memory`, `claude-mem`,
+  `mempalace` and `oracle` on the selected tasks, 5 trials each, once. `memtomem-bm25@final` minus
+  `none` is the primary comparison, with the target and interval rule above.
+- **Too few tasks:** with fewer than 20 selected tasks the final run does not start by itself.
+- An unclear result is published as it is. No task or trial is added after seeing it.
+
 ## Known limits
 
 - The memory is made of project records, not of an agent's own past sessions.
