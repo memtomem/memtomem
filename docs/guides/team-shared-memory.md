@@ -146,7 +146,7 @@ Everywhere else (a repository without this setup, and the `user` and `project_lo
 ### Undoing with git revert
 
 `git revert` of a commit that saved, edited or deleted a memory works, and so does reverting that revert or a
-merge commit. Index afterwards. Six cases need care:
+merge commit. Index afterwards. Seven cases need care:
 
 - **The branch was already squash-merged.** Reverting the commit on that branch and merging it again takes nothing
   back, and Git does not say so. Delete the memories with memtomem. Reverting the squash commit on the main branch
@@ -157,6 +157,8 @@ merge commit. Index afterwards. Six cases need care:
   the one you do not want.
 - **Two people had deleted it, and you revert one delete.** The memory comes back, although the other delete stands. Delete it again
   if it should be gone.
+- **A teammate deleted the memory you edited, you rebased over that, and you revert your edit.** The memory is gone, because
+  their delete stands. If you still need it, save it again.
 - **Somebody had cherry-picked the commit you revert.** The memories of that commit can still be there after both
   branches are merged, or come back when the other branch is squash-merged again. Git reports no conflict. Look for
   them on the main branch, and delete them with memtomem: that delete stays.
@@ -175,6 +177,7 @@ commits one by one, and two things can then go wrong, sometimes without a confli
 
 - **The branch holds a commit, its revert and the revert of that, was squash-merged, and you rebase it later.** Git skips
   the commits whose change is on the main branch already and applies the revert alone, so the memory disappears.
+  A memory that the commit deleted comes back, and one that it edited has its earlier text again.
   `git rebase --reapply-cherry-picks` avoids this, but not the next one.
 - **You changed a memory and reverted your change, and a teammate edited or deleted the same memory.** When you rebase over
   their commit, your revert brings the original text back. Merging their commit first is not enough if you rebase

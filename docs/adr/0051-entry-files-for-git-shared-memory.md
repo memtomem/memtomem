@@ -169,11 +169,15 @@ and the append is a commit of its own.
 - **Do not rebase a branch that holds a `git revert` of a memory change until it has landed; use merge.** A rebase replays
   commits one by one, and can then drop text or bring old text back without a conflict. Both cases are pinned by tests:
   - A branch holds a commit, its revert and the revert of that, and is squash-merged. A later rebase skips the commits whose
-    change the main branch already has and replays the revert alone, so the text is gone.
+    change the main branch already has and replays the revert alone, so the text is gone. A delete in that commit is undone the
+    same way, and an edit in it goes back to the earlier text.
     `git rebase --reapply-cherry-picks` avoids this one only.
   - You change a memory and revert that change, and a teammate edited or deleted the same memory. A rebase over their
     commit replays the revert, which restores the original text. Merging first does not help when the branch is
     rebased later, because the rebase drops the merge.
+- **Reverting your edit after a rebase over a teammate's delete leaves no memory.** The rebased commit only adds the new file, because the
+  delete had retired the old one already, so its revert removes the new file and the delete stands. With a merge in place of the
+  rebase, the same revert brings the original text back.
 - **Text that contains the line `<!-- memtomem: replaced -->` on a line of its own cannot be saved**, by an add or by an edit:
   the save is refused and nothing is written. So is an entry that is only a heading, which no search would find, and a save
   with a line break other than LF, CR or CRLF (such as U+2028): every chunk of that file would be read-only. An edit turns such a
