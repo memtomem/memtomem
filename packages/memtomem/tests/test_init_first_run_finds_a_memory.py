@@ -6,6 +6,7 @@ all, so the accepted defaults ended in an empty store.
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,41 @@ def test_defaults_with_only_a_secret_find_a_first_note(home: Path) -> None:
 
     assert "blocked" in output
     assert _first_note.FIRST_NOTE_NAME in _mm("search", "memtomem installed").output
+
+
+def _refuse_reads(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    from memtomem.indexing import engine
+
+    real = engine._read_source_bytes
+
+    def refuse(path: Path, *args: object, **kwargs: object):
+        if Path(path).name in names:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "_read_source_bytes", refuse)
+
+
+def test_defaults_with_only_an_unreadable_note_find_a_first_note(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _refuse_reads(monkeypatch, "a.md")
+
+    output = _seeded(home, "a.md", "purple walrus\n")
+
+    assert "a.md: cannot be read" in output
+    assert _first_note.FIRST_NOTE_NAME in _mm("search", "memtomem installed").output
+
+
+def test_a_first_note_that_cannot_be_indexed_is_not_a_finished_setup(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _refuse_reads(monkeypatch, _first_note.FIRST_NOTE_NAME)
+
+    result = _mm("init", "--mcp", "skip", input=MINIMAL_THEN_DEFAULTS)
+
+    assert result.exit_code == 1
+    assert "Setup is not complete" in result.output
 
 
 def test_an_empty_file_with_the_notes_name_is_not_a_first_note(home: Path) -> None:

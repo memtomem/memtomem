@@ -1749,8 +1749,7 @@ def _emit_mcp_paste_hints() -> None:
 def _fall_back_when_model_unavailable(state: dict) -> None:
     """Set up keyword search when the chosen local model cannot be loaded.
 
-    A store that already holds vectors is not given another model here: with the
-    same model the settings stay as chosen, with another one nothing is saved.
+    For a store that already holds vectors, nothing is saved.
     """
     from memtomem.cli import _model_check
     from memtomem.embedding.aliases import approx_size_mb, format_size, resolve_embedder_id
@@ -1782,18 +1781,10 @@ def _fall_back_when_model_unavailable(state: dict) -> None:
         state["_model_fallback"] = {"model": model, "reason": reason}
         state["provider"], state["model"], state["dimension"] = "none", "", 0
         return
-    if stored[0] == "onnx" and resolve_embedder_id(stored[1]) == resolve_embedder_id(model):
-        click.secho(
-            "  This store already uses that model, so its settings are kept. "
-            "Adding and searching fail until the model can be loaded; then run "
-            f"'{_cli_command(state, 'warmup')}'.",
-            fg="yellow",
-        )
-        return
     used = scrub_text("/".join(stored)) if all(stored) else "a model that could not be read"
     raise click.ClickException(
         f"The store holds vectors of {used}, so no settings were changed. Run this again when "
-        f"{model} can be downloaded, or choose the model the store uses."
+        f"{model} can be downloaded."
     )
 
 
@@ -1827,19 +1818,26 @@ def semantic_search_commands(state: dict) -> list[str]:
         for category in dict.fromkeys(cat for cat, _rule in state.get("provider_rules") or []):
             args += ["--include-provider", category]
     folders = dict.fromkeys([state["memory_dir"], *(state.get("provider_dirs") or [])])
-    commands = [
-        args,
-        ["embedding-reset", "--mode", "apply-current", "--yes"],
-    ]
+    commands = [args, ["embedding-reset", "--mode", "apply-current"]]
     lines = [" ".join(map(_hint_quote, command)) for command in commands]
     lines += [f"index --force {_index_path_arg(folder)}" for folder in folders]
     return [_cli_command(state, line) for line in lines]
 
 
 def echo_semantic_search_commands(state: dict) -> None:
+    from memtomem.cli._model_check import model_of_stored_vectors
+
     click.secho(f"  Semantic search is off: {state['_model_fallback']['reason']}.", fg="yellow")
+    db_path = Path(state["db_path"]).expanduser()
+    if _active_db_status(db_path).status != "checked" or model_of_stored_vectors(db_path):
+        # The commands reset the active store, which would delete its vectors.
+        click.echo(
+            "  The active database is not the one set up here, or it holds vectors. Check it:"
+        )
+        click.echo(f"    {_cli_command(state, 'embedding-reset --mode status')}")
+        return
     click.echo("  To turn it on when the model can be downloaded, close your agents and `mm web`,")
-    click.echo("  then run these in order. If one is interrupted, start again from the first:")
+    click.echo("  then run these in order. If one fails, stop and start again from the first:")
     for command in semantic_search_commands(state):
         click.echo(f"    {command}")
     click.echo("  Run the last command for any other folder you have indexed too.")
@@ -3471,7 +3469,7 @@ def _seed_with_progress(paths: list[Path]) -> bool | None:
     # aggregates to zero counters. Known trigger: provider=none
     # (NoopEmbedder dim=0) which leaves the ``chunks_vec`` virtual
     # table uncreated, so ``upsert_chunks`` rolls back every insert
-    # (``feedback_chunks_vec_dim0_legacy.md``). Return False so the
+    # (``feedback_chunks_vec_dim0_legacy.md``). Return None so the
     # Next-steps step 1 stays unmarked and the user knows to investigate
     # rather than seeing a false green success.
     if agg["indexed"] == 0 and agg["skipped"] == 0:
@@ -3489,10 +3487,10 @@ def _seed_with_progress(paths: list[Path]) -> bool | None:
             fg="yellow",
         )
         click.secho(
-            "  If you switched embedders recently, try `mm embedding-reset --mode apply-current`.",
+            "  If you switched embedders recently, run `mm embedding-reset --mode status`.",
             fg="yellow",
         )
-        return False
+        return None
 
     click.secho(
         f"  Seeded initial index: {agg['total_files']} file(s), "
@@ -3522,10 +3520,13 @@ def _offer_first_note(notes_dir: Path) -> bool:
     if not wanted:
         return False
     note = write_first_note(notes_dir)
-    if note is None:
-        click.secho("  The note could not be written there.", fg="yellow")
-        return False
-    return bool(_seed_with_progress([note]))
+    if note is None or not _seed_with_progress([note]):
+        raise click.ClickException(
+            "Setup is not complete: the settings are saved, but the first note could not be "
+            "written and indexed, so there is nothing to search. Fix the cause and run "
+            "`mm init` again."
+        )
+    return True
 
 
 def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:

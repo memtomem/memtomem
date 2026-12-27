@@ -10447,7 +10447,7 @@ class TestInitialSeedThreshold:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Stream processes files but lands 0 chunks → yellow warning,
-        return False. Known trigger: provider=none (NoopEmbedder dim=0)
+        return None. Known trigger: provider=none (NoopEmbedder dim=0)
         leaves ``chunks_vec`` vtable uncreated, ``upsert_chunks`` rolls
         back every insert. Wizard previously printed green "Seeded N
         file(s), 0 new chunk(s), 0 unchanged" — misleading success.
@@ -10501,7 +10501,7 @@ class TestInitialSeedThreshold:
 
         monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", _fake_components)
 
-        assert init_cmd._seed_with_progress([memory_dir]) is False
+        assert init_cmd._seed_with_progress([memory_dir]) is None
         out = capsys.readouterr().out
         assert "0 chunks were indexed" in out
         assert "embedding-reset" in out

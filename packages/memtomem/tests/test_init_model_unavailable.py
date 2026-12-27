@@ -104,9 +104,10 @@ def test_the_printed_commands_turn_semantic_search_on(
     before = _config(home)
     commands = printed_commands(result.output)
     assert [command[0] for command in commands] == ["init", "embedding-reset", "index"]
+    assert "--yes" not in commands[1]
 
     for command in [*commands[: stop_after or 0], *commands]:
-        done = _mm(*command)
+        done = _mm(*command, input="y\n")
         assert done.exit_code == 0, (command, done.output)
 
     after = _config(home)
@@ -128,7 +129,7 @@ def test_the_printed_commands_change_nothing_while_the_model_is_blocked(
     before = _config(home)
 
     for command in commands:
-        done = _mm(*command)
+        done = _mm(*command, input="y\n")
         assert done.exit_code == 0, (command, done.output)
 
     assert _config(home) == before
@@ -152,17 +153,55 @@ def test_a_store_of_another_model_stops_init_before_it_saves(
     assert _store_state() == (None, {"total": 1, "with_dense": 1})
 
 
-def test_a_store_with_dense_chunks_keeps_its_model(home: Path) -> None:
+def test_a_store_of_the_same_model_keeps_every_setting(home: Path) -> None:
+    store = Store(home)
+    options = ("--provider", "onnx", "--model", "bge-m3")
+    assert store.init(*options, "--top-k", "7", "--namespace", "mine").exit_code == 0
+    _create_store(with_chunk=True)
+    before = (home / ".memtomem/config.json").read_bytes()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+        result = _mm("init", "--non-interactive", "--db-path", str(store.db), *options)
+
+    assert result.exit_code == 1, result.output
+    assert "holds vectors of onnx/bge-m3, so no settings were changed" in result.output
+    assert (home / ".memtomem/config.json").read_bytes() == before
+
+
+def test_no_reset_is_printed_for_another_active_store(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The environment names a store with vectors; init checked the new default one."""
+    dense = Store(home)
+    assert dense.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
+    _create_store(with_chunk=True)
+    monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(dense.db))
+    monkeypatch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+
+    result = _mm("init", "--non-interactive", "--preset", "english", "--mcp", "skip")
+
+    assert result.exit_code == 0, result.output
+    assert "Semantic search is off" in result.output
+    assert "apply-current" not in result.output
+    assert "embedding-reset --mode status" in result.output.split("Semantic search is off")[1]
+
+
+def test_no_reset_is_printed_once_the_store_holds_vectors(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from memtomem.cli.init_cmd import echo_semantic_search_commands
+
     store = Store(home)
     assert store.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
     _create_store(with_chunk=True)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
-        result = store.init("--provider", "onnx", "--model", "bge-m3")
 
-    assert result.exit_code == 0, result.output
-    assert "This store already uses that model" in result.output
-    assert _config(home)["embedding"]["model"] == "bge-m3"
+    echo_semantic_search_commands(
+        {"db_path": str(store.db), "_model_fallback": {"model": "bge-m3", "reason": BLOCKED}}
+    )
+
+    out = capsys.readouterr().out
+    assert "apply-current" not in out
+    assert "embedding-reset --mode status" in out
 
 
 def test_a_model_chosen_by_the_environment_is_left_alone(
