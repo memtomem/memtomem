@@ -976,6 +976,20 @@ def test_korean_words_that_notes_know_make_a_match_easier(tmp_path: Path) -> Non
     assert {item.memory_id for item in found} == {f"commit-{n}" for n in range(4)}
 
 
+def test_unknown_korean_words_count_once_a_note_knows_one_of_them(tmp_path: Path) -> None:
+    # Else the newer notes, which share only everyday words with the request, take every place.
+    bus = {"text": "공항버스 노선별 배차 운행 누락 수정", "created": _day(1)}
+    others = [{"text": f"정렬 방식 개선 part{n}", "created": _day(2)} for n in range(294)]
+    backup = "백업 시작 시간 종료 간격 검증"
+    newer = [{"text": f"{backup} part{n}", "created": _day(9)} for n in range(6)]
+    store = _notes(tmp_path, bus, *others, *newer)
+    ask = (
+        "어제 진행하던 일을 이어서 살펴보고 원인을 자세히 적은 다음 고쳐줘\n"
+        "공항버스 노선별 배차 간격과 운행 시작 시간, 종료 시간"
+    )
+    assert [item.memory_id for item in qm.recall(store, prompt=ask)] == ["commit-0"]
+
+
 def test_a_line_counts_for_the_last_change_that_added_it(tmp_path: Path) -> None:
     lines = [f"value_{n} = compute_total(first_{n}, second_{n})" for n in range(4)]
     marks = [qm._fingerprint(line) for line in lines]
