@@ -21,6 +21,10 @@ equivalent for ``"verbose"``.
 _VALID_OUTPUT_FORMATS: frozenset[str] = frozenset(get_args(OutputFormat))
 
 
+# About one chunk at the default ``max_chunk_tokens``, so most results come back whole.
+_BODY_CHARS = 2000
+
+
 def _display_path(path) -> str:
     """Return a user-friendly path string.
 
@@ -36,6 +40,19 @@ def _display_path(path) -> str:
 def _short_path(path) -> str:
     """Return just the filename from a path."""
     return PurePosixPath(_display_path(path)).name
+
+
+def _body(chunk) -> str:
+    """The matched text, cut only when it is long, and then with the way to the rest.
+
+    A decision's reason often comes after its first few hundred characters. The compact
+    format shows no UUID, so a cut without one could not be read further.
+    """
+    text = chunk.content
+    if len(text) <= _BODY_CHARS:
+        return text
+    left = len(text) - _BODY_CHARS
+    return f"{text[:_BODY_CHARS]}...\n[{left} more characters: mem_read chunk_id={chunk.id}]"
 
 
 def _format_results(results: list, *, verbose: bool = False) -> str:
@@ -71,13 +88,13 @@ def _format_compact_result(r) -> str:
         if ctx.window_before:
             for wc in ctx.window_before:
                 parts.append(f"...{wc.content[-200:]}")
-        parts.append(r.chunk.content[:500] + ("..." if len(r.chunk.content) > 500 else ""))
+        parts.append(_body(r.chunk))
         if ctx.window_after:
             for wc in ctx.window_after:
                 parts.append(f"{wc.content[:200]}...")
         return "\n".join(parts)
 
-    return header + "\n" + r.chunk.content[:500] + ("..." if len(r.chunk.content) > 500 else "")
+    return header + "\n" + _body(r.chunk)
 
 
 def _format_verbose_result(r) -> str:
@@ -101,19 +118,14 @@ def _format_verbose_result(r) -> str:
             for wc in ctx.window_before:
                 parts.append(f"...{wc.content[-200:]}")
         parts.append("--- matched ---")
-        parts.append(
-            f"```\n{r.chunk.content[:500] + ('...' if len(r.chunk.content) > 500 else '')}\n```"
-        )
+        parts.append(f"```\n{_body(r.chunk)}\n```")
         if ctx.window_after:
             parts.append("--- context after ---")
             for wc in ctx.window_after:
                 parts.append(f"{wc.content[:200]}...")
         return "\n".join(parts)
 
-    return (
-        header
-        + f"\n```\n{r.chunk.content[:500] + ('...' if len(r.chunk.content) > 500 else '')}\n```"
-    )
+    return header + f"\n```\n{_body(r.chunk)}\n```"
 
 
 def _source_fields(meta) -> dict:
