@@ -695,14 +695,10 @@ class IndexingConfig(ConfigModel):
         Nesting is rejected in *both* directions: a read-only root inside a
         writable one would be written through the parent, and a writable root
         inside a read-only one would punch a hole in the protected subtree.
-        Comparison goes through :func:`norm_dir_prefix` so ``~`` expansion,
-        symlink aliases, the Unicode-form fold (macOS only) and the
-        trailing-separator rule (so
-        ``/vault`` does not claim ``/vault2``) are the same ones the engine's
-        own predicate uses — a second spelling of this rule would be free to
-        drift from the one that enforces it.
+        Use the indexer's root comparison, including alternate case spellings
+        that the filesystem identifies as the same directory.
         """
-        from memtomem.storage.sqlite_helpers import norm_dir_prefix
+        from memtomem.storage.sqlite_helpers import norm_dir_prefix, root_relative_path
 
         if not self.read_only_memory_dirs:
             return self
@@ -713,7 +709,10 @@ class IndexingConfig(ConfigModel):
         for ro in self.read_only_memory_dirs:
             ro_prefix = norm_dir_prefix(ro)
             for w, w_prefix in writable:
-                if ro_prefix.startswith(w_prefix) or w_prefix.startswith(ro_prefix):
+                if (
+                    root_relative_path(ro_prefix, w_prefix) is not None
+                    or root_relative_path(w_prefix, ro_prefix) is not None
+                ):
                     raise ValueError(
                         f"read_only_memory_dirs entry {ro} overlaps the writable index root "
                         f"{w}. A read-only root must be disjoint from every entry in "
@@ -1463,6 +1462,9 @@ class Mem2MemConfig(BaseSettings):
     # that loses it rebuilds a config from a dump (``quality/profiles.py``);
     # nothing reads diagnostics off that transient stack.
     _load_diagnostics: list[ConfigLoadDiagnostic] = PrivateAttr(default_factory=list)
+    _override_sets_memory_dirs: bool = PrivateAttr(default=False)
+    # ``memory_dirs`` as a deferred ``auto_discover`` migration left it in memory.
+    _deferred_memory_dirs: tuple[Path, ...] | None = PrivateAttr(default=None)
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
@@ -1589,6 +1591,12 @@ def _validate_supported_extensions_write(value: object) -> None:
     if not normalized:
         raise ValueError("at least one extension is required")
     value[:] = sorted(normalized)
+
+
+def _validate_finite_write(value: object) -> None:
+    """Refuse infinity and NaN, which ``config.json`` cannot hold (#4462)."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("must be a finite number")
 
 
 def _validate_exclude_patterns(value: object) -> None:
@@ -1780,7 +1788,11 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "embedding.onnx_batch_size": {"type": int, "min": 1, "max": 256},
     "embedding.progress_threshold": {"type": int, "min": 0, "max": 100000},
     "decay.enabled": {"type": bool},
-    "decay.half_life_days": {"type": float, "min": 0.1},
+    "decay.half_life_days": {
+        "type": float,
+        "min": 0.1,
+        "write_validator": _validate_finite_write,
+    },
     "mmr.enabled": {"type": bool},
     "mmr.lambda_param": {"type": float, "min": 0.0, "max": 1.0},
     "search.rrf_weights": {
@@ -2598,6 +2610,9 @@ def _reset_load_diagnostics(config: object, layer: Literal["config.json", "confi
     ``load_config_overrides`` on any given object (verified across all call
     sites), so neither ordering loses a live entry.
     """
+    if layer == "config.json" and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
+        config._deferred_memory_dirs = None
     diagnostics = getattr(config, "_load_diagnostics", None)
     if diagnostics is None:
         return
@@ -3129,6 +3144,8 @@ def _apply_override_snapshot(
             # representation semantics, as the config.d loader does.
             _log.warning("%s", scrub_text(msg % args))
 
+    if report and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
     path = snapshot.path
     if not snapshot.exists:
         return False
@@ -3286,6 +3303,12 @@ def _apply_override_snapshot(
                 )
             else:
                 setattr(config, section_name, validated_section)
+                if (
+                    section_name == "indexing"
+                    and "memory_dirs" in applied_keys
+                    and isinstance(config, Mem2MemConfig)
+                ):
+                    config._override_sets_memory_dirs = True
                 for w in caught:
                     # The captured message may describe an auto-migration (e.g.
                     # "migrating rerank.top_k to min_pool"), but this validation
@@ -4137,6 +4160,14 @@ def _canonical_provider_dirs() -> list[Path]:
     return [d for cat in PROVIDER_DIR_CATEGORIES for d in grouped[cat]]
 
 
+def _has_ignored_fragment_for_indexing(config: object) -> bool:
+    """Whether a ``config.d`` fragment's ``indexing`` values (or whole file) were ignored."""
+    return any(
+        entry.layer == "config.d" and entry.section in (None, "indexing")
+        for entry in getattr(config, "load_diagnostics", ())
+    )
+
+
 def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     """One-shot migration from legacy ``indexing.auto_discover`` to explicit
     ``memory_dirs`` entries.
@@ -4151,7 +4182,9 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     For existing installs with the legacy flag still True, this helper:
 
     1. Enumerates :func:`_canonical_provider_dirs` (narrowed scope).
-    2. Appends each one not already in ``memory_dirs``.
+    2. Appends each one not already in ``memory_dirs``, except those that
+       overlap a ``read_only_memory_dirs`` entry. With both saved, the next
+       load can fail or ignore this file's ``indexing`` section (#4524).
     3. Flips ``auto_discover`` to False in-memory.
     4. Persists the result to ``~/.memtomem/config.json`` (atomic write)
        so subsequent startups see the explicit entries and skip migration.
@@ -4160,6 +4193,10 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     is the only path that adds provider dirs there. The flag's deprecated
     True default still applies in-memory but never triggers without a
     config.json on disk to update — startup runtime no longer reads it.
+
+    Entries that an environment variable hides count as protected too: they
+    apply again once it is unset. The migration waits, flag and file unchanged,
+    while they cannot be read or overlap the list in use, which it would save.
     """
     if not config.indexing.auto_discover:
         return  # already migrated, or explicitly opted out
@@ -4176,10 +4213,55 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     if not config_path.exists():
         return  # fresh install — wizard handles provider dirs explicitly
 
+    import logging
+
+    from memtomem.config_signature import _build_config
+    from memtomem.errors import ConfigError
+    from memtomem.storage.sqlite_helpers import roots_overlap
+
+    _log = logging.getLogger(__name__)
+    bare, variables = environment_without_indexing_fields(os.environ, {_PROTECTION_FIELD})
+    names = " and ".join(variables)
+    hidden: list[Path] = []
+    try:
+        if variables:
+            hidden = _build_config(
+                quiet=True, strict_overrides=False, validate_profile=False, _environ=bare
+            ).indexing.read_only_memory_dirs
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        # Paths and validator messages come from the files.
+        _log.warning(
+            "%s",
+            scrub_text(
+                "Skipped the auto_discover migration: the saved read_only_memory_dirs "
+                f"cannot be read without {names}: {exc}"
+            ),
+        )
+        return
+    if any(roots_overlap(d, entry) for d in config.indexing.memory_dirs for entry in hidden):
+        _log.warning(
+            "Skipped the auto_discover migration: memory_dirs overlaps a saved "
+            "read_only_memory_dirs entry that %s replaces",
+            names,
+        )
+        return
+
     existing = {Path(d).expanduser().resolve() for d in config.indexing.memory_dirs}
-    new_dirs = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
+    found = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
+    protected = [*config.indexing.read_only_memory_dirs, *hidden]
+    new_dirs = [d for d in found if not any(roots_overlap(d, entry) for entry in protected)]
 
     config.indexing.memory_dirs.extend(new_dirs)
+    if not getattr(
+        config, "_override_sets_memory_dirs", False
+    ) and _has_ignored_fragment_for_indexing(config):
+        # A config.d fragment's indexing section (or whole file) was ignored and
+        # config.json did not supply memory_dirs. Keep discovered directories in
+        # memory for this load, but leave auto_discover set and skip writing
+        # config.json so the default list does not shadow the fragment once it
+        # is fixed (#4436). A later save compares with the list kept here.
+        config._deferred_memory_dirs = tuple(config.indexing.memory_dirs)
+        return
     config.indexing.auto_discover = False
 
     # Persist the full post-migration memory_dirs list (factory default + any
@@ -4192,12 +4274,12 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     if not _persist_auto_discover_migration(config_path, config):
         return
 
-    import logging
-
-    logging.getLogger(__name__).info(
-        "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s). "
+    _log.info(
+        "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s), left out %d "
+        "that read_only_memory_dirs protects. "
         "See %s (auto_discover is deprecated and will be removed).",
         len(new_dirs),
+        len(found) - len(new_dirs),
         config_path,
     )
 
@@ -4235,6 +4317,9 @@ def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -
             _relativize_config_paths_in_place(existing)
             try:
                 _atomic_write_json(config_path, existing)
+            except UnusableConfigFileError as exc:
+                _log.warning("Skipped saving the auto_discover migration: %s", exc)
+                return False
             except OSError as exc:
                 _log.warning(
                     "Failed to persist auto_discover migration to %s: %s", config_path, exc
@@ -4410,6 +4495,51 @@ def _config_write_lock(config_path: Path, *, timeout: float | None = None) -> It
         yield
 
 
+def _holds_nonfinite(value: object) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, (dict, list)):
+        return any(map(_holds_nonfinite, value.values() if isinstance(value, dict) else value))
+    return False
+
+
+def refuse_nonfinite_numbers(data: Mapping[str, object], path: Path) -> None:
+    """Raise if *data*, saved to *path*, would hold infinity or NaN (#4462).
+
+    Neither is JSON. A number too large for a float, such as ``1e400``, is valid
+    JSON in the file, but it is infinity once read.
+
+    The message goes to logs and the Web UI, so it holds no directory and no text
+    from the file: a key that is not a setting can be a credential.
+    """
+    import json
+
+    places: list[str] = []
+    for section, fields in json.loads(json.dumps(data, default=_json_default)).items():
+        if not _holds_nonfinite(fields):
+            continue
+        declared = Mem2MemConfig.model_fields.get(section)
+        if declared is None:
+            places.append("unknown sections")
+        elif not isinstance(fields, dict):
+            places.append(section)
+        else:
+            known = cast("type[BaseModel]", declared.annotation).model_fields
+            places += [
+                f"{section}.{field}" if field in known else f"unknown keys in {section}"
+                for field, value in fields.items()
+                if _holds_nonfinite(value)
+            ]
+    places = list(dict.fromkeys(places))
+    if not places:
+        return
+    more = " and more" if len(places) > 3 else ""
+    raise UnusableConfigFileError(
+        f"{path.name} was left unchanged because it would hold infinity or NaN, which JSON "
+        f"cannot, in {', '.join(places[:3])}{more}. Set a finite number there or remove it first"
+    )
+
+
 def _atomic_write_json(path: Path, data: dict) -> None:
     """Write JSON atomically via tempfile in the same directory + os.replace.
 
@@ -4417,22 +4547,32 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     dies mid-write or disk fills up. The tempfile lives in ``path.parent``
     so ``os.replace`` is a same-filesystem rename (atomic on POSIX + Windows).
 
-    All four config.json writers (``save_config_overrides``, ``mm config
-    unset``, ``mm init``'s ``_write_config_and_summary``, and
-    ``_persist_auto_discover_migration``) route through this helper. Atomic
-    replace covers crash-mid-write; concurrent writers are serialized by
-    ``_config_write_lock``, which callers hold across their read-modify-write.
+    All five config.json writers (``save_config_overrides``, ``mm config
+    unset``, ``mm init``'s ``_write_config_and_summary``,
+    ``_persist_auto_discover_migration`` and ``register_project_memory_dir``)
+    route through this helper. Atomic replace covers crash-mid-write; concurrent
+    writers are serialized by ``_config_write_lock``, which callers hold across
+    their read-modify-write.
+
+    Raises :class:`UnusableConfigFileError`, before it creates anything, when
+    *data* holds a number that JSON cannot (#4462).
     """
     import json as _json
     import os
     import tempfile
+
+    try:
+        text = _json.dumps(data, indent=2, default=_json_default, allow_nan=False)
+    except ValueError:
+        refuse_nonfinite_numbers(data, path)
+        raise
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".config.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            _json.dump(data, f, indent=2, default=_json_default)
+            f.write(text)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -4670,6 +4810,14 @@ def save_config_overrides(
         live_view = config.model_copy(deep=True)
         live_view.embedding = rebase_embedding(identity, config.embedding)
         fill_e5_defaults(live_view)
+        # Directories that a deferred migration added are nobody's edit. Saved, the
+        # list would hide the ignored fragment's once that is fixed (#4436).
+        if (
+            requested is None
+            and config._deferred_memory_dirs == tuple(config.indexing.memory_dirs)
+            and "memory_dirs" not in existing.get("indexing", {})
+        ):
+            live_view.indexing.memory_dirs = list(comparand.indexing.memory_dirs)
 
         # Union with dedicated-endpoint fields (memory_dirs). No exemption —
         # env-dependent factory output is already part of the comparand, so
@@ -4735,6 +4883,16 @@ def save_config_overrides(
                     # sets, so this match does not make that value redundant.
                     if requested is None and env_var_owning(section_name, key) is not None:
                         continue
+                    # The same holds for a saved ``rerank.top_k`` behind a variable of
+                    # that name. It does not hide a saved ``min_pool``, so a value the
+                    # load does not give is an edit (#4452).
+                    if (
+                        requested is None
+                        and (section_name, key) == ("rerank", "min_pool")
+                        and env_var_owning("rerank", "top_k") is not None
+                        and live_val == saved.rerank.min_pool
+                    ):
+                        continue
                     # Nor does it while config.d content for the section is ignored.
                     # A live value the file does not give is an edit, not a kept entry.
                     if (
@@ -4747,6 +4905,11 @@ def save_config_overrides(
                     section_data.pop(key, None)
                 else:
                     section_data[key] = live_val
+                # ``rerank.top_k`` migrates to ``min_pool`` when ``min_pool`` is
+                # absent on load, so pruning or saving ``min_pool`` must also
+                # retire the deprecated alias (#4452).
+                if section_name == "rerank" and key == "min_pool":
+                    section_data.pop("top_k", None)
 
             if section_data:
                 existing[section_name] = section_data

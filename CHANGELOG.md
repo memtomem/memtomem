@@ -180,6 +180,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm memory doctor --fix --apply` no longer removes a live pointer line when the index holds a
+  Unicode line separator (#4469).** After a U+2028, U+2029, U+0085, vertical tab, form feed or
+  U+001C to U+001E, the command counted one line more than the Markdown parser does. The number of
+  a dead pointer then named an earlier line, so that line was removed and the dead one stayed. The
+  `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
+  LF, CRLF or CR, as the parser counts it.
+
+- **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
+  JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
+  `Infinity` when a save of any setting kept it. Such a save now leaves the file as it is and names the
+  setting, or the section of an unknown key, also when the file already holds `Infinity` or `NaN`; the
+  file still loads. Correct the setting with `mm config set`, or remove it with `mm config unset` or in
+  the file. A new edit of `decay.half_life_days` to `inf` or `nan` is refused; a saved one still loads.
+
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
   the earlier artifact's identity; the load now fails with an error that says to restart the process. After the
@@ -211,6 +225,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   variable, also for a directory that is already listed; index such a directory with its Index or
   Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
   entry is refused too, because a configuration with both can keep memtomem from starting.
+
+- **The `auto_discover` migration leaves out protected directories (#4524).** The first start with a
+  `config.json` that did not set `indexing.auto_discover` added every provider directory it found to
+  `memory_dirs`, also one that `read_only_memory_dirs` protects. memtomem then did not start, or
+  ignored the `indexing` section of `config.json`. Such a directory is now left out and the others
+  are added. Saved entries that
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaces count too.
+  While they cannot be read, or overlap a memory directory in use, the migration waits and logs a
+  warning. A `config.json` that an earlier start already changed is not repaired: remove the
+  protected directory from its `memory_dirs`.
 
 - **The Web UI sees a protected directory that an environment variable hides (#4479).** While
   `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaced the saved
@@ -360,6 +384,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the API key and note text would be sent there. Such an endpoint is now listed as "an unreadable
   URL", still as remote, and the embedding and LLM clients refuse the URL before they connect. The
   same goes for a host with a character that no host name has, as in `https://host\token`.
+- **A provider `base_url` that cannot be read no longer ends the status report (#4510).** An IPv6
+  zone with a name outside ASCII, as in `http://[fe80::1%이더넷]/v1`, or, for an
+  OpenAI-compatible provider, a URL with a part that is too long for httpx once it is
+  percent-encoded made `mm status`, `mem_status`, `mm init`, `mm config set` and the Web UI's
+  endpoint list fail with an error that did not name the setting. The endpoint is now listed as "an
+  unreadable URL", as remote, and the rest of the report is shown.
 - **Saving a setting no longer overwrites a broken `config.json` (#4339).** `mm config set`, the MCP
   `mem_config` tool and the Web UI replaced a file that was unreadable or not valid JSON with only the
   changed settings, dropped a section whose value was not an object, and failed with a traceback

@@ -6518,6 +6518,21 @@ class TestNonUserTierRootsOwnTheirSources:
         assert src["memory_dir"] is None
         assert src["kind"] is None
 
+    async def test_stored_case_spelling_in_sources_and_home(
+        self, app, client: AsyncClient, tmp_path: Path
+    ) -> None:
+        root, other = tmp_path / "Vault", tmp_path / "vault"
+        root.mkdir()
+        other.mkdir(exist_ok=True)
+        source = other / "note.md"
+        app.state.config.indexing.read_only_memory_dirs = [root]
+        app.state.storage.get_source_files_with_counts.return_value = [self._row(source)]
+
+        expected = str(root.resolve()) if root.samefile(other) else None
+        for endpoint, field in [("/api/sources", "sources"), ("/api/stats", "home_sources")]:
+            row = (await client.get(endpoint)).json()[field][0]
+            assert (row["path"], row["memory_dir"]) == (str(source), expected)
+
     async def test_stats_home_sources_attribute_read_only_root(
         self, app, client: AsyncClient, tmp_path: Path
     ) -> None:
@@ -7043,6 +7058,29 @@ class TestRemoveMemoryDirChunkCleanup:
         assert resp.status_code == 200, resp.text
         assert resp.json()["deleted_chunks"] == shown == 3
         assert self._deleted(app) == [key]
+
+    @pytest.mark.usefixtures("folds_unicode_forms")
+    @pytest.mark.parametrize(
+        ("stored_under", "survivor"),
+        [("Notes", "keep"), pytest.param("notes", "Notes", id="the-alias-stays-a-root")],
+    )
+    async def test_remove_keeps_rows_under_a_case_alias(
+        self, app, client: AsyncClient, tmp_path: Path, monkeypatch, stored_under, survivor
+    ) -> None:
+        base = tmp_path.resolve()
+        removed = base / "notes"
+        key = base / stored_under / CAFE_NFC / "stored.md"
+        app.state.config.indexing.memory_dirs = [removed, base / survivor]
+        self._serve_rows(app, [(key, 4)])
+        monkeypatch.setattr("memtomem.storage.sqlite_helpers._source_identity", lambda p: (1, 1))
+        with patch("memtomem.web.routes.system.save_config_overrides"):
+            resp = await client.post(
+                "/api/memory-dirs/remove", json={"path": str(removed), "delete_chunks": True}
+            )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["deleted_chunks"] == 0
+        assert self._deleted(app) == []
 
     @pytest.mark.requires_symlinks
     async def test_a_key_stored_under_an_alias_spelling_is_outside_the_root(
@@ -8990,3 +9028,24 @@ class TestInferenceEndpointsRoute:
         [endpoint] = resp.json()["endpoints"]
         assert (endpoint["host"], endpoint["remote"]) == ("an unreadable URL", True)
         assert "usermark" not in resp.text
+
+    async def test_a_base_url_that_cannot_be_read_is_listed(self, app, client: AsyncClient):
+        from memtomem.config import Mem2MemConfig
+
+        app.state.config = Mem2MemConfig(
+            embedding={
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "base_url": "https://h.example/" + "한" * 7400 + "/v1",
+            },
+            llm={"enabled": True, "provider": "ollama", "base_url": "http://[fe80::1%이더넷]"},
+        )
+        resp = await client.get("/api/inference-endpoints")
+        assert resp.status_code == 200
+        assert [
+            (e["component"], e["provider"], e["host"], e["remote"])
+            for e in resp.json()["endpoints"]
+        ] == [
+            ("embedding", "openai", "an unreadable URL", True),
+            ("llm", "ollama", "an unreadable URL", True),
+        ]

@@ -342,7 +342,7 @@ async def test_reconfigure_during_probe_does_not_restore_a_removed_root(
         release.set()
         await asyncio.wait_for(received.wait(), timeout=1.0)
         assert str(root) not in watcher._watches
-        assert root not in watcher._rescan_due
+        assert str(root) not in watcher._rescan_due
     finally:
         release.set()
         await watcher.stop()
