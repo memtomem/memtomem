@@ -1240,7 +1240,11 @@ class SearchPipeline:
             return set()
 
         threshold = cfg.expansion_score_threshold
-        candidate_summaries = [r for r in summary_hits if r.score >= threshold]
+        candidate_summaries = [
+            r
+            for r in summary_hits
+            if (r.raw_score if r.raw_score is not None else r.score) >= threshold
+        ]
         if not candidate_summaries:
             return set()
 

@@ -357,8 +357,8 @@ def test_the_guard_sees_the_call_sites_it_polices():
             if callee in calls:
                 calls[callee] += 1
     # sqlite_backend (3), sqlite_search_ops (3), hybrid_store (1);
-    # factory, components, embedding_cmd, reset_cmd, init_cmd.
-    assert calls == {"tokenize_for_fts": 7, "SqliteBackend": 5}
+    # factory, components, embedding_cmd, reset_cmd, init_cmd, code_search_eval (2).
+    assert calls == {"tokenize_for_fts": 7, "SqliteBackend": 7}
 
 
 @pytest.mark.parametrize(

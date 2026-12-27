@@ -1,4 +1,4 @@
-"""Segment-boundary distractor (research/pipeline.py != search/pipeline.py)."""
+"""Segment-boundary distractor sharing the pipeline.py filename under research/."""
 
 from __future__ import annotations
 

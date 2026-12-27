@@ -16,6 +16,11 @@ from memtomem.embedding.identity import (
 )
 from memtomem.errors import EmbeddingDimensionMismatchError, SchemaDowngradeError
 from memtomem.models import ORIGIN_CONSOLIDATION_POLICY
+from memtomem.storage.fts_tokenizer import (
+    _SUBTOKEN_SENTINEL,
+    _SUBTOKEN_SEP,
+    extract_camel_subtokens,
+)
 from memtomem.storage.sqlite_helpers import fts_source_text, utc_stamp
 from memtomem.storage.sqlite_meta import MetaManager
 
@@ -53,6 +58,14 @@ _TS_REPAIR_BATCH = 1000
 # full path before #3208 and holds ``fts_source_text`` of it since. Bump
 # (``..._v2``) to force a re-run if that function's output changes.
 _FTS_SOURCE_TEXT_KEY = "fts_source_text_v1"
+
+# Resumable migration key for appending camelCase/PascalCase/ACRONYMCase
+# subtoken tails to ``chunks_fts.content`` without re-tokenizing existing FTS
+# heads (holds ``"cursor:<rowid>"`` while in progress, ``"done"`` once complete).
+_FTS_SUBTOKENS_KEY = "fts_subtokens_v1"
+
+# Rows per short ``BEGIN IMMEDIATE`` batch during ``_rewrite_fts_subtokens``.
+_FTS_SUBTOKEN_BATCH = 1000
 
 # The keyword index. Every plain query word is a prefix term (``w*``, see
 # ``fts_tokenizer._format_query_token``), and without a prefix index FTS5
@@ -920,6 +933,7 @@ def create_tables(
     _repair_unicode_escaped_tags(db, meta)
     _repair_non_utc_chunk_timestamps(db, meta)
     _rewrite_fts_source_text(db, meta)
+    _rewrite_fts_subtokens(db, meta)
 
     # --- Entity extraction table ---
     db.execute("""
@@ -1726,6 +1740,149 @@ def _rewrite_fts_source_text(db: sqlite3.Connection, meta: MetaManager) -> int:
         if owns_txn:
             db.rollback()
         raise
+
+
+def _parse_fts_subtoken_cursor(raw: str | None) -> int:
+    if raw and raw.startswith("cursor:"):
+        try:
+            return max(0, int(raw[len("cursor:") :]))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _desired_fts_with_subtokens(
+    current_fts: str | None,
+    content: str | None,
+    heading_json: str | None,
+    retrieval_context: str | None,
+) -> str:
+    base_fts = current_fts or ""
+    raw_body = content or ""
+    if retrieval_context:
+        raw_source = f"{retrieval_context}\n\n{raw_body}"
+    elif heading_json:
+        raw_source = raw_body
+        try:
+            headings = json.loads(heading_json)
+            if (
+                isinstance(headings, list)
+                and headings
+                and all(isinstance(h, str) for h in headings)
+            ):
+                raw_source = " > ".join(headings) + "\n\n" + raw_body
+        except (ValueError, TypeError):
+            pass
+    else:
+        raw_source = raw_body
+    clean_raw_retrieval = (
+        raw_source.replace("\ue000", " ").replace("\ue001", " ")
+        if ("\ue000" in raw_source or "\ue001" in raw_source)
+        else raw_source
+    )
+    subtokens = extract_camel_subtokens(clean_raw_retrieval)
+    expected_tail = _SUBTOKEN_SEP.join(subtokens)
+    if expected_tail and _SUBTOKEN_SENTINEL in base_fts:
+        candidate_head, candidate_tail = base_fts.rsplit(_SUBTOKEN_SENTINEL, 1)
+        is_generated_tail = (
+            candidate_tail == expected_tail
+            and "\ue000" not in candidate_head
+            and "\ue001" not in candidate_head
+            and (
+                _SUBTOKEN_SENTINEL not in raw_source
+                or candidate_head == clean_raw_retrieval
+                or len(candidate_head.split()) >= len(clean_raw_retrieval.split())
+            )
+        )
+        raw_head = candidate_head if is_generated_tail else base_fts
+    else:
+        raw_head = base_fts
+    head = raw_head.replace("\ue000", " ").replace("\ue001", " ")
+    if not expected_tail:
+        return head
+    return f"{head}{_SUBTOKEN_SENTINEL}{expected_tail}"
+
+
+def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
+    """Append camelCase/PascalCase/ACRONYMCase subtoken tails to ``chunks_fts.content``.
+
+    Tokenizer-independent: preserves each row's existing ``chunks_fts.content``
+    prefix (``head``) verbatim — never calling ``tokenize_for_fts`` or
+    ``kiwipiepy`` — so a Korean database built with ``kiwipiepy`` keeps 100% of
+    its morphological tokens even when first opened by a process without the
+    ``korean`` extra or configured with ``unicode61``. Subtokens are computed by
+    pure regex from ``chunks.(content, heading_hierarchy, retrieval_context)``,
+    producing byte-identical output to ``rebuild_fts`` under the store's
+    indexing tokenizer.
+
+    Runs in resumable ``_FTS_SUBTOKEN_BATCH``-row ``BEGIN IMMEDIATE`` batches
+    recording ``cursor:<rowid>`` until ``done`` when called outside an existing
+    transaction, keeping per-batch write-lock hold times well below SQLite's
+    busy timeout on large stores.
+
+    **No SCHEMA_VERSION bump**, matching :func:`_rewrite_fts_source_text`. The
+    residual: an older binary that inserts or updates chunks after ``done`` is
+    recorded writes FTS rows without the subtoken tail until a forced reindex
+    (``mm index --force``) or ``rebuild_fts`` rewrites them.
+    """
+    state = meta.get_meta(_FTS_SUBTOKENS_KEY)
+    if state == "done":
+        return 0
+
+    in_caller_txn = db.in_transaction
+    rewritten = 0
+    after = _parse_fts_subtoken_cursor(state)
+    while True:
+        if not in_caller_txn:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            live_row = db.execute(
+                "SELECT value FROM _memtomem_meta WHERE key = ?",
+                (_FTS_SUBTOKENS_KEY,),
+            ).fetchone()
+            live_val = str(live_row[0]) if live_row and live_row[0] is not None else None
+            if live_val == "done":
+                if not in_caller_txn:
+                    db.execute("COMMIT")
+                return rewritten
+            after = max(after, _parse_fts_subtoken_cursor(live_val))
+            rows = db.execute(
+                "SELECT f.rowid, f.content, c.content, c.heading_hierarchy, c.retrieval_context "
+                "FROM chunks_fts f JOIN chunks c ON c.rowid = f.rowid "
+                "WHERE f.rowid > ? ORDER BY f.rowid LIMIT ?",
+                (after, _FTS_SUBTOKEN_BATCH),
+            ).fetchall()
+            if rows:
+                after = rows[-1][0]
+                changes = [
+                    (desired, rowid)
+                    for rowid, current_fts, c_content, c_heading, c_ctx in rows
+                    if (
+                        desired := _desired_fts_with_subtokens(
+                            current_fts, c_content, c_heading, c_ctx
+                        )
+                    )
+                    != current_fts
+                ]
+                if changes:
+                    db.executemany(
+                        "UPDATE chunks_fts SET content = ? WHERE rowid = ?",
+                        changes,
+                    )
+                    rewritten += len(changes)
+            done = len(rows) < _FTS_SUBTOKEN_BATCH
+            db.execute(
+                "INSERT OR REPLACE INTO _memtomem_meta(key, value) VALUES (?, ?)",
+                (_FTS_SUBTOKENS_KEY, "done" if done else f"cursor:{after}"),
+            )
+            if not in_caller_txn:
+                db.execute("COMMIT")
+            if done:
+                return rewritten
+        except Exception:
+            if not in_caller_txn:
+                db.rollback()
+            raise
 
 
 def _canonical_utc_or_none(value: str) -> str | None:

@@ -56,8 +56,7 @@ async def test_code_search_eval_harness_runs_unbounded_and_bounded() -> None:
     }
     assert set(unbounded["axes"]) == expected_axes
     assert set(bounded["axes"]) == expected_axes
-    # Phase 1 passing axes (axis3/axis4/axis5 track baseline sub-token & path recall for Phase 2/3)
-    for passing_axis in ("axis1_mixed_module", "axis2_large_class", "axis6_markdown_fences"):
+    for passing_axis in expected_axes:
         assert unbounded["axes"][passing_axis]["recall_at_5"] == 1.0
         assert bounded["axes"][passing_axis]["recall_at_5"] == 1.0
 

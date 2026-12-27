@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import os
+import re
 import sqlite3
 import struct
 import sys
 import unicodedata
-import hashlib
-import json
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from functools import lru_cache
-from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
 from pathlib import Path, PurePath
+from typing import NamedTuple
 from urllib.parse import quote
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
@@ -644,6 +646,383 @@ def match_source_filter_value(filter_str: str, source_path: str) -> bool:
     if any(char in norm_filter for char in ("*", "?", "[")):
         return fnmatch(norm_source, norm_filter)
     return norm_filter in norm_source
+
+
+# Known file extensions eligible for unquoted natural-language path citations in
+# BM25 queries: the exact union of ``tools.code_refs._FILE_EXTENSIONS`` and
+# ``chunking.code_languages.ALL_CODE_EXTENSIONS`` (pinned by
+# ``test_code_path_and_subtoken_search.py`` so storage stays decoupled from
+# ``tools`` and ``chunking`` without vocabulary drift). Extensionless words and
+# dotted identifiers like ``app.config``, ``0.8.0``, or ``ChunkerRegistry.get``
+# are never parsed as file citations.
+QUERY_CITATION_EXTENSIONS: frozenset[str] = frozenset(
+    "astro bash bat c cc cfg cjs clj cmake conf cpp cs css csv cts cxx dart ex exs fish go "
+    "gql gradle graphql h hcl hh hpp hs htm html hxx ini ipynb java jl js json jsonc jsx kt "
+    "kts less lock lua m md mdx mjs ml mm mts nix php pl proto ps1 py pyi r rb rs rst sass "
+    "scala scss sh sql svelte svg swift tf toml ts tsx txt vue xml yaml yml zig zsh".split()
+)
+
+_QUERY_CITATION_SEGMENT = r"(?:[\w.@+-]{1,255}|\[{1,2}[\w.-]{1,255}\]{1,2}|\([\w.-]{1,255}\))"
+_QUERY_CITATION_LEAF = r"(?:[\w.+-]{1,255}?|\[{1,2}[\w.-]{1,255}\]{1,2}|\([\w.-]{1,255}\))"
+_QUERY_CITATION_RE = re.compile(
+    rf"""
+    (?<![\w/\\.:@~$}}%>*+-])
+    @?(?P<path>(?:~[/\\]|\\\\|[A-Za-z]:[/\\]|/)?(?:{_QUERY_CITATION_SEGMENT}[/\\]){{0,64}}{_QUERY_CITATION_LEAF}\.(?P<ext>[A-Za-z][A-Za-z0-9]{{0,9}}))
+    (?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9])
+    (?:
+        ::(?P<symbol>[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*)
+      | :(?P<line>[1-9]\d{{0,6}})(?:-(?P<end>[1-9]\d{{0,6}})|:(?P<col>[1-9]\d{{0,4}}))?(?!\d)
+      | \#L(?P<hline>[1-9]\d{{0,6}})(?:-L?(?P<hend>[1-9]\d{{0,6}}))?(?!\d)
+    )?
+    """,
+    re.VERBOSE,
+)
+_QUERY_URL_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s<>\"'`]+")
+_QUERY_MD_EMPH_RE = re.compile(r"(?<![\w/\\*])(\*{1,2})([^\s*]+)\1(?![\w*])")
+_QUERY_FILE_PREFIX_RE = re.compile(r"(?i)(?<![\w/\\.:@~$}%>*+-])file:(?=[\w@~./\\])")
+_QUERY_KO_POSTPOSITION_RE = re.compile(
+    r"(?:으로부터|로부터|에게서|한테서|에서는|에서도|에서만|에서의|으로는|으로도|으로만|으로의"
+    r"|까지는|까지도|까지만|부터는|부터도|에는|에도|에만|로는|로도|로만|로의"
+    r"|에서|에게|한테|으로|부터|까지|처럼|보다|마다|조차|마저|이나|이란|이며|이랑|하고"
+    r"|을|를|이|가|은|는|에|의|와|과|로|도|만|랑|나|란|며|께)"
+    r"(?![\w\u1100-\u11ff\u3130-\u318f])"
+)
+_QUERY_RIGHT_PATH_TAIL_RE = re.compile(r"[A-Za-z0-9_/\\-]|\.[A-Za-z0-9]")
+
+# Upper bounds on distinct cited file paths and distinct line/symbol pins
+# resolved per BM25 query so a pasted multi-frame stack trace or repeated
+# single-file pin list stays bounded while still stripping all citations from
+# ``remaining_query``.
+MAX_QUERY_CITED_PATHS = 16
+MAX_QUERY_CITED_PINS = 16
+
+
+class QueryCitations(NamedTuple):
+    """File citations parsed out of a search query string."""
+
+    paths: tuple[str, ...]
+    remaining_query: str
+    line_ranges: tuple[tuple[str, int, int], ...] = ()
+    symbols: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    content_query: str = ""
+
+
+class CitedOccurrence(NamedTuple):
+    """One cited file occurrence in a query with its isolated text window and pin."""
+
+    path: str
+    window: str
+    line_range: tuple[int, int] | None = None
+    sym_parts: tuple[str, ...] = ()
+
+
+def _normalize_cited_segments(path: str) -> str:
+    """Normalize *path* separators and trim leading ``@``, ``~/``, ``./``, and outer slashes."""
+    norm = fold_path_form(path).replace("\\", "/")
+    if norm.startswith("@"):
+        norm = norm[1:]
+    while "//" in norm:
+        norm = norm.replace("//", "/")
+    if norm.startswith("~/"):
+        norm = norm[2:]
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.strip("/")
+
+
+def _consume_trailing_korean_postposition(query: str, end: int) -> int:
+    """Advance *end* past an immediately attached Korean postposition (NFC or NFD)."""
+    if end >= len(query):
+        return end
+    ch = query[end]
+    if "\uac00" <= ch <= "\ud7a3":
+        ko_m = _QUERY_KO_POSTPOSITION_RE.match(query, end)
+        return ko_m.end() if ko_m is not None else end
+    if "\u1100" <= ch <= "\u11ff":
+        jamo_end = end
+        while jamo_end < len(query) and "\u1100" <= query[jamo_end] <= "\u11ff":
+            jamo_end += 1
+        if jamo_end < len(query) and (
+            query[jamo_end].isalnum()
+            or query[jamo_end] == "_"
+            or "\u3130" <= query[jamo_end] <= "\u318f"
+        ):
+            return end
+        nfc_run = unicodedata.normalize("NFC", query[end:jamo_end])
+        ko_m = _QUERY_KO_POSTPOSITION_RE.fullmatch(nfc_run)
+        return jamo_end if ko_m is not None else end
+    return end
+
+
+def parse_query_citation_occurrences(
+    query: str,
+) -> tuple[QueryCitations, tuple[CitedOccurrence, ...]]:
+    """Parse *query* into :class:`QueryCitations` plus per-occurrence windows and pins.
+
+    Each :class:`CitedOccurrence` carries the non-overlapping query slice ending
+    at that citation so two spaced paths sharing a parsed suffix (such as
+    ``My Notes/plan.md:10 Other Notes/plan.md:90``) resolve their spaced
+    prefixes independently without cross-pairing their line or symbol pins.
+    """
+    if not query:
+        return QueryCitations((), ""), ()
+    masked = _QUERY_URL_RE.sub(lambda m: " " * len(m[0]), query)
+    masked = _QUERY_MD_EMPH_RE.sub(
+        lambda m: " " * len(m[1]) + m[2] + " " * len(m[1]),
+        masked,
+    )
+    masked = _QUERY_FILE_PREFIX_RE.sub(lambda m: " " * len(m[0]), masked)
+    found_paths: dict[str, None] = {}
+    found_line_ranges: dict[tuple[str, int, int], None] = {}
+    found_symbols: dict[tuple[str, tuple[str, ...]], None] = {}
+    occurrences: list[CitedOccurrence] = []
+    seen_pinless_windows: set[tuple[str, str]] = set()
+    emitted_content_cites: set[tuple[str, str]] = set()
+    replacements: list[tuple[int, int, str]] = []
+    needs_content_fallback = False
+    prev_occ_end = 0
+    max_occurrences = MAX_QUERY_CITED_PATHS + MAX_QUERY_CITED_PINS
+
+    for m in _QUERY_CITATION_RE.finditer(masked):
+        if m["ext"].lower() not in QUERY_CITATION_EXTENSIONS:
+            continue
+        raw_slash = m["path"].replace("\\", "/")
+        if ".." in raw_slash.split("/"):
+            continue
+        norm = _normalize_cited_segments(m["path"])
+        if not norm or ("/" not in norm and "@" in norm):
+            continue
+        symbol = m["symbol"]
+        sym_parts = tuple(part for part in re.split(r"(?:::|\.)", symbol) if part) if symbol else ()
+        line_raw = m["line"] or m["hline"]
+        end_raw = m["end"] or m["hend"]
+        occ_range: tuple[int, int] | None = None
+        if line_raw is not None:
+            start_n = int(line_raw)
+            end_n = max(start_n, int(end_raw)) if end_raw is not None else start_n
+            occ_range = (start_n, end_n)
+
+        start, end = m.start(), m.end()
+        if (
+            start >= 5
+            and query[start - 5 : start].lower() == "file:"
+            and masked[start - 5 : start] == "     "
+        ):
+            start -= 5
+        if start > 0 and end < len(query) and query[start - 1] == "`" and query[end] == "`":
+            start -= 1
+            end += 1
+        elif (
+            start >= 2
+            and end + 1 < len(query)
+            and query[start - 2 : start] == "**"
+            and query[end : end + 2] == "**"
+        ):
+            start -= 2
+            end += 2
+        elif start > 0 and end < len(query) and query[start - 1] == "*" and query[end] == "*":
+            start -= 1
+            end += 1
+        end = _consume_trailing_korean_postposition(query, end)
+
+        intervening = query[prev_occ_end:start]
+        occ_window = query[prev_occ_end:end]
+        prev_occ_end = end
+        inter_words = intervening.split()
+        prev_word = inter_words[-1] if inter_words else ""
+
+        keep_path = norm in found_paths or len(found_paths) < MAX_QUERY_CITED_PATHS
+        if keep_path:
+            found_paths[norm] = None
+            if occ_range is not None:
+                pin_key = (norm, occ_range[0], occ_range[1])
+                if pin_key in found_line_ranges or len(found_line_ranges) < MAX_QUERY_CITED_PINS:
+                    found_line_ranges[pin_key] = None
+            if sym_parts:
+                sym_key = (norm, sym_parts)
+                if sym_key in found_symbols or len(found_symbols) < MAX_QUERY_CITED_PINS:
+                    found_symbols[sym_key] = None
+            if len(occurrences) < max_occurrences:
+                if occ_range is not None or sym_parts:
+                    occurrences.append(
+                        CitedOccurrence(
+                            path=norm,
+                            window=occ_window,
+                            line_range=occ_range,
+                            sym_parts=sym_parts,
+                        )
+                    )
+                else:
+                    pw_key = (prev_word, norm)
+                    if pw_key not in seen_pinless_windows:
+                        seen_pinless_windows.add(pw_key)
+                        occurrences.append(CitedOccurrence(path=norm, window=occ_window))
+
+        clean_cite_raw = f"{norm} {' '.join(sym_parts)}".strip()
+        adjacent_non_space = (start > 0 and not query[start - 1].isspace()) or (
+            end < len(query) and not query[end].isspace()
+        )
+        if keep_path and (query[start:end] != clean_cite_raw or adjacent_non_space):
+            needs_content_fallback = True
+        emit_cite = ""
+        cite_dedup_key = (prev_word, clean_cite_raw)
+        if keep_path and cite_dedup_key not in emitted_content_cites:
+            emitted_content_cites.add(cite_dedup_key)
+            emit_cite = clean_cite_raw
+        replacements.append((start, end, emit_cite))
+
+    if not found_paths:
+        return QueryCitations((), query), ()
+
+    rem_pieces: list[str] = []
+    content_pieces: list[str] = []
+    cursor = 0
+    for start, end, clean_cite in replacements:
+        if start >= cursor:
+            prefix_slice = query[cursor:start]
+            rem_pieces.append(prefix_slice)
+            rem_pieces.append(" ")
+            content_pieces.append(prefix_slice)
+            content_pieces.append(f" {clean_cite} " if clean_cite else " ")
+            cursor = end
+    tail_slice = query[cursor:]
+    rem_pieces.append(tail_slice)
+    content_pieces.append(tail_slice)
+
+    kept_rem = [
+        tok for tok in "".join(rem_pieces).split() if any(ch.isalnum() or ch == "_" for ch in tok)
+    ]
+    content_fallback = ""
+    if needs_content_fallback:
+        kept_content = [
+            tok
+            for tok in "".join(content_pieces).split()
+            if any(ch.isalnum() or ch == "_" for ch in tok)
+        ]
+        candidate_content = " ".join(kept_content)
+        if candidate_content != query:
+            content_fallback = candidate_content
+
+    return (
+        QueryCitations(
+            tuple(found_paths),
+            " ".join(kept_rem),
+            tuple(found_line_ranges),
+            tuple(found_symbols),
+            content_fallback,
+        ),
+        tuple(occurrences),
+    )
+
+
+def parse_query_citations(query: str) -> QueryCitations:
+    """Extract file/path citations with known extensions from *query*.
+
+    Recognizes ``pipeline.py``, ``pipeline.py:1700``, ``pipeline.py#L10-L20``,
+    ``code_refs.py::CodeVerifier``, dynamic route filenames like ``app/[id].tsx``,
+    and POSIX/Windows relative or absolute paths without requiring backticks.
+    URLs, ``..`` parent traversals, email-like tokens, and unknown extensions are
+    ignored so ordinary prose queries return ``QueryCitations((), query)``.
+
+    Each cited line range (``line_ranges``) and ``::Symbol`` suffix (``symbols``,
+    matched strictly on ASCII identifier characters so trailing Korean particles
+    stay separate) remains paired with its own normalized path. When coordinates
+    or prefixes (``:line``, ``#L``, ``::Symbol``, ``@``, ``file:``, ``~/``) were
+    present, ``content_query`` carries the coordinate-stripped query so the
+    content leg still matches prose notes citing the bare file path.
+    """
+    return parse_query_citation_occurrences(query)[0]
+
+
+def cited_path_matches_source(
+    norm_cited: str,
+    source_path: str | None,
+    *,
+    casefold: bool = False,
+) -> bool:
+    """True when normalized *norm_cited* matches *source_path* on a segment boundary."""
+    if not norm_cited or not source_path:
+        return False
+    norm_source = _normalize_cited_segments(source_path)
+    if not norm_source:
+        return False
+    if casefold:
+        folded_source = norm_source.casefold()
+        folded_cited = norm_cited.casefold()
+        return (
+            folded_source == folded_cited
+            or folded_source.endswith("/" + folded_cited)
+            or folded_source.endswith("/@" + folded_cited)
+        )
+    return (
+        norm_source == norm_cited
+        or norm_source.endswith("/" + norm_cited)
+        or norm_source.endswith("/@" + norm_cited)
+    )
+
+
+def matched_spaced_cited_path(
+    norm_cited: str,
+    source_path: str | None,
+    raw_query: str,
+    *,
+    casefold: bool = False,
+) -> str | None:
+    """Return the ``/``-aligned spaced suffix of *source_path* matched in *raw_query*.
+
+    Recognizes spaced directory or leaf segments (such as ``My Notes/plan.md`` or
+    ``My Notes/my plan.md``) that unquoted tokenization split at whitespace.
+    Checks longest ``/``-aligned suffixes containing ``" "`` first and enforces
+    segment boundaries on both ends so ``Other Notes/plan.md`` and
+    ``src/research/pipeline.py`` never false-match.
+    """
+    if not norm_cited or not source_path or not raw_query:
+        return None
+    norm_source = _normalize_cited_segments(source_path)
+    if not norm_source or " " not in norm_source:
+        return None
+    norm_query = fold_path_form(raw_query).replace("\\", "/")
+    while "//" in norm_query:
+        norm_query = norm_query.replace("//", "/")
+    haystack = norm_query.casefold() if casefold else norm_query
+    target_cited = norm_cited.casefold() if casefold else norm_cited
+    parts = norm_source.split("/")
+    for idx in range(len(parts)):
+        sfx_orig = "/".join(parts[idx:])
+        if " " not in sfx_orig:
+            break
+        sfx = sfx_orig.casefold() if casefold else sfx_orig
+        if not (
+            sfx == target_cited
+            or sfx.endswith(" " + target_cited)
+            or sfx.endswith("/" + target_cited)
+        ):
+            continue
+        start_at = 0
+        while True:
+            pos = haystack.find(sfx, start_at)
+            if pos < 0:
+                break
+            start_at = pos + 1
+            end_pos = pos + len(sfx)
+            if end_pos < len(haystack) and _QUERY_RIGHT_PATH_TAIL_RE.match(haystack, end_pos):
+                continue
+            if pos > 0:
+                prev = haystack[pos - 1]
+                if prev.isalnum() or prev in "_-":
+                    continue
+                if prev == "/":
+                    if pos >= 2 and haystack[pos - 2] in ".~":
+                        if pos >= 3 and (haystack[pos - 3].isalnum() or haystack[pos - 3] in "_-/"):
+                            continue
+                    elif (
+                        pos >= 2
+                        and not haystack[pos - 2].isspace()
+                        and haystack[pos - 2] not in "`\"'([@:"
+                    ):
+                        continue
+            return sfx_orig
+    return None
 
 
 def decode_tags_column(raw: str) -> list | None:

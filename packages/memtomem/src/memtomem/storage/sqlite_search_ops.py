@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
+import unicodedata
 from dataclasses import replace as dataclass_replace
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncIterator, Sequence
+from typing import AsyncIterator, NamedTuple, Sequence
 from uuid import UUID
 
 from memtomem.constants import NON_SYSTEM_NAMESPACES
@@ -32,14 +34,25 @@ from memtomem.storage.base import (
     parse_tag_filter,
 )
 from memtomem.storage.sqlite_helpers import (
+    MAX_QUERY_CITED_PATHS,
+    MAX_QUERY_CITED_PINS,
+    CitedOccurrence,
+    cited_path_matches_source,
     escape_like,
+    fts_source_text,
     match_source_filter_value,
+    matched_spaced_cited_path,
     namespace_sql,
+    parse_query_citation_occurrences,
     placeholders,
     serialize_f32,
     utc_bound,
 )
-from memtomem.storage.sqlite_scope import scope_context_sql, scope_sort_priority_case
+from memtomem.storage.sqlite_scope import (
+    scope_context_sql,
+    scope_sort_priority,
+    scope_sort_priority_case,
+)
 from memtomem.storage.sqlite_visibility import (
     NOT_WITHHELD_CHUNKS,
     VISIBLE_SOURCE_C,
@@ -230,6 +243,851 @@ def _column_match(column: str, query: str, *, use_or: bool, tokenizer: str = "un
     )
 
 
+class _ResolvedCitedSources(NamedTuple):
+    """Pure-Python resolution of cited query paths against visible ``source_file`` strings."""
+
+    sources_by_cited: dict[str, list[str]]
+    caseless_bare_cited: frozenset[str]
+    clear_remaining_query: bool
+    pins_by_cited: dict[str, list[tuple[int, str, object]]]
+
+
+def _spaced_prefix_words(matched_sfx: str, cited_path: str) -> list[str]:
+    """Return alphanumeric tokens in *matched_sfx* preceding *cited_path*."""
+    if matched_sfx.endswith(cited_path):
+        prefix_part = matched_sfx[: -len(cited_path)]
+    else:
+        cf_sfx = matched_sfx.casefold()
+        cf_p = cited_path.casefold()
+        prefix_part = cf_sfx[: -len(cf_p)] if cf_sfx.endswith(cf_p) else ""
+    if not prefix_part:
+        return []
+    return [
+        tok
+        for tok in prefix_part.replace("/", " ").split()
+        if any(ch.isalnum() or ch == "_" for ch in tok)
+    ]
+
+
+def _resolve_cited_sources(
+    cited_paths: Sequence[str],
+    candidate_sources: Sequence[str | None],
+    raw_query: str,
+    cited_remaining_query: str,
+    *,
+    paths_with_coords_or_symbols: frozenset[str] = frozenset(),
+    occurrences: Sequence[CitedOccurrence] | None = None,
+) -> _ResolvedCitedSources:
+    """Match cited occurrences against visible *candidate_sources* without hiding exact matches.
+
+    Resolves spaced directory prefixes per occurrence window so distinct spaced
+    paths sharing a parsed suffix (such as ``My Notes/plan.md:10`` and
+    ``Other Notes/plan.md:90``) keep separate candidate lists and separate pin
+    associations. Bare leaf citations (``update plan.md``) prefer exact
+    non-spaced matches first so a verb before a filename never hides
+    ``src/plan.md`` behind ``Update plan.md``. Bare filenames without slashes,
+    coordinates, or symbols that match only caselessly (such as ``Node.js`` ->
+    ``node.js``) are flagged in ``caseless_bare_cited`` so content hits outrank
+    path-only file rows.
+    """
+    clean_sources = [src for src in candidate_sources if src]
+    occ_list = (
+        list(occurrences)
+        if occurrences is not None
+        else [CitedOccurrence(path=p, window=raw_query) for p in cited_paths]
+    )
+
+    exact_cache: dict[str, tuple[list[str], set[str]]] = {}
+    folded_cache: dict[str, tuple[list[str], set[str]]] = {}
+    for p in dict.fromkeys(occ.path for occ in occ_list):
+        ex = [src for src in clean_sources if cited_path_matches_source(p, src)]
+        fl = [src for src in clean_sources if cited_path_matches_source(p, src, casefold=True)]
+        exact_cache[p] = (ex, set(ex))
+        folded_cache[p] = (fl, set(fl))
+
+    sources_by_cited: dict[str, list[str]] = {}
+    source_sets_by_cited: dict[str, set[str]] = {}
+    pins_by_cited: dict[str, list[tuple[int, str, object]]] = {}
+    seen_pins: set[tuple[str, str, object]] = set()
+    caseless_bare: set[str] = set()
+    upgraded_non_caseless_bare: set[str] = set()
+    spaced_prefix_tokens: list[str] = []
+    allow_clear_remaining = True
+    any_unresolved_occurrence = False
+    pin_ord = 0
+    total_pins = 0
+
+    for occ in occ_list:
+        p = occ.path
+        win = occ.window
+        has_occ_pin = (
+            occ.line_range is not None or bool(occ.sym_parts) or p in paths_with_coords_or_symbols
+        )
+        exact_srcs, exact_set = exact_cache[p]
+        folded_srcs, _ = folded_cache[p]
+
+        eff_key = p
+        resolved_srcs: list[str] = []
+        is_caseless_bare = False
+
+        slash_spaced_exact: list[str] = []
+        slash_sfx: str | None = None
+        for src in clean_sources:
+            sfx = matched_spaced_cited_path(p, src, win, casefold=False)
+            if sfx is not None and "/" in sfx:
+                slash_spaced_exact.append(src)
+                if slash_sfx is None:
+                    slash_sfx = sfx
+        if slash_spaced_exact and slash_sfx is not None:
+            slash_exact_set = set(slash_spaced_exact)
+            extra_exact = [src for src in exact_srcs if src not in slash_exact_set]
+            eff_key = slash_sfx
+            resolved_srcs = slash_spaced_exact + extra_exact
+            if not extra_exact:
+                spaced_prefix_tokens.extend(_spaced_prefix_words(slash_sfx, p))
+            else:
+                allow_clear_remaining = False
+        elif exact_srcs:
+            leaf_spaced_exact = [
+                src
+                for src in clean_sources
+                if src not in exact_set
+                and matched_spaced_cited_path(p, src, win, casefold=False) is not None
+            ]
+            eff_key = p
+            resolved_srcs = exact_srcs + leaf_spaced_exact
+            allow_clear_remaining = False
+        else:
+            slash_spaced_folded: list[str] = []
+            slash_folded_sfx: str | None = None
+            for src in clean_sources:
+                sfx = matched_spaced_cited_path(p, src, win, casefold=True)
+                if sfx is not None and "/" in sfx:
+                    slash_spaced_folded.append(src)
+                    if slash_folded_sfx is None:
+                        slash_folded_sfx = sfx
+            if slash_spaced_folded and slash_folded_sfx is not None:
+                slash_folded_set = set(slash_spaced_folded)
+                extra_folded = [src for src in folded_srcs if src not in slash_folded_set]
+                eff_key = slash_folded_sfx.casefold()
+                resolved_srcs = slash_spaced_folded + extra_folded
+                if not extra_folded:
+                    spaced_prefix_tokens.extend(_spaced_prefix_words(slash_folded_sfx, p))
+                else:
+                    allow_clear_remaining = False
+            elif folded_srcs:
+                eff_key = p
+                resolved_srcs = folded_srcs
+                allow_clear_remaining = False
+                if "/" not in p and not has_occ_pin:
+                    is_caseless_bare = True
+            else:
+                for casefold_flag in (False, True):
+                    leaf_spaced: list[str] = []
+                    leaf_sfx: str | None = None
+                    for src in clean_sources:
+                        sfx = matched_spaced_cited_path(p, src, win, casefold=casefold_flag)
+                        if sfx is not None:
+                            leaf_spaced.append(src)
+                            if leaf_sfx is None:
+                                leaf_sfx = sfx
+                    if leaf_spaced and leaf_sfx is not None:
+                        eff_key = leaf_sfx.casefold() if casefold_flag else leaf_sfx
+                        resolved_srcs = leaf_spaced
+                        spaced_prefix_tokens.extend(_spaced_prefix_words(leaf_sfx, p))
+                        if casefold_flag and "/" not in p and not has_occ_pin:
+                            is_caseless_bare = True
+                        break
+
+        if not resolved_srcs:
+            any_unresolved_occurrence = True
+            allow_clear_remaining = False
+            continue
+
+        if eff_key not in sources_by_cited:
+            if len(sources_by_cited) >= MAX_QUERY_CITED_PATHS:
+                continue
+            sources_by_cited[eff_key] = list(resolved_srcs)
+            source_sets_by_cited[eff_key] = set(resolved_srcs)
+        else:
+            existing_set = source_sets_by_cited[eff_key]
+            for src in resolved_srcs:
+                if src not in existing_set:
+                    existing_set.add(src)
+                    sources_by_cited[eff_key].append(src)
+
+        if is_caseless_bare and eff_key not in upgraded_non_caseless_bare:
+            caseless_bare.add(eff_key)
+        else:
+            upgraded_non_caseless_bare.add(eff_key)
+            caseless_bare.discard(eff_key)
+
+        if occ.line_range is not None:
+            pin_id = (eff_key, "line", occ.line_range)
+            if pin_id not in seen_pins and total_pins < MAX_QUERY_CITED_PINS:
+                seen_pins.add(pin_id)
+                pins_by_cited.setdefault(eff_key, []).append((pin_ord, "line", occ.line_range))
+                pin_ord += 1
+                total_pins += 1
+        if occ.sym_parts:
+            sym_id = (eff_key, "sym", occ.sym_parts)
+            if sym_id not in seen_pins and total_pins < MAX_QUERY_CITED_PINS:
+                seen_pins.add(sym_id)
+                pins_by_cited.setdefault(eff_key, []).append((pin_ord, "sym", occ.sym_parts))
+                pin_ord += 1
+                total_pins += 1
+
+    clear_remaining = False
+    if (
+        allow_clear_remaining
+        and not any_unresolved_occurrence
+        and spaced_prefix_tokens
+        and cited_remaining_query
+        and bool(sources_by_cited)
+    ):
+        rem_pool = [t.casefold() for t in cited_remaining_query.split()]
+        for ptok in spaced_prefix_tokens:
+            folded_ptok = ptok.casefold()
+            if folded_ptok in rem_pool:
+                rem_pool.remove(folded_ptok)
+        if not rem_pool:
+            clear_remaining = True
+
+    return _ResolvedCitedSources(
+        sources_by_cited=sources_by_cited,
+        caseless_bare_cited=frozenset(caseless_bare),
+        clear_remaining_query=clear_remaining,
+        pins_by_cited=pins_by_cited,
+    )
+
+
+def _append_unique_rows(
+    target: list,
+    seen_ids: set,
+    incoming: Sequence,
+    *,
+    id_pos: int,
+    limit: int,
+) -> bool:
+    """Append unseen rows from *incoming* to *target* up to *limit*."""
+    if len(target) >= limit:
+        return False
+    added = False
+    for row in incoming:
+        cid = row[id_pos]
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            target.append(row)
+            added = True
+            if len(target) >= limit:
+                break
+    return added
+
+
+_SYNTHETIC_PATH_BASE_SCORE = 0.05
+_SYM_DEF_KEYWORDS = (
+    r"(?:async\s+def|def|class|async\s+function|function|interface|type|enum"
+    r"|struct|trait|impl|fn|sub|proc|func|const|let|var)"
+)
+
+
+def _rank_symbol_candidates(
+    rows: Sequence[tuple],
+    sym_parts: tuple[str, ...],
+    *,
+    content_pos: int,
+    heading_pos: int,
+    ctx_pos: int,
+    scope_pos: int,
+    id_pos: int,
+) -> tuple[list[tuple], bool]:
+    """Order FTS symbol hits so exact definitions and exact identifiers beat prefix siblings.
+
+    Returns ``(ordered_rows, order_changed)`` so callers know when native BM25
+    rank order was overridden and monotonic rescoring is required.
+    """
+    if len(rows) <= 1 or not sym_parts:
+        return list(rows), False
+    leaf = sym_parts[-1]
+    def_re = re.compile(
+        rf"(?:^|[;\n{{])\s*(?:export\s+(?:default\s+)?)?"
+        rf"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
+        rf"{_SYM_DEF_KEYWORDS}\s+{re.escape(leaf)}(?![A-Za-z0-9_])"
+    )
+    part_res = tuple(
+        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(part)}(?![A-Za-z0-9_])") for part in sym_parts
+    )
+    leaf_re = part_res[-1]
+
+    scored: list[tuple[tuple[int, float, int, object], int, tuple]] = []
+    for orig_idx, row in enumerate(rows):
+        body = str(row[content_pos] or "")
+        heading = str(row[heading_pos] or "")
+        ctx = str(row[ctx_pos] or "")
+        full = f"{ctx}\n{heading}\n{body}" if (ctx or heading) else body
+        is_def = def_re.search(body) is not None
+        leaf_exact = leaf_re.search(body) is not None or leaf_re.search(full) is not None
+        all_exact = leaf_exact and all(rx.search(full) is not None for rx in part_res[:-1])
+        if is_def and all_exact:
+            tier = 0
+        elif is_def and leaf_exact:
+            tier = 1
+        elif all_exact:
+            tier = 2
+        elif leaf_exact:
+            tier = 3
+        else:
+            tier = 4
+        sort_key = (tier, float(row[-1]), scope_sort_priority(row[scope_pos]), row[id_pos])
+        scored.append((sort_key, orig_idx, row))
+
+    scored.sort(key=lambda item: item[0])
+    reordered = any(item[1] != idx for idx, item in enumerate(scored))
+    return [item[2] for item in scored], reordered
+
+
+class _RescoredRank(float):
+    """Negative monotonic ordering rank retaining its pre-rescoring ``raw_score``."""
+
+    __slots__ = ("raw_score",)
+    raw_score: float
+
+    def __new__(cls, neg_score: float, raw_score: float) -> _RescoredRank:
+        obj = super().__new__(cls, neg_score)
+        obj.raw_score = raw_score
+        return obj
+
+
+def _rescore_monotonic(rows: Sequence) -> list:
+    """Rewrite trailing rank column so ``abs(row[-1])`` strictly decreases within real score bounds.
+
+    Uses suffix maxima capped by ``prev / 1.05`` without a ``1.0`` floor and
+    preserves each row's pre-rescoring FTS magnitude on ``_RescoredRank.raw_score``
+    (``0.0`` for synthetic path/line-pin rows) so threshold gates calibrated
+    against raw FTS5 BM25 scores never promote synthetic rows.
+    """
+    if not rows:
+        return []
+    orig_raws = [float(getattr(r[-1], "raw_score", abs(float(r[-1])))) for r in rows]
+    real_scores = [val for val in orig_raws if val != 0.0]
+    syn_score = (
+        min(_SYNTHETIC_PATH_BASE_SCORE, min(real_scores) * 0.95)
+        if real_scores
+        else _SYNTHETIC_PATH_BASE_SCORE
+    )
+    mags = [val if val != 0.0 else syn_score for val in orig_raws]
+    suffix_max = list(mags)
+    for idx in range(len(suffix_max) - 2, -1, -1):
+        if suffix_max[idx + 1] > suffix_max[idx]:
+            suffix_max[idx] = suffix_max[idx + 1]
+    rescored: list = []
+    prev = 0.0
+    for idx, (row, bound, orig_raw) in enumerate(zip(rows, suffix_max, orig_raws)):
+        score = bound if idx == 0 else min(bound, prev / 1.05)
+        prev = score
+        rescored.append((*row[:-1], _RescoredRank(-score, orig_raw)))
+    return rescored
+
+
+def _merge_cited_queues(
+    ranked_queues: Sequence[tuple[int, int, list]],
+    *,
+    id_pos: int,
+    limit: int,
+) -> list:
+    """Sort per-file queues by ``(tier, cited_index)`` and merge them round-robin."""
+    if not ranked_queues or limit <= 0:
+        return []
+    ordered = sorted(ranked_queues, key=lambda item: (item[0], item[1]))
+    queues = [item[2] for item in ordered]
+    cursors = [0] * len(queues)
+    seen_ids: set = set()
+    merged: list = []
+    while len(merged) < limit:
+        progressed = False
+        for q_idx, q_rows in enumerate(queues):
+            while cursors[q_idx] < len(q_rows) and q_rows[cursors[q_idx]][id_pos] in seen_ids:
+                cursors[q_idx] += 1
+            if cursors[q_idx] < len(q_rows):
+                chosen = q_rows[cursors[q_idx]]
+                cursors[q_idx] += 1
+                seen_ids.add(chosen[id_pos])
+                merged.append(chosen)
+                progressed = True
+                if len(merged) >= limit:
+                    break
+        if not progressed:
+            break
+    return merged
+
+
+def _combine_cited_legs(
+    file_rows: Sequence,
+    content_rows: Sequence,
+    *,
+    id_pos: int,
+    limit: int,
+    content_first: bool = False,
+    rescore_file_only: bool = False,
+    rescore_content_only: bool = False,
+) -> list:
+    """Combine cited-file rows and content rows with monotonic descending scores."""
+    capped = max(0, limit)
+    if file_rows and content_rows:
+        seen_ids: set = set()
+        merged: list = []
+        if content_first:
+            if capped >= 2:
+                _append_unique_rows(merged, seen_ids, content_rows, id_pos=id_pos, limit=capped - 1)
+                if any(frow[id_pos] in seen_ids for frow in file_rows):
+                    _append_unique_rows(merged, seen_ids, content_rows, id_pos=id_pos, limit=capped)
+                _append_unique_rows(merged, seen_ids, file_rows, id_pos=id_pos, limit=capped)
+            else:
+                _append_unique_rows(merged, seen_ids, content_rows, id_pos=id_pos, limit=capped)
+                _append_unique_rows(merged, seen_ids, file_rows, id_pos=id_pos, limit=capped)
+            return _rescore_monotonic(merged)
+        fi = 0
+        ci = 0
+        while len(merged) < capped and (fi < len(file_rows) or ci < len(content_rows)):
+            while fi < len(file_rows) and file_rows[fi][id_pos] in seen_ids:
+                fi += 1
+            if fi < len(file_rows):
+                frow = file_rows[fi]
+                seen_ids.add(frow[id_pos])
+                merged.append(frow)
+                fi += 1
+                if len(merged) >= capped:
+                    break
+            while ci < len(content_rows) and content_rows[ci][id_pos] in seen_ids:
+                ci += 1
+            if ci < len(content_rows):
+                crow = content_rows[ci]
+                seen_ids.add(crow[id_pos])
+                merged.append(crow)
+                ci += 1
+        return _rescore_monotonic(merged)
+    if file_rows:
+        return _rescore_monotonic(file_rows) if rescore_file_only else list(file_rows)
+    if content_rows:
+        return _rescore_monotonic(content_rows) if rescore_content_only else list(content_rows)
+    return []
+
+
+def _fts_bodies(text: str, *, tokenizer: str) -> list[str]:
+    """Return ``[and_body]`` or ``[and_body, or_body]`` for *text* (``[]`` when empty)."""
+    if not text:
+        return []
+    and_body = _fts.tokenize_for_fts(text, for_query=True, tokenizer=tokenizer)
+    if not and_body:
+        return []
+    or_body = _fts.tokenize_for_fts(text, for_query=True, use_or=True, tokenizer=tokenizer)
+    return [and_body] if not or_body or or_body == and_body else [and_body, or_body]
+
+
+def _query_cited_candidate_sources(
+    conn: sqlite3.Connection,
+    cited_paths: Sequence[str],
+    *,
+    filter_clauses: str,
+    filter_params: list[object],
+) -> list[str]:
+    """Fetch distinct visible ``source_file`` strings matching *cited_paths* stems."""
+    stems = [fts_source_text(p) for p in cited_paths]
+    if stems and all(any(ch.isalnum() for ch in s) for s in stems):
+        quoted_stems = dict.fromkeys(
+            '"' + form.replace('"', '""') + '"'
+            for s in stems
+            for form in (
+                unicodedata.normalize("NFC", s),
+                unicodedata.normalize("NFD", s),
+            )
+        )
+        fts_sources_sql = f"""SELECT DISTINCT c.source_file
+               FROM chunks_fts fts
+               JOIN chunks c ON c.rowid = fts.rowid
+               WHERE chunks_fts MATCH ? {filter_clauses}"""
+        return [
+            r[0]
+            for r in conn.execute(
+                fts_sources_sql,
+                [_restrict_to_column(_FTS_SOURCE_COLUMN, " OR ".join(quoted_stems))]
+                + filter_params,
+            ).fetchall()
+        ]
+    all_sources_sql = f"""SELECT DISTINCT c.source_file
+           FROM chunks c
+           WHERE 1=1 {filter_clauses}"""
+    return [r[0] for r in conn.execute(all_sources_sql, filter_params).fetchall()]
+
+
+def _query_cited_content_leg(
+    conn: sqlite3.Connection,
+    *,
+    bodies: Sequence[str],
+    content_fallback_bodies: Sequence[str],
+    excluded_sources: Sequence[str],
+    skip_content_or: bool,
+    filter_clauses: str,
+    tie_break: str,
+    filter_params: list[object],
+    id_pos: int,
+    top_k: int,
+) -> tuple[list, int]:
+    """Execute the cited-query content leg and return ``(content_rows, queries_with_hits)``."""
+    content_exclude_clause = (
+        "AND c.source_file NOT IN (SELECT value FROM json_each(?))" if excluded_sources else ""
+    )
+    content_exclude_params: list[object] = (
+        [json.dumps(list(excluded_sources))] if excluded_sources else []
+    )
+    content_sql = f"""SELECT c.*, fts.rank
+           FROM chunks_fts fts
+           JOIN chunks c ON c.rowid = fts.rowid
+           WHERE chunks_fts MATCH ? {content_exclude_clause} {filter_clauses}
+           ORDER BY fts.rank, {tie_break}, c.id
+           LIMIT ?"""
+
+    content_rows: list = []
+    content_seen: set = set()
+    content_queries_with_hits = 0
+    and_candidates: list[str] = []
+    if bodies:
+        and_candidates.append(bodies[0])
+    if content_fallback_bodies and content_fallback_bodies[0] not in and_candidates:
+        and_candidates.append(content_fallback_bodies[0])
+    for cbody in and_candidates:
+        if len(content_rows) >= top_k:
+            break
+        and_hits = conn.execute(
+            content_sql,
+            [_restrict_to_column(_FTS_CONTENT_COLUMN, cbody)]
+            + content_exclude_params
+            + filter_params
+            + [top_k],
+        ).fetchall()
+        if _append_unique_rows(content_rows, content_seen, and_hits, id_pos=id_pos, limit=top_k):
+            content_queries_with_hits += 1
+
+    if not content_rows and not skip_content_or:
+        or_parts: list[str] = []
+        if len(bodies) > 1 and bodies[1] not in and_candidates:
+            or_parts.append(bodies[1])
+        if content_fallback_bodies:
+            fb_or = content_fallback_bodies[-1]
+            if fb_or not in and_candidates and fb_or not in or_parts:
+                or_parts.append(fb_or)
+        if or_parts:
+            combined_or = (
+                or_parts[0] if len(or_parts) == 1 else " OR ".join(f"({part})" for part in or_parts)
+            )
+            or_hits = conn.execute(
+                content_sql,
+                [_restrict_to_column(_FTS_CONTENT_COLUMN, combined_or)]
+                + content_exclude_params
+                + filter_params
+                + [top_k],
+            ).fetchall()
+            if _append_unique_rows(content_rows, content_seen, or_hits, id_pos=id_pos, limit=top_k):
+                content_queries_with_hits += 1
+
+    return content_rows, content_queries_with_hits
+
+
+def _query_cited_file_queues(
+    conn: sqlite3.Connection,
+    *,
+    active_cited: Sequence[str],
+    sources_by_cited: dict[str, list[str]],
+    caseless_bare_cited: frozenset[str],
+    pins_by_cited: dict[str, list[tuple[int, str, object]]],
+    sym_ladder_by_parts: dict[tuple[str, ...], list[str]],
+    effective_rem_bodies: Sequence[str],
+    filter_clauses: str,
+    tie_break: str,
+    filter_params: list[object],
+    id_pos: int,
+    content_pos: int,
+    src_pos: int,
+    heading_pos: int,
+    start_pos: int,
+    scope_pos: int,
+    ctx_pos: int,
+    top_k: int,
+) -> tuple[list[tuple[int, int, list]], bool]:
+    """Build per-citation ranked queues ``(tier, p_idx, rows)`` and ``any_queue_multi_source``."""
+    fts_by_cited: dict[str, list] = {p: [] for p in active_cited}
+    fts_seen_by_cited: dict[str, set] = {p: set() for p in active_cited}
+    if effective_rem_bodies:
+        for pass_idx, rem_body in enumerate(effective_rem_bodies):
+            pending_cited = (
+                list(active_cited)
+                if pass_idx == 0
+                else [p for p in active_cited if not fts_by_cited[p]]
+            )
+            while pending_cited:
+                target_sources = list(
+                    dict.fromkeys(src for p in pending_cited for src in sources_by_cited[p])
+                )
+                target_batches = [
+                    target_sources[i : i + 400] for i in range(0, len(target_sources), 400)
+                ]
+                union_fts_limit = (
+                    top_k if len(pending_cited) == 1 else max(top_k * len(pending_cited) * 16, 1024)
+                )
+                target_sets = {p: set(sources_by_cited[p]) for p in pending_cited}
+                union_hits: list = []
+                union_saturated = False
+                for ubatch in target_batches:
+                    src_ph = placeholders(len(ubatch))
+                    cited_in_fts_sql = f"""SELECT c.*, fts.rank
+                           FROM chunks_fts fts
+                           JOIN chunks c ON c.rowid = fts.rowid
+                           WHERE chunks_fts MATCH ? AND c.source_file IN ({src_ph}) {filter_clauses}
+                           ORDER BY fts.rank, {tie_break}, c.id
+                           LIMIT ?"""
+                    batch_hits = conn.execute(
+                        cited_in_fts_sql,
+                        [_restrict_to_column(_FTS_CONTENT_COLUMN, rem_body)]
+                        + ubatch
+                        + filter_params
+                        + [union_fts_limit],
+                    ).fetchall()
+                    if len(batch_hits) >= union_fts_limit:
+                        union_saturated = True
+                    union_hits.extend(batch_hits)
+                progressed_sources = False
+                if union_hits:
+                    if len(target_batches) > 1:
+                        union_hits.sort(
+                            key=lambda r: (
+                                r[-1],
+                                scope_sort_priority(r[scope_pos]),
+                                r[id_pos],
+                            )
+                        )
+                    for frow in union_hits:
+                        fsrc = frow[src_pos]
+                        cid = frow[id_pos]
+                        for p in pending_cited:
+                            if (
+                                fsrc in target_sets[p]
+                                and len(fts_by_cited[p]) < top_k
+                                and cid not in fts_seen_by_cited[p]
+                            ):
+                                fts_seen_by_cited[p].add(cid)
+                                fts_by_cited[p].append(frow)
+                                progressed_sources = True
+                if not union_saturated or not progressed_sources:
+                    break
+                underfilled = [p for p in pending_cited if len(fts_by_cited[p]) < top_k]
+                if len(underfilled) >= len(pending_cited):
+                    break
+                pending_cited = underfilled
+
+    ranked_queues: list[tuple[int, int, list]] = []
+    any_queue_multi_source = False
+    for p_idx, p in enumerate(active_cited):
+        p_srcs = sources_by_cited[p]
+        p_batches = [p_srcs[i : i + 400] for i in range(0, len(p_srcs), 400)]
+        p_queue: list = []
+        p_seen: set = set()
+        has_pin_or_fts = False
+        p_sources_used = 0
+
+        best_fts_neg_by_id: dict[object, float] = {
+            frow[id_pos]: float(frow[-1]) for frow in fts_by_cited[p] if frow[-1] != 0.0
+        }
+
+        p_pins = pins_by_cited.get(p, [])
+        p_line_entries: list[tuple[int, tuple[int, int]]] = [
+            (pin_ord, rng)  # type: ignore[misc]
+            for pin_ord, kind, rng in p_pins
+            if kind == "line"
+        ]
+        p_sym_entries: list[tuple[int, tuple[str, ...]]] = [
+            (pin_ord, sparts)  # type: ignore[misc]
+            for pin_ord, kind, sparts in p_pins
+            if kind == "sym"
+        ]
+
+        pin_subqueues: list[tuple[int, int, list]] = []
+        any_sym_reordered = False
+
+        if p_line_entries:
+            ranges_json = json.dumps([rng for _, rng in p_line_entries])
+            raw_pin_hits: list[tuple] = []
+            for sbatch in p_batches:
+                src_ph = placeholders(len(sbatch))
+                pinned_line_sql = f"""SELECT *
+                       FROM (
+                           SELECT c.*,
+                                  0.0 AS _pin_rank,
+                                  CAST(rng.key AS INTEGER) AS _rng_idx,
+                                  ROW_NUMBER() OVER (
+                                      PARTITION BY rng.key
+                                      ORDER BY {tie_break}, c.start_line, c.id
+                                  ) AS _rng_ord
+                           FROM json_each(?) AS rng
+                           JOIN chunks c
+                             ON c.source_file IN ({src_ph})
+                            AND c.start_line <= json_extract(rng.value, '$[1]')
+                            AND json_extract(rng.value, '$[0]') <= c.end_line
+                           WHERE 1=1 {filter_clauses}
+                       )
+                       WHERE _rng_ord <= ?
+                       ORDER BY _rng_ord, _rng_idx"""
+                raw_pin_hits.extend(
+                    conn.execute(
+                        pinned_line_sql,
+                        [ranges_json] + sbatch + filter_params + [top_k],
+                    ).fetchall()
+                )
+            if raw_pin_hits:
+                by_rng: dict[int, list] = {}
+                for r in raw_pin_hits:
+                    by_rng.setdefault(int(r[-2]), []).append(r[:-2])
+                for rng_idx in sorted(by_rng):
+                    rows_for_rng = by_rng[rng_idx]
+                    if len(p_batches) > 1:
+                        rows_for_rng.sort(
+                            key=lambda row: (
+                                scope_sort_priority(row[scope_pos]),
+                                row[start_pos],
+                                row[id_pos],
+                            )
+                        )
+                    pin_subqueues.append((0, p_line_entries[rng_idx][0], rows_for_rng[:top_k]))
+
+        if p_sym_entries:
+            resolved_sym_entries = [
+                (pin_ord, sparts, sym_ladder_by_parts[sparts])
+                for pin_ord, sparts in p_sym_entries
+                if sparts in sym_ladder_by_parts
+            ]
+            active_sym_batches = p_batches
+            if len(resolved_sym_entries) > 1:
+                union_sym_or = " OR ".join(
+                    f"({ladder[-1]})" for _, _, ladder in resolved_sym_entries
+                )
+                active_sym_batches = []
+                for sbatch in p_batches:
+                    src_ph = placeholders(len(sbatch))
+                    pinned_sym_probe_sql = f"""SELECT 1
+                           FROM chunks_fts fts
+                           JOIN chunks c ON c.rowid = fts.rowid
+                           WHERE chunks_fts MATCH ? AND c.source_file IN ({src_ph}) {filter_clauses}
+                           LIMIT 1"""
+                    if conn.execute(
+                        pinned_sym_probe_sql,
+                        [_restrict_to_column(_FTS_CONTENT_COLUMN, union_sym_or)]
+                        + sbatch
+                        + filter_params,
+                    ).fetchone():
+                        active_sym_batches.append(sbatch)
+            if active_sym_batches:
+                sym_fetch_limit = max(top_k * 32, 2048)
+                for pin_ord, sym_parts, sym_body_ladder in resolved_sym_entries:
+                    for sym_body in sym_body_ladder:
+                        sym_hits: list = []
+                        for sbatch in active_sym_batches:
+                            src_ph = placeholders(len(sbatch))
+                            pinned_sym_sql = f"""SELECT c.*, fts.rank
+                                   FROM chunks_fts fts
+                                   JOIN chunks c ON c.rowid = fts.rowid
+                                   WHERE chunks_fts MATCH ? AND c.source_file IN ({src_ph}) {filter_clauses}
+                                   ORDER BY fts.rank, {tie_break}, c.id
+                                   LIMIT ?"""
+                            sym_hits.extend(
+                                conn.execute(
+                                    pinned_sym_sql,
+                                    [_restrict_to_column(_FTS_CONTENT_COLUMN, sym_body)]
+                                    + sbatch
+                                    + filter_params
+                                    + [sym_fetch_limit],
+                                ).fetchall()
+                            )
+                        if sym_hits:
+                            for srow in sym_hits:
+                                scid = srow[id_pos]
+                                sneg = float(srow[-1])
+                                if sneg != 0.0 and (
+                                    scid not in best_fts_neg_by_id
+                                    or sneg < best_fts_neg_by_id[scid]
+                                ):
+                                    best_fts_neg_by_id[scid] = sneg
+                            ranked_sym, reordered = _rank_symbol_candidates(
+                                sym_hits,
+                                sym_parts,
+                                content_pos=content_pos,
+                                heading_pos=heading_pos,
+                                ctx_pos=ctx_pos,
+                                scope_pos=scope_pos,
+                                id_pos=id_pos,
+                            )
+                            if reordered:
+                                any_sym_reordered = True
+                            pin_subqueues.append((0, pin_ord, ranked_sym[:top_k]))
+                            break
+
+        if pin_subqueues:
+            merged_pins = (
+                pin_subqueues[0][2]
+                if len(pin_subqueues) == 1
+                else _merge_cited_queues(pin_subqueues, id_pos=id_pos, limit=top_k)
+            )
+            if best_fts_neg_by_id:
+                merged_pins = [
+                    (*prow[:-1], best_fts_neg_by_id[prow[id_pos]])
+                    if prow[-1] == 0.0 and prow[id_pos] in best_fts_neg_by_id
+                    else prow
+                    for prow in merged_pins
+                ]
+            if _append_unique_rows(p_queue, p_seen, merged_pins, id_pos=id_pos, limit=top_k):
+                has_pin_or_fts = True
+                p_sources_used += 2 if (any_sym_reordered or len(pin_subqueues) > 1) else 1
+
+        if _append_unique_rows(p_queue, p_seen, fts_by_cited[p], id_pos=id_pos, limit=top_k):
+            has_pin_or_fts = True
+            p_sources_used += 1
+
+        if len(p_queue) < top_k:
+            path_hits: list = []
+            for sbatch in p_batches:
+                if len(p_batches) == 1 and len(p_queue) >= top_k:
+                    break
+                src_ph = placeholders(len(sbatch))
+                cited_in_path_sql = f"""SELECT c.*, 0.0
+                       FROM chunks c
+                       WHERE c.source_file IN ({src_ph}) {filter_clauses}
+                       ORDER BY {tie_break}, c.start_line, c.id
+                       LIMIT ?"""
+                path_hits.extend(
+                    conn.execute(
+                        cited_in_path_sql,
+                        sbatch + filter_params + [top_k],
+                    ).fetchall()
+                )
+            if len(p_batches) > 1:
+                path_hits.sort(
+                    key=lambda r: (
+                        scope_sort_priority(r[scope_pos]),
+                        r[start_pos],
+                        r[id_pos],
+                    )
+                )
+            if _append_unique_rows(p_queue, p_seen, path_hits, id_pos=id_pos, limit=top_k):
+                p_sources_used += 1
+
+        if p_sources_used > 1:
+            any_queue_multi_source = True
+
+        if p_queue:
+            tier = 0 if has_pin_or_fts else (2 if p in caseless_bare_cited else 1)
+            ranked_queues.append((tier, p_idx, p_queue))
+
+    return ranked_queues, any_queue_multi_source
+
+
 class SearchOpsMixin:
     """Search, recall, context-window, and audit read operations for SqliteBackend."""
 
@@ -309,10 +1167,17 @@ class SearchOpsMixin:
             # scored 0.0 still occupies a BM25 slot and still contributes
             # positive fused relevance downstream. It has to not be retrieved.
             #
-            # The fallback keeps filename lookup working — typing a file's name
-            # still finds that file's chunks — but only once nothing in any
-            # chunk's *content* matches, so a path can never outrank prose.
-            # The column holds only that name (``fts_source_text``): with the
+            # For ordinary queries without an explicit file/path citation, the
+            # ``source_file`` FTS fallback keeps bare stem lookup working —
+            # typing a file's stem still finds that file's chunks — only once
+            # nothing in any chunk's *content* matches, so a stem match never
+            # outranks prose. When a query explicitly cites a file with a
+            # recognized extension (see the cited-path two-leg block below),
+            # ``bm25_path_fallback=True`` instead resolves visible
+            # ``chunks.source_file`` paths on segment boundaries and interleaves
+            # cited-file chunks 1:1 with citing content hits (ranking content
+            # hits ahead of weak caseless bare-filename path-only rows).
+            # The FTS column holds only the stem (``fts_source_text``): with the
             # whole path, a word of the memory dir's root, or the extension,
             # matched every chunk under it and returned them all (#3208).
             # No weights are needed either way: under a column-qualified MATCH
@@ -340,19 +1205,51 @@ class SearchOpsMixin:
             # the query once per expression, which for a morphological backend
             # is the expensive half of the call.
             tokenizer = self._fts_tokenizer
-            and_body = _fts.tokenize_for_fts(query, for_query=True, tokenizer=tokenizer)
-            or_body = _fts.tokenize_for_fts(query, for_query=True, use_or=True, tokenizer=tokenizer)
-            bodies = [and_body] if or_body == and_body else [and_body, or_body]
+            bodies = _fts_bodies(query, tokenizer=tokenizer)
             # A backend built with ``bm25_path_fallback=False`` never reaches
-            # the path column. Its rows' file names are the owner's
-            # bookkeeping, not names a user types, but one can still spell a
-            # word (langchain-memtomem's key ``V`` encodes to ``sky``), and the
-            # fallback would return that row for it (#3205).
+            # the path column or cited-path matching. Its rows' file names are
+            # the owner's bookkeeping, not names a user types, but one can
+            # still spell a word (langchain-memtomem's key ``V`` encodes to
+            # ``sky``), and path matching would return that row for it (#3205).
             columns = (
                 (_FTS_CONTENT_COLUMN, _FTS_SOURCE_COLUMN)
                 if self._bm25_path_fallback
                 else (_FTS_CONTENT_COLUMN,)
             )
+            cited_paths: tuple[str, ...] = ()
+            cited_occurrences: tuple[CitedOccurrence, ...] = ()
+            cited_remaining_query = ""
+            sym_ladder_by_parts: dict[tuple[str, ...], list[str]] = {}
+            rem_bodies: list[str] = []
+            content_fallback_bodies: list[str] = []
+            if self._bm25_path_fallback:
+                cited, cited_occurrences = parse_query_citation_occurrences(query)
+                cited_paths = cited.paths
+                if cited_paths:
+                    cited_remaining_query = cited.remaining_query
+                    if cited_remaining_query:
+                        rem_bodies = _fts_bodies(cited_remaining_query, tokenizer=tokenizer)
+                    if cited.content_query:
+                        content_fallback_bodies = _fts_bodies(
+                            cited.content_query, tokenizer=tokenizer
+                        )
+                    for occ in cited_occurrences:
+                        if occ.sym_parts and occ.sym_parts not in sym_ladder_by_parts:
+                            exact_sym_body = " ".join(
+                                '"' + part.replace('"', '""') + '"' for part in occ.sym_parts
+                            )
+                            sym_b = _fts_bodies(" ".join(occ.sym_parts), tokenizer=tokenizer)
+                            ladder = list(dict.fromkeys(b for b in (exact_sym_body, *sym_b) if b))
+                            if ladder:
+                                sym_ladder_by_parts[occ.sym_parts] = ladder
+            col_pos = getattr(self, "_chunk_column_positions", {})
+            id_pos = col_pos.get("id", 0)
+            content_pos = col_pos.get("content", 1)
+            src_pos = col_pos.get("source_file", 3)
+            heading_pos = col_pos.get("heading_hierarchy", 4)
+            start_pos = col_pos.get("start_line", 6)
+            scope_pos = col_pos.get("scope", 21)
+            ctx_pos = col_pos.get("retrieval_context", 25)
 
             def _query(conn: sqlite3.Connection) -> list:
                 if probe_frag:
@@ -390,35 +1287,155 @@ class SearchOpsMixin:
                        WHERE chunks_fts MATCH ? {ns_clause} {scope_clause} {metadata_clause} {source_clause} {_VISIBLE_SOURCE_C}
                        ORDER BY fts.rank, {tie_break}, c.id
                        LIMIT ?"""
-                rows: list = []
-                for column in columns:
-                    for body in bodies:
-                        rows = conn.execute(
-                            sql,
-                            [_restrict_to_column(column, body)]
-                            + ns_params
-                            + scope_params
-                            + metadata_params
-                            + source_params
-                            + [top_k],
-                        ).fetchall()
+                filter_params = ns_params + scope_params + metadata_params + source_params
+                if not cited_paths:
+                    rows: list = []
+                    for column in columns:
+                        for body in bodies:
+                            rows = conn.execute(
+                                sql,
+                                [_restrict_to_column(column, body)] + filter_params + [top_k],
+                            ).fetchall()
+                            if rows:
+                                break
                         if rows:
                             break
-                    if rows:
+                    return rows
+
+                # Cited-path two-leg retrieval (gated on ``_bm25_path_fallback``):
+                # 1. Resolve each cited path against distinct *visible, filter-passing*
+                #    stored ``source_file`` values (exact case first, falling back to
+                #    caseless comparison and ``/``-aligned spaced directory/filename
+                #    suffixes when no visible exact-case source matches). Out-of-scope
+                #    or held files never shadow visible ones, and when no visible file
+                #    matches, all cited-file queries are skipped outright.
+                # 2. Content leg finds notes/code mentioning the query terms (plus the
+                #    coordinate/postposition-stripped ``content_query`` fallback).
+                # 3. Build an ordered candidate queue per cited path (paired ``:line`` /
+                #    ``#Lstart-end`` chunks -> paired ``::Symbol`` chunks -> remaining-term
+                #    FTS chunks -> path-only chunks across all 400-source batches) and
+                #    merge queues round-robin so every cited path gets at least one slot
+                #    before any single wide range or large file consumes ``top_k``.
+                # 4. When both legs hit (or multiple queries merge on one leg), emit
+                #    strictly descending rank-ordered scores so downstream boost stages
+                #    never invert BM25 rank order.
+                filter_clauses = (
+                    f"{ns_clause} {scope_clause} {metadata_clause} "
+                    f"{source_clause} {_VISIBLE_SOURCE_C}"
+                )
+                candidate_sources = _query_cited_candidate_sources(
+                    conn,
+                    cited_paths,
+                    filter_clauses=filter_clauses,
+                    filter_params=filter_params,
+                )
+                resolved = _resolve_cited_sources(
+                    cited_paths,
+                    candidate_sources,
+                    query,
+                    cited_remaining_query,
+                    occurrences=cited_occurrences,
+                )
+                sources_by_cited = resolved.sources_by_cited
+                effective_rem_bodies = [] if resolved.clear_remaining_query else rem_bodies
+                excluded_content_sources = list(
+                    dict.fromkeys(
+                        src
+                        for p, srcs in sources_by_cited.items()
+                        if p not in resolved.caseless_bare_cited or not effective_rem_bodies
+                        for src in srcs
+                    )
+                )
+                content_rows, content_queries_with_hits = _query_cited_content_leg(
+                    conn,
+                    bodies=bodies,
+                    content_fallback_bodies=content_fallback_bodies,
+                    excluded_sources=excluded_content_sources,
+                    skip_content_or=resolved.clear_remaining_query,
+                    filter_clauses=filter_clauses,
+                    tie_break=tie_break,
+                    filter_params=filter_params,
+                    id_pos=id_pos,
+                    top_k=top_k,
+                )
+
+                active_cited = list(sources_by_cited)
+                file_rows: list = []
+                ranked_queues: list[tuple[int, int, list]] = []
+                any_queue_multi_source = False
+                if active_cited and top_k > 0:
+                    ranked_queues, any_queue_multi_source = _query_cited_file_queues(
+                        conn,
+                        active_cited=active_cited,
+                        sources_by_cited=sources_by_cited,
+                        caseless_bare_cited=resolved.caseless_bare_cited,
+                        pins_by_cited=resolved.pins_by_cited,
+                        sym_ladder_by_parts=sym_ladder_by_parts,
+                        effective_rem_bodies=effective_rem_bodies,
+                        filter_clauses=filter_clauses,
+                        tie_break=tie_break,
+                        filter_params=filter_params,
+                        id_pos=id_pos,
+                        content_pos=content_pos,
+                        src_pos=src_pos,
+                        heading_pos=heading_pos,
+                        start_pos=start_pos,
+                        scope_pos=scope_pos,
+                        ctx_pos=ctx_pos,
+                        top_k=top_k,
+                    )
+                    file_rows = _merge_cited_queues(ranked_queues, id_pos=id_pos, limit=top_k)
+
+                if file_rows or content_rows:
+                    return _combine_cited_legs(
+                        file_rows,
+                        content_rows,
+                        id_pos=id_pos,
+                        limit=top_k,
+                        content_first=(
+                            bool(effective_rem_bodies)
+                            and bool(ranked_queues)
+                            and all(item[0] == 2 for item in ranked_queues)
+                        ),
+                        rescore_file_only=(
+                            len(ranked_queues) > 1
+                            or any_queue_multi_source
+                            or any(r[-1] == 0.0 for r in file_rows)
+                        ),
+                        rescore_content_only=content_queries_with_hits > 1,
+                    )
+
+                fallback_rows: list = []
+                for body in bodies:
+                    fallback_rows = conn.execute(
+                        sql,
+                        [_restrict_to_column(_FTS_SOURCE_COLUMN, body)] + filter_params + [top_k],
+                    ).fetchall()
+                    if fallback_rows:
                         break
-                return rows
+                return fallback_rows
 
             rows = await self._run_read_in_thread(db, _query)
 
-        return [
-            SearchResult(
-                chunk=self._row_to_chunk(row[:-1]),
-                score=abs(row[-1]),
-                rank=rank_idx + 1,
-                source="bm25",
+        results: list[SearchResult] = []
+        for rank_idx, row in enumerate(rows):
+            tail = row[-1]
+            final_score = abs(float(tail))
+            orig_raw = getattr(tail, "raw_score", None)
+            results.append(
+                SearchResult(
+                    chunk=self._row_to_chunk(row[:-1]),
+                    score=final_score,
+                    rank=rank_idx + 1,
+                    source="bm25",
+                    raw_score=(
+                        float(orig_raw)
+                        if (orig_raw is not None and float(orig_raw) != final_score)
+                        else None
+                    ),
+                )
             )
-            for rank_idx, row in enumerate(rows)
-        ]
+        return results
 
     @property
     def dense_enabled(self) -> bool:

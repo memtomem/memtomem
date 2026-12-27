@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import json
 import math
+import shutil
 import tempfile
 import time
 from collections import defaultdict
@@ -133,6 +134,11 @@ EVAL_CASES: tuple[CodeEvalCase, ...] = (
         query="code_refs.py::CodeVerifier",
         expected_rel_paths=("src/tools/code_refs.py",),
     ),
+    # Note: ``src/research/pipeline.py`` is a pure path segment-boundary distractor
+    # (its path ends with the character substring ``search/pipeline.py`` after ``re``)
+    # and deliberately does not mention ``search/pipeline.py`` in its body text; code
+    # or notes whose *content* explicitly cites ``search/pipeline.py`` are legitimately
+    # eligible via the content leg (tested separately in ``test_code_path_and_subtoken_search.py``).
     CodeEvalCase(
         case_id="axis4_subpath_with_citing_notes",
         axis="axis4_path_citations",
@@ -257,11 +263,17 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
     """Index ``code_search_v1`` and compute per-axis Recall@5, MRR@10, nDCG@10."""
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
+        corpus_dir = tmp / "corpus"
+        shutil.copytree(
+            CORPUS_ROOT,
+            corpus_dir,
+            ignore=shutil.ignore_patterns(".*.lock"),
+        )
         embedder = _DeterministicEmbedder()
         if bounded:
             tok_path = _make_byte_tokenizer(tmp / "tokenizer.json")
             idx_cfg = IndexingConfig(
-                memory_dirs=[str(CORPUS_ROOT)],
+                memory_dirs=[str(corpus_dir)],
                 hard_max_chunk_tokens=384,
                 chunk_tokenizer_path=str(tok_path),
                 chunk_context_tokens=96,
@@ -272,7 +284,7 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
             )
         else:
             idx_cfg = IndexingConfig(
-                memory_dirs=[str(CORPUS_ROOT)],
+                memory_dirs=[str(corpus_dir)],
                 max_chunk_tokens=250,
                 target_chunk_tokens=200,
                 min_chunk_tokens=40,
@@ -280,12 +292,13 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
         storage = SqliteBackend(
             StorageConfig(sqlite_path=tmp / "eval.db"),
             dimension=embedder.dimension,
+            fts_tokenizer="unicode61",
         )
         await storage.initialize()
         pipeline: SearchPipeline | None = None
         try:
             engine = IndexEngine(storage, embedder, idx_cfg)
-            stats = await engine.index_path(CORPUS_ROOT, path_scope="explicit")
+            stats = await engine.index_path(corpus_dir, path_scope="explicit")
             pipeline = SearchPipeline(
                 storage,
                 embedder,
@@ -311,7 +324,7 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
                 latencies_ms.append(elapsed_ms)
 
                 top_slice = results[:top_k]
-                top_rels = [_rel_path(r.chunk.metadata.source_file, CORPUS_ROOT) for r in top_slice]
+                top_rels = [_rel_path(r.chunk.metadata.source_file, corpus_dir) for r in top_slice]
                 forbidden_hit = any(rel in case.forbidden_rel_paths for rel in top_rels)
 
                 if case.expect_zero_hits:
@@ -326,7 +339,7 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
                     }
                 else:
                     gains_10 = [
-                        1.0 if _result_matches_case(r, case, CORPUS_ROOT) else 0.0
+                        1.0 if _result_matches_case(r, case, corpus_dir) else 0.0
                         for r in results[:10]
                     ]
                     hit_at_5 = any(gains_10[:top_k]) and not forbidden_hit
@@ -420,7 +433,11 @@ async def evaluate_skewed_dense_store(
 
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
-        storage = SqliteBackend(StorageConfig(sqlite_path=tmp / "skewed.db"), dimension=8)
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp / "skewed.db"),
+            dimension=8,
+            fts_tokenizer="unicode61",
+        )
         await storage.initialize()
         try:
             prose_count = total_chunks - rare_code_chunks

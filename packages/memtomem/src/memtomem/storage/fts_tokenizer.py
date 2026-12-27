@@ -31,6 +31,74 @@ _FTS5_KEYWORDS = frozenset({"AND", "OR", "NOT"})
 
 TOKENIZERS = ("unicode61", "kiwipiepy")
 
+# 2-PUA sentinel separating the primary tokenized FTS body from extracted
+# camelCase/PascalCase/ACRONYMCase subtokens. ``unicode61`` indexes U+E000 and
+# U+E001 as distinct Private Use Area token characters, placing non-matching
+# separator tokens between the primary body and every subtoken so adjacent
+# subtokens are never adjacent FTS5 phrase positions (preventing false phrase
+# matches such as ``"bar.Chunker"`` or ``"Verifier HTML"``).
+_SUBTOKEN_SENTINEL = "\n\ue000\ue001 "
+_SUBTOKEN_SEP = " \ue000 "
+
+_CAMEL_WORD_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?![A-Za-z0-9])")
+_CAMEL_PART_RE = re.compile(
+    r"[A-Z]{2,}[0-9]*s(?=[A-Z][a-z]|$)"
+    r"|[A-Z][0-9]+[a-z]+(?=[A-Z]|$)"
+    r"|[A-Z]+(?=[A-Z][a-z])"
+    r"|[A-Z]?[a-z]+(?:[0-9]+[a-z]+)*[0-9]*"
+    r"|[A-Z]+[0-9]*"
+    r"|[0-9]+"
+)
+_MID_DIGIT_LOWER_RE = re.compile(r"[0-9][a-z]{2,}|[A-Za-z][0-9][a-z][0-9]")
+_NUMERONYM_RE = re.compile(r"(?i)(?:i18n|l10n|a11y|o11y|k8s)")
+
+
+def extract_camel_subtokens(text: str) -> list[str]:
+    """Extract lowercased subtokens from camelCase, PascalCase, and ACRONYMCase words.
+
+    Pure-regex and dependency-free so startup FTS migrations can derive the exact
+    same subtoken tail without importing or invoking ``kiwipiepy``. Every mixed-case
+    alphabetic identifier of 3..96 characters and 2..14 parts (including ``Http`` /
+    ``Html`` / ``Xml`` names, coordinate names like ``xAxisYAxis`` or ``getXAndY``,
+    short-part names like ``getUserById``, and long test class names) is indexed
+    without vowel or single-letter heuristics. ``snake_case`` words are skipped
+    because ``unicode61`` and ``kiwipiepy`` split underscores natively; plural
+    acronyms (``LLMs``, ``URLs``, ``APIs``, ``PRs``) and numeronyms (``I18n``,
+    ``K8s``) stay single units; and digit-bearing tokens with 3+ numeric parts or
+    encoded digit-letter runs (hex literals, JWTs, base64 blobs) are skipped. For
+    3+ part compounds (e.g. ``HTMLHeaderParser``), up to four trailing multi-part
+    suffixes (``headerparser``) are also emitted so camelCase suffix queries match
+    via FTS5 prefix terms without altering query tokenization.
+    """
+    if not text:
+        return []
+    seen: dict[str, None] = {}
+    for m in _CAMEL_WORD_RE.finditer(text):
+        word = m.group(0)
+        if len(word) < 3 or len(word) > 96 or word.islower() or word.isupper():
+            continue
+        parts = _CAMEL_PART_RE.findall(word)
+        if len(parts) < 2 or len(parts) > 14:
+            continue
+        if not word.isalpha():
+            digit_parts = sum(1 for p in parts if any(c.isdigit() for c in p))
+            if digit_parts >= 3:
+                continue
+            if _MID_DIGIT_LOWER_RE.search(_NUMERONYM_RE.sub("", word)):
+                continue
+        lower_parts = [p.lower() for p in parts]
+        for lp in lower_parts:
+            if len(lp) >= 2 and not lp.isdigit():
+                seen[lp] = None
+        if len(lower_parts) >= 3:
+            start_idx = max(1, len(lower_parts) - 5)
+            for idx in range(start_idx, len(lower_parts) - 1):
+                suffix = "".join(lower_parts[idx:])
+                if len(suffix) >= 2 and not suffix.isdigit():
+                    seen[suffix] = None
+    return list(seen)
+
+
 # The loaded analyser, shared by every backend that tokenizes with kiwipiepy:
 # it is expensive to build and holds no per-database state.
 _kiwi_instance = None
@@ -127,18 +195,28 @@ def tokenize_for_fts(
         return text
 
     validate_tokenizer(tokenizer)
+    clean = (
+        text.replace("\ue000", " ").replace("\ue001", " ")
+        if ("\ue000" in text or "\ue001" in text)
+        else text
+    )
     if tokenizer == "kiwipiepy" and _get_kiwi() is not None:
-        tokens = _kiwi_tokenize(text)
+        tokens = _kiwi_tokenize(clean)
         if for_query:
             parts = [_format_query_token(t) for t in tokens]
             joiner = " OR " if use_or else " "
             return joiner.join(parts)
-        return " ".join(tokens)
+        base = " ".join(tokens)
+    else:
+        # unicode61: pass-through for insertion, prefix-wildcard for query
+        if for_query:
+            return _apply_prefix_wildcard(clean, use_or=use_or)
+        base = clean
 
-    # unicode61: pass-through for insertion, prefix-wildcard for query
-    if for_query:
-        return _apply_prefix_wildcard(text, use_or=use_or)
-    return text
+    subtokens = extract_camel_subtokens(clean)
+    if not subtokens:
+        return base
+    return f"{base}{_SUBTOKEN_SENTINEL}{_SUBTOKEN_SEP.join(subtokens)}"
 
 
 def _apply_prefix_wildcard(text: str, *, use_or: bool = False) -> str:

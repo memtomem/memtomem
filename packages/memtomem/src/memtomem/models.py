@@ -528,6 +528,12 @@ class SearchResult:
     # carries it too. Surfaced in ``output_format="structured"``
     # payloads only — irrelevant to compact/verbose text formats.
     via_session_summary: bool = False
+    # Pre-rescoring retrieval magnitude when monotonic rank rescoring altered
+    # ``score`` (for example, synthetic ``0.0`` path/line-pin rows merged with
+    # strong FTS hits). Threshold gates calibrated against raw FTS5 BM25 scores
+    # consult this when present so synthetic rank ordering never promotes
+    # unrelated rows past ``expansion_score_threshold``.
+    raw_score: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
