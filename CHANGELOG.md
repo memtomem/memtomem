@@ -196,6 +196,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
+  `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
+  --help` and the guides advised `mm context sync` without `--include`. Run as printed, it pushed
+  none of the artifacts, and where `.memtomem/context.md` has sections it could replace the
+  `CLAUDE.md`, `AGENTS.md` and other instruction files it found. They now print, for example,
+  `mm context sync --include=agents --scope user`. `mm context migrate … --to project_local` no
+  longer advises a sync, because that tier has no runtime fan-out.
+
+- **Advice about an embedding mismatch agrees with what the reset refuses (#4458).** While a
+  config file cannot be used, the indexing errors, `mem_status`, `mem_watchdog` and the banner in
+  `mm web` name that file instead of `mm embedding-reset --mode apply-current`. The refused reset
+  now says not to repeat it when the repaired file restores the stored settings; following the old
+  text deleted valid vectors. The banner in `mm web` judges the configuration as it is after a
+  reload, says when a restart is needed, and no longer opens the confirmation for a reset that
+  would be refused. `mem_watchdog` offers `revert_to_stored` only when the store records which
+  model it was built with, and says that the reset deletes all vectors.
+
 - **`mm memory doctor --fix --apply` no longer removes a live pointer line when the index holds a
   Unicode line separator (#4469).** After a U+2028, U+2029, U+0085, vertical tab, form feed or
   U+001C to U+001E, the command counted one line more than the Markdown parser does. The number of
@@ -644,7 +661,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   error and the write refusal itself. The Web UI banner says the same and hides its Reset button,
   and `GET /api/embedding-status` reports `changed_while_open`. The same holds when a mismatch that
   was there at startup is followed by another change. A mismatch that is still the one found at
-  startup keeps its advice. The reset itself is not refused from such a process (#4465).
+  startup keeps its advice. A reset from such a process is refused and changes nothing (#4465): the
+  store is checked under the write lock, also when no write was refused before.
 
 - **A configured path with an unknown `~user` is reported with its setting (#4421).** `mm init` and the
   config loader said only "Could not determine home directory." when they checked such a path. For

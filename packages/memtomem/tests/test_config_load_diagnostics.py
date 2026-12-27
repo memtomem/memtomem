@@ -613,7 +613,12 @@ class TestUnusableFilesAreRecorded:
         assert refusal is not None
         assert "config.d/10-a.json: not valid JSON: " in refusal
         assert "; [embedding] in config.json: not a JSON object." in refusal
-        assert "Fix each file named here, then retry." in refusal
+        # Restoring the stored model needs no reset, so the retry is conditional (#4458).
+        assert refusal.endswith(
+            "Fix each file named here. If that restores the stored settings, restart any "
+            "running server and do not reset. Otherwise retry."
+        )
+        assert _cfg.rejected_embedding_files(cfg) == ["config.d/10-a.json", "config.json"]
         assert str(config_d_dir) not in refusal
 
     def test_the_status_warning_for_a_whole_file(
