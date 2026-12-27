@@ -46,7 +46,7 @@ It asks no questions and needs no administrator rights. If [uv](https://docs.ast
 - It indexes the memory files Claude Code and Codex CLI already keep, or writes one first note.
 - It connects each agent it finds: Claude Code, Codex CLI, Cursor, Antigravity CLI, OpenCode, Kimi Code, Hermes Agent, and OpenClaw.
 
-The first run downloads about 580 MB (Linux, arm64), of which the semantic search model is about 330 MB. If the model can't be downloaded, setup uses keyword search, and `mm setup` turns semantic search on later. To skip the model, add `-s -- --preset minimal` after `sh`. To disconnect the agents again, run `mm setup --undo`; for some agents it prints a command for you to run. Alpine Linux isn't supported.
+The first run downloads about 580 MB (Linux, arm64), of which the semantic search model is about 330 MB. If the model can't be downloaded, setup uses keyword search and prints the commands that turn semantic search on later. To skip the model, add `-s -- --preset minimal` after `sh`. To disconnect the agents again, run `mm setup --undo`; for some agents it prints a command for you to run. Alpine Linux isn't supported.
 
 To do the same steps yourself, install [uv](https://docs.astral.sh/uv/getting-started/installation/) first. It includes `uvx`, which the plugins use to start the memtomem server. Install and sign in to your coding agent ([Claude Code](https://code.claude.com/docs/en/quickstart), [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)). Then install the `mm` CLI.
 

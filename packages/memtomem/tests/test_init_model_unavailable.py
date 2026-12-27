@@ -7,22 +7,21 @@ included, because the E5 tokenizer is needed at startup.
 
 from __future__ import annotations
 
-import errno
 import http.server
 import json
 import os
+import shlex
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from _subprocess_env import subprocess_env
 
-from memtomem.cli import _model_check, _setup_state
+from memtomem.cli import _model_check
 
 from .test_init_embedding_switch_next_steps import (
     _store_state,
@@ -60,14 +59,7 @@ def test_blocked_model_leaves_a_working_keyword_store(home: Path, blocked: None)
     assert result.exit_code == 0, result.output
     assert "Setup complete!" not in result.output
     assert f"Semantic search is off: {BLOCKED}." in result.output
-    assert "'mm setup'" in result.output
     assert _config(home)["embedding"]["provider"] == "none"
-    pending = _setup_state.read_setup_state()["pending_model"]
-    assert (pending["provider"], pending["model"], pending["dimension"]) == (
-        "onnx",
-        "multilingual-e5-small",
-        384,
-    )
     _round_trip(store)
     mismatch, _coverage = _store_state()
     assert mismatch is None
@@ -87,115 +79,77 @@ def test_an_empty_store_stamped_for_the_model_is_restamped(home: Path) -> None:
     assert _store_state()[0] is None
 
 
-def _after_the_check(monkeypatch: pytest.MonkeyPatch, act: Callable[[], None]) -> None:
-    """Run *act* in another connection once the store's stamp has been read."""
-    from memtomem.storage.sqlite_backend import SqliteBackend
-
-    real = SqliteBackend.read_embedding_stamp_fresh
-    done: list[bool] = []
-
-    async def then_act(self: SqliteBackend) -> dict:
-        stamp = await real(self)
-        if not done:
-            done.append(True)
-            with ThreadPoolExecutor(1) as other:
-                other.submit(act).result()
-        return stamp
-
-    monkeypatch.setattr(SqliteBackend, "read_embedding_stamp_fresh", then_act)
+def printed_commands(output: str) -> list[list[str]]:
+    """The arguments of each command printed for turning semantic search on."""
+    lines = output.split("run these in order", 1)[1].splitlines()[1:]
+    return [shlex.split(line)[1:] for line in lines if line.startswith("    mm ")]
 
 
-def test_a_store_filled_while_init_looks_at_it_is_not_reset(
-    home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
+@pytest.mark.parametrize("stop_after", [None, 1, 2, 3])
+@pytest.mark.parametrize("notes", [True, False])
+def test_the_printed_commands_turn_semantic_search_on(
+    home: Path, offline_embedder: None, notes: bool, stop_after: int | None
 ) -> None:
-    """An agent's server stores a memory after init found the store empty."""
+    """With and without memories, and started over after stopping at any step."""
     store = Store(home)
-    assert store.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
-    _create_store()
-    before = (home / ".memtomem/config.json").read_bytes()
-    monkeypatch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
-    with monkeypatch.context() as patch:
-        _after_the_check(patch, lambda: _create_store(with_chunk=True))
-        result = store.init("--preset", "english")
-
-    assert result.exit_code == 1
-    assert "'mm init' again to keep that model" in result.output
-    assert (home / ".memtomem/config.json").read_bytes() == before
-    assert "pending_model" not in _setup_state.read_setup_state()
-    assert _store_state() == (None, {"total": 1, "with_dense": 1})
-    added = _mm("add", "purple walrus deploys")
-    assert added.exit_code == 0, added.output
-
-    again = store.init("--provider", "onnx", "--model", "bge-m3")
-
-    assert again.exit_code == 0, again.output
-    assert "its settings are kept" in again.output
-
-
-class Killed(BaseException):
-    pass
-
-
-def _broken_save(error: BaseException, *, saved: bool) -> Callable[..., None]:
-    from memtomem.config import _atomic_write_json
-
-    def save(path: Path, data: dict) -> None:
-        if saved:
-            _atomic_write_json(path, data)
-        raise error
-
-    return save
-
-
-def test_a_full_disk_leaves_the_settings_and_the_store_as_they_were(
-    home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None
-) -> None:
-    store = Store(home)
-    assert store.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
-    _create_store()
-    before = (home / ".memtomem/config.json").read_bytes()
-    monkeypatch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
-    with monkeypatch.context() as patch:
-        full = OSError(errno.ENOSPC, "No space left on device")
-        patch.setattr("memtomem.config._atomic_write_json", _broken_save(full, saved=False))
-        result = store.init("--preset", "english")
-
-    assert result.exit_code == 1
-    assert "No space left on device" in result.output and "again" in result.output
-    assert (home / ".memtomem/config.json").read_bytes() == before
-    assert _store_state()[0] is None
-    assert _mm("add", "purple walrus deploys").exit_code == 0
-
-
-@pytest.mark.parametrize("loads", [True, False])
-def test_setup_repairs_an_init_killed_between_the_settings_and_the_store(
-    home: Path, monkeypatch: pytest.MonkeyPatch, offline_embedder: None, loads: bool
-) -> None:
-    store = Store(home)
-    assert store.init("--provider", "onnx", "--model", "bge-m3").exit_code == 0
-    _create_store()
-    with monkeypatch.context() as patch:
+    options = ("--top-k", "7", "--namespace", "mine", "--auto-ns", "--decay")
+    with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
-        patch.setattr("memtomem.config._atomic_write_json", _broken_save(Killed(), saved=True))
-        with pytest.raises(Killed):
-            store.init("--provider", "onnx", "--model", "bge-m3")
-    assert _config(home)["embedding"]["provider"] == "none"
-    assert _store_state()[0] is not None
-    refused = _mm("add", "purple walrus deploys")
-    assert "0 chunks indexed" in refused.output and "embedding-reset" in refused.output
-
-    monkeypatch.setattr(
-        _model_check, "local_model_problem", lambda *_a, **_k: None if loads else BLOCKED
-    )
-    result = _mm("setup", "--no-agents")
-
+        result = store.init("--provider", "onnx", "--model", "bge-m3", *options)
     assert result.exit_code == 0, result.output
-    assert _config(home)["embedding"]["provider"] == ("onnx" if loads else "none")
-    assert _store_state()[0] is None
-    added = _mm("add", "orange heron sings")
-    assert added.exit_code == 0 and "0 chunks" not in added.output
-    # What was added in between is found too.
+    if notes:
+        _round_trip(store)
+    else:
+        _create_store()
+    before = _config(home)
+    commands = printed_commands(result.output)
+    assert [command[0] for command in commands] == ["init", "embedding-reset", "index"]
+
+    for command in [*commands[: stop_after or 0], *commands]:
+        done = _mm(*command)
+        assert done.exit_code == 0, (command, done.output)
+
+    after = _config(home)
+    assert after.pop("embedding")["model"] == "bge-m3"
+    before.pop("embedding")
+    assert after == before
+    mismatch, coverage = _store_state()
+    assert mismatch is None
+    assert coverage == {"total": int(notes), "with_dense": int(notes)}
+    _round_trip(store)
+
+
+def test_the_printed_commands_change_nothing_while_the_model_is_blocked(
+    home: Path, blocked: None
+) -> None:
+    store = Store(home)
+    commands = printed_commands(store.init("--preset", "english").output)
+    _round_trip(store)
+    before = _config(home)
+
+    for command in commands:
+        done = _mm(*command)
+        assert done.exit_code == 0, (command, done.output)
+
+    assert _config(home) == before
     assert "purple walrus deploys" in _mm("search", "walrus").output
+
+
+def test_a_store_of_another_model_stops_init_before_it_saves(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(home)
+    assert store.init("--provider", "ollama", "--model", "bge-m3").exit_code == 0
+    _create_store(with_chunk=True)
+    before = (home / ".memtomem/config.json").read_bytes()
+    monkeypatch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
+
+    result = store.init("--preset", "english")
+
+    assert result.exit_code == 1
+    assert "holds vectors of ollama/bge-m3, so no settings were changed" in result.output
+    assert (home / ".memtomem/config.json").read_bytes() == before
+    assert _store_state() == (None, {"total": 1, "with_dense": 1})
 
 
 def test_a_store_with_dense_chunks_keeps_its_model(home: Path) -> None:
@@ -207,21 +161,8 @@ def test_a_store_with_dense_chunks_keeps_its_model(home: Path) -> None:
         result = store.init("--provider", "onnx", "--model", "bge-m3")
 
     assert result.exit_code == 0, result.output
-    assert "This store already uses a semantic search model" in result.output
+    assert "This store already uses that model" in result.output
     assert _config(home)["embedding"]["model"] == "bge-m3"
-    assert "pending_model" not in _setup_state.read_setup_state()
-
-
-def test_a_later_successful_init_clears_the_pending_model(home: Path) -> None:
-    store = Store(home)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(_model_check, "local_model_problem", lambda *_a, **_k: BLOCKED)
-        store.init("--preset", "english")
-    assert _setup_state.setup_state_path().exists()
-
-    store.init("--preset", "minimal")
-
-    assert not _setup_state.setup_state_path().exists()
 
 
 def test_a_model_chosen_by_the_environment_is_left_alone(

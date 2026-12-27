@@ -825,7 +825,6 @@ READERS: dict[str, tuple[str, str | None]] = {
     "web/routes/chunks.py::similar_chunks": ("hands", "_similar_mismatch_detail"),
     # One-shot commands: they open the store themselves, so what they report was
     # there at open.
-    "cli/_embedding_identity.py::_stamp_store": ("opens", None),
     "cli/embedding_cmd.py::_run_initialized": ("opens", None),
     "cli/init_cmd.py::_check_embedding_mismatch": ("opens", None),
     # Print no remedy: a gate, a flag, or the startup snapshot.

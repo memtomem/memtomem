@@ -1749,17 +1749,11 @@ def _emit_mcp_paste_hints() -> None:
 def _fall_back_when_model_unavailable(state: dict) -> None:
     """Set up keyword search when the chosen local model cannot be loaded.
 
-    Runs before ``config.json`` is written: a store saved with a model that
-    cannot be downloaded fails every add and search, keyword search included.
-    The identity saved is ``none``, so the store is stamped as holding no
-    vectors and nothing is ever written under a model that did not produce it.
-    ``mm setup`` (or ``mm init`` with the same preset) turns the model on later
-    through the ordinary switch.
-
-    A store that already holds vectors keeps the chosen
-    model: another identity would ask for a reset that deletes its vectors.
+    A store that already holds vectors is not given another model here: with the
+    same model the settings stay as chosen, with another one nothing is saved.
     """
     from memtomem.cli import _model_check
+    from memtomem.embedding.aliases import approx_size_mb, format_size, resolve_embedder_id
 
     state.pop("_model_fallback", None)
     if (state.get("provider") or "").lower() != "onnx" or _model_check.model_set_by_environment():
@@ -1769,8 +1763,6 @@ def _fall_back_when_model_unavailable(state: dict) -> None:
     model, dimension = state["model"], state["dimension"]
     download = not state["non_interactive"] or state.get("_download_model", False)
     if download and not _model_check.model_cached(model):
-        from memtomem.embedding.aliases import approx_size_mb, format_size, resolve_embedder_id
-
         size = approx_size_mb(resolve_embedder_id(model))
         about = f" (about {format_size(size)}, once)" if size else ""
         click.echo(f"  Downloading the semantic search model {model}{about}.")
@@ -1781,31 +1773,76 @@ def _fall_back_when_model_unavailable(state: dict) -> None:
 
     click.secho(f"  The semantic search model {model} is not available: {reason}.", fg="yellow")
     try:
-        keep = _model_check.store_holds_vectors(Path(state["db_path"]).expanduser())
+        stored = _model_check.model_of_stored_vectors(Path(state["db_path"]).expanduser())
     except (OSError, RuntimeError, ValueError):
-        keep = True
-    if keep:
+        stored = ("", "")
+    if stored is None:
+        click.secho("  Setting up keyword search instead; it works without the model.", fg="yellow")
+        click.echo()
+        state["_model_fallback"] = {"model": model, "reason": reason}
+        state["provider"], state["model"], state["dimension"] = "none", "", 0
+        return
+    if stored[0] == "onnx" and resolve_embedder_id(stored[1]) == resolve_embedder_id(model):
         click.secho(
-            "  This store already uses a semantic search model, so its settings are kept. "
+            "  This store already uses that model, so its settings are kept. "
             "Adding and searching fail until the model can be loaded; then run "
             f"'{_cli_command(state, 'warmup')}'.",
             fg="yellow",
         )
         return
-    click.secho(
-        "  Setting up keyword search instead; saving and searching memories work without it. "
-        f"Run '{_cli_command(state, 'setup')}' when the model can be downloaded to turn "
-        "semantic search on.",
-        fg="yellow",
+    used = scrub_text("/".join(stored)) if all(stored) else "a model that could not be read"
+    raise click.ClickException(
+        f"The store holds vectors of {used}, so no settings were changed. Run this again when "
+        f"{model} can be downloaded, or choose the model the store uses."
     )
-    click.echo()
-    state["_model_fallback"] = {
-        "provider": "onnx",
-        "model": model,
-        "dimension": dimension,
-        "reason": reason,
-    }
-    state["provider"], state["model"], state["dimension"] = "none", "", 0
+
+
+def semantic_search_commands(state: dict) -> list[str]:
+    """What turns on, later, the model :func:`_fall_back_when_model_unavailable` left off.
+
+    An ordinary model switch, with the settings this run saved spelled out:
+    ``mm init`` puts back the default of every one it is not given. Each command
+    can be run again, so an interrupted switch is finished by starting over.
+    """
+    model = state["_model_fallback"]["model"]
+    preset = state.get("_preset_applied") or "minimal"
+    spec = get_preset(preset)
+    args = ["init", "--non-interactive", "--preset", preset]
+    if (spec.provider, spec.model) != ("onnx", model):
+        args += ["--provider", "onnx", "--model", model]
+    for flag, value, default in (
+        ("--memory-dir", state["memory_dir"], "~/memories"),
+        ("--db-path", state["db_path"], _default_db_path()),
+        ("--tokenizer", state["tokenizer"], spec.tokenizer),
+        ("--namespace", state["default_ns"], spec.default_namespace),
+        ("--top-k", state["top_k"], spec.default_top_k),
+    ):
+        if value != default:
+            args += [flag, str(value)]
+    if state["enable_auto_ns"] and not spec.enable_auto_ns:
+        args.append("--auto-ns")
+    if state["decay_enabled"] and not spec.decay_enabled:
+        args.append("--decay")
+    if not spec.autodetect_providers:
+        for category in dict.fromkeys(cat for cat, _rule in state.get("provider_rules") or []):
+            args += ["--include-provider", category]
+    folders = dict.fromkeys([state["memory_dir"], *(state.get("provider_dirs") or [])])
+    commands = [
+        args,
+        ["embedding-reset", "--mode", "apply-current", "--yes"],
+    ]
+    lines = [" ".join(map(_hint_quote, command)) for command in commands]
+    lines += [f"index --force {_index_path_arg(folder)}" for folder in folders]
+    return [_cli_command(state, line) for line in lines]
+
+
+def echo_semantic_search_commands(state: dict) -> None:
+    click.secho(f"  Semantic search is off: {state['_model_fallback']['reason']}.", fg="yellow")
+    click.echo("  To turn it on when the model can be downloaded, close your agents and `mm web`,")
+    click.echo("  then run these in order. If one is interrupted, start again from the first:")
+    for command in semantic_search_commands(state):
+        click.echo(f"    {command}")
+    click.echo("  Run the last command for any other folder you have indexed too.")
 
 
 def _saved_onnx_variant() -> str:
@@ -2490,6 +2527,18 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         if mismatch is None and not policy_mismatch:
             return
 
+        chunks, vectors = await embedding_reset_counts(storage)
+        if state.get("_model_fallback") and vectors == 0:
+            # Keyword search was chosen for the user, and this deletes nothing.
+            await storage.reset_embedding_meta(
+                dimension=embedding.dimension,
+                provider=embedding.provider,
+                model=embedding.model,
+                policy_fingerprint=policy_fingerprint,
+                max_sequence_tokens=embedding.max_sequence_tokens,
+            )
+            return
+
         shown_stored = mismatch["stored"] if mismatch else stored
         # Both identities are text from outside: the store's rows and the config.
         stored_label = (
@@ -2516,7 +2565,6 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         click.echo(
             "  keywords only, and adding, editing, indexing or importing memories is refused."
         )
-        chunks, vectors = await embedding_reset_counts(storage)
         store_is_empty = store_has_nothing_to_reset(chunks, vectors)
         if store_is_empty:
             click.echo("  This store holds no chunks or vectors, so a reset deletes nothing.")
@@ -4425,11 +4473,7 @@ def _write_config_and_summary(
         _relativize_config_paths_in_place,
         refuse_nonfinite_numbers,
     )
-    from memtomem.cli._embedding_identity import save_embedding_identity
-    from memtomem.cli._setup_state import read_setup_state, update_setup_state
     from memtomem.errors import ConfigError
-
-    at_home = base_dir == Path.home()
 
     # Hold the sidecar lock across the whole read→merge→write below so a
     # concurrent config writer (Web UI PATCH, another `mm` invocation) can't
@@ -4638,23 +4682,7 @@ def _write_config_and_summary(
                     existing[section] = fields
 
             _relativize_config_paths_in_place(existing)
-            fallback = state.get("_model_fallback")
-            pending = read_setup_state().get("pending_model")
-            if fallback and at_home:
-                # First: `mm setup` repairs an interrupted change from this record.
-                update_setup_state(pending_model=fallback)
-            if not fallback:
-                _atomic_write_json(config_path, existing)
-            elif not save_embedding_identity(config_path, existing):
-                if at_home:
-                    update_setup_state(pending_model=pending)
-                click.secho(
-                    "  Error: the store holds vectors of a semantic search model, so it was not "
-                    "changed to keyword search and no settings were saved. Run "
-                    f"'{_cli_command(state, 'init')}' again to keep that model.",
-                    fg="red",
-                )
-                raise SystemExit(1)
+            _atomic_write_json(config_path, existing)
     except UnusableConfigFileError as exc:
         click.secho(f"  Error: {exc}.", fg="red")
         raise SystemExit(1) from None
@@ -4666,8 +4694,6 @@ def _write_config_and_summary(
         )
         raise SystemExit(1) from None
     click.echo(f"  Config: {scrub_text(str(config_path))}")
-    if at_home and not fallback:
-        update_setup_state(pending_model=None)
     # Only once the config is saved, and before anything below can end the run (#4023).
     _apply_deferred_wizard_writes(state)
     # Reconcile indexes before MCP registration or summary hooks can raise:
@@ -4772,9 +4798,8 @@ def _write_config_and_summary(
 
     # Summary
     click.echo()
-    if fallback:
+    if state.get("_model_fallback"):
         click.secho("  Setup complete, with keyword search only.", fg="yellow", bold=True)
-        click.echo(f"  Semantic search is off: {fallback['reason']}.")
     else:
         click.secho("  Setup complete!", fg="green", bold=True)
     click.echo()
@@ -5054,6 +5079,9 @@ def _write_config_and_summary(
         click.echo(f"    1. {run_prefix}mm index {_index_path_arg(state['memory_dir'])}")
         click.echo(f"    2. {run_prefix}mm search 'your first query'")
         click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
+    if state.get("_model_fallback"):
+        click.echo()
+        echo_semantic_search_commands(state)
     if profile.mm_binary_origin == "uvx":
         # uvx envs are destroyed when the process exits — the next `mm web`
         # invocation starts in a fresh ephemeral env that won't have any
@@ -5439,32 +5467,6 @@ def _override_from_flags(
         state["api_key"] = api_key
     if mcp_mode is not None:
         state["mcp_choice"] = _MCP_MODE_CHOICES.get(mcp_mode, 3)
-
-
-def switch_embedding(provider: str, model: str, dimension: int) -> bool:
-    """Change only the embedding identity, in an existing ``config.json`` and its store.
-
-    A settings save keeps the identity the file names on purpose, so changing it
-    takes init's own write: the candidate is loaded as the next start would load
-    it, and nothing is written when that is refused. Raises ``ConfigError`` or
-    ``ValueError`` then. ``False`` when the store holds vectors of another model.
-    """
-    from memtomem.cli._embedding_identity import save_embedding_identity
-    from memtomem.config import IndexingConfig, _config_write_lock
-
-    config_path = Path.home() / ".memtomem" / "config.json"
-    with _config_write_lock(config_path):
-        existing, unusable = _read_init_base(config_path)
-        section, indexing = existing.get("embedding", {}), existing.get("indexing", {})
-        if unusable or not isinstance(section, dict) or not isinstance(indexing, dict):
-            raise ValueError(f"{config_path} cannot be used; run `mm init` to repair it")
-        identity = {"provider": provider, "model": model, "dimension": dimension}
-        roots = indexing.get("memory_dirs", [str(p) for p in IndexingConfig().memory_dirs])
-        candidate: dict[str, dict] = {name: {} for name in _model_coupled_fields()}
-        candidate |= {"embedding": identity, "indexing": {"memory_dirs": roots}}
-        _validate_init_candidate(config_path, existing, candidate)
-        existing["embedding"] = {**section, **identity}
-        return save_embedding_identity(config_path, existing)
 
 
 def set_up_with_defaults(preset: str, memory_dir: str) -> dict:

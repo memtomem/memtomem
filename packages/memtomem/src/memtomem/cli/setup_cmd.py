@@ -94,14 +94,14 @@ def setup(
 
 def _set_up(preset: str | None, memory_dir: str | None, with_agents: bool) -> None:
     click.secho("memtomem setup", fg="cyan", bold=True)
+    state: dict[str, Any] = {}
     if _configured():
         if preset or memory_dir:
             click.echo("Store: already set up, so --preset and --memory-dir were not applied.")
         else:
             click.echo("Store: already set up.")
-        _finish_pending_model()
     else:
-        _create_store(preset, memory_dir)
+        state = _create_store(preset, memory_dir)
     _model_check.hide_download_bars()
     _seed_empty_store()
 
@@ -125,6 +125,10 @@ def _set_up(preset: str | None, memory_dir: str | None, with_agents: bool) -> No
         click.echo("No coding agent was found. After installing one, run `mm setup` again.")
     if "failed" in statuses:
         click.echo("Agents marked failed are not connected; the store works without them.")
+    if state.get("_model_fallback"):
+        from memtomem.cli.init_cmd import echo_semantic_search_commands
+
+        echo_semantic_search_commands(state)
 
 
 # ── The store ─────────────────────────────────────────────────────────
@@ -156,7 +160,7 @@ def _configured() -> bool:
     return False
 
 
-def _create_store(preset: str | None, memory_dir: str | None) -> None:
+def _create_store(preset: str | None, memory_dir: str | None) -> dict[str, Any]:
     from memtomem.cli.init_cmd import set_up_with_defaults
 
     home = _config_path().parent
@@ -178,6 +182,7 @@ def _create_store(preset: str | None, memory_dir: str | None) -> None:
     click.echo(f"  Notes: {scrub_text(str(state['memory_dir']))}")
     if state["provider_dirs"]:
         click.echo(f"  Agent memory folders found: {len(state['provider_dirs'])}")
+    return state
 
 
 def _open_components() -> Any:
@@ -186,10 +191,10 @@ def _open_components() -> Any:
     return cli_components()
 
 
-def _index(paths: list[Path], *, force: bool = False) -> dict[str, Any]:
+def _index(paths: list[Path]) -> dict[str, Any]:
     from memtomem.cli._index_progress import run_with_progress
 
-    agg = asyncio.run(run_with_progress(paths, label="  Indexing", force=force))
+    agg = asyncio.run(run_with_progress(paths, label="  Indexing"))
     if agg["bar_rendered"]:
         click.echo()
     return agg
@@ -231,85 +236,6 @@ def _seed_empty_store() -> None:
         raise click.ClickException(f"No note could be written in {scrub_text(str(notes))}.")
     _index([note])
     click.echo(f"Memories: none found, so a first note was written: {scrub_text(str(note))}")
-
-
-# ── Semantic search left off by an earlier setup ──────────────────────
-
-
-def _finish_pending_model() -> None:
-    """Turn on the model an earlier setup could not download, if it loads now.
-
-    While it does not, keyword search is made sure of instead: a run stopped
-    between saving the settings and stamping the store leaves the two
-    different, and either choice here brings them together. Neither deletes a
-    vector. The record goes last, once every chunk is covered.
-    """
-    pending = read_setup_state().get("pending_model")
-    if not isinstance(pending, dict):
-        return
-    from memtomem.cli.config_cmd import _fresh_effective_config
-    from memtomem.cli.init_cmd import switch_embedding
-
-    model, dimension = str(pending.get("model")), int(pending.get("dimension") or 0)
-    current = _fresh_effective_config().embedding
-    if current.provider.lower() not in ("", "none") and current.model != model:
-        update_setup_state(pending_model=None)  # Another model was chosen since.
-        return
-    if importlib.util.find_spec("fastembed") is None:
-        reason: str | None = (
-            "the onnx extra is not installed. Install it with "
-            "`uv tool install --python 3.12 'memtomem[all]'`, then run `mm setup` again"
-        )
-    else:
-        if not _model_check.model_cached(model):
-            click.echo(f"Semantic search: downloading the model {model}.")
-        reason = _model_check.local_model_problem(model, dimension, download=True)
-    if reason is not None:
-        switch_embedding("none", "", 0)
-        click.secho(f"Semantic search: still off, {reason}.", fg="yellow")
-        return
-    if not switch_embedding("onnx", model, dimension):
-        click.secho(
-            "Semantic search: still off. The store holds vectors of another model; "
-            "run `mm embedding-reset --mode status`.",
-            fg="yellow",
-        )
-        return
-    agg = _index(asyncio.run(_indexed_paths()), force=True)
-    total, with_vectors = asyncio.run(_vector_coverage(model))
-    if agg["errors"] or with_vectors < total:
-        click.secho(
-            f"Semantic search: covers {with_vectors} of {total} chunks so far. "
-            "Run `mm setup` again to finish.",
-            fg="yellow",
-        )
-        return
-    update_setup_state(pending_model=None)
-    click.echo("Semantic search: on. Restart your agents so their servers use it.")
-
-
-async def _vector_coverage(model: str) -> tuple[int, int]:
-    """Chunks in the store, and those semantic search with *model* can find."""
-    async with _open_components() as comp:
-        coverage = await comp.storage.get_dense_coverage()
-        usable = comp.config.embedding.model == model and comp.embedding_broken is None
-    return coverage["total"], coverage["with_dense"] if usable else 0
-
-
-async def _indexed_paths() -> list[Path]:
-    """The memory directories, and every stored file that walking them does not reach."""
-    from memtomem.storage.sqlite_helpers import norm_path
-
-    async with _open_components() as comp:
-        roots = [Path(p).expanduser() for p in comp.config.indexing.all_index_roots()]
-        roots = [root for root in dict.fromkeys(roots) if root.exists()]
-        reached = {
-            Path(norm_path(file))
-            for root in roots
-            for file in comp.index_engine.discover_indexable_files(root, path_scope="explicit")
-        }
-        sources = await comp.storage.get_all_source_files()
-    return [*roots, *sorted(source for source in sources - reached if source.is_file())]
 
 
 # ── Agents ────────────────────────────────────────────────────────────

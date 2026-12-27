@@ -192,9 +192,20 @@ settings, and the copies. `--preset minimal` skips the model download, and `--no
 agent alone.
 
 When the model for semantic search cannot be downloaded, `mm setup` and `mm init` say
-so and set up keyword search. Run `mm setup` again once the model host
-(`huggingface.co`) can be reached: it loads the model, then embeds what is already
-indexed.
+so, set up keyword search, and print the commands that turn semantic search on later. For
+`mm setup` with the notes directory in its default place they are:
+
+```bash
+mm init --non-interactive --preset english
+mm embedding-reset --mode apply-current --yes
+mm index --force ~/memories     # one line for each memory folder it found
+```
+
+Close your agents and `mm web` first, and run them once the model host (`huggingface.co`) can
+be reached. If one is interrupted, start again from the first. `mm init` sets the database path
+and the memory folders again, so if you changed those since, follow
+[Switching models on an existing index](embeddings.md#switching-models-on-an-existing-index)
+instead.
 
 ## Setup wizard
 

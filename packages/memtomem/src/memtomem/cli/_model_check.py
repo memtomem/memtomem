@@ -138,12 +138,10 @@ def local_model_problem(model: str, dimension: int, *, download: bool) -> str | 
     return None
 
 
-def store_holds_vectors(db_path: Path) -> bool:
-    """Whether *db_path* already holds vectors of a semantic search model.
+def model_of_stored_vectors(db_path: Path) -> tuple[str, str] | None:
+    """Provider and model of the vectors in *db_path*, ``None`` when it holds none.
 
-    Such a store keeps its config when the model is unavailable: naming another
-    identity would ask for a reset that deletes its vectors. A store that cannot
-    be read counts as one.
+    A store that cannot be read answers with empty names: it may hold some.
     """
     import sqlite3
     from contextlib import closing
@@ -151,15 +149,15 @@ def store_holds_vectors(db_path: Path) -> bool:
     from memtomem.storage.sqlite_helpers import sqlite_file_uri
 
     if not db_path.exists():
-        return False
+        return None
     try:
         uri = sqlite_file_uri(db_path.resolve(), mode="ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
-            row = db.execute(
-                "SELECT value FROM _memtomem_meta WHERE key = 'embedding_dimension'"
-            ).fetchone()
-            if row is None or int(row[0]) == 0:
-                return False
-            return db.execute("SELECT 1 FROM chunks_vec_rowids LIMIT 1").fetchone() is not None
+            meta = dict(db.execute("SELECT key, value FROM _memtomem_meta"))
+            if int(meta.get("embedding_dimension", 0)) == 0:
+                return None
+            if db.execute("SELECT 1 FROM chunks_vec_rowids LIMIT 1").fetchone() is None:
+                return None
+            return meta.get("embedding_provider", ""), meta.get("embedding_model", "")
     except (sqlite3.Error, ValueError):
-        return True
+        return "", ""

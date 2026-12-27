@@ -62,8 +62,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   again. `mm setup --undo` removes the `memtomem` entry it added to an agent's settings file, unless
   that entry was changed since, and prints the command to run for each agent it connected through
   that agent's own CLI. Memories and settings are kept.
-  When an earlier setup fell back to keyword search because the model was blocked, `mm setup` turns
-  semantic search on once the model can be loaded.
+  When the semantic search model cannot be downloaded, it sets up keyword search and prints the
+  commands that turn semantic search on later.
 
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
   `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and
@@ -218,8 +218,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   and every later `mm add` and `mm search` failed with `403 Forbidden`, keyword search included. The
   wizard now downloads and loads the model before it saves the config, and Ctrl-C skips the download;
   `--non-interactive` asks the model host for it without downloading. When the model is not
-  available, setup says why and saves keyword search instead, and `mm setup` turns semantic search
-  on later. A store that already holds chunks under a model keeps its settings.
+  available, setup says why, saves keyword search instead, and prints the commands that turn
+  semantic search on later. A store that already holds vectors of that model keeps its settings, and
+  one that holds vectors of another model stops init before it saves anything.
 
 - **`mm index` reports a file it cannot read.** It printed `Indexed 1 file(s)` and exited 0; it now
   names the file and exits 1. `mm index --debounce-window` keeps such a file queued for a retry.

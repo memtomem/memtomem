@@ -1,10 +1,4 @@
-"""``~/.memtomem/setup.json``: what setup left to finish, and what it changed.
-
-``pending_model`` is written when a local embedding model could not be loaded
-and the store was set up for keyword search instead; ``mm setup`` reads it to
-turn semantic search on later. ``agents`` and ``created`` are the receipt
-``mm setup --undo`` works from.
-"""
+"""``~/.memtomem/setup.json``: the receipt ``mm setup --undo`` works from."""
 
 from __future__ import annotations
 
