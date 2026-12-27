@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from memtomem.chunking.markdown import MarkdownChunker, _fence_line_set
+from memtomem.chunking.markdown import MarkdownChunker
 from memtomem.memory_scope import (
     NO_TEXT_REFUSAL,
     RETIRED_LINE_REFUSAL,
@@ -190,48 +190,6 @@ def has_searchable_text(text: str) -> bool:
     rows = [row for row in text.split("\n") if not CREATED_LINE_RE.fullmatch(row)]
     chunks = MarkdownChunker().chunk_file(Path("entry.md"), "\n".join(rows))
     return any(chunk.content.strip() for chunk in chunks)
-
-
-@dataclass(frozen=True, slots=True)
-class EntrySpan:
-    """One entry of a day file: ``text[start:end]``, exactly what its write appended."""
-
-    start: int
-    end: int
-    #: 1-based.
-    first_line: int
-
-
-def entry_at(text: str, first_line: int, last_line: int) -> EntrySpan | None:
-    """The one entry of a day file that holds these lines, or ``None``.
-
-    ``None`` also for a file with text before its first entry (frontmatter, a note
-    written by hand, an entry from before #2762): where that belongs is not known.
-    """
-    lines = text.split("\n")
-    # A chunk ends with the empty line before the next heading, which is the next entry's.
-    while first_line < last_line <= len(lines) and not lines[last_line - 1].strip():
-        last_line -= 1
-    fenced = _fence_line_set(text)
-    starts, below = [], ""
-    for i in range(len(lines) - 1, -1, -1):
-        if (
-            re.match(r"## \S", lines[i])
-            and i + 1 not in fenced
-            and CREATED_LINE_RE.fullmatch(below)
-        ):
-            starts.append(i - 1 if i and not lines[i - 1].strip() else i)
-        below = lines[i] if lines[i].strip() else below
-    starts.reverse()
-    if not starts or "".join(lines[: starts[0]]).strip():
-        return None
-    starts[0] = 0
-    for a, b in zip(starts, [*starts[1:], len(lines)], strict=True):
-        if a < first_line and last_line <= b:
-            start = sum(len(line) + 1 for line in lines[:a])
-            end = start + sum(len(line) + 1 for line in lines[a:b])
-            return EntrySpan(start, min(end, len(text)), a + 1)
-    return None
 
 
 @dataclass(frozen=True, slots=True)

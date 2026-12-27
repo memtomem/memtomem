@@ -14,7 +14,7 @@ import memtomem.tools.memory_writer as memory_writer
 from memtomem.cli.mem_cmd import _ENTRY_FILES_RULES
 from memtomem.memory_scope import RETIRED_ENTRY_LINE, is_entry_file, keeps_entry_file
 from memtomem.tools import entry_replacement as entry_replacement_module
-from test_entry_file_changes import RETIRED, _added, _delete, _edit, _long, surfaces
+from test_entry_file_changes import RETIRED, _added, _delete, _edit, surfaces
 from test_entry_files import (  # noqa: F401  (fixtures)
     MARKER,
     SETUP,
@@ -128,22 +128,6 @@ async def test_an_edit_of_the_whole_entry_keeps_who_and_when(opted_in, surface):
     assert "author:Jay" in row.metadata.tags
     # The tags were part of the header the edit replaced.
     assert "ops" not in row.metadata.tags
-
-
-@surfaces
-async def test_deleting_the_opening_of_a_long_memory_keeps_who_when_and_title(
-    opted_in,
-    surface,
-):
-    path, chunks = await _long(opted_in, surface)
-    before = path.read_text(encoding="utf-8").splitlines()
-    ok, answer = await _delete(opted_in, chunks[0], surface)
-    assert ok, answer
-    (new,) = set(_memories(opted_in.tier)) - {path}
-    text = new.read_text(encoding="utf-8")
-    assert "## Long" in text and next(r for r in before if r.startswith("> created:")) in text
-    for row in await opted_in.comp.storage.list_chunks_by_source(new):
-        assert "author:Jay" in row.metadata.tags
 
 
 # ── which layout applies ─────────────────────────────────────────────────
@@ -559,64 +543,39 @@ async def test_a_retired_file_is_not_changed_through_a_stale_row(project, surfac
     assert _memories(project.tier) == [path] and path.read_bytes() == before
 
 
-@pytest.mark.parametrize("retired", ["kept", "removed"])
-async def test_dedup_takes_no_retired_file(project, retired):
-    from helpers import StubCtx
-    from memtomem.server.context import AppContext
-    from memtomem.server.tools.dedup_decay import _read_members
-
-    path, chunk = await _stale_row(project)
-    key = str(path)
-    assert "was replaced or deleted" in _read_members([(retired, key, "project_shared")])
-    assert not isinstance(_read_members([(retired, key, "user")]), str)
-
-    from memtomem.server.tools.dedup_decay import mem_dedup_remove
-
-    live = path.with_name("2026-01-02-ffffffffffff.md")
-    live.write_text(
-        path.read_text(encoding="utf-8").replace(RETIRED_ENTRY_LINE, "a line"), encoding="utf-8"
-    )
-    await project.comp.index_engine.index_file(live)
-    rows = await project.comp.storage.list_chunks_by_source(live)
-    other = next(row for row in rows if "the same text" in row.content)
-    keep, drop = (chunk, other) if retired == "kept" else (other, chunk)
-    answer = await mem_dedup_remove(
-        keep_id=str(keep.id),
-        remove_id=str(drop.id),
-        confirm_project_shared=True,
-        ctx=StubCtx(AppContext.from_components(project.comp)),
-    )
-    assert "was replaced or deleted" in answer, answer
-    assert "the same text" in live.read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize("keeper", ["stays", "changes"])
-async def test_dedup_checks_the_keeper_again_before_it_retires_a_file(opted_in, keeper):
+async def _dedup(p, keep, drop) -> str:
     from helpers import StubCtx
     from memtomem.server.context import AppContext
     from memtomem.server.tools.dedup_decay import mem_dedup_remove
 
-    kept, keep = await _added(opted_in, "the same text")
-    gone, drop = await _added(opted_in, "the same text")
-    for path in (kept, gone):
-        await opted_in.comp.index_engine.index_file(path)  # A plain pass records the receipt.
-    before = gone.read_bytes()
-    retire = entry_replacement_module.EntryReplacement._retire
-
-    async def _retire(self, *args):
-        if keeper == "changes":
-            kept.write_text("something else\n", encoding="utf-8")
-        await retire(self, *args)
-
-    opted_in.monkeypatch.setattr(entry_replacement_module.EntryReplacement, "_retire", _retire)
-    answer = await mem_dedup_remove(
+    return await mem_dedup_remove(
         keep_id=str(keep.id),
         remove_id=str(drop.id),
         confirm_project_shared=True,
-        ctx=StubCtx(AppContext.from_components(opted_in.comp)),
+        ctx=StubCtx(AppContext.from_components(p.comp)),
     )
-    assert answer.startswith("Error") == (keeper == "changes"), answer
-    assert gone.read_bytes() == (before if keeper == "changes" else RETIRED)
+
+
+@pytest.mark.parametrize("member", ["removed", "kept", "in a day file", "marker breaks"])
+async def test_dedup_takes_no_shared_memory_of_an_opted_in_repository(project, member):
+    """Each of two people could remove the other's keeper, and Git would merge that."""
+    text = "\n## Same\n\n> created: 2026-01-02T03:04:05+00:00\n\nthe same text\n"
+    entry = project.tier / "2026-01-02" / "2026-01-02-0123456789ab.md"
+    if member == "in a day file":
+        entry = project.tier / "2026-01-02.md"
+    other = project.user / "other.md"
+    rows = []
+    for path in (entry, other):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        await project.comp.index_engine.index_file(path)
+        rows += await project.comp.storage.list_chunks_by_source(path)
+    shared, own = rows
+    _write_marker(project.root, "{" if member == "marker breaks" else MARKER)
+    answer = await _dedup(project, *((shared, own) if member == "kept" else (own, shared)))
+    said = "shared-memory.json" if member == "marker breaks" else "one file per memory"
+    assert answer.startswith("Error") and said in answer, answer
+    assert entry.read_text(encoding="utf-8") == other.read_text(encoding="utf-8") == text
 
 
 @every_surface

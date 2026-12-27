@@ -70,13 +70,17 @@ rebased, on the own branch and on another person's, all stayed made.
 
 So in an opted-in repository:
 
-- **Delete** writes the line. When the chunk was only part of a long memory, the rest first goes to a new entry file, as
-  an edit's text does.
+- **Delete** writes the line, for the whole memory only. Deleting one of several chunks is refused, and the answer says to
+  edit the memory instead, or how to retire the whole file. Whether a chunk is the whole memory is counted in the file as it is on
+  disk. A chunk of only the generated header does not count.
 - **Edit** writes the file's whole edited text to a new entry file and indexes it, then writes the line to the old one.
   The new file keeps when the entry was created and who wrote it even if the edit replaced the header. Before the old
   file changes, the new one is read back, through the file that was written, and flushed to disk; it stays locked until the old
-  one is retired. When a step fails, both files stay and the answer names them; no file is removed and nothing is rolled
-  back over the old one. A file that is retired already cannot be edited or deleted through a row the index still has.
+  one is retired. The marker is read again under the new file's lock, and again right before the line is written. When a step
+  fails, both files stay and the answer names them, and no file is removed. Only a write of the line that was cut off is put back.
+  If that cannot be confirmed, the answer says that the old file may be cut off. A file that is retired already cannot be edited or deleted through a row the index still has.
+- **`mem_dedup_remove` refuses a pair with a member in the tier.** Two people can each remove the copy the other keeps.
+  That changes two files, so the merge is clean and both copies are gone.
 - **An entry file that holds the line, anywhere in it, is retired** and indexes to no chunks. This applies only to a
   file with exactly the name and place §1 gives, in an opted-in `project_shared` tier. One function answers that for the index, the
   writers, `mm mem init` and `mm context memory-migrate`, which skips such a file and says so. Every index pass and check takes its chunks from one
@@ -93,6 +97,9 @@ Two concurrent edits both survive as two memories with the same creation time an
 delete.
 
 Removing old retired files is a later, separate command.
+
+Earlier designs also split a memory on a partial delete, moved entries out of day files and ran `mem_dedup_remove` here. Four
+external reviews in a row found cases in that code where text was lost or came back, so the operations were reduced to these two.
 
 ### 3. An entry names its author
 
@@ -121,20 +128,19 @@ registration stays an explicit act of trust (ADR-0011).
 
 ### 5. Day files from before
 
-A repository that opts in can have day files with many entries. They stay as they are. Without `union` a clash in one is a
-visible conflict, never wrong text. To have fewer of them, a change moves the entry out: an edit writes the entry to an entry
-file and removes it from the day file, and a delete removes the same lines. Text that is not one saved entry is changed in
-place. With real git, by merge, rebase and squash:
+A repository that opts in can have day files with many entries. They stay as they are, and an entry in one is edited and
+deleted in place, as without the marker. Without `union` a clash in one is a visible conflict, never wrong text. With real git, by
+merge, rebase, squash and cherry-pick:
 
 | On two branches | Result |
 |---|---|
-| Both change the same entry (first, middle, last, or the only one; two edits, an edit and a delete, two deletes) | clean |
-| Changes to entries that are apart | clean |
-| Changes to two *neighbouring* entries | conflict |
-| A version that ignores the marker appends an entry, and the first or a middle entry is changed | clean |
-| It appends an entry, and the last or only entry is changed on the other branch or on both | conflict: the append is the neighbour |
+| Both edit the same entry, or one edits and one deletes it | conflict |
+| Both delete the same entry | clean |
+| Changes to two different entries | clean, except when both are deleted and are neighbours |
+| A version that ignores the marker appends an entry, and the other branch changes the last or only entry | conflict: the append is the neighbour |
 
-The last row has one exception: a rebase is clean when both branches made the same change and the append is a commit of its own.
+The last row was run with merge, rebase and squash. It has one exception: a rebase is clean when both branches made the same delete
+and the append is a commit of its own.
 
 ## Limits
 
@@ -162,9 +168,7 @@ The last row has one exception: a rebase is clean when both branches made the sa
     rebased later, because the rebase drops the merge.
 - **Text that contains the line `<!-- memtomem: replaced -->` on a line of its own cannot be saved**, by an add or by an edit:
   the save is refused and nothing is written. So is an entry that is only a heading, which no search would find.
-- **Moving an entry out of a day file rewrites that file in place**, truncating it and then writing the rest, as every edit in
-  a day file does with or without this layout. A write that fails is put back. If the machine stops between the two steps, the day
-  file's other entries are gone from the working tree, and Git has the last committed version.
+- **A memory of several chunks cannot be deleted with `mem_delete`.** Write the line to its file and index the file.
 - **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not
   there.
 - **Cherry-picking a change that both branches made is an empty pick.** Two deletes of one memory are the same change, and

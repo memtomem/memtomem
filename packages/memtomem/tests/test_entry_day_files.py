@@ -12,8 +12,6 @@ from pathlib import Path
 
 import pytest
 
-from memtomem.memory_scope import day_file_declaration, is_entry_file
-from memtomem.shared_entry import entry_at
 from test_entry_file_changes import (
     HOW,
     _change,
@@ -92,11 +90,11 @@ def _said(name: str, who: str | None = None) -> str:
 
 # (what each does to which entry, the memories afterwards or None for a conflict)
 CASES = {
-    "same: edit, edit": (("beta", "edit"), ("beta", "edit"), ["beta*ann", "beta*bob"]),
-    "same: edit, delete": (("beta", "edit"), ("beta", "delete"), ["beta*ann"]),
+    "same: edit, edit": (("beta", "edit"), ("beta", "edit"), None),
+    "same: edit, delete": (("beta", "edit"), ("beta", "delete"), None),
     "same: delete, delete": (("beta", "delete"), ("beta", "delete"), []),
-    "neighbours: edit, edit": (("beta", "edit"), ("gamma", "edit"), None),
-    "neighbours: edit, delete": (("beta", "edit"), ("gamma", "delete"), None),
+    "neighbours: edit, edit": (("beta", "edit"), ("gamma", "edit"), ["beta*ann", "gamma*bob"]),
+    "neighbours: edit, delete": (("beta", "edit"), ("gamma", "delete"), ["beta*ann"]),
     "neighbours: delete, delete": (("beta", "delete"), ("gamma", "delete"), None),
     "apart: edit, edit": (("alpha", "edit"), ("delta", "edit"), ["alpha*ann", "delta*bob"]),
     "apart: delete, edit": (("alpha", "delete"), ("gamma", "edit"), ["gamma*bob"]),
@@ -134,7 +132,7 @@ def _append_like_an_older_version(p, *, amend: bool) -> None:
 async def test_when_changes_to_one_entry_of_a_day_file_merge(clones, entry, acts, appends):
     """What the ADR and the guides say: a change to the last entry is next to an append.
 
-    A rebase takes the commits one by one, so it drops bob's change, which ann made
+    A rebase takes the commits one by one, so it drops bob's delete, which ann made
     too, and then finds an append that nobody contradicts.
     """
     names = NAMES[:1] if entry == "only" else NAMES
@@ -153,8 +151,9 @@ async def test_when_changes_to_one_entry_of_a_day_file_merge(clones, entry, acts
     want += [_said(name, w) for w, d in (("ann", ann_does), ("bob", bob_does)) if d == "edit"]
     for how in ("merge", "rebase", "squash"):
         merged = _combine(ann.root, bob.root, how)
-        alone = how == "rebase" and appends == "in its own commit" and bob_does != "none"
-        assert merged == (not appends or entry in ("first", "middle") or alone), how
+        alone = how == "rebase" and appends == "in its own commit" and bob_does == "delete"
+        apart = not appends or entry in ("first", "middle") or alone
+        assert merged == (acts in ("delete, delete", "edit, none") and apart), how
         if merged:
             assert await _live(ann) == sorted(want), how
         _git(ann.root, "rebase", "--abort", check=False)
@@ -236,69 +235,30 @@ async def _chunk_of(p, path: Path, needle: str):
     return chunk
 
 
-def _beta(text: str) -> str:
-    return text[text.index("\n## beta") : text.index("\n## gamma")]
-
-
-@surfaces
-# The name of the second one's day file is its digest alone.
-@pytest.mark.parametrize("namespace", ["shared:proj", "한국어"])
-async def test_an_edited_entry_leaves_its_day_file(project, surface, namespace):
-    day = await _day_file_opted_in(project, namespace)
-    before = day.read_text(encoding="utf-8")
-    beta = _beta(before)
-    ok, answer = await _edit(
-        project, await _chunk_of(project, day, "beta line 0"), "beta, new", surface
-    )
-    assert ok, answer
-    assert day.read_text(encoding="utf-8") == before.replace(beta, "")
-    (new,) = set(_memories(project.tier)) - {day}
-    assert is_entry_file(new) and new.name.startswith(day.stem)
-    assert day_file_declaration(new)[0] == (namespace if namespace.isascii() else None)
-    assert new.read_text(encoding="utf-8") == beta.replace(_text("beta"), "beta, new")
-    (row,) = await project.comp.storage.list_chunks_by_source(new)
-    assert (row.content, row.metadata.namespace) == ("beta, new", namespace)
-    # Nobody knows who wrote it, so nobody is named.
-    assert set(row.metadata.tags) == {"beta"}
-    if surface == "web":
-        assert "beta, new" in answer
-    rest = await project.comp.storage.list_chunks_by_source(day)
-    assert sorted(c.content for c in rest) == sorted(map(_text, ("alpha", "gamma", "delta")))
-
-
-@surfaces
-async def test_a_deleted_entry_leaves_the_same_day_file_as_an_edited_one(project, surface):
-    day = await _day_file_opted_in(project)
-    before = day.read_text(encoding="utf-8")
-    ok, answer = await _delete(project, await _chunk_of(project, day, "beta line 0"), surface)
-    assert ok, answer
-    assert day.read_text(encoding="utf-8") == before.replace(_beta(before), "")
-    assert _memories(project.tier) == [day]
-    rest = await project.comp.storage.list_chunks_by_source(day)
-    assert len(rest) == 3
-
-
 @surfaces
 @pytest.mark.parametrize("act", ["edit", "delete"])
-async def test_a_day_file_keeps_its_other_entries_when_its_write_is_cut_off(project, surface, act):
-    import memtomem.tools.entry_replacement as entry_replacement_module
-
+async def test_an_entry_of_a_day_file_is_changed_in_place(project, surface, act):
+    """The bytes a repository without the marker gets."""
     day = await _day_file_opted_in(project)
-    before = day.read_bytes()
-
-    def _cut_off(path, *_args):
-        path.write_bytes(before[:40])
-        raise OSError("disk full")
-
-    project.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _cut_off)
-    chunk = await _chunk_of(project, day, "beta line 0")
-    ok, answer = (
-        await _edit(project, chunk, "beta, new", surface)
-        if act == "edit"
-        else await _delete(project, chunk, surface)
-    )
-    assert not ok, answer
-    assert day.read_bytes() == before
+    before = day.read_text(encoding="utf-8")
+    marker = project.root / ".memtomem" / "shared-memory.json"
+    held = marker.read_bytes()
+    results = []
+    for opted in (True, False):
+        day.write_text(before, encoding="utf-8")
+        marker.write_bytes(held) if opted else marker.unlink()
+        await project.comp.index_engine.index_file(day, force=True)
+        chunk = await _chunk_of(project, day, "beta line 0")
+        ok, answer = (
+            await _edit(project, chunk, "beta, new", surface)
+            if act == "edit"
+            else await _delete(project, chunk, surface)
+        )
+        assert ok, answer
+        assert _memories(project.tier) == [day]
+        results.append(day.read_text(encoding="utf-8"))
+    assert results[0] == results[1] != before
+    assert "beta line 0" not in results[0]
 
 
 async def test_text_that_is_not_one_entry_is_edited_in_place(project):
@@ -314,22 +274,6 @@ async def test_text_that_is_not_one_entry_is_edited_in_place(project):
 
 
 WHEN = "> created: 2026-01-02T03:04:05+00:00"
-
-
-def test_the_entry_at_a_line_of_a_day_file():
-    first = f"\n## A\n\n{WHEN}\n\ntext\n\n## no entry\n\nmore\n"
-    second = f"\n## B\n\n{WHEN}\n\n```\n## C\n\n{WHEN}\n```\n"
-    text = first + second
-    rows = text.split("\n")
-    for needle, want in (("text", first), ("more", first), ("## B", second), ("```", second)):
-        at = rows.index(needle) + 1
-        span = entry_at(text, at, at)
-        assert span is not None and text[span.start : span.end] == want, needle
-    b = rows.index("## B") + 1
-    # A chunk ends with the empty line before the next heading.
-    assert entry_at(text, 2, b - 1) is not None
-    assert entry_at(text, 2, b) is None
-    assert entry_at(f"a note\n{text}", 3, 3) is None
 
 
 def _mm(home: Path, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:

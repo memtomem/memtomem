@@ -869,8 +869,8 @@ async def _mutate_file_and_reindex(
 
     ``replacement`` does the change of an entry file instead of ``mutate``
     (ADR-0051), after every gate and on the same pre-image. It has its own
-    answers and nothing is rolled back for it; ``postcheck`` runs right before
-    it changes ``source_file``.
+    answers and nothing is rolled back for it. ``postcheck`` is not for it:
+    ``mem_dedup_remove`` refuses such a file.
 
     Returns ``(stats, None)`` on success or ``(None, error_message)`` after
     a refusal or a rollback; ``op`` ("edit"/"delete") only shapes the messages.
@@ -950,7 +950,7 @@ async def _mutate_file_and_reindex(
         cancelled = None
         if replacement is not None:
             try:
-                return await replacement.run(pre_image, source_path, postcheck), None
+                return await replacement.run(pre_image, source_path), None
             except SourceChangedError as exc:
                 return None, f"Error: {exc}"
             except Exception as exc:
@@ -2483,14 +2483,10 @@ async def mem_edit(
             return mutate_err
         assert stats is not None
         if replacement is not None and replacement.stats is not None:
-            left = (
-                f"- Moved out of {meta.source_file}, which keeps its other entries\n"
-                if replacement.from_day_file
-                else f"- Replaces {meta.source_file}, which stays in the repository as one line "
-                "so that other changes to it merge\n"
-            )
             return (
-                f"Memory updated in {replacement.created}\n{left}"
+                f"Memory updated in {replacement.created}\n"
+                f"- Replaces {meta.source_file}, which stays in the repository as one line "
+                "so that other changes to it merge\n"
                 f"- Re-indexed: {replacement.stats.indexed_chunks} chunks"
             ) + _rewrite_notices("edit", stats, meta.source_file)
 
@@ -2691,8 +2687,8 @@ async def _delete_chunk(
         if refusal is not None:
             return refusal
         try:
-            # An entry file in a repository that opted in is retired, and what a
-            # partial delete leaves moves to a new file (ADR-0051).
+            # An entry file in a repository that opted in is retired, and a part
+            # of one is not deleted (ADR-0051).
             replacement = await asyncio.to_thread(
                 entry_replacement,
                 app.index_engine,
@@ -2733,12 +2729,10 @@ async def _delete_chunk(
         if mutate_err:
             return mutate_err
         assert stats is not None
-        if replacement is not None and replacement.stats is not None:
+        if replacement is not None:
             return (
-                f"Memory deleted from {meta.source_file}\n"
-                f"- Lines {meta.start_line}-{meta.end_line} removed\n"
-                f"- The rest of the memory is now in {replacement.created}\n"
-                f"- Re-indexed: {replacement.stats.indexed_chunks} chunks"
+                f"Memory deleted: {meta.source_file}\n"
+                "- The file stays in the repository as one line so that other changes to it merge"
             ) + _rewrite_notices("delete", stats, meta.source_file)
         return (
             f"Memory deleted from {meta.source_file}\n"

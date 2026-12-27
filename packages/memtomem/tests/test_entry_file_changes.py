@@ -138,59 +138,60 @@ async def _long(p, surface: str) -> tuple[Path, list]:
 
 
 @surfaces
-async def test_deleting_part_of_a_long_memory_moves_the_rest(opted_in, surface):  # noqa: F811
-    """Cutting lines out of the file in place would conflict, or merge into a garbled text."""
+async def test_a_part_of_a_long_memory_is_not_deleted(opted_in, surface):  # noqa: F811
+    """Cutting lines out in place would conflict; the answer says what works instead."""
     path, chunks = await _long(opted_in, surface)
-    ok, answer = await _delete(opted_in, chunks[1], surface)
+    before = path.read_bytes()
+    for chunk in (chunks[0], chunks[1], chunks[-1]):
+        ok, answer = await _delete(opted_in, chunk, surface)
+        assert not ok and "only deleted whole" in answer and str(path) in answer, answer
+    assert _memories(opted_in.tier) == [path] and path.read_bytes() == before
+    storage = opted_in.comp.storage
+    assert len(await storage.list_chunks_by_source(path)) == len(chunks)
+
+    # The way it names for the whole memory.
+    path.write_bytes(RETIRED)
+    await opted_in.comp.index_engine.index_file(path)
+    assert await storage.list_chunks_by_source(path) == []
+
+
+@surfaces
+async def test_text_the_index_has_not_seen_is_not_deleted_with_the_memory(opted_in, surface):  # noqa: F811
+    """One stored row, and a second section that somebody added in an editor since."""
+    path, chunk = await _added(opted_in)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n## B\n\n> created: 2026-01-02T03:04:05+00:00\n")
+    before = path.read_bytes()
+    ok, answer = await _delete(opted_in, chunk, surface)
+    assert not ok and "only deleted whole" in answer, answer
+    assert path.read_bytes() == before
+
+
+@surfaces
+async def test_a_generated_header_is_no_second_part(opted_in, surface):  # noqa: F811
+    """Text that begins with its own heading leaves the header a chunk of its own."""
+    from memtomem.tools.memory_writer import append_entry, read_for_append
+
+    # Otherwise the two are merged into one chunk when they are short.
+    opted_in.comp.config.indexing.min_chunk_tokens = 0
+    path = opted_in.tier / "2026-01-02" / "2026-01-02-0123456789ab.md"
+    path.parent.mkdir()
+    append_entry(path, "# Deployment\n\nTuesday", title="A", judged=read_for_append(path))
+    await opted_in.comp.index_engine.index_file(path)
+    rows = await opted_in.comp.storage.list_chunks_by_source(path)
+    assert len(rows) == 2
+    header, body = sorted(rows, key=lambda row: "Tuesday" in row.content)
+    ok, answer = await _delete(opted_in, header, surface)
+    assert not ok and "only deleted whole" in answer, answer
+    ok, answer = await _delete(opted_in, body, surface)
     assert ok, answer
     assert path.read_bytes() == RETIRED
-    (new,) = set(_memories(opted_in.tier)) - {path}
-    text = new.read_text(encoding="utf-8")
-    assert "Paragraph 0." in text and chunks[1].content.strip() not in text
-    rows = await opted_in.comp.storage.list_chunks_by_source(new)
-    assert len(rows) >= len(chunks) - 1
 
 
 def _only_starts(*args, **_kw):
     """The disk fills up after the first bytes of a new file."""
     args[0].write_bytes(args[1][0].encode()[:20])
     raise OSError("disk full")
-
-
-@surfaces
-@pytest.mark.parametrize("fails", ["index_new", "index_new_quietly", "retire", "partly written"])
-async def test_a_partial_delete_that_fails_keeps_both_texts(opted_in, surface, fails):  # noqa: F811
-    """Nothing is undone: both files stay, and the answer names them."""
-    path, chunks = await _long(opted_in, surface)
-    before = path.read_bytes()
-    engine = opted_in.comp.index_engine
-    index_file = engine.index_file
-
-    async def _index(target, **kw):
-        if fails == "index_new" and Path(target) != path:
-            raise RuntimeError("no index for the new file")
-        stats = await index_file(target, **kw)
-        if fails == "index_new_quietly" and Path(target) != path:
-            return dataclasses.replace(stats, errors=("embedding failed",))
-        return stats
-
-    def _refuse(*_a, **_k):
-        raise SourceRemovedError("the old file is gone")
-
-    opted_in.monkeypatch.setattr(engine, "index_file", _index)
-    if fails == "retire":
-        opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _refuse)
-    if fails == "partly written":
-        opted_in.monkeypatch.setattr(entry_replacement_module, "append_blocks", _only_starts)
-    ok, answer = await _delete(opted_in, chunks[1], surface)
-    assert not ok and "entry_replacement_incomplete" in answer, answer
-    (new,) = set(_memories(opted_in.tier)) - {path}
-    assert path.read_bytes() == before
-    assert str(path) in answer and str(new) in answer
-    if fails != "partly written":
-        text = new.read_text(encoding="utf-8")
-        assert "Paragraph 5." in text and chunks[1].content.strip() not in text
-        assert "Do not repeat the delete" in answer
 
 
 @surfaces
@@ -314,6 +315,83 @@ async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
         assert said in answer, answer
 
 
+@surfaces
+@pytest.mark.parametrize("act", ["edit", "delete"])
+@pytest.mark.parametrize("restore", ["works", "fails", "is not verified"])
+async def test_a_retirement_that_is_cut_off_says_what_the_file_holds(
+    opted_in,  # noqa: F811
+    surface,
+    act,
+    restore,
+):
+    from memtomem.tools.memory_writer import RestoreOutcome
+
+    path, chunk = await _added(opted_in)
+    before = path.read_bytes()
+
+    def _cut_off(target, *_args):
+        target.write_bytes(before[:20])
+        raise OSError("disk full")
+
+    opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _cut_off)
+    if restore != "works":
+        outcome = {"fails": "failed", "is not verified": "restored_unverified"}[restore]
+        opted_in.monkeypatch.setattr(
+            entry_replacement_module,
+            "restore_pre_image_quietly",
+            lambda *_a: RestoreOutcome(outcome),
+        )
+    ok, answer = (
+        await _edit(opted_in, chunk, EDITED, surface)
+        if act == "edit"
+        else await _delete(opted_in, chunk, surface)
+    )
+    assert not ok and "disk full" in answer and str(path) in answer, answer
+    assert ("may be cut off" in answer) == (restore != "works"), answer
+    assert path.read_bytes() == (before if restore == "works" else before[:20])
+    new = set(_memories(opted_in.tier)) - {path}
+    assert len(new) == (act == "edit") and all(str(f) in answer for f in new)
+
+
+@surfaces
+@pytest.mark.parametrize("act", ["edit", "delete"])
+@pytest.mark.parametrize("change", ["leaves", "breaks"])
+@pytest.mark.parametrize("when", ["before the new file", "before the old file"])
+async def test_a_marker_that_changes_meanwhile_stops_the_change(
+    opted_in,  # noqa: F811
+    surface,
+    act,
+    change,
+    when,
+):
+    """Without the marker the line would be ordinary text, and found by a search."""
+    path, chunk = await _added(opted_in)
+    before = path.read_bytes()
+    cls = entry_replacement_module.EntryReplacement
+    step = "_target" if when == "before the new file" else "_confirm_saved"
+    if act == "delete":
+        step = "_refuse_a_part"
+    real = getattr(cls, step)
+
+    def _then_the_marker(self, *args):
+        result = real(self, *args)
+        marker = opted_in.root / ".memtomem" / "shared-memory.json"
+        marker.unlink() if change == "leaves" else marker.write_text("{")
+        return result
+
+    opted_in.monkeypatch.setattr(cls, step, _then_the_marker)
+    ok, answer = (
+        await _edit(opted_in, chunk, EDITED, surface)
+        if act == "edit"
+        else await _delete(opted_in, chunk, surface)
+    )
+    assert not ok and "shared-memory.json" in answer, answer
+    assert path.read_bytes() == before
+    new = set(_memories(opted_in.tier)) - {path}
+    assert len(new) == (act == "edit" and when == "before the old file")
+    assert all(str(f) in answer for f in new)
+
+
 async def test_an_old_file_changed_meanwhile_is_not_emptied(opted_in):  # noqa: F811
     """The new file holds the text that was read; what somebody added since is only in the old one."""
     old, chunk = await _added(opted_in)
@@ -374,11 +452,6 @@ OLD = f"""\n## Old title\n\n{WHEN}\n> tags: ["a", "author:Jay"]\n\nold body\n"""
         (
             "## A\n\n> replaces: 0123456789ab\n\nbody\n",
             f"""## A\n\n{WHEN}\n> tags: ["author:Jay"]\n\n> replaces: 0123456789ab\n\nbody\n""",
-        ),
-        # The opening was deleted, and the heading with it.
-        (
-            "the rest\n",
-            f"""## Old title\n\n{WHEN}\n> tags: ["author:Jay"]\n\nthe rest\n""",
         ),
         # Somebody added frontmatter by hand; it stays first.
         (

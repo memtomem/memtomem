@@ -92,10 +92,15 @@ it does not prove who wrote the entry.
 ### Edits and deletes
 
 An edit writes the whole edited text to a new file and replaces the old file's content with one line,
-`<!-- memtomem: replaced -->`. A delete replaces the content with the same line. When you delete one part of
-a long memory, the rest moves to a new file. These one-line files stay in the repository, because that is
-what lets two branches change the same memory and still merge. memtomem does not index them. Leave them
-where they are.
+`<!-- memtomem: replaced -->`. A delete replaces the content with the same line. These one-line files stay in
+the repository, because that is what lets two branches change the same memory and still merge. memtomem does
+not index them. Leave them where they are.
+
+Only a whole memory can be deleted. A long memory is stored as several parts, and deleting one of them is
+refused. To remove a part, edit it. To delete the whole long memory, replace everything in its file with the line
+`<!-- memtomem: replaced -->` and run `mm index` on the file.
+
+`mem_dedup_remove` does not work on shared memories here. Read both copies and delete the one you do not want.
 
 | On two branches | After the merge |
 |---|---|
@@ -108,7 +113,7 @@ This holds for `git merge`, `git rebase`, `git merge --squash` and `git cherry-p
 every row with each of them. When both branches deleted the same memory, a cherry-picked delete has nothing
 left to change, and Git asks what to do: `git cherry-pick --skip` drops it.
 
-If an edit, or a delete of one part, stops halfway, nothing is undone. The message names the file that holds the new
+If an edit stops halfway, nothing is undone. The message names the file that holds the new
 text and the file that may still hold the earlier one. Do not send the change again: delete the entry you do
 not want. If the new file could not be written completely, the message says so and the earlier text is unchanged.
 
@@ -171,11 +176,11 @@ makes `git pull` merge in this repository on your machine.
 
 ## Day files you already have
 
-Shared memories saved before the setup are in day files, many in one file. They keep working. When you edit
-one, it moves to a file of its own; when you delete one, it leaves the day file. Two branches that change the
-same memory, or memories that are apart, merge. Changes to two memories next to each other in one day file
-still conflict, and Git shows it. That includes the last memory in the file when somebody on an older version
-appends a new one after it.
+Shared memories saved before the setup are in day files, many in one file. They keep working, and you edit and
+delete them in place, as before. Changes to different memories in one file merge, unless two memories next to
+each other are both deleted. When two branches edit the same memory, or one edits and one deletes it, Git stops
+with a conflict that you resolve in the file. It also conflicts when somebody on an older version appends a memory
+and you change the one that was last before it.
 
 ## When someone uses an older version
 

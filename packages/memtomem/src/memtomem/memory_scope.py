@@ -1062,11 +1062,6 @@ def retired_text_note(count: int) -> str:
     )
 
 
-def is_day_file_name(name: str) -> bool:
-    """Whether ``name`` is the default namespace's day file or another namespace's."""
-    return bool(_OTHER_DAY_FILE_RE.fullmatch(name) or _DAY_FILE_RE.fullmatch(name))
-
-
 def keeps_entry_file(path: Path, scope: str) -> bool:
     """Whether ``path`` is an entry file of a tier that opted in, as the index reads it.
 

@@ -454,13 +454,12 @@ def _refusal(role: str, key: str, problem: str, remedy: str) -> str:
     return f"Error: the {role} member's file {key} {problem}; no lines were removed. {remedy}"
 
 
-def _read_members(keys: list[tuple[str, str, str]]) -> list[StoredSourceRead] | str:
-    """Read each ``(role, key, scope)`` file as the indexer would, or return the first refusal."""
-    from memtomem.memory_scope import is_retired_entry
+def _read_members(keys: list[tuple[str, str]]) -> list[StoredSourceRead] | str:
+    """Read each member's file as the indexer would, or return the first refusal."""
     from memtomem.storage.sqlite_helpers import stored_key_moved
 
     reads: list[StoredSourceRead] = []
-    for role, key, scope in keys:
+    for role, key in keys:
         if stored_key_moved(key):
             return _refusal(role, key, "now resolves to another file", _JUDGE_REMEDY)
         read = read_stored_source(key)
@@ -480,9 +479,6 @@ def _read_members(keys: list[tuple[str, str, str]]) -> list[StoredSourceRead] | 
                 "has another hard-linked name, through which it can change unchecked",
                 _JUDGE_REMEDY,
             )
-        if is_retired_entry(Path(key), scope, read["text"]):
-            # Its rows can outlive it: the marker can arrive with a pull (ADR-0051).
-            return _refusal(role, key, "was replaced or deleted", _REINDEX_REMEDY)
         reads.append(read)
     return reads
 
@@ -583,13 +579,14 @@ async def _check_pair(
         keeper = await app.storage.get_chunk(keep_uuid, exclude_withheld=True, read_writer=True)
     if keeper is None or not in_boundary(keeper, boundary):
         return f"Error: chunk {keep_id} not found."
+    for role, member in (("removed", removed), ("kept", keeper)):
+        refusal = await asyncio.to_thread(_entry_files_refusal, role, member)
+        if refusal is not None:
+            return refusal
     if await asyncio.to_thread(_one_file, removed, keeper):
         return _same_file_refusal(removed, keeper)
     kept_key = str(keeper.metadata.source_file)
-    keys = [
-        ("removed", str(removed.metadata.source_file), removed.metadata.scope or "user"),
-        ("kept", kept_key, keeper.metadata.scope or "user"),
-    ]
+    keys = [("removed", str(removed.metadata.source_file)), ("kept", kept_key)]
     indexing = app.config.indexing
     # Under either setting an index pass records no receipt, so reindexing
     # cannot clear any refusal that compares against one.
@@ -615,7 +612,7 @@ async def _check_pair(
         if (reads[0]["device"], reads[0]["inode"]) == (reads[1]["device"], reads[1]["inode"]):
             return _same_file_refusal(removed, keeper)
         db = storage._get_db()
-        for (role, key, _scope), read in zip(keys, reads, strict=True):
+        for (role, key), read in zip(keys, reads, strict=True):
             if await app.storage.is_source_held(Path(key)):
                 return _refusal(role, key, "is held by the index", _HELD_REMEDY)
             receipt = receipt_as_stored(db, key)
@@ -673,7 +670,7 @@ async def _check_pair(
                 or not in_boundary(current, boundary)
                 or str(current.metadata.source_file) != kept_key
                 or await storage.is_source_held(Path(kept_key))
-                or await asyncio.to_thread(_read_members, keys[1:]) != [kept_read]
+                or await asyncio.to_thread(_read_members, [("kept", kept_key)]) != [kept_read]
                 or receipt_as_stored(db, kept_key) != kept_receipt
                 or state_as_stored(db, kept_key, dimension) != kept_rows
             ):
@@ -683,6 +680,28 @@ async def _check_pair(
                 )
 
     return recheck
+
+
+def _entry_files_refusal(role: str, member: Chunk) -> str | None:
+    """Why a shared memory of a repository on entry files cannot be a member (ADR-0051).
+
+    Two people who each remove the other's keeper change two files there, so Git
+    merges it and both copies are gone without a word.
+    """
+    from memtomem.memory_scope import MemoryScopeError, uses_entry_files
+
+    source_file = member.metadata.source_file
+    try:
+        if not uses_entry_files(source_file, member.metadata.scope or "user"):
+            return None
+    except MemoryScopeError as exc:
+        return f"Error: {exc}"
+    return _refusal(
+        role,
+        str(source_file),
+        "is a shared memory of a repository that keeps one file per memory",
+        "Read both members and delete the one you do not want with mem_delete.",
+    )
 
 
 def _one_file(a: Chunk, b: Chunk) -> bool:
@@ -729,7 +748,8 @@ async def mem_dedup_remove(
     validity, namespace, scope, project root, retrieval context and frontmatter.
     Refuses if either file contains ]: (a possible reference definition) or if
     a preview changes another chunk. Read both files first: these checks cannot
-    prove equivalent meaning. The kept member is checked again just after the
+    prove equivalent meaning. Shared memories of a repository that keeps one file
+    per memory are refused: use mem_delete. The kept member is checked again just after the
     write, and a failed recheck triggers rollback. The kept file is unlocked and
     can change after the recheck.
 
