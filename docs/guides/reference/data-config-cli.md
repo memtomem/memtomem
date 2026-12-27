@@ -844,9 +844,11 @@ running the command should:
    `needs_confirmation`, or if `scope`, `project_root`, `tier_dir` or `config_dir_resolved` changed.
 4. Run the same command without `--dry-run --json`.
 
-The `tier_protected` refusal means that registering would save a directory that overlaps an
+The `tier_protected` refusal means that the tier, registered already or not, or another directory
+that registering would newly save overlaps an
 [`indexing.read_only_memory_dirs`](../configuration.md#read_only_memory_dirs--index-it-never-write-it)
-entry; its message names both. A tier that is registered already is refused too.
+entry. Its message names both. An overlap with an entry in use is reported first, so a configuration
+that would not load without an environment variable can show up only after that overlap is gone.
 
 A field that was not looked at because of a `refusal` is `null`. `registered` is the membership a
 run decides on: the list saved in `config.json`, or, when none is saved there, the list `config.d`

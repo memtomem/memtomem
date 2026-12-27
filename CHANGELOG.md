@@ -226,16 +226,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
   entry is refused too, because a configuration with both can keep memtomem from starting.
 
-- **`mm mem init` refuses a project inside a protected directory (#4525).** In a project that
-  overlaps an `indexing.read_only_memory_dirs` entry it created the tier, registered it and reported
-  success. memtomem then did not start, or did not use the registration. The command now stops
-  before it writes anything and names the protected entry, and `--dry-run` reports the refusal
-  `tier_protected`. Saved entries that `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in
-  `MEMTOMEM_INDEXING`, replaces count too. Both forms now load the whole configuration, also when
-  `config.json` holds a `project_memory_dirs` list, and exit 1 when it does not load. So a repeated
-  run in a tier that is registered and protected is refused instead of "Already initialized". A
-  `config.json` that an earlier run already changed is not repaired: remove the project directory
-  from its `project_memory_dirs`.
+- **`mm mem init` refuses a project inside a protected directory (#4525).** When the project's
+  memory directory overlapped an `indexing.read_only_memory_dirs` entry, it created that directory,
+  registered it and reported success. memtomem then did not start, or did not use the registration.
+  The command now stops before it writes anything and names the protected entry, and `--dry-run`
+  reports the refusal `tier_protected`. Saved entries that
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaces count
+  too. So does any other project directory that registering would copy into `config.json`. Both
+  forms now load the whole configuration, also when `config.json` holds a `project_memory_dirs`
+  list, and exit 1 when it does not load. So a repeated run in a tier that is registered and
+  protected is refused instead of "Already initialized". A `config.json` that an earlier run already
+  changed is not repaired: remove the project directory from its `project_memory_dirs`.
 
 - **The `auto_discover` migration leaves out protected directories (#4524).** The first start with a
   `config.json` that did not set `indexing.auto_discover` added every provider directory it found to

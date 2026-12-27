@@ -17,11 +17,12 @@ from click.testing import CliRunner, Result
 
 from memtomem import config as _cfg
 from memtomem import config_signature
-from memtomem.cli import cli
+from memtomem.cli import cli, mem_cmd
 from memtomem.errors import ConfigError
 from memtomem.memory_scope import is_project_tier_registered
 
 from .helpers import init_git_repo, set_home
+from .test_mem_init import _FoldedPath
 
 READ_ONLY = "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS"
 PROJECT_DIRS = "MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS"
@@ -214,6 +215,25 @@ def test_root_that_registration_would_copy(
     assert READ_ONLY in message
 
 
+def test_copied_root_that_differs_from_the_tier_only_in_case(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Registration keeps both (#4091), so ``WindowsPath`` equality must not merge them here."""
+    root = tmp_path.resolve()
+    upper = _FoldedPath(root / "Repo" / ".memtomem" / "memories")
+    lower = _FoldedPath(root / "repo" / ".memtomem" / "memories")
+    protection = {"read_only_memory_dirs": [str(upper)]}
+    _save(home, protection)
+    _fragment(home, "10.json", protection)
+    _fragment(home, "20.json", {"project_memory_dirs": [str(upper)]})
+    monkeypatch.setenv(READ_ONLY, "[]")
+    monkeypatch.setattr(_cfg, "Path", _FoldedPath)
+    registered, message = mem_cmd._check_registration(lower)
+    assert registered is False
+    assert message is not None
+    assert message.startswith(f"{upper}, which registering would save too, overlaps {upper}")
+
+
 # ---------------------------------------------------------------------------
 # The configuration does not load
 # ---------------------------------------------------------------------------
@@ -254,7 +274,7 @@ def test_config_that_does_not_parse(home: Path, project: Path, scope: str, conte
     (home / ".memtomem" / "config.json").write_text(content, encoding="utf-8")
     tier = project / ".memtomem" / TIERS[scope]
     with pytest.raises(ValueError) as reading:
-        _cfg.inspect_project_memory_dir(tier)
+        _cfg.project_memory_dir_registered(tier)
     assert _failed(home, scope) == str(reading.value)
 
 
@@ -271,6 +291,21 @@ def test_command_with_a_saved_list_needs_the_whole_configuration(
         patch.setattr(config_signature, "_build_config", fail)
         assert _failed(home, scope) == "the load failed"
     _registers(project, scope)
+
+
+def test_registration_whose_own_load_fails_is_an_error(
+    home: Path, project: Path, scope: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The configuration can change after the check; without a saved list it is loaded again."""
+
+    def fail(_: Path) -> bool:
+        raise ConfigError("the load failed")
+
+    monkeypatch.setattr(mem_cmd, "register_project_memory_dir", fail)
+    run = _mm(scope)
+    assert run.exit_code == 1
+    assert isinstance(run.exception, SystemExit), run.exception
+    assert run.stderr.strip().endswith("Error: the load failed")
 
 
 # ---------------------------------------------------------------------------

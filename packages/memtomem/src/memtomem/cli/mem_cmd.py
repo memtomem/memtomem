@@ -51,6 +51,7 @@ from memtomem.config import (
     inspect_project_memory_dir,
     register_project_memory_dir,
 )
+from memtomem.errors import ConfigError
 from memtomem.memory_scope import (
     MemoryScopeError,
     ProjectEntryRelinked,
@@ -456,13 +457,16 @@ def _check_registration(tier_dir: Path) -> tuple[bool, str | None]:
 
     registration = inspect_project_memory_dir(tier_dir)
     tier = canonical_project_tier_dir(tier_dir)
-    roots = [tier, *(root for root in registration.new_roots if root != tier)]
+    roots = registration.new_roots or (tier,)
 
     def refusal(protected: list[Path], protects: str) -> str | None:
         for root in roots:
             for entry in protected:
                 if roots_overlap(root, entry):
-                    named = root if root == tier else f"{root}, which registering would save too,"
+                    # As text: WindowsPath equality folds case, and the registration keeps
+                    # siblings that differ only in case apart (#4091).
+                    copied = str(root) != str(tier)
+                    named = f"{root}, which registering would save too," if copied else root
                     return (
                         f"{named} overlaps {entry}, which {protects}. A directory cannot "
                         "be both a project memory directory and read-only. Nothing was changed."
@@ -792,7 +796,7 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
         raise click.ClickException(
             "another process holds the config lock (~/.memtomem/config.json); retry in a moment."
         ) from exc
-    except (ValueError, OSError) as exc:
+    except (ConfigError, ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     if newly_registered:

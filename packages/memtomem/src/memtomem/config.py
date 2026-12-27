@@ -5048,7 +5048,7 @@ class ProjectDirRegistration:
 
     registered: bool
     new_roots: tuple[Path, ...]
-    """Roots a registration would write that config.json does not hold yet."""
+    """Roots a registration would write that config.json does not hold yet, the target first."""
 
 
 def inspect_project_memory_dir(
