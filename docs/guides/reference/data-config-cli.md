@@ -491,7 +491,8 @@ all modes initialize storage and may create or initialize the database.
 
 ## CLI Reference
 
-The complete v0.8.0 top-level command catalog is grouped below. Run `mm
+The complete v0.8.0 top-level command catalog is grouped below, with `setup`,
+which is new since that release. Run `mm
 <command> --help` for its subcommands and flags.
 
 | Area | Top-level commands |
