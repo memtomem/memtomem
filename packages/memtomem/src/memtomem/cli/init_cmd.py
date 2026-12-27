@@ -2031,7 +2031,7 @@ class _EmbeddingResetTarget:
     the caller renders them under its own heading.
     """
 
-    config: Mem2MemConfig | None = None
+    embedding: EmbeddingConfig | None = None
     reason: str | None = None
     detail: str | None = None
 
@@ -2153,7 +2153,7 @@ def _embedding_reset_target(state: dict) -> _EmbeddingResetTarget:
                 f"({effective.dimension}d, max_sequence_tokens={effective.max_sequence_tokens})"
             ),
         )
-    return _EmbeddingResetTarget(config=cfg)
+    return _EmbeddingResetTarget(embedding=effective)
 
 
 def _warn_embedding_reset_skipped(state: dict, target: _EmbeddingResetTarget) -> None:
@@ -2375,14 +2375,13 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         embedding_reset_counts,
         store_has_nothing_to_reset,
     )
-    from memtomem.embedding.probe import require_reembedding
     from memtomem.storage.sqlite_backend import SqliteBackend
 
     target = _embedding_reset_target(state)
-    if target.config is None:
+    if target.embedding is None:
         _warn_embedding_reset_skipped(state, target)
         return
-    embedding = target.config.embedding
+    embedding = target.embedding
     policy_fingerprint = embedding_policy_fingerprint(embedding)
     checked_db = Path(state["db_path"]).expanduser()
     storage_cfg = StorageConfig(sqlite_path=checked_db)
@@ -2465,7 +2464,6 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             # Same stamp as ``mm embedding-reset --mode apply-current``: both
             # identity and policy come from the validated effective config, so
             # the rows and the vectors a later ``mm index --force`` writes agree.
-            await require_reembedding(target.config)
             await storage.reset_embedding_meta(
                 dimension=embedding.dimension,
                 provider=embedding.provider,

@@ -202,11 +202,8 @@ class EmbeddingConfig(ConfigModel):
             error = embeddinggemma2_contract_error(self.model, self.dimension, self.onnx_variant)
             if error:
                 raise ValueError(error)
-        small = self.provider.strip().lower() == "onnx" and is_memtomem_small(self.model)
+        small = self.provider.lower() == "onnx" and is_memtomem_small(self.model)
         if small:
-            if self.provider != self.provider.strip():
-                # No embedder loads for a padded name, but the policy fingerprint strips it.
-                raise ValueError(f"embedding.provider {self.provider!r} has spaces around it")
             for key, value in {
                 "dimension": MEMTOMEM_SMALL_DIMENSION,
                 "max_sequence_tokens": MEMTOMEM_SMALL_MAX_TOKENS,

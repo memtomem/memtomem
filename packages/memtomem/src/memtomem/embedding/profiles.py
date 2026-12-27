@@ -18,7 +18,6 @@ from memtomem.embedding.hub_telemetry import hub_telemetry_off
 from memtomem.embedding.memtomem_small import (
     MEMTOMEM_SMALL_MODEL,
     MEMTOMEM_SMALL_TOKENIZER,
-    ReportableError,
     is_memtomem_small,
     memtomem_small_snapshot,
 )
@@ -389,11 +388,11 @@ def apply_e5_defaults(config: Mem2MemConfig) -> None:
     tokenizer_path = _profile_tokenizer_path(config)
     name = "E5" if is_e5(config.embedding.model) else MEMTOMEM_SMALL_MODEL
     if config.indexing.chunk_input_prefix != "passage: ":
-        raise ReportableError(f"{name} chunk_input_prefix must be 'passage: '")
+        raise ValueError(f"{name} chunk_input_prefix must be 'passage: '")
     if config.indexing.chunk_model_tokens > 512 or not config.indexing.hard_max_chunk_tokens:
-        raise ReportableError(f"{name} requires exact chunk budgets with chunk_model_tokens <= 512")
+        raise ValueError(f"{name} requires exact chunk budgets with chunk_model_tokens <= 512")
     if config.indexing.chunk_tokenizer_path != tokenizer_path:
-        raise ReportableError(
+        raise ValueError(
             f"{name} requires its pinned model tokenizer; migrate the chunk configuration"
         )
     # Attribute assignment intentionally avoids recursive Pydantic validation;

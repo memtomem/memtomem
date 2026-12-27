@@ -44,10 +44,6 @@ MEMTOMEM_SMALL_TOKENIZER = f"model:{MEMTOMEM_SMALL_MODEL}"
 _PAD = "<pad>"
 
 
-class ReportableError(ValueError):
-    """A reason written for any caller: it names settings and holds no local path."""
-
-
 def is_memtomem_small(model: str) -> bool:
     return model.lower() == MEMTOMEM_SMALL_MODEL
 
@@ -107,14 +103,14 @@ def check_local_files(embedding: EmbeddingConfig) -> None:
 def memtomem_small_snapshot(artifact_path: str) -> Path:
     """The directory holding both files, each checked against its pin.
 
-    Raises :class:`ReportableError`, so a caller may show the message as it is.
+    Raises ``ValueError`` with a message that holds no local path.
     """
     from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
     from memtomem.embedding.profiles import pinned_snapshot, verify_pinned_files
 
     if not artifact_path:
         if MEMTOMEM_SMALL_HUB_REPO is None or MEMTOMEM_SMALL_HUB_REVISION is None:
-            raise ReportableError(
+            raise ValueError(
                 f"{MEMTOMEM_SMALL_MODEL} is not published for download yet. Set "
                 "embedding.onnx_artifact_path to a local directory that holds its model.onnx "
                 "and tokenizer.json, or choose another embedding.model."
@@ -129,16 +125,16 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
         root = expand_setting_path("embedding.onnx_artifact_path", artifact_path).resolve()
         verify_pinned_files(root, MEMTOMEM_SMALL_SHA256)
     except FileNotFoundError as exc:
-        raise ReportableError(
+        raise ValueError(
             f"embedding.onnx_artifact_path has no {Path(exc.filename).name}; "
             f"{MEMTOMEM_SMALL_MODEL} needs both model.onnx and tokenizer.json there."
         ) from exc
     except (OSError, RuntimeError) as exc:
-        raise ReportableError(
+        raise ValueError(
             f"embedding.onnx_artifact_path cannot be read ({type(exc).__name__})."
         ) from exc
     except ValueError as exc:
-        raise ReportableError(
+        raise ValueError(
             f"the files in embedding.onnx_artifact_path are not the {MEMTOMEM_SMALL_MODEL} "
             "files this memtomem version expects (checksum mismatch); use the files released "
             "for this version."

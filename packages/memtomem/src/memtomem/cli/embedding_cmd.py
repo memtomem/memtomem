@@ -72,24 +72,32 @@ def embedding_reset(mode: str, assume_yes: bool) -> None:
 
 
 async def _run(mode: str, *, assume_yes: bool = False) -> None:
+    from pydantic import ValidationError
+
     from memtomem.config import (
         embedding_policy_fingerprint,
         embedding_reset_refusal,
+        validation_error_message,
     )
     from memtomem.config_signature import build_fresh_config
     from memtomem.storage.sqlite_backend import SqliteBackend
 
     # The load indexing uses, so a fragment is judged against the selected model's
-    # chunk budget. Without profile validation: this command repairs a store, and
-    # ``require_reembedding`` checks the profile where a reset depends on it.
+    # chunk budget. A reset also needs the profile indexing will insist on; the
+    # reporting modes show a store whatever the profile.
     # Reporting modes must not migrate config.json just to show guidance.
     # Storage initialization is retained; these are not read-only DB queries.
     try:
         cfg = build_fresh_config(
-            migrate=(mode == "apply-current"), strict_overrides=False, validate_profile=False
+            migrate=(mode == "apply-current"),
+            strict_overrides=False,
+            validate_profile=(mode == "apply-current"),
         )
-    except RuntimeError as exc:
-        # ``expand_setting_path``: an unknown ``~user``. It names the setting.
+        policy_fingerprint = embedding_policy_fingerprint(cfg.embedding)
+    except ValidationError as exc:
+        raise click.ClickException(validation_error_message(exc, fields=True)) from exc
+    except (RuntimeError, ValueError) as exc:
+        # An unknown ``~user``, or a chunk setting the model's profile refuses.
         raise click.ClickException(str(exc)) from exc
 
     if mode == "apply-current":
@@ -110,7 +118,7 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
         dimension=cfg.embedding.dimension,
         embedding_provider=cfg.embedding.provider,
         embedding_model=cfg.embedding.model,
-        embedding_policy_fingerprint=embedding_policy_fingerprint(cfg.embedding),
+        embedding_policy_fingerprint=policy_fingerprint,
         embedding_max_sequence_tokens=cfg.embedding.max_sequence_tokens,
         strict_dim_check=False,
         fts_tokenizer=cfg.search.tokenizer,
@@ -125,7 +133,6 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
 async def _run_initialized(
     storage: SqliteBackend, cfg: Mem2MemConfig, mode: str, *, assume_yes: bool
 ) -> None:
-    from memtomem.embedding.probe import require_reembedding
     from memtomem.config import (
         embedding_policy_fingerprint,
         incomplete_embedding_identity_reason,
@@ -212,7 +219,6 @@ async def _run_initialized(
             click.echo("Cancelled.")
             return
 
-        await require_reembedding(cfg)
         await storage.reset_embedding_meta(
             dimension=cfg.embedding.dimension,
             provider=cfg.embedding.provider,

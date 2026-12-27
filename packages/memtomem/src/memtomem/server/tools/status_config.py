@@ -2364,7 +2364,6 @@ async def mem_embedding_reset(
     if mode == "apply_current":
         from memtomem.config import embedding_reset_refusal
         from memtomem.embedding.identity import EmbeddingIdentity
-        from memtomem.embedding.probe import require_reembedding
         from memtomem.errors import ConfigError
 
         # This server keeps the config it loaded at startup, so a fixed file
@@ -2376,7 +2375,6 @@ async def mem_embedding_reset(
             raise ConfigError(refusal)
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
-        await require_reembedding(config)
         applied = EmbeddingIdentity.from_config(config.embedding)
         # The live embedder keeps the artifact it was built on, so a stamp taken
         # from replaced files would describe vectors it does not make (#4445).

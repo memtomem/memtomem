@@ -187,6 +187,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm embedding-reset` reads the settings the way indexing does.** A `config.d` fragment that
+  fits only the selected model's chunk budget was dropped, so a reset could delete the vectors
+  under settings that indexing then refused, or write folders into `config.json` that the
+  fragment had turned off. `--mode apply-current` now also stops, with nothing deleted, when
+  the chunk settings do not fit the model.
+
 - **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
   `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
   --help` and the guides advised `mm context sync` without `--include`. Run as printed, it pushed

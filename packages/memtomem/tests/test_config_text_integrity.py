@@ -342,7 +342,7 @@ async def test_init_embedding_mismatch_escapes_both_identities(tmp_path, monkeyp
     monkeypatch.setattr(
         init_cmd,
         "_embedding_reset_target",
-        lambda state: init_cmd._EmbeddingResetTarget(config=SimpleNamespace(embedding=embedding)),
+        lambda state: init_cmd._EmbeddingResetTarget(embedding=embedding),
     )
     await init_cmd._check_embedding_mismatch(
         {"db_path": str(tmp_path / "db"), "profile": None}, interactive=False
