@@ -781,16 +781,35 @@ table again and fills it from the stored chunks.
 Status (`mem_status` or `mm status`) reports `keyword_index_no_prefix_index` for such a store
 once it holds 10,000 chunks or more, counting every chunk in the store. A smaller store gains
 less from the rebuild and is not told. The notice is not shown while the same report has a
-`tokenizer_fallback` or `tokenizer_switch_pending` warning.
+`tokenizer_fallback`, `tokenizer_switch_pending` or `keyword_index_tokenizer_mismatch` warning.
 
-A rebuild must run on a memtomem release later than 0.8.0: 0.8.0 gives the same reply but does
-not add the prefix index.
+To add it, [rebuild the keyword index](#rebuild-the-keyword-index).
+
+### Rebuild the keyword index
+
+Every process writes keyword rows with its own `search.tokenizer`. When two processes use one
+store with different tokenizers, each can miss the notes the other one indexed.
+
+From the release after 0.8.0, the store records which tokenizers have written to its keyword index
+since it was last empty or rebuilt. Status reports `keyword_index_tokenizer_mismatch` when they are
+not exactly the one the reporting process uses. Beside a `tokenizer_fallback` warning it is left
+out, because that warning's remedy already ends in a rebuild. No warning does not prove that the
+index is consistent:
+
+- A store that already held notes when it was upgraded has no record until its index is rebuilt, or
+  is emptied and written again.
+- memtomem 0.8.0 and earlier do not update the record. After one of them writes to the store or
+  rebuilds its index, the warning can be missing or wrong until a rebuild on a later release.
+- `mm web` has no status report. What it writes shows up in the status of your MCP servers, but one
+  that only searches with another tokenizer is not reported.
+
+A rebuild must run on a memtomem release later than 0.8.0: 0.8.0 gives the same reply but neither
+adds the prefix index nor updates the record.
 
 To rebuild:
 
-1. Decide which tokenizer the store should use, `unicode61` or `kiwipiepy`. The store does not
-   record which one built its index, and status shows only what the reporting process uses, which
-   may have been set at runtime and never saved.
+1. Decide which tokenizer the store should use, `unicode61` or `kiwipiepy`. Status shows what the
+   reporting process uses, which may have been set at runtime and never saved.
 2. Let running indexing commands finish, then stop every process that opens the store: the MCP
    servers of all your agents, `mm web`, `mm shell`, and applications embedding memtomem. One left
    on another tokenizer keeps writing its own kind of rows, after the rebuild too. Before you start
@@ -804,7 +823,8 @@ To rebuild:
      ([how to do that for each agent](korean-keyword-search.md#one-server-per-host)).
 3. Start those processes again and check `mem_status` on each MCP server. Each must show the same
    store, the tokenizer from step 1 as `search.tokenizer`, and neither `tokenizer_fallback` nor
-   `tokenizer_switch_pending`. A clean `mm status` in a shell says nothing about the servers.
+   `tokenizer_switch_pending`. `keyword_index_tokenizer_mismatch` can still be there until the
+   rebuild. A clean `mm status` in a shell says nothing about the servers.
 4. Skip this step if a tokenizer repair already rebuilt the index on a release later than 0.8.0,
    its reply passes step 5, and no process has written to the store with another tokenizer since.
    Rely on that reply: `keyword_index_no_prefix_index` can be absent for other reasons.
@@ -821,7 +841,9 @@ To rebuild:
    | Shell | `mm config set search.tokenizer unicode61` | `mm config set search.tokenizer kiwipiepy` |
 
 5. Read the reply. It must say `FTS index rebuilt with` the tokenizer from step 1, with no
-   fallback warning.
+   fallback warning. Then check `mem_status` on each MCP server again. If one still shows
+   `keyword_index_tokenizer_mismatch`, first repeat step 3 for that server. If it passes, a process
+   with another tokenizer has written since: go back to step 2.
 
 A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured there,
 and returns the outcome in `tokenizer` and `warning`. It accepts requests from this machine only,

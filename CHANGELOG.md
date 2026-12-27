@@ -66,12 +66,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   another checkout. A worktree with a registered tier of its own keeps its own project, and
   records already saved under `shared:<worktree-name>` stay there.
 
+- **Status says when a store's keyword index was written with another tokenizer (#3404).** Two
+  processes that use one store with different `search.tokenizer` settings write two kinds of
+  keyword rows, and each can miss the other's notes without any warning. The store now records which
+  tokenizers have written to its keyword index since it was last empty or rebuilt, and `mem_status`
+  and `mm status` report `keyword_index_tokenizer_mismatch` when they are not exactly the one the
+  process uses. It is not shown beside `tokenizer_fallback`, whose remedy already ends in a
+  rebuild. Nothing is refused or rebuilt on its own; the warning points to
+  [the rebuild steps](docs/guides/configuration.md#rebuild-the-keyword-index). A store that already
+  holds notes has no record until its index is rebuilt, or is emptied and written again, and
+  earlier releases do not update the record.
+
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
   and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more
   that still has the keyword table from before the prefix index, and point to the rebuild steps
   in [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
-  It is not shown beside a `tokenizer_fallback` or `tokenizer_switch_pending` warning, whose
-  remedies rebuild the index anyway.
+  It is not shown beside a `tokenizer_fallback`, `tokenizer_switch_pending` or
+  `keyword_index_tokenizer_mismatch` warning, whose remedies rebuild the index anyway.
 
 - **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
   there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
