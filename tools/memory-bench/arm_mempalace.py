@@ -179,6 +179,8 @@ class MemPalace(RepoInstructions):
             mcp={name: {"command": command, "args": [], "env": env | dict.fromkeys(SECRETS, "")}},
             plugin_dirs=[plugin],
             allowed=[f"mcp__{name}__*", "Skill"],
+            # The interpreter is a link under HOME, through a second link beside it.
+            server_reads=[(tool / "venv" / "bin" / "python").resolve().parents[2]],
             info={"records": (store / "kept.txt").read_text()},
         )
 

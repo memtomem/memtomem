@@ -402,6 +402,7 @@ class ClaudeMem(RepoInstructions):
             plugin_dirs=[plugin],
             allowed=[f"mcp__{name}__*", "Skill", f"Read(/{rules})"],
             readable=[rules],
+            server_reads=[Path(server["command"]).resolve().parents[1]],  # Node, often under HOME
             info={"records": f"{len(ctx.records)}/{len(ctx.records)}", "port": worker.port},
         )
 
