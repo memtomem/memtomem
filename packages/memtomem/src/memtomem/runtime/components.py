@@ -14,7 +14,11 @@ import inspect
 import logging
 
 from memtomem.chunking.registry import build_chunker_registry
-from memtomem.config import Mem2MemConfig, embedding_policy_fingerprint
+from memtomem.config import (
+    Mem2MemConfig,
+    embedding_policy_fingerprint,
+    rejected_embedding_files,
+)
 from memtomem.embedding.factory import create_embedder
 from memtomem.errors import EmbeddingDimensionMismatchError
 from memtomem.generation import ComponentGeneration
@@ -265,6 +269,7 @@ async def create_components(
             chunk_budget_config=config.indexing,
             fts_tokenizer=config.search.tokenizer,
             bm25_path_fallback=bm25_path_fallback,
+            rejected_embedding_config=rejected_embedding_files(config),
         )
         try:
             await storage.initialize()
