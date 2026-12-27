@@ -176,6 +176,8 @@ class JavaScriptChunker:
 
             if not is_named_decl:
                 s_start = max(raw_start, last_emitted_line + 1)
+                if s_start > raw_start:
+                    shared_physical_lines.add(s_start)
                 if stmt_start is None:
                     stmt_start, stmt_end = s_start, end_line
                 else:
@@ -218,6 +220,7 @@ class JavaScriptChunker:
                     lang_name=lang_name,
                     max_tokens=max_tokens,
                     total_lines=total_lines,
+                    shared_physical_lines=shared_physical_lines,
                 )
                 if sub:
                     chunks.extend(sub)
@@ -264,6 +267,7 @@ class JavaScriptChunker:
         lang_name: str,
         max_tokens: int,
         total_lines: int,
+        shared_physical_lines: set[int] | None = None,
     ) -> list[Chunk]:
         if body_node is None:
             return []
@@ -272,40 +276,74 @@ class JavaScriptChunker:
         eff_outer_end = outer_end if outer_end is not None else raw_outer_end
         body_open_line = body_node.start_point[0] + 1
         members: list[tuple[int, int, str, ChunkType]] = []
+        local_shared: set[int] = set()
         last_m_end = 0
+        prev_body_end = 0
         body_children = list(body_node.named_children)
         for idx, child in enumerate(body_children):
-            if child.type in _COMMENT_NODE_TYPES | {"decorator"}:
+            if child.type in _COMMENT_NODE_TYPES | {"decorator", "empty_statement"}:
                 continue
             raw_start, m_end = node_line_span(child, total_lines)
-            if m_end < eff_outer_start or raw_start <= last_m_end or raw_start > m_end:
+            if m_end < eff_outer_start or raw_start > m_end:
                 continue
             if raw_start < eff_outer_start:
                 raw_start = eff_outer_start
             inner = unwrap_js_declaration(child)
+            is_member = False
+            m_name = ""
+            m_type = ChunkType.CODE_BLOCK
             if (
                 inner.type
                 in JS_FUNCTION_NODE_TYPES | JS_CLASS_NODE_TYPES | JS_FIELD_DEFINITION_TYPES
                 or child.type
                 in (_NAMED_TOP_LEVEL_TYPES | JS_FIELD_DEFINITION_TYPES | {"method_definition"})
             ):
-                _k, m_type, _b = classify_js_declaration(child)
-                m_name = extract_js_declaration_name(child, source)
-                if m_name and m_type in {ChunkType.JS_FUNCTION, ChunkType.CODE_CLASS}:
-                    prefix_min = max(
-                        last_m_end + 1,
-                        body_open_line + 1 if raw_start > body_open_line else eff_outer_start,
-                    )
-                    m_start = attach_leading_prefix_start_line(
-                        body_children,
-                        idx,
-                        raw_start,
-                        min_line=prefix_min,
-                        total_lines=total_lines,
-                        source=source,
-                    )
-                    members.append((m_start, m_end, m_name, m_type))
-                    last_m_end = m_end
+                _k, cand_type, _b = classify_js_declaration(child)
+                cand_name = extract_js_declaration_name(child, source)
+                if cand_name and cand_type in {ChunkType.JS_FUNCTION, ChunkType.CODE_CLASS}:
+                    is_member = True
+                    m_name = cand_name
+                    m_type = cand_type
+
+            if not is_member:
+                if raw_start <= last_m_end:
+                    local_shared.add(raw_start)
+                    if m_end > last_m_end:
+                        local_shared.add(last_m_end + 1)
+                prev_body_end = max(prev_body_end, m_end)
+                continue
+
+            open_floor = (
+                body_open_line
+                if raw_start <= body_open_line and eff_outer_start <= body_open_line
+                else 0
+            )
+            floor_end = max(last_m_end, prev_body_end, open_floor)
+            if raw_start <= floor_end:
+                local_shared.add(raw_start)
+                if m_end <= floor_end:
+                    prev_body_end = max(prev_body_end, m_end)
+                    continue
+                m_start = floor_end + 1
+                local_shared.add(m_start)
+            else:
+                prefix_min = max(
+                    floor_end + 1,
+                    body_open_line + 1 if raw_start > body_open_line else eff_outer_start,
+                )
+                m_start = attach_leading_prefix_start_line(
+                    body_children,
+                    idx,
+                    raw_start,
+                    min_line=prefix_min,
+                    total_lines=total_lines,
+                    source=source,
+                )
+            if m_end >= raw_outer_end and body_node.end_point[0] + 1 == m_end:
+                local_shared.add(m_end)
+            members.append((m_start, m_end, m_name, m_type))
+            last_m_end = max(last_m_end, m_end)
+            prev_body_end = max(prev_body_end, m_end)
         if not members:
             return []
         if (
@@ -314,6 +352,8 @@ class JavaScriptChunker:
             and members[0][1] == eff_outer_end
         ):
             return []
+        if shared_physical_lines is not None:
+            shared_physical_lines.update(local_shared)
 
         out: list[Chunk] = []
         cursor = eff_outer_start

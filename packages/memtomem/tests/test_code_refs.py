@@ -404,6 +404,72 @@ class TestPythonSymbolTokenAndDocstringCheck:
         # Only 2 distinct blobs (current worktree + baseline commit), never 12 parses.
         assert calls == 2
 
+    def test_large_generated_python_module_docstring_scan_is_linear(self, tmp_path, monkeypatch):
+        def _make_module(count: int) -> bytes:
+            return "\n".join(
+                f'def gen_fn_{i}() -> str:\n    """Docstring for gen_fn_{i}."""\n    return "literal_val_{i}"\n'
+                for i in range(count)
+            ).encode("utf-8")
+
+        real_doc_spans = code_refs._python_docstring_spans
+        access_log: list[int] = []
+
+        class _CountingSpans:
+            def __init__(self, inner):
+                self._inner = inner
+                self.gets = 0
+
+            def __len__(self) -> int:
+                return len(self._inner)
+
+            def __getitem__(self, idx: int):
+                self.gets += 1
+                return self._inner[idx]
+
+        def instrumented_doc_spans(tree, lines):
+            wrapped = _CountingSpans(real_doc_spans(tree, lines))
+            access_log.append(0)
+
+            class _Proxy:
+                def __len__(self) -> int:
+                    return len(wrapped)
+
+                def __getitem__(self, idx: int):
+                    access_log[-1] += 1
+                    return wrapped[idx]
+
+            return _Proxy()
+
+        monkeypatch.setattr(code_refs, "_python_docstring_spans", instrumented_doc_spans)
+
+        idx_200 = code_refs._build_python_symbol_index(_make_module(200))
+        idx_1000 = code_refs._build_python_symbol_index(_make_module(1000))
+        assert idx_200 is not None and idx_1000 is not None
+        gets_200, gets_1000 = access_log
+        # Linear O(T + D) moving-cursor scan: <= 8 span lookups per function, and 5x input
+        # scales ~5x (never ~25x / >1,500,000 lookups as an O(T * D) scan would).
+        assert gets_1000 <= 8 * 1000
+        assert gets_1000 <= 5.5 * gets_200
+
+        r = Repo(tmp_path / "genrepo")
+        blocks = [
+            f'def gen_fn_{i}() -> str:\n    """Docstring for gen_fn_{i}."""\n    return "literal_val_{i}"\n'
+            for i in range(400)
+        ]
+        r.write("src/generated.py", "\n".join(blocks))
+        r.commit(day(0))
+        # Remove gen_fn_0 implementation while leaving it in a docstring.
+        blocks[0] = (
+            'def replacement_0() -> str:\n    """Replaces gen_fn_0."""\n    return "literal_val_0"\n'
+        )
+        r.write("src/generated.py", "\n".join(blocks))
+        r.commit(day(2))
+
+        got_gone = check(r, "src/generated.py::gen_fn_0")
+        got_str = check(r, "src/generated.py::literal_val_399")
+        assert got_gone.status == "symbol_gone"
+        assert got_str.status == "changed"
+
 
 class TestNotStale:
     def test_another_repository(self, repo):

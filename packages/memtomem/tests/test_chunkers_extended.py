@@ -139,6 +139,25 @@ def foo():
         assert chunks[0].content == bad_code
         assert chunks[0].metadata.chunk_type == ChunkType.CODE_BLOCK
 
+    def test_python_multiline_continuation_after_shared_docstring_line_is_read_only(self):
+        from memtomem.chunking.python_code import PythonChunker
+
+        code = '"""doc"""; value = (\n    1\n)\ndef clean() -> int:\n    return 2\n'
+        py_chunker = PythonChunker()
+        for chunks in (
+            py_chunker.chunk_file(Path("/mod.py"), code),
+            py_chunker._stdlib_ast_chunk(Path("/mod.py"), code),
+        ):
+            assert len(chunks) == 3
+            doc_chunk, cont_chunk, fn_chunk = chunks
+            assert doc_chunk.metadata.heading_hierarchy == ("mod", "__module_doc__")
+            assert doc_chunk.metadata.source_read_only is True
+            assert cont_chunk.metadata.chunk_type == ChunkType.CODE_BLOCK
+            assert (cont_chunk.metadata.start_line, cont_chunk.metadata.end_line) == (2, 3)
+            assert cont_chunk.metadata.source_read_only is True
+            assert fn_chunk.metadata.heading_hierarchy == ("mod", "clean")
+            assert fn_chunk.metadata.source_read_only is False
+
 
 # ===================================================================
 # JavaScriptChunker
@@ -326,6 +345,136 @@ class TestJavaScriptChunker:
         """TypeScript files should have language='typescript' even in fallback."""
         chunks = chunker.chunk_file(Path("/app.ts"), "const x = 1;")
         assert chunks[0].metadata.language == "typescript"
+
+    @needs_ts_js
+    def test_oversized_js_class_member_sharing_closing_line_retains_hierarchy_and_read_only(self):
+        from memtomem.chunking.javascript import JavaScriptChunker
+        from memtomem.config import IndexingConfig
+
+        pad = "\n".join(f"    const step_{i} = {i};" for i in range(30))
+        code = (
+            "class Service {\n"
+            "  first() {\n"
+            f"{pad}\n"
+            "    return 1;\n"
+            "  } second() {\n"
+            "    return 2;\n"
+            "  }\n"
+            "  third() {\n"
+            "    return 3;\n"
+            "  }\n"
+            "}\n"
+        )
+        small_cfg = IndexingConfig(min_chunk_tokens=10, target_chunk_tokens=30, max_chunk_tokens=50)
+        js_chunker = JavaScriptChunker(indexing_config=small_cfg)
+        chunks = js_chunker.chunk_file(Path("/service.js"), code)
+
+        by_hierarchy = {c.metadata.heading_hierarchy: c for c in chunks}
+        assert ("service", "Service", "first") in by_hierarchy
+        assert ("service", "Service", "second") in by_hierarchy
+        assert ("service", "Service", "third") in by_hierarchy
+        assert (
+            by_hierarchy[("service", "Service", "second")].metadata.chunk_type
+            == ChunkType.JS_FUNCTION
+        )
+        assert by_hierarchy[("service", "Service", "first")].metadata.source_read_only is True
+        assert by_hierarchy[("service", "Service", "second")].metadata.source_read_only is True
+        assert by_hierarchy[("service", "Service", "third")].metadata.source_read_only is False
+
+    def test_oversized_treesitter_class_member_sharing_closing_line_retains_hierarchy_and_read_only(
+        self,
+    ):
+        pytest.importorskip("tree_sitter_java")
+        from memtomem.chunking.treesitter_code import TreeSitterCodeChunker
+        from memtomem.config import IndexingConfig
+
+        pad = "\n".join(f"        int step_{i} = {i};" for i in range(30))
+        code = (
+            "public class Service {\n"
+            "    public int first() {\n"
+            f"{pad}\n"
+            "        return 1;\n"
+            "    } public int second() {\n"
+            "        return 2;\n"
+            "    }\n"
+            "    public int third() {\n"
+            "        return 3;\n"
+            "    }\n"
+            "}\n"
+        )
+        small_cfg = IndexingConfig(min_chunk_tokens=10, target_chunk_tokens=30, max_chunk_tokens=50)
+        ts_chunker = TreeSitterCodeChunker(indexing_config=small_cfg)
+        chunks = ts_chunker.chunk_file(Path("/Service.java"), code)
+
+        by_hierarchy = {c.metadata.heading_hierarchy: c for c in chunks}
+        assert ("Service", "Service", "first") in by_hierarchy
+        assert ("Service", "Service", "second") in by_hierarchy
+        assert ("Service", "Service", "third") in by_hierarchy
+        assert (
+            by_hierarchy[("Service", "Service", "second")].metadata.chunk_type
+            == ChunkType.CODE_FUNCTION
+        )
+        assert by_hierarchy[("Service", "Service", "first")].metadata.source_read_only is True
+        assert by_hierarchy[("Service", "Service", "second")].metadata.source_read_only is True
+        assert by_hierarchy[("Service", "Service", "third")].metadata.source_read_only is False
+
+    @needs_ts_js
+    def test_js_multiline_continuation_after_shared_decl_line_is_read_only(self, chunker):
+        code = "function f() {} run(\n  value\n);\nfunction clean() {\n  return 1;\n}\n"
+        chunks = chunker.chunk_file(Path("/mod.js"), code)
+        assert len(chunks) == 3
+        fn_chunk, cont_chunk, clean_chunk = chunks
+        assert fn_chunk.metadata.heading_hierarchy == ("mod", "f")
+        assert fn_chunk.metadata.source_read_only is True
+        assert cont_chunk.metadata.chunk_type == ChunkType.CODE_BLOCK
+        assert (cont_chunk.metadata.start_line, cont_chunk.metadata.end_line) == (2, 3)
+        assert cont_chunk.metadata.source_read_only is True
+        assert clean_chunk.metadata.heading_hierarchy == ("mod", "clean")
+        assert clean_chunk.metadata.source_read_only is False
+
+    @pytest.mark.parametrize(
+        ("grammar_pkg", "filename", "order1", "order2", "multi_order1", "multi_order2"),
+        [
+            (
+                "tree_sitter_c",
+                "/mod.c",
+                "int x = 1; int f(void) { return 2; }\nint clean(void) { return 3; }\n",
+                "int f(void) { return 2; } int x = 1;\nint clean(void) { return 3; }\n",
+                "int x = 1; int f(void) {\n  return 2;\n}\nint clean(void) { return 3; }\n",
+                "int f(void) {\n  return 2;\n} int x = (\n  1\n);\nint clean(void) { return 3; }\n",
+            ),
+            (
+                "tree_sitter_rust",
+                "/mod.rs",
+                "const X: i32 = 1; fn f() -> i32 { 2 }\nfn clean() -> i32 { 3 }\n",
+                "fn f() -> i32 { 2 } static X: i32 = 1;\nfn clean() -> i32 { 3 }\n",
+                "const X: i32 = 1; fn f() -> i32 {\n  2\n}\nfn clean() -> i32 { 3 }\n",
+                "fn f() -> i32 {\n  2\n} const X: (i32, i32) = (\n  1, 2\n);\nfn clean() -> i32 { 3 }\n",
+            ),
+        ],
+    )
+    def test_treesitter_top_level_non_symbol_shared_lines_mark_chunks_read_only(
+        self, grammar_pkg, filename, order1, order2, multi_order1, multi_order2
+    ):
+        pytest.importorskip(grammar_pkg)
+        from memtomem.chunking.treesitter_code import TreeSitterCodeChunker
+
+        ts_chunker = TreeSitterCodeChunker()
+
+        # Single-file single-line mixed declaration (no trailing symbol) must also be read-only.
+        single_line = order1.splitlines()[0] + "\n"
+        single_chunks = ts_chunker.chunk_file(Path(filename), single_line)
+        assert single_chunks
+        assert all(c.metadata.source_read_only is True for c in single_chunks)
+
+        for sample in (order1, order2, multi_order1, multi_order2):
+            chunks = ts_chunker.chunk_file(Path(filename), sample)
+            clean_chunks = [c for c in chunks if c.metadata.heading_hierarchy == ("mod", "clean")]
+            shared_chunks = [c for c in chunks if c.metadata.heading_hierarchy != ("mod", "clean")]
+            assert len(clean_chunks) == 1
+            assert clean_chunks[0].metadata.source_read_only is False
+            assert shared_chunks
+            assert all(c.metadata.source_read_only is True for c in shared_chunks)
 
 
 # ===================================================================

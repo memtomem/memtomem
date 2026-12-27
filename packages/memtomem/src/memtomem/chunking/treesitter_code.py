@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from memtomem.chunking.base import split_source_lines
 from memtomem.chunking.code_ast import (
     _TRANSPARENT_TOP_LEVEL_WRAPPERS,
+    _is_attachable_prefix_node,
     attach_leading_prefix_start_line,
     estimate_code_tokens,
     extract_treesitter_node_name,
@@ -109,38 +110,69 @@ class TreeSitterCodeChunker:
 
         symbols: list[tuple[int, int, str, ChunkType, Any]] = []
         last_end = 0
+        prev_non_symbol_end = 0
+        pending_shared_prefix = False
         shared_physical_lines: set[int] = set()
         top_nodes = [n for n in self._iter_top_level_nodes(tree.root_node) if n.is_named]
         for idx, node in enumerate(top_nodes):
-            if node.type not in active_spec.top_level_types:
+            if "comment" in node.type or node.type in {"empty_statement", "modifiers"}:
+                continue
+            if (
+                node.type == "expression_statement"
+                and source[node.start_byte : node.end_byte].strip() == b";"
+            ):
                 continue
             raw_start, end_line = node_line_span(node, total_lines)
-            if raw_start <= last_end:
+            if raw_start > end_line:
+                continue
+            if _is_attachable_prefix_node(node, source):
+                floor_end = max(last_end, prev_non_symbol_end)
+                if raw_start <= floor_end:
+                    shared_physical_lines.add(raw_start)
+                    if end_line > floor_end:
+                        shared_physical_lines.add(floor_end + 1)
+                    pending_shared_prefix = True
+                continue
+            if node.type not in active_spec.top_level_types:
+                pending_shared_prefix = False
+                if raw_start <= last_end:
+                    shared_physical_lines.add(raw_start)
+                    if end_line > last_end:
+                        shared_physical_lines.add(last_end + 1)
+                prev_non_symbol_end = max(prev_non_symbol_end, end_line)
+                continue
+
+            floor_end = max(last_end, prev_non_symbol_end)
+            had_shared_prefix = pending_shared_prefix
+            pending_shared_prefix = False
+            if raw_start <= floor_end:
                 shared_physical_lines.add(raw_start)
-                if end_line <= last_end:
+                if end_line <= floor_end:
+                    prev_non_symbol_end = max(prev_non_symbol_end, end_line)
                     continue
-                start_line = last_end + 1
+                start_line = floor_end + 1
                 shared_physical_lines.add(start_line)
             else:
-                if raw_start > end_line:
-                    continue
                 start_line = attach_leading_prefix_start_line(
                     top_nodes,
                     idx,
                     raw_start,
-                    min_line=last_end + 1,
+                    min_line=floor_end + 1,
                     total_lines=total_lines,
                     source=source,
                 )
+                if had_shared_prefix:
+                    shared_physical_lines.add(start_line)
             name = extract_treesitter_node_name(node, source, active_spec)
             ctype = self._classify_node(node, active_spec)
             symbols.append((start_line, end_line, name, ctype, node))
             last_end = max(last_end, end_line)
 
         if not symbols:
-            return self._fallback.chunk_file(
+            fallback_chunks = self._fallback.chunk_file(
                 file_path, content, language=active_spec.name, chunk_type=ChunkType.CODE_BLOCK
             )
+            return self._mark_shared_lines_read_only(fallback_chunks, shared_physical_lines)
 
         chunks: list[Chunk] = []
         cursor = 1
@@ -171,6 +203,7 @@ class TreeSitterCodeChunker:
                         hierarchy=hierarchy,
                         max_tokens=max_tokens,
                         total_lines=total_lines,
+                        shared_physical_lines=shared_physical_lines,
                     )
                     if sub:
                         chunks.extend(sub)
@@ -202,6 +235,12 @@ class TreeSitterCodeChunker:
                 )
             )
 
+        return self._mark_shared_lines_read_only(chunks, shared_physical_lines)
+
+    @staticmethod
+    def _mark_shared_lines_read_only(
+        chunks: list[Chunk], shared_physical_lines: set[int]
+    ) -> list[Chunk]:
         if shared_physical_lines:
             for chunk in chunks:
                 if any(
@@ -224,6 +263,7 @@ class TreeSitterCodeChunker:
         hierarchy: tuple[str, ...],
         max_tokens: int,
         total_lines: int,
+        shared_physical_lines: set[int] | None = None,
     ) -> list[Chunk]:
         body = None
         for body_field in spec.body_fields:
@@ -243,34 +283,67 @@ class TreeSitterCodeChunker:
         eff_outer_end = outer_end if outer_end is not None else raw_outer_end
         body_open_line = body.start_point[0] + 1
         members: list[tuple[int, int, str, ChunkType]] = []
+        local_shared: set[int] = set()
         last_m_end = 0
+        prev_body_end = 0
         body_children = list(body.named_children)
         for idx, child in enumerate(body_children):
-            if child.type not in spec.symbol_types:
+            if "comment" in child.type or child.type in {
+                "attribute_item",
+                "decorator",
+                "modifiers",
+            }:
                 continue
             raw_start, m_end = node_line_span(child, total_lines)
-            if m_end < eff_outer_start or raw_start <= last_m_end or raw_start > m_end:
+            if m_end < eff_outer_start or raw_start > m_end:
                 continue
             if raw_start < eff_outer_start:
                 raw_start = eff_outer_start
-            m_name = extract_treesitter_node_name(child, source, spec)
+            m_name = (
+                extract_treesitter_node_name(child, source, spec)
+                if child.type in spec.symbol_types
+                else ""
+            )
             if not m_name:
+                if raw_start <= last_m_end:
+                    local_shared.add(raw_start)
+                    if m_end > last_m_end:
+                        local_shared.add(last_m_end + 1)
+                prev_body_end = max(prev_body_end, m_end)
                 continue
-            prefix_min = max(
-                last_m_end + 1,
-                body_open_line + 1 if raw_start > body_open_line else eff_outer_start,
+
+            open_floor = (
+                body_open_line
+                if raw_start <= body_open_line and eff_outer_start <= body_open_line
+                else 0
             )
-            m_start = attach_leading_prefix_start_line(
-                body_children,
-                idx,
-                raw_start,
-                min_line=prefix_min,
-                total_lines=total_lines,
-                source=source,
-            )
+            floor_end = max(last_m_end, prev_body_end, open_floor)
+            if raw_start <= floor_end:
+                local_shared.add(raw_start)
+                if m_end <= floor_end:
+                    prev_body_end = max(prev_body_end, m_end)
+                    continue
+                m_start = floor_end + 1
+                local_shared.add(m_start)
+            else:
+                prefix_min = max(
+                    floor_end + 1,
+                    body_open_line + 1 if raw_start > body_open_line else eff_outer_start,
+                )
+                m_start = attach_leading_prefix_start_line(
+                    body_children,
+                    idx,
+                    raw_start,
+                    min_line=prefix_min,
+                    total_lines=total_lines,
+                    source=source,
+                )
+            if m_end >= raw_outer_end and body.end_point[0] + 1 == m_end:
+                local_shared.add(m_end)
             m_type = self._classify_node(child, spec)
             members.append((m_start, m_end, m_name, m_type))
-            last_m_end = m_end
+            last_m_end = max(last_m_end, m_end)
+            prev_body_end = max(prev_body_end, m_end)
 
         if not members:
             return []
@@ -280,6 +353,8 @@ class TreeSitterCodeChunker:
             and members[0][1] == eff_outer_end
         ):
             return []
+        if shared_physical_lines is not None:
+            shared_physical_lines.update(local_shared)
 
         out: list[Chunk] = []
         cursor = eff_outer_start

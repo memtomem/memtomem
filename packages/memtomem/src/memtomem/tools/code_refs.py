@@ -1414,6 +1414,8 @@ def _build_python_symbol_index(data: bytes) -> _PythonSymbolIndex | None:
 
     names: set[str] = set()
     string_texts: list[str] = []
+    doc_idx = 0
+    num_docs = len(doc_spans)
     for tok in tokens:
         if tok.type == tokenize.COMMENT:
             continue
@@ -1421,7 +1423,13 @@ def _build_python_symbol_index(data: bytes) -> _PythonSymbolIndex | None:
             names.add(tok.string)
             continue
         if tok.type == tokenize.STRING:
-            if any(ds <= tok.start and tok.end <= de for ds, de in doc_spans):
+            while doc_idx < num_docs and doc_spans[doc_idx][1] < tok.end:
+                doc_idx += 1
+            if (
+                doc_idx < num_docs
+                and doc_spans[doc_idx][0] <= tok.start
+                and tok.end <= doc_spans[doc_idx][1]
+            ):
                 continue
             stripped = _strip_python_string_quotes(tok.string)
             if stripped:

@@ -151,8 +151,8 @@ def _source_fields(meta) -> dict:
     }
     if meta.chunk_type in CODE_CHUNK_TYPES:
         out["chunk_type"] = str(meta.chunk_type)
-    if meta.language and meta.language != "en":
-        out["language"] = meta.language
+        if meta.language and meta.language != "en":
+            out["language"] = meta.language
     if meta.scope != "user":
         out["scope"] = meta.scope
     for key in ("valid_from_unix", "valid_to_unix"):

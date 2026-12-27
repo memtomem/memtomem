@@ -250,13 +250,72 @@ def _rel_path(source_file: Path, root: Path) -> str:
     return source_file.resolve().relative_to(root.resolve()).as_posix()
 
 
-def _result_matches_case(result: Any, case: CodeEvalCase, corpus_root: Path) -> bool:
-    rel = _rel_path(result.chunk.metadata.source_file, corpus_root)
+def _chunk_matches_case(chunk: Chunk, case: CodeEvalCase, corpus_root: Path) -> bool:
+    rel = _rel_path(chunk.metadata.source_file, corpus_root)
     if case.expected_rel_paths and rel not in case.expected_rel_paths:
         return False
     if case.expected_content_substrings:
-        return all(sub in result.chunk.content for sub in case.expected_content_substrings)
+        return all(sub in chunk.content for sub in case.expected_content_substrings)
     return True
+
+
+def _result_matches_case(result: Any, case: CodeEvalCase, corpus_root: Path) -> bool:
+    return _chunk_matches_case(result.chunk, case, corpus_root)
+
+
+def score_eval_case(
+    case: CodeEvalCase,
+    results: Sequence[Any],
+    indexed_chunks: Sequence[Chunk],
+    corpus_root: Path,
+    *,
+    top_k: int = 5,
+    elapsed_ms: float = 0.0,
+) -> dict[str, Any]:
+    """Score one :class:`CodeEvalCase` against corpus ground-truth relevance counts."""
+    top_slice = results[:top_k]
+    top_rels = [_rel_path(r.chunk.metadata.source_file, corpus_root) for r in top_slice]
+    forbidden_hit = any(rel in case.forbidden_rel_paths for rel in top_rels)
+
+    if case.expect_zero_hits:
+        return {
+            "case_id": case.case_id,
+            "axis": case.axis,
+            "negative": True,
+            "passed": len(results) == 0,
+            "hit_count": len(results),
+            "latency_ms": round(elapsed_ms, 3),
+        }
+
+    ideal_hits = sum(1 for chunk in indexed_chunks if _chunk_matches_case(chunk, case, corpus_root))
+    if ideal_hits <= 0:
+        raise ValueError(
+            f"positive eval case {case.case_id!r} matched 0 indexed chunks in {corpus_root}"
+        )
+
+    gains_10 = [1.0 if _result_matches_case(r, case, corpus_root) else 0.0 for r in results[:10]]
+    hit_at_5 = any(gains_10[:top_k]) and not forbidden_hit
+    if case.require_both_code_and_note:
+        has_note = any(rel.startswith("notes/") for rel in top_rels)
+        hit_at_5 = hit_at_5 and has_note
+    rr = 0.0
+    for idx, g in enumerate(gains_10, start=1):
+        if g > 0 and not forbidden_hit:
+            rr = 1.0 / idx
+            break
+    ndcg = 0.0 if forbidden_hit else _ndcg_at_k(gains_10, ideal_count=ideal_hits, k=10)
+    return {
+        "case_id": case.case_id,
+        "axis": case.axis,
+        "negative": False,
+        "ideal_hits": ideal_hits,
+        "recall_at_5": 1.0 if hit_at_5 else 0.0,
+        "mrr_at_10": round(rr, 4),
+        "ndcg_at_10": round(ndcg, 4),
+        "forbidden_hit": forbidden_hit,
+        "top_sources": top_rels,
+        "latency_ms": round(elapsed_ms, 3),
+    }
 
 
 async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str, Any]:
@@ -299,6 +358,9 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
         try:
             engine = IndexEngine(storage, embedder, idx_cfg)
             stats = await engine.index_path(corpus_dir, path_scope="explicit")
+            indexed_chunks: list[Chunk] = []
+            for src_file in engine.discover_indexable_files(corpus_dir, path_scope="explicit"):
+                indexed_chunks.extend(await storage.list_chunks_by_source(src_file, limit=None))
             pipeline = SearchPipeline(
                 storage,
                 embedder,
@@ -323,49 +385,14 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 latencies_ms.append(elapsed_ms)
 
-                top_slice = results[:top_k]
-                top_rels = [_rel_path(r.chunk.metadata.source_file, corpus_dir) for r in top_slice]
-                forbidden_hit = any(rel in case.forbidden_rel_paths for rel in top_rels)
-
-                if case.expect_zero_hits:
-                    passed = len(results) == 0
-                    report = {
-                        "case_id": case.case_id,
-                        "axis": case.axis,
-                        "negative": True,
-                        "passed": passed,
-                        "hit_count": len(results),
-                        "latency_ms": round(elapsed_ms, 3),
-                    }
-                else:
-                    gains_10 = [
-                        1.0 if _result_matches_case(r, case, corpus_dir) else 0.0
-                        for r in results[:10]
-                    ]
-                    hit_at_5 = any(gains_10[:top_k]) and not forbidden_hit
-                    if case.require_both_code_and_note:
-                        has_note = any(rel.startswith("notes/") for rel in top_rels)
-                        hit_at_5 = hit_at_5 and has_note
-                    rr = 0.0
-                    for idx, g in enumerate(gains_10, start=1):
-                        if g > 0 and not forbidden_hit:
-                            rr = 1.0 / idx
-                            break
-                    ideal_hits = max(1, sum(1 for g in gains_10 if g > 0))
-                    ndcg = (
-                        0.0 if forbidden_hit else _ndcg_at_k(gains_10, ideal_count=ideal_hits, k=10)
-                    )
-                    report = {
-                        "case_id": case.case_id,
-                        "axis": case.axis,
-                        "negative": False,
-                        "recall_at_5": 1.0 if hit_at_5 else 0.0,
-                        "mrr_at_10": round(rr, 4),
-                        "ndcg_at_10": round(ndcg, 4),
-                        "forbidden_hit": forbidden_hit,
-                        "top_sources": top_rels,
-                        "latency_ms": round(elapsed_ms, 3),
-                    }
+                report = score_eval_case(
+                    case,
+                    results,
+                    indexed_chunks,
+                    corpus_dir,
+                    top_k=top_k,
+                    elapsed_ms=elapsed_ms,
+                )
                 case_reports.append(report)
                 by_axis[case.axis].append(report)
 

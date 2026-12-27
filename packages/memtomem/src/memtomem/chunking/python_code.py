@@ -170,6 +170,8 @@ class PythonChunker:
 
             if item.kind == "statement":
                 s_start = max(item.start_line, last_emitted_line + 1)
+                if s_start > item.start_line:
+                    shared_physical_lines.add(s_start)
                 if stmt_start is None:
                     stmt_start, stmt_end = s_start, item.end_line
                 else:
@@ -178,6 +180,8 @@ class PythonChunker:
 
             flush_statements()
             item_start = max(item.start_line, last_emitted_line + 1)
+            if item_start > item.start_line:
+                shared_physical_lines.add(item_start)
             if item_start > item.end_line:
                 continue
             body = "\n".join(lines[item_start - 1 : item.end_line])
@@ -236,6 +240,7 @@ class PythonChunker:
                         outer_start=item_start,
                         class_hierarchy=class_hierarchy,
                         max_tokens=max_tokens,
+                        shared_physical_lines=shared_physical_lines,
                     )
                     if sub:
                         chunks.extend(sub)
@@ -272,19 +277,42 @@ class PythonChunker:
         outer_start: int | None = None,
         class_hierarchy: tuple[str, ...],
         max_tokens: int,
+        shared_physical_lines: set[int] | None = None,
     ) -> list[Chunk]:
         eff_start = outer_start if outer_start is not None else class_item.start_line
         named_members: list[PythonAstItem] = []
+        local_shared: set[int] = set()
         last_m_end = 0
+        prev_body_end = 0
         for member in class_item.members:
+            if member.end_line < eff_start or member.start_line > member.end_line:
+                continue
+            raw_start = max(member.start_line, eff_start)
             if member.kind not in {"function", "class"}:
+                if raw_start <= last_m_end:
+                    local_shared.add(raw_start)
+                    if member.end_line > last_m_end:
+                        local_shared.add(last_m_end + 1)
+                prev_body_end = max(prev_body_end, member.end_line)
                 continue
-            if member.start_line <= last_m_end or member.start_line > member.end_line:
-                continue
-            if member.start_line < eff_start:
-                continue
-            named_members.append(member)
-            last_m_end = member.end_line
+            floor_end = max(
+                last_m_end,
+                prev_body_end,
+                eff_start if raw_start == eff_start else 0,
+            )
+            if raw_start <= floor_end:
+                local_shared.add(raw_start)
+                if member.end_line <= floor_end:
+                    prev_body_end = max(prev_body_end, member.end_line)
+                    continue
+                m_start = floor_end + 1
+                local_shared.add(m_start)
+                adjusted = dataclass_replace(member, start_line=m_start)
+            else:
+                adjusted = dataclass_replace(member, start_line=raw_start)
+            named_members.append(adjusted)
+            last_m_end = max(last_m_end, member.end_line)
+            prev_body_end = max(prev_body_end, member.end_line)
         if not named_members:
             return []
         if (
@@ -293,6 +321,8 @@ class PythonChunker:
             and named_members[0].end_line == class_item.end_line
         ):
             return []
+        if shared_physical_lines is not None:
+            shared_physical_lines.update(local_shared)
 
         # Coalesce the class header and any consecutive class-body statements/comments
         # between named members into single contiguous source ranges so adjacent

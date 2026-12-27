@@ -1168,21 +1168,23 @@ _ChunkDoctorState = tuple[
     _Validity,
     str,
     str,
+    str,
 ]
 
 
 def _read_chunk_states(
     db_path: Path, dir_key: str
 ) -> dict[str, dict[str, _ChunkDoctorState]] | None:
-    """Per-source ``{chunk_id: (hash, hierarchy, start, end, tags, validity, chunk_type, language)}``.
+    """Per-source ``{chunk_id: (hash, hierarchy, start, end, tags, validity, chunk_type, language, retrieval_context)}``.
 
     A batched, read-only superset of ``SqliteBackend.get_chunk_index_state``:
-    one prefix-scoped query per dir rather than one per file. Hash, hierarchy
-    and tags are exactly what the indexer's differ consumes; the line range
-    comes along because a re-index refreshes it for hash-matched chunks, and it
-    is load-bearing for retrieval — context-window expansion orders a source's
-    chunks by ``start_line``. ``None`` means "couldn't read", which the caller
-    reports as no finding rather than as drift.
+    one prefix-scoped query per dir rather than one per file. Hash, hierarchy,
+    tags, validity and ``retrieval_context`` are exactly what the indexer's
+    differ consumes; the line range comes along because a re-index refreshes it
+    for hash-matched chunks, and it is load-bearing for retrieval — context-
+    window expansion orders a source's chunks by ``start_line``. ``None`` means
+    "couldn't read", which the caller reports as no finding rather than as
+    drift.
 
     Retrieval metadata is appended after the line range so the existing
     positional reads keep their meaning.
@@ -1196,7 +1198,7 @@ def _read_chunk_states(
     try:
         rows = conn.execute(
             "SELECT source_file, id, content_hash, heading_hierarchy, start_line, end_line,"
-            " tags, valid_from_unix, valid_to_unix, chunk_type, language"
+            " tags, valid_from_unix, valid_to_unix, chunk_type, language, retrieval_context"
             " FROM chunks WHERE substr(source_file, 1, ?) = ?",
             (len(prefix), prefix),
         ).fetchall()
@@ -1218,6 +1220,7 @@ def _read_chunk_states(
         valid_to,
         chunk_type,
         language,
+        retrieval_context,
     ) in rows:
         try:
             hierarchy = tuple(json.loads(heading_json))
@@ -1248,6 +1251,7 @@ def _read_chunk_states(
             _coerce_validity(valid_from, valid_to),
             str(chunk_type or ""),
             str(language or ""),
+            str(retrieval_context or ""),
         )
     for source_file in unreadable:
         states.pop(source_file, None)
@@ -1300,7 +1304,7 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
     try:
         rows = conn.execute(
             "SELECT id, content_hash, heading_hierarchy, start_line, end_line, tags,"
-            " valid_from_unix, valid_to_unix, chunk_type, language"
+            " valid_from_unix, valid_to_unix, chunk_type, language, retrieval_context"
             " FROM chunks WHERE source_file = ?",
             (norm_path(Path(source_file)),),
         ).fetchall()
@@ -1320,6 +1324,7 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
         valid_to,
         chunk_type,
         language,
+        retrieval_context,
     ) in rows:
         try:
             hierarchy = tuple(json.loads(heading_json))
@@ -1341,6 +1346,7 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
             _coerce_validity(valid_from, valid_to),
             str(chunk_type or ""),
             str(language or ""),
+            str(retrieval_context or ""),
         )
     return state
 
@@ -1433,28 +1439,35 @@ def _rechunk(engine: object, path: Path) -> _Rechunked:
 def _confirm_stale(
     state: dict[str, _ChunkDoctorState],
     rechunked: _Rechunked,
+    *,
+    compare_retrieval_context: bool = True,
 ) -> Literal["stale", "fresh", "skip"]:
     """Do this file's stored chunks still describe what is on disk?
 
     Diffs the chunks the file gives now (:func:`_rechunk`) as ``index_file``
-    does — on content hash and heading hierarchy, plus the line ranges a
-    re-index refreshes for hash-matched chunks.
+    does — on content hash, heading hierarchy and ``retrieval_context``, plus
+    the line ranges a re-index refreshes for hash-matched chunks.
     Deciding on the *diff* rather than on timestamps is what makes the finding
     actionable in both directions: a file whose bytes moved but whose chunks
     still match (a ``touch``, an identical re-save) is not reported, because
     re-indexing it would be a no-op; and a genuinely changed file is reported
     no matter what its timestamps say.
     """
-    from memtomem.indexing.differ import compute_diff
+    from memtomem.indexing.differ import ChunkState, compute_diff
 
     new_chunks = rechunked.chunks
     if new_chunks is None:
         return "skip"
     try:
-        diff = compute_diff(
-            {cid: (st[0], st[1], st[4], st[5][0], st[5][1]) for cid, st in state.items()},
-            new_chunks,
-        )
+        diff_state: dict[str, ChunkState] = {
+            cid: (
+                (st[0], st[1], st[4], st[5][0], st[5][1], st[8])
+                if compare_retrieval_context and len(st) >= 9
+                else (st[0], st[1], st[4], st[5][0], st[5][1])
+            )
+            for cid, st in state.items()
+        }
+        diff = compute_diff(diff_state, new_chunks)
     except (ValueError, TypeError):
         # A chunk id that isn't a UUID is corrupt storage state, which other
         # tooling owns; a read-only diagnostic must not crash on it, and
@@ -1954,12 +1967,20 @@ def _analyze_dir(
     if covered:
         db_path = Path(config.storage.sqlite_path)
         states = _read_chunk_states(db_path, dir_key) or {}
+        # When LLM chunk description enrichment is active, ``index_file``
+        # appends LLM-generated ``Description: ...`` text that the offline,
+        # LLM-free discovery engine does not synthesize.
+        compare_ctx = not (config.indexing.enrich_chunk_context and config.llm.enabled)
         writes_rows: dict[str, bool] = {}
         for candidate_path, key in covered:
             state = states.get(key)
             rechunked = _rechunk(engine, candidate_path)
             writes_rows[key] = rechunked.writes_rows
-            if not state or _confirm_stale(state, rechunked) != "stale":
+            if (
+                not state
+                or _confirm_stale(state, rechunked, compare_retrieval_context=compare_ctx)
+                != "stale"
+            ):
                 continue
             # The per-dir snapshot above was taken before this file was
             # read, and the fs watcher indexes in the background: a re-index
@@ -1977,7 +1998,10 @@ def _analyze_dir(
             if fresh_state is not None and fresh_state != state:
                 rechunked = _rechunk(engine, candidate_path)
                 writes_rows[key] = rechunked.writes_rows
-                if _confirm_stale(fresh_state, rechunked) != "stale":
+                if (
+                    _confirm_stale(fresh_state, rechunked, compare_retrieval_context=compare_ctx)
+                    != "stale"
+                ):
                     continue
             # ``fresh_state is None`` means the re-read itself failed
             # (transient lock, DB yanked). The confirmed verdict above

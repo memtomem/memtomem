@@ -72,3 +72,55 @@ async def test_skewed_dense_store_benchmark_runs_above_4096_vectors() -> None:
     assert report["total_chunks"] == 4200
     assert report["runs"]["unfiltered"]["recall_at_5"] == 1.0
     assert report["runs"]["explicit_code_chunk_types"]["recall_at_5"] == 1.0
+
+
+def test_score_eval_case_penalizes_missing_relevant_corpus_chunks(tmp_path: Path) -> None:
+    import math
+    from memtomem.models import Chunk, ChunkMetadata, SearchResult
+
+    harness = _load_eval_module()
+    target = tmp_path / "src" / "config_loader.py"
+    other = tmp_path / "src" / "other.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("# synthetic\n", encoding="utf-8")
+    other.write_text("# distractor\n", encoding="utf-8")
+
+    rel_chunk_1 = Chunk(
+        content="def load_primary():\n    return 1\n",
+        metadata=ChunkMetadata(source_file=target, start_line=1, end_line=2),
+    )
+    rel_chunk_2 = Chunk(
+        content="def load_secondary():\n    return 2\n",
+        metadata=ChunkMetadata(source_file=target, start_line=4, end_line=5),
+    )
+    distractor = Chunk(
+        content="def unrelated():\n    return 0\n",
+        metadata=ChunkMetadata(source_file=other, start_line=1, end_line=2),
+    )
+    indexed_chunks = [rel_chunk_1, rel_chunk_2, distractor]
+    case = harness.CodeEvalCase(
+        case_id="partial_recall_case",
+        axis="axis4_path_citations",
+        query="config_loader.py",
+        expected_rel_paths=("src/config_loader.py",),
+    )
+
+    # Only 1 of 2 relevant corpus chunks retrieved at rank 1 -> nDCG@10 must be < 1.0.
+    partial_results = [
+        SearchResult(chunk=rel_chunk_1, score=0.9, rank=1, source="bm25"),
+        SearchResult(chunk=distractor, score=0.4, rank=2, source="bm25"),
+    ]
+    partial_report = harness.score_eval_case(case, partial_results, indexed_chunks, tmp_path)
+    expected_partial_ndcg = round(1.0 / (1.0 + 1.0 / math.log2(3)), 4)
+    assert partial_report["ideal_hits"] == 2
+    assert partial_report["ndcg_at_10"] == expected_partial_ndcg
+    assert partial_report["ndcg_at_10"] < 1.0
+
+    # Retrieving both relevant corpus chunks at ranks 1 and 2 achieves perfect nDCG@10 == 1.0.
+    full_results = [
+        SearchResult(chunk=rel_chunk_1, score=0.9, rank=1, source="bm25"),
+        SearchResult(chunk=rel_chunk_2, score=0.8, rank=2, source="bm25"),
+    ]
+    full_report = harness.score_eval_case(case, full_results, indexed_chunks, tmp_path)
+    assert full_report["ideal_hits"] == 2
+    assert full_report["ndcg_at_10"] == 1.0

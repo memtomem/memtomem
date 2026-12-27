@@ -386,22 +386,24 @@ class TestMcpCliValidationAndFormatters:
             ChunkType.RST_SECTION,
             ChunkType.PROCEDURE,
         ):
-            prose_chunk = replace(
-                code_chunk,
-                metadata=replace(
-                    code_chunk.metadata,
-                    source_file=Path("/repo/docs/guide.rst"),
-                    chunk_type=non_code_type,
-                    language="en",
-                ),
-            )
-            prose_res = SearchResult(chunk=prose_chunk, score=0.8, rank=1, source="bm25")
-            s_prose = json.loads(_format_structured_results([prose_res]))["results"][0]
-            r_prose = json.loads(_format_recall_structured([prose_chunk]))["results"][0]
-            assert "chunk_type" not in s_prose
-            assert "language" not in s_prose
-            assert "chunk_type" not in r_prose
-            assert "language" not in r_prose
+            for lang_code in ("en", "ko"):
+                prose_chunk = replace(
+                    code_chunk,
+                    content="한국어 설계 메모 본문" if lang_code == "ko" else code_chunk.content,
+                    metadata=replace(
+                        code_chunk.metadata,
+                        source_file=Path("/repo/docs/guide.rst"),
+                        chunk_type=non_code_type,
+                        language=lang_code,
+                    ),
+                )
+                prose_res = SearchResult(chunk=prose_chunk, score=0.8, rank=1, source="bm25")
+                s_prose = json.loads(_format_structured_results([prose_res]))["results"][0]
+                r_prose = json.loads(_format_recall_structured([prose_chunk]))["results"][0]
+                assert "chunk_type" not in s_prose
+                assert "language" not in s_prose
+                assert "chunk_type" not in r_prose
+                assert "language" not in r_prose
 
     @pytest.mark.asyncio
     async def test_bounded_vs_unbounded_short_symbol_chunk_type_filtering(

@@ -464,3 +464,71 @@ class TestMarkdownFenceEnrichmentBoundedAndSearch:
         await components.index_engine.index_path(mem_dir, recursive=True, force=True)
         hits_on, _ = await components.search_pipeline.search("python", top_k=5)
         assert any(Path(r.chunk.metadata.source_file).name == "snippet.md" for r in hits_on)
+
+    @pytest.mark.asyncio
+    async def test_memory_doctor_detects_fence_enrichment_toggles_in_both_directions(
+        self, tmp_path, monkeypatch
+    ):
+        from helpers import isolate_memtomem_env
+        import memtomem.cli.memory_doctor_cmd as doc_mod
+        from memtomem.config import Mem2MemConfig, StorageConfig
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.indexing.engine import IndexEngine
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        isolate_memtomem_env(monkeypatch)
+        mem_dir = tmp_path / "notes"
+        mem_dir.mkdir()
+        note = mem_dir / "guide.md"
+        note.write_text(
+            "# Operations\n\n## Helper\n\n```py\ndef sync_cursor_batch():\n    return 1\n```\n",
+            encoding="utf-8",
+        )
+        db_path = tmp_path / "doctor_fence.db"
+        cfg = Mem2MemConfig(
+            storage=StorageConfig(sqlite_path=db_path),
+            indexing=IndexingConfig(
+                memory_dirs=[str(mem_dir)],
+                min_chunk_tokens=0,
+                enrich_markdown_code_fences=False,
+            ),
+        )
+        storage = SqliteBackend(
+            cfg.storage, dimension=0, embedding_provider="none", embedding_model=""
+        )
+        await storage.initialize()
+        try:
+            engine_off = IndexEngine(storage, NoopEmbedder(), cfg.indexing)
+            assert not (await engine_off.index_file(note)).errors
+
+            def _stale_items(active_cfg: Mem2MemConfig) -> list[str]:
+                reports = doc_mod._gather_reports(config=active_cfg, inspect_dirs=[mem_dir])
+                report = next(r for r in reports if not r.path.startswith("("))
+                for finding in report.findings:
+                    if finding.check == "stale_index":
+                        return list(finding.items)
+                return []
+
+            # Fresh when enrichment stays False.
+            assert _stale_items(cfg) == []
+
+            # Toggle False -> True: doctor reports stale_index, and plain index_file repairs it.
+            cfg.indexing.enrich_markdown_code_fences = True
+            assert _stale_items(cfg) == ["guide.md"]
+
+            engine_on = IndexEngine(storage, NoopEmbedder(), cfg.indexing)
+            assert not (await engine_on.index_file(note, force=False)).errors
+            assert _stale_items(cfg) == []
+            stored_on = await storage.list_chunks_by_source(note, limit=None)
+            assert "Code fences: python" in stored_on[0].metadata.retrieval_context
+
+            # Toggle True -> False: doctor reports stale_index again, and plain index_file clears it.
+            cfg.indexing.enrich_markdown_code_fences = False
+            assert _stale_items(cfg) == ["guide.md"]
+
+            assert not (await engine_off.index_file(note, force=False)).errors
+            assert _stale_items(cfg) == []
+            stored_off = await storage.list_chunks_by_source(note, limit=None)
+            assert stored_off[0].metadata.retrieval_context == ""
+        finally:
+            await storage.close()

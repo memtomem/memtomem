@@ -2439,3 +2439,62 @@ class TestTokenizerIndependentResumableSubtokenMigration:
             assert migrated_rows == rebuilt_rows
         finally:
             await migrated.close()
+
+    @pytest.mark.asyncio
+    async def test_symbol_citation_strips_borrowed_overlap_so_owner_beats_stronger_neighbor(
+        self, tmp_path: Path
+    ) -> None:
+        backend = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "overlap_sym.db"),
+            dimension=0,
+            fts_tokenizer="unicode61",
+        )
+        await backend.initialize()
+        try:
+            borrowed_header = "def target(item: int) -> int:"
+            neighbor_own = (
+                "def caller(x: int) -> int:\n"
+                "    # Repeated target mentions give caller a stronger raw BM25 score:\n"
+                "    # target target target target target\n"
+                "    return target(x)\n"
+            )
+            neighbor_content = f"{neighbor_own}\n{borrowed_header}"
+            neighbor_chunk = Chunk(
+                content=neighbor_content,
+                metadata=ChunkMetadata(
+                    source_file=tmp_path / "src" / "worker.py",
+                    heading_hierarchy=("worker", "caller"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=1,
+                    end_line=6,
+                    language="python",
+                    overlap_before=0,
+                    overlap_after=len(borrowed_header),
+                ),
+            )
+
+            pad = "\n".join(f"    acc_{i} = item + {i}" for i in range(30))
+            owner_own = f"def target(item: int) -> int:\n{pad}\n    return acc_0\n"
+            borrowed_prefix = "    return target(x)"
+            owner_content = f"{borrowed_prefix}\n{owner_own}"
+            owner_chunk = Chunk(
+                content=owner_content,
+                metadata=ChunkMetadata(
+                    source_file=tmp_path / "src" / "worker.py",
+                    heading_hierarchy=("worker", "target"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=10,
+                    end_line=42,
+                    language="python",
+                    overlap_before=len(borrowed_prefix),
+                    overlap_after=0,
+                ),
+            )
+            await backend.upsert_chunks([neighbor_chunk, owner_chunk])
+
+            hits = await backend.bm25_search("worker.py::target", top_k=5)
+            assert len(hits) == 2
+            assert hits[0].chunk.id == owner_chunk.id
+            assert hits[0].chunk.metadata.start_line == 10
+        finally:
+            await backend.close()

@@ -491,6 +491,34 @@ _SYM_DEF_KEYWORDS = (
 )
 
 
+def _strip_row_overlap(body: str, ob_raw: object, oa_raw: object) -> str:
+    """Strip borrowed ``overlap_before`` / ``overlap_after`` prefix/suffix from a stored chunk body."""
+    if not body:
+        return ""
+    ob = (
+        int(ob_raw)
+        if isinstance(ob_raw, int) and not isinstance(ob_raw, bool) and ob_raw > 0
+        else 0
+    )
+    oa = (
+        int(oa_raw)
+        if isinstance(oa_raw, int) and not isinstance(oa_raw, bool) and oa_raw > 0
+        else 0
+    )
+    if ob <= 0 and oa <= 0:
+        return body
+    total = len(body)
+    start = min(ob, total)
+    end = max(start, total - oa)
+    if ob > 0:
+        while start < end and body[start] in ("\r", "\n"):
+            start += 1
+    if oa > 0:
+        while end > start and body[end - 1] in ("\r", "\n"):
+            end -= 1
+    return body[start:end]
+
+
 def _rank_symbol_candidates(
     rows: Sequence[tuple],
     sym_parts: tuple[str, ...],
@@ -500,8 +528,14 @@ def _rank_symbol_candidates(
     ctx_pos: int,
     scope_pos: int,
     id_pos: int,
+    ob_pos: int = 16,
+    oa_pos: int = 17,
 ) -> tuple[list[tuple], bool]:
     """Order FTS symbol hits so exact definitions and exact identifiers beat prefix siblings.
+
+    Strips borrowed ``overlap_before`` / ``overlap_after`` regions before
+    evaluating definition and identifier matches so an adjacent chunk that
+    borrowed ``def target(`` via overlap cannot outrank the owning chunk.
 
     Returns ``(ordered_rows, order_changed)`` so callers know when native BM25
     rank order was overridden and monotonic rescoring is required.
@@ -521,7 +555,11 @@ def _rank_symbol_candidates(
 
     scored: list[tuple[tuple[int, float, int, object], int, tuple]] = []
     for orig_idx, row in enumerate(rows):
-        body = str(row[content_pos] or "")
+        raw_body = str(row[content_pos] or "")
+        row_col_limit = len(row) - 1
+        ob_val = row[ob_pos] if 0 <= ob_pos < row_col_limit else 0
+        oa_val = row[oa_pos] if 0 <= oa_pos < row_col_limit else 0
+        body = _strip_row_overlap(raw_body, ob_val, oa_val)
         heading = str(row[heading_pos] or "")
         ctx = str(row[ctx_pos] or "")
         full = f"{ctx}\n{heading}\n{body}" if (ctx or heading) else body
@@ -812,7 +850,9 @@ def _query_cited_file_queues(
     start_pos: int,
     scope_pos: int,
     ctx_pos: int,
-    top_k: int,
+    ob_pos: int = 16,
+    oa_pos: int = 17,
+    top_k: int = 20,
 ) -> tuple[list[tuple[int, int, list]], bool]:
     """Build per-citation ranked queues ``(tier, p_idx, rows)`` and ``any_queue_multi_source``."""
     fts_by_cited: dict[str, list] = {p: [] for p in active_cited}
@@ -1023,6 +1063,8 @@ def _query_cited_file_queues(
                                 ctx_pos=ctx_pos,
                                 scope_pos=scope_pos,
                                 id_pos=id_pos,
+                                ob_pos=ob_pos,
+                                oa_pos=oa_pos,
                             )
                             if reordered:
                                 any_sym_reordered = True
@@ -1248,6 +1290,8 @@ class SearchOpsMixin:
             src_pos = col_pos.get("source_file", 3)
             heading_pos = col_pos.get("heading_hierarchy", 4)
             start_pos = col_pos.get("start_line", 6)
+            ob_pos = col_pos.get("overlap_before", 16)
+            oa_pos = col_pos.get("overlap_after", 17)
             scope_pos = col_pos.get("scope", 21)
             ctx_pos = col_pos.get("retrieval_context", 25)
 
@@ -1382,6 +1426,8 @@ class SearchOpsMixin:
                         start_pos=start_pos,
                         scope_pos=scope_pos,
                         ctx_pos=ctx_pos,
+                        ob_pos=ob_pos,
+                        oa_pos=oa_pos,
                         top_k=top_k,
                     )
                     file_rows = _merge_cited_queues(ranked_queues, id_pos=id_pos, limit=top_k)
