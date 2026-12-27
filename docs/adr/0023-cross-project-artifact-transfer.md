@@ -121,7 +121,7 @@ deletes, `.bak` divergence snapshots, symlinks and generator-less
 Move does **not** generate destination fan-out, and copy performs no
 fan-out work at all (source is untouched; destination is new). Instead
 `TransferResult` carries `needs_sync` plus the exact follow-up command
-(`mm context sync --scope <tier>`, `cd`-prefixed for a project-tier
+(`mm context sync --include=<kind> --scope <tier>`, `cd`-prefixed for a project-tier
 destination until A-9 lands a `--project` selector). `project_local`
 destinations set `needs_sync=False` (no runtime fan-out by design,
 ADR-0011 §3). Rationale: sync is the single writer of runtime trees;

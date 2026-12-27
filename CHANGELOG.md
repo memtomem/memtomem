@@ -180,6 +180,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
+  `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
+  --help` and the guides advised `mm context sync` without `--include`. Run as printed, it pushed
+  none of the artifacts, and where `.memtomem/context.md` has sections it could replace the
+  `CLAUDE.md`, `AGENTS.md` and other instruction files it found. They now print, for example,
+  `mm context sync --include=agents --scope user`. `mm context migrate … --to project_local` no
+  longer advises a sync, because that tier has no runtime fan-out.
+
 - **Advice about an embedding mismatch agrees with what the reset refuses (#4458).** While a
   config file cannot be used, the indexing errors, `mem_status`, `mem_watchdog` and the banner in
   `mm web` name that file instead of `mm embedding-reset --mode apply-current`. The refused reset

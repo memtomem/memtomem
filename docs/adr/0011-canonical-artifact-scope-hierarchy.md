@@ -181,7 +181,7 @@ Rationale:
   `mm context status` for the user's own awareness, and explicitly
   invisible to the runtime. Promotion to `project_shared` is
   `git mv agents.local/X.md → agents/X.md` followed by `mm context
-  sync`, which fans out the new project_shared canonical normally.
+  sync --include=agents`, which fans out the new project_shared canonical normally.
 
 ### 4. Memory storage stays single-user-local, schema gains a scope tag per chunk
 
