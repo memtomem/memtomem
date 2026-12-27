@@ -523,18 +523,17 @@ def _make_indexer(comp):
                 namespace=namespace,
                 path_scope="explicit",
             )
-        if stats.blocked_files or stats.errors:
+        unread = getattr(stats, "unread_files", ())
+        if stats.blocked_files or stats.errors or unread:
             # ``stats.errors`` holds the redaction_blocked message(s) for the
             # blocked file(s); surface them (never the matched bytes).
             raise _IndexingStatsError(
-                "; ".join(stats.errors) or "indexing blocked",
+                "; ".join([*stats.errors, *unread]) or "indexing blocked",
                 # A directory can return permanent and retryable failures in
                 # one pass. Retain it while any child still warrants retry;
                 # once that child succeeds a permanent remainder drops next.
-                retryable=bool(stats.retryable_errors),
+                retryable=bool(stats.retryable_errors or unread),
             )
-        if unread := getattr(stats, "unread_files", ()):
-            raise _IndexingStatsError("; ".join(unread), retryable=True)
         if stats.total_files == 0 or (
             not existed_as_file and stats.deleted_chunks == 0 and not target.is_dir()
         ):
@@ -602,7 +601,7 @@ def _print_drain_result(result, *, as_json: bool, label: str) -> None:
             click.echo(click.style(f"    ERROR (retryable): {p}: {m}", fg="yellow"))
         if retryable_errors:
             click.secho(
-                "  → Retry once the chunk store is reachable; queued entries will drain later.",
+                "  → These stay queued. Fix the cause named above; the next drain retries them.",
                 fg="yellow",
             )
     if result.dropped:
@@ -623,8 +622,7 @@ def _print_drain_result(result, *, as_json: bool, label: str) -> None:
         for p, m in retryable_dropped:
             click.echo(
                 click.style(
-                    f"    ERROR (retryable): {p}: {m} — once the chunk store is reachable: "
-                    f"mm index {p}",
+                    f"    ERROR (retryable): {p}: {m} — fix the cause, then: mm index {p}",
                     fg="yellow",
                 )
             )

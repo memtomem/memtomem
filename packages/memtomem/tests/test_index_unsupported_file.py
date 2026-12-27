@@ -181,3 +181,32 @@ async def test_debounce_drain_retries_a_file_that_cannot_be_read(
         await _make_indexer(components)(str(file), None, False)
 
     assert caught.value.retryable
+
+
+async def test_a_queued_folder_waits_for_its_unreadable_file_beside_a_failing_one(
+    components, memory_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem.indexing import engine
+    from memtomem.indexing.debounce import drain_all, enqueue
+
+    real = engine._read_source_bytes
+
+    def refuse(path: Path, *args: object, **kwargs: object):
+        if Path(path).name == "locked.md":
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "_read_source_bytes", refuse)
+    folder = memory_dir / "queued"
+    folder.mkdir()
+    (folder / "locked.md").write_text("hello\n", encoding="utf-8")
+    (folder / "secret.md").write_text("password=" + "hunter2hunter2hunter2\n", encoding="utf-8")
+    queue = memory_dir.parent / "queue.json"
+    enqueue(str(folder), queue_file=queue)
+
+    result = await drain_all(indexer=_make_indexer(components), queue_file=queue)
+
+    assert result.dropped == []
+    assert result.remaining == 1
+    [(_path, message)] = result.retryable_errors
+    assert "locked.md: cannot be read" in message and "redaction_blocked" in message
