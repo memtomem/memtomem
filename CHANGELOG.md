@@ -180,6 +180,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm memory doctor --fix --apply` no longer removes a pointer after reading its target as another
+  path (#4537).** A file target with whitespace at either end, such as `[a](<live.md >)`, was
+  checked without it, and one that starts with `~` was looked up in the home directory, so the line
+  of an existing file could be removed. The report now lists both as `ambiguous_index_line` and
+  `--fix` leaves them alone, also when the link is dead or the path without the whitespace exists;
+  that file can then appear as an `index_orphan`. Write a file name that starts with `~` as
+  `./~draft.md`. A link such as `[a](~draft.md)` also ended the command with a traceback when no
+  such user exists, as a `[[~draft]]` wikilink did for the report. A leading `~` in a wikilink is
+  now part of the name, relative to the memory directory.
+
 - **`mm memory doctor --fix --apply` no longer removes a live pointer line when the index holds a
   Unicode line separator (#4469).** After a U+2028, U+2029, U+0085, vertical tab, form feed or
   U+001C to U+001E, the command counted one line more than the Markdown parser does. The number of
