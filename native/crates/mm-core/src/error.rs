@@ -71,6 +71,49 @@ pub fn strerror(error: &io::Error) -> String {
     }
 }
 
+/// `repr(exc)`, from the class and the `str()` of an exception. An `OSError` names its subclass
+/// and its two arguments there, and not its path.
+pub fn exception_repr(class: &str, message: &str) -> String {
+    match errno_and_text(message) {
+        Some((code, text)) if class == "OSError" || class == os_class(code) => {
+            format!("{}({code}, {})", os_class(code), py::repr_str(text))
+        }
+        _ => format!("{class}({})", py::repr_str(message)),
+    }
+}
+
+/// The subclass of `OSError` whose `str()` this is; `OSError` for any other text.
+pub fn os_class_of(message: &str) -> &'static str {
+    errno_and_text(message).map_or("OSError", |(code, _)| os_class(code))
+}
+
+/// The parts of `[Errno 13] Permission denied: '/a/b'`.
+fn errno_and_text(message: &str) -> Option<(i32, &str)> {
+    let (code, rest) = message.strip_prefix("[Errno ")?.split_once("] ")?;
+    let text = rest.split_once(": ").map_or(rest, |(text, _)| text);
+    Some((code.parse().ok()?, text))
+}
+
+#[cfg(unix)]
+fn os_class(code: i32) -> &'static str {
+    match code {
+        libc::EACCES | libc::EPERM => "PermissionError",
+        libc::ENOENT => "FileNotFoundError",
+        libc::EEXIST => "FileExistsError",
+        libc::ENOTDIR => "NotADirectoryError",
+        libc::EISDIR => "IsADirectoryError",
+        libc::EINTR => "InterruptedError",
+        libc::ETIMEDOUT => "TimeoutError",
+        libc::EAGAIN => "BlockingIOError",
+        _ => "OSError",
+    }
+}
+
+#[cfg(not(unix))]
+fn os_class(_: i32) -> &'static str {
+    "OSError"
+}
+
 /// `str(exc)` for the `OSError` a call on `path` raises.
 pub fn os_error_text(error: &io::Error, path: &Path) -> String {
     let path = py::repr_str(&path.to_string_lossy());
@@ -78,5 +121,19 @@ pub fn os_error_text(error: &io::Error, path: &Path) -> String {
         Some(code) if cfg!(windows) => format!("[WinError {code}] {}: {path}", strerror(error)),
         Some(code) => format!("[Errno {code}] {}: {path}", strerror(error)),
         None => format!("{error}: {path}"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_os_error_is_represented_by_its_subclass_and_arguments() {
+        let text = "[Errno 13] Permission denied: '/a: b'";
+        assert_eq!(os_class_of(text), "PermissionError");
+        let want = "PermissionError(13, 'Permission denied')";
+        assert_eq!(exception_repr("PermissionError", text), want);
+        assert_eq!(exception_repr("OSError", text), want);
+        assert_eq!(exception_repr("ValueError", "x"), "ValueError('x')");
     }
 }

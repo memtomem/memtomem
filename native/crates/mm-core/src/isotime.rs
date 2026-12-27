@@ -9,6 +9,27 @@ pub struct IsoDateTime {
     /// Microseconds since the epoch, reading a value without an offset as UTC.
     pub utc_us: i64,
     pub naive: bool,
+    /// Of the local time it was written in, in microseconds.
+    offset_us: i64,
+}
+
+impl IsoDateTime {
+    /// `isoformat()`, once a value without an offset is taken for UTC.
+    pub fn isoformat(&self) -> String {
+        let local = utc_isoformat(self.utc_us + self.offset_us);
+        let abs = self.offset_us.abs();
+        let (secs, us) = (abs / US_PER_SEC, abs % US_PER_SEC);
+        let mut out = local[..local.len() - 6].to_owned();
+        out.push(if self.offset_us < 0 { '-' } else { '+' });
+        out += &format!("{:02}:{:02}", secs / 3600, secs / 60 % 60);
+        if secs % 60 != 0 || us != 0 {
+            out += &format!(":{:02}", secs % 60);
+        }
+        if us != 0 {
+            out += &format!(".{us:06}");
+        }
+        out
+    }
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date.
@@ -197,6 +218,7 @@ pub fn parse_iso(text: &str) -> Option<IsoDateTime> {
         return Some(IsoDateTime {
             utc_us: day * US_PER_DAY,
             naive: true,
+            offset_us: 0,
         });
     }
     // Any one character may separate the date from the time.
@@ -238,6 +260,7 @@ pub fn parse_iso(text: &str) -> Option<IsoDateTime> {
     Some(IsoDateTime {
         utc_us: local - offset,
         naive,
+        offset_us: offset,
     })
 }
 

@@ -1,13 +1,12 @@
 //! `mem_index`.
 
-use super::{Context, mismatch_block};
+use super::{Context, mismatch_block, writable_namespace};
 use crate::args::Args;
 use crate::backend::{Answer, IndexOutcome, IndexRequest};
+use crate::state::Written;
 
 pub fn index(args: &Args, cx: &Context) -> Answer<String> {
-    let namespace = cx
-        .backend
-        .writable_namespace(args.optional("namespace").as_deref())?;
+    let namespace = writable_namespace(args)?;
     (cx.open)()?;
     if let Some(mismatch) = cx.backend.mismatch()? {
         return Ok(mismatch_block(&mismatch));
@@ -17,11 +16,20 @@ pub fn index(args: &Args, cx: &Context) -> Answer<String> {
         recursive: args.flag("recursive"),
         force: args.flag("force"),
         namespace,
+        session_namespace: cx.ambient.write_namespace(),
         auto_tag: args.flag("auto_tag"),
     };
-    cx.backend
-        .index(&request, cx.cancel)
-        .map(|done| reply(&done))
+    let done = cx.backend.index(&request, cx.cancel)?;
+    if cx.ambient.session.is_some() {
+        let written = Written {
+            kind: "index",
+            chunk_ids: &done.new_chunk_ids,
+            contexts: &done.contexts,
+            imprecise: false,
+        };
+        cx.state.record(cx.backend.store()?, cx.ambient, &written);
+    }
+    Ok(reply(&done))
 }
 
 fn indented(items: &[String]) -> String {

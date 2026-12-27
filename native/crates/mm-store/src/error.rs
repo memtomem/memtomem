@@ -1,5 +1,6 @@
 use std::fmt;
 
+use mm_core::labels::LabelError;
 use rusqlite::ffi::{self, ErrorCode};
 use serde_json::Value;
 
@@ -18,6 +19,8 @@ pub enum StoreError {
     },
     /// `SchemaDowngradeError`: written by a newer memtomem.
     SchemaDowngrade(String),
+    /// `SchemaMigrationBlockedError`: a server from before the upgrade still has the store open.
+    MigrationBlocked(String),
     /// The Python program has to open or read this store; the text says why.
     NeedsPython(String),
     /// `QueryEmbeddingDimensionError`.
@@ -33,6 +36,8 @@ pub enum StoreError {
     StaleQuery(Value),
     /// A `ValueError` out of row decoding.
     Value(String),
+    /// Any other exception out of a stored value, by its class and text.
+    Raised(&'static str, String),
     Sqlite(rusqlite::Error),
 }
 
@@ -54,11 +59,13 @@ impl StoreError {
             Self::Config(_) => "ConfigError",
             Self::Startup { .. } => "StorageStartupError",
             Self::SchemaDowngrade(_) => "SchemaDowngradeError",
+            Self::MigrationBlocked(_) => "SchemaMigrationBlockedError",
             Self::NeedsPython(_) => "StorageError",
             Self::QueryDimension { .. } => "QueryEmbeddingDimensionError",
             Self::ExhaustiveLimit { .. } => "ExhaustiveDenseSearchLimitError",
             Self::StaleQuery(_) => "StaleQueryEmbeddingError",
             Self::Value(_) => "ValueError",
+            Self::Raised(class, _) => class,
             Self::Sqlite(e) => sqlite3_exception(e),
         }
     }
@@ -139,9 +146,12 @@ fn sqlite3_exception(e: &rusqlite::Error) -> &'static str {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Config(m) | Self::SchemaDowngrade(m) | Self::NeedsPython(m) | Self::Value(m) => {
-                f.write_str(m)
-            }
+            Self::Config(m)
+            | Self::SchemaDowngrade(m)
+            | Self::MigrationBlocked(m)
+            | Self::NeedsPython(m)
+            | Self::Value(m)
+            | Self::Raised(_, m) => f.write_str(m),
             Self::Startup {
                 reason_code, stage, ..
             } => write!(
@@ -173,6 +183,15 @@ impl fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+impl From<LabelError> for StoreError {
+    fn from(e: LabelError) -> Self {
+        match e {
+            LabelError::Raised(class, text) => Self::Raised(class, text),
+            LabelError::NeedsPython(why) => Self::NeedsPython(why),
+        }
+    }
+}
 
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {

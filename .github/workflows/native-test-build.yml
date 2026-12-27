@@ -87,6 +87,69 @@ jobs:
           persist-credentials: false
       - run: cargo test --workspace --no-fail-fast
 
+  install:
+    needs: [mac, windows]
+    if: always()
+    name: install on ${{ matrix.runner }}, ${{ matrix.preset }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin, preset: english }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, preset: minimal }
+          - { runner: windows-2022, target: x86_64-pc-windows-msvc, preset: minimal }
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc, preset: english }
+          - { runner: windows-11-arm, target: x86_64-pc-windows-msvc, preset: minimal }
+    env:
+      PRESET: ${{ matrix.preset }}
+      MEMTOMEM_BASE_URL: http://127.0.0.1:18731
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: web
+      - name: Install real agent programs, without signing in
+        shell: bash
+        run: npm install --global --no-fund --no-audit @anthropic-ai/claude-code @openai/codex opencode-ai
+      - name: Serve the archive as a release would be
+        shell: bash
+        run: |
+          cd web && cat mm-*.sha256 | grep -E '\.(tar\.gz|zip)$' | sed 's#[ *][^ ]*/#  #' > SHA256SUMS && cat SHA256SUMS
+          (python3 -m http.server 18731 --bind 127.0.0.1 || python -m http.server 18731 --bind 127.0.0.1) > /dev/null 2>&1 &
+          sleep 3; curl -fsS http://127.0.0.1:18731/SHA256SUMS > /dev/null
+      - name: One command, macOS
+        if: runner.os == 'macOS'
+        run: |
+          sh native/install/install.sh --preset "$PRESET"
+          export PATH="$HOME/.local/bin:$PATH"
+          mm add "The canary window is forty minutes" && mm search "canary window" --format json | grep -q "forty minutes"
+          mm doctor --claude-mcp; claude mcp list || true; codex mcp list || true
+          mm setup --undo; sh native/install/install.sh --uninstall; test ! -e "$HOME/.local/bin/mm"; ls "$HOME/memories"
+      - name: One command, Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Process -WindowStyle Hidden python -ArgumentList '-m','http.server','18731','--bind','127.0.0.1','--directory',"$PWD\web" -ErrorAction SilentlyContinue
+          Start-Sleep 3
+          & ([scriptblock]::Create((Get-Content -Raw native\install\install.ps1))) --preset $env:PRESET
+          $bin = "$env:LOCALAPPDATA\Programs\memtomem"; $env:Path = "$bin;$env:Path"
+          $ErrorActionPreference = 'Continue'
+          mm search 'memtomem installed' --format json; "search exit $LASTEXITCODE"
+          mm add 'The canary window is forty minutes'; "add exit $LASTEXITCODE"
+          mm doctor --claude-mcp; "doctor exit $LASTEXITCODE"
+          claude mcp list; codex mcp list
+          mm setup --undo; "undo exit $LASTEXITCODE"
+          & ([scriptblock]::Create((Get-Content -Raw native\install\install.ps1))) --uninstall
+          if (Test-Path "$bin\mm.exe") { throw 'mm.exe is still there' }
+          Get-ChildItem "$env:USERPROFILE\memories"
+          exit 0
+
   try:
     needs: [mac, windows]
     if: always()

@@ -22,6 +22,9 @@ fn main() {
         }
         _ => {}
     }
+    if var("CARGO_CFG_TARGET_FAMILY") == "unix" {
+        cc.file("csrc/mm_map_vfs.c");
+    }
     if var("CARGO_CFG_TARGET_ENV") == "musl" {
         // The BSD names it uses are not in musl's stdint.h.
         for bits in ["8", "16", "64"] {

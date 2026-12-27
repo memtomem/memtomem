@@ -20,6 +20,8 @@ unsafe extern "C" {
         cap: c_int,
         len: *mut c_int,
     ) -> c_int;
+    #[cfg(unix)]
+    fn mm_map_vfs() -> *const c_char;
     fn mm_bm25_idf(n_row: i64, n_hit: i64) -> f64;
     fn mm_bm25_rank(n: c_int, idf: *const f64, freq: *const f64, d: f64, avgdl: f64) -> f64;
 }
@@ -33,6 +35,19 @@ fn check(rc: c_int) -> rusqlite::Result<()> {
             None,
         ))
     }
+}
+
+/// The name of the VFS that keeps a database mapped, where there is one.
+pub fn map_vfs() -> Option<&'static CStr> {
+    #[cfg(unix)]
+    {
+        // SAFETY: a static NUL-terminated string, or null.
+        let name = unsafe { mm_map_vfs() };
+        // SAFETY: as above.
+        (!name.is_null()).then(|| unsafe { CStr::from_ptr(name) })
+    }
+    #[cfg(not(unix))]
+    None
 }
 
 /// Registers sqlite-vec on this connection.

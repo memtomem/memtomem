@@ -197,6 +197,8 @@ fn add(
         tokenizer: parts.tokenizer.as_deref(),
         sources,
         cancel: None,
+        bound: None,
+        appended: None,
     };
     let tiers = Tiers::new(env, &parts.config.indexing);
     let project = adder.project().map_err(|e| told(e.into()))?;
@@ -216,7 +218,8 @@ fn add(
     };
     let job = Job {
         surface: Surface::Cli,
-        entry,
+        entries: &[entry],
+        given: 1,
         scope,
         target,
         namespace: args.namespace.as_deref(),

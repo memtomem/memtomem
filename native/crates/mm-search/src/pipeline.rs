@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use mm_core::embed::Embedder;
 use mm_core::filter::{NamespaceFilter, ScopeFilter, SearchMetadataFilter, parse_tag_filter};
 use mm_core::isotime::{IsoDateTime, now_unix, now_us, parse_iso};
-use mm_core::model::{ContextInfo, SearchResult};
+use mm_core::model::{Chunk, ContextInfo, SearchResult};
 use mm_core::py;
 use mm_core::sources::{
     match_source_filter_value, norm_path, normalize_source_roots, source_is_excluded, utc_bound,
@@ -272,7 +272,11 @@ impl SearchPipeline<'_> {
         if query.is_empty() {
             self.filter_only(req, &scope, top_k)
         } else {
-            self.ranked(req, &scope, query, top_k)
+            loop {
+                if let Some(outcome) = self.ranked(req, &scope, query, top_k)? {
+                    return Ok(outcome);
+                }
+            }
         }
     }
 
@@ -284,6 +288,7 @@ impl SearchPipeline<'_> {
         scope: &Scope,
         top_k: i64,
     ) -> SearchResultOf<SearchOutcome> {
+        self.store.settle_source_keys()?;
         let limit = top_k.saturating_mul(5).max(100);
         let filters = Filters {
             metadata: scope.metadata.as_ref(),
@@ -320,7 +325,6 @@ impl SearchPipeline<'_> {
             fused = scope.exclude(self.expand_context(fused, window, scope, as_of)?);
         }
         stats.final_total = fused.len();
-        self.store.check_source_keys()?;
         let accessed = if req.record { ids(&fused) } else { Vec::new() };
         Ok(SearchOutcome {
             results: fused,
@@ -333,13 +337,15 @@ impl SearchPipeline<'_> {
         })
     }
 
+    /// `None` when the store moved sources to another key meanwhile, which happens once: what was
+    /// read then mixes the two.
     fn ranked(
         &self,
         req: &SearchRequest,
         scope: &Scope,
         original_query: &str,
         top_k: i64,
-    ) -> SearchResultOf<SearchOutcome> {
+    ) -> SearchResultOf<Option<SearchOutcome>> {
         let started = Instant::now();
         let cfg = self.config;
         let deadline = req.deadline.as_ref();
@@ -381,26 +387,42 @@ impl SearchPipeline<'_> {
         check(deadline, "retrieval")?;
         let bm25_k = cfg.search.bm25_candidates.max(top_k);
         let dense_k = cfg.search.dense_candidates.max(top_k);
-        let (bm25, dense, hidden) = std::thread::scope(|threads| {
+        let Some((bm25, dense, hidden)) = std::thread::scope(|threads| {
             let query = &query;
-            let bm25 = use_bm25.then(|| {
-                threads.spawn(move || {
-                    self.store
-                        .bm25_search(query, size(bm25_k), &scope.filters(), false)
-                })
-            });
-            let hidden = threads.spawn(|| self.count_hidden(scope));
-            let keys = threads.spawn(|| self.store.check_source_keys());
+            let bm25 = move || match use_bm25 {
+                true => self
+                    .store
+                    .bm25_search(query, size(bm25_k), &scope.filters(), false),
+                false => Ok(Vec::new()),
+            };
+            let hidden = || self.count_hidden(scope);
+            let keys = || self.store.settle_source_keys();
+            // Each thread needs a connection, which costs more than these take on a small store.
+            let aside: Box<dyn FnOnce() -> _ + Send> = if self.store.is_small()? {
+                let all = threads.spawn(move || (bm25(), hidden(), keys()));
+                Box::new(|| join(all))
+            } else {
+                let (bm25, hidden, keys) = (
+                    threads.spawn(bm25),
+                    threads.spawn(hidden),
+                    threads.spawn(keys),
+                );
+                Box::new(|| (join(bm25), join(hidden), join(keys)))
+            };
             let dense = if use_dense {
                 self.dense_leg(query, dense_k, scope, req, &mut log)
             } else {
                 Ok(Dense::default())
             };
-            let bm25 = bm25.map_or(Ok(Vec::new()), join);
-            let hidden = join(hidden);
-            join(keys)?;
-            Ok::<_, SearchError>((leg(bm25)?, dense?, hidden))
-        })?;
+            let (bm25, hidden, keys) = aside();
+            if keys? {
+                return Ok(None);
+            }
+            Ok::<_, SearchError>(Some((leg(bm25)?, dense?, hidden)))
+        })?
+        else {
+            return Ok(None);
+        };
         if let Some(stale) = dense.stale {
             suppressed = true;
             mismatch_detail = Some(stale);
@@ -415,6 +437,9 @@ impl SearchPipeline<'_> {
             }
         };
         let dense_results = scope.exclude(dense.results);
+        for found in bm25_results.iter().chain(&dense_results) {
+            log.extend_from_slice(&found.chunk.warnings);
+        }
         let query_embedding = dense.embedding;
         let mut stats = RetrievalStats {
             bm25_candidates: bm25_results.len(),
@@ -509,7 +534,13 @@ impl SearchPipeline<'_> {
             .filter(|m| !m.source_exact.is_empty())
             .map(|m| m.source_exact.iter().map(|s| norm_path(s)).collect());
         if let Some(filter) = &scope.metadata {
-            fused.retain(|r| matches_metadata(r, filter, allowed.as_ref(), req));
+            let mut kept = Vec::with_capacity(fused.len());
+            for r in fused {
+                if matches_metadata(&r, filter, allowed.as_ref(), req)? {
+                    kept.push(r);
+                }
+            }
+            fused = kept;
         }
 
         // Validity filter.
@@ -586,12 +617,12 @@ impl SearchPipeline<'_> {
             writes.observation = observe(ran, req, &cfg.search, &embedder);
             stats.query_run_id = writes.observation.as_ref().map(|o| o.run_id.clone());
         }
-        Ok(SearchOutcome {
+        Ok(Some(SearchOutcome {
             results: fused,
             stats,
             writes,
             log,
-        })
+        }))
     }
 
     /// The count behind the hidden-namespace hint; a failure only loses the hint.
@@ -681,7 +712,10 @@ impl SearchPipeline<'_> {
                 scope.namespace.as_ref(),
             );
             match leg(tags)? {
-                Ok(tags) => query = expansion::with_tags(&query, tags, cfg.max_terms),
+                Ok(tags) => {
+                    query = expansion::with_tags(&query, tags, cfg.max_terms)
+                        .map_err(StoreError::from)?
+                }
                 Err(_) => {
                     log.push("Tag expansion failed; returning original query".into());
                     failed = true;
@@ -708,10 +742,9 @@ impl SearchPipeline<'_> {
             };
             match near {
                 Some(near) => {
-                    let headings = near
-                        .iter()
-                        .flat_map(|r| r.chunk.metadata.heading_hierarchy.iter());
-                    query = expansion::with_headings(&query, headings, cfg.max_terms);
+                    let headings = near.iter().map(|r| &r.chunk.metadata.heading_hierarchy);
+                    query = expansion::with_headings(&query, headings, cfg.max_terms)
+                        .map_err(StoreError::from)?;
                 }
                 None => {
                     log.push("Heading expansion failed; returning original query".into());
@@ -954,6 +987,7 @@ impl SearchPipeline<'_> {
                 scope.scope.as_ref(),
                 root,
                 Some(as_of),
+                true,
             )?);
         }
         let shown = |chunks: Vec<_>| -> Vec<_> {
@@ -986,6 +1020,42 @@ impl SearchPipeline<'_> {
     }
 }
 
+/// The chunks around one that a caller named by its id (`mem_expand`), `None` when it is not in
+/// the file. A neighbour that ranked search would hide is left out; the chunk itself never is.
+pub fn neighbors(
+    store: &Store,
+    (source, id): (&str, &str),
+    window: i64,
+    system_prefixes: &[String],
+    project_root: Option<&str>,
+) -> SearchResultOf<Option<ContextInfo>> {
+    let namespace = NamespaceFilter::parse(None, system_prefixes).map_err(SearchError::Filter)?;
+    let as_of = now_unix();
+    let mut windows = store.context_windows(
+        source,
+        &[id.to_owned()],
+        size(window),
+        namespace.as_ref(),
+        system_prefixes,
+        None,
+        project_root,
+        Some(as_of),
+        false,
+    )?;
+    let shown = |mut chunks: Vec<Chunk>| {
+        let ns = namespace.as_ref();
+        chunks.retain(|c| neighbor_visible(c, ns, system_prefixes, None, project_root, as_of));
+        chunks
+    };
+    Ok(windows.remove(id).flatten().map(|rows| ContextInfo {
+        window_before: shown(rows.before),
+        window_after: shown(rows.after),
+        chunk_position: rows.visible_before + 1,
+        total_chunks_in_file: rows.visible_total_excluding_anchor + 1,
+        context_tier_used: None,
+    }))
+}
+
 fn size(n: i64) -> usize {
     usize::try_from(n).unwrap_or(0)
 }
@@ -996,19 +1066,25 @@ fn matches_metadata(
     filter: &SearchMetadataFilter,
     allowed: Option<&HashSet<String>>,
     req: &SearchRequest,
-) -> bool {
+) -> Result<bool, StoreError> {
     let meta = &r.chunk.metadata;
     if allowed.is_some_and(|a| !a.contains(&norm_path(&meta.source_file))) {
-        return false;
+        return Ok(false);
     }
     if !filter.chunk_types.is_empty() && !filter.chunk_types.contains(&meta.chunk_type) {
-        return false;
+        return Ok(false);
+    }
+    if !filter.tags_any.is_empty() {
+        meta.tags.check_set()?;
+        if !filter.tags_any.iter().any(|tag| meta.tags.contains(tag)) {
+            return Ok(false);
+        }
     }
     let created = parse_iso(&r.chunk.created_at).map_or_else(now_us, |t| t.utc_us);
-    req.created_from.is_none_or(|from| created >= from.utc_us)
+    Ok(req.created_from.is_none_or(|from| created >= from.utc_us)
         && req
             .created_before
-            .is_none_or(|before| created < before.utc_us)
+            .is_none_or(|before| created < before.utc_us))
 }
 
 /// `_leg_error_text` for an embedder's failure, whose own message can carry an endpoint and its

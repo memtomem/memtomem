@@ -81,8 +81,13 @@ impl Store {
             || tokens.is_empty()
             || tokens.len() > MAX_PHRASES
             || query.contains('\0');
-        if !plain && let Some(found) = self.bm25_parallel(&tokens, columns, top_k, filters)? {
-            return Ok(found);
+        if !plain {
+            if let Some(found) = self.ask_keywords(&tokens, columns, top_k, filters) {
+                return Ok(results(found));
+            }
+            if let Some(found) = self.bm25_parallel(&tokens, columns, top_k, filters)? {
+                return Ok(results(found));
+            }
         }
         self.bm25_sql(&tokens, columns, top_k, filters)
     }
@@ -159,13 +164,13 @@ impl Store {
     }
 
     /// `None` when the index is not of the shape this reads; the plain statement decides then.
-    fn bm25_parallel(
+    pub(crate) fn bm25_parallel(
         &self,
         tokens: &[String],
         columns: &[&str],
         top_k: usize,
         filters: &Filters,
-    ) -> StoreResult<Option<Vec<SearchResult>>> {
+    ) -> StoreResult<Option<Vec<(Chunk, f64)>>> {
         let mut distinct: Vec<&str> = Vec::new();
         let phrases: Vec<usize> = tokens
             .iter()
@@ -239,7 +244,7 @@ impl Store {
                     return Ok(None);
                 };
                 if !found.is_empty() {
-                    return Ok(Some(results(found)));
+                    return Ok(Some(found));
                 }
             }
         }

@@ -5,12 +5,17 @@
 mod chunks;
 mod entities;
 mod holds;
+pub mod namespaces;
+mod rebuild;
 mod receipts;
+pub mod tags;
 mod watch;
 
+pub(crate) use chunks::fts_source_text;
 pub use chunks::{ChunkWrite, IndexState, StoredState};
-pub use entities::EntityRow;
+pub use entities::{Bare, EntityRow};
 pub use holds::HoldReason;
+pub(crate) use holds::bump_visibility;
 
 use crate::error::{StoreError, StoreResult};
 use crate::open::Store;
@@ -27,6 +32,10 @@ pub enum WriteError {
     Storage(String),
     /// The store's embedding stamp is not the one these vectors were made under.
     StampChanged(String),
+    /// Another exception, out of a damaged row, by its class and text.
+    Raised(&'static str, String),
+    /// Only the Python program can tell what a stored value makes of this write.
+    NeedsPython(String),
 }
 
 pub type WriteResult<T> = Result<T, WriteError>;
@@ -34,7 +43,11 @@ pub type WriteResult<T> = Result<T, WriteError>;
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Busy(m) | Self::Storage(m) | Self::StampChanged(m) => f.write_str(m),
+            Self::Busy(m)
+            | Self::Storage(m)
+            | Self::StampChanged(m)
+            | Self::Raised(_, m)
+            | Self::NeedsPython(m) => f.write_str(m),
         }
     }
 }
@@ -63,6 +76,8 @@ impl From<StoreError> for WriteError {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::Sqlite(e) => e.into(),
+            StoreError::Raised(class, text) => Self::Raised(class, text),
+            StoreError::NeedsPython(why) => Self::NeedsPython(why),
             other => Self::Storage(other.to_string()),
         }
     }
@@ -163,6 +178,10 @@ impl Store {
 }
 
 impl Writer<'_> {
+    pub(crate) fn reading(&self) -> (&Connection, &crate::row::Columns) {
+        (self.db, &self.store.columns)
+    }
+
     /// Refuses to write once another process has moved the store to a newer schema.
     fn require_current_schema(&self) -> WriteResult<()> {
         match crate::schema::version(self.db)? {

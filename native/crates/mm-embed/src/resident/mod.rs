@@ -20,7 +20,7 @@ mod sys;
 mod wire;
 
 pub use client::{Client, ResidentEmbedder, ResidentScorer, running, stop_all};
-pub use server::serve_stdin;
+pub use server::{Other, serve_stdin};
 pub use sys::runtime_dir;
 pub use wire::Status;
 
@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// Raised when the messages change, so that no process answers a caller it cannot understand.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 /// What one process serves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

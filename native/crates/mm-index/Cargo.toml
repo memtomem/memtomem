@@ -9,12 +9,12 @@ publish = false
 mm-core.workspace = true
 mm-store.workspace = true
 mm-grammars.workspace = true
+mm-tokens.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 getrandom = "0.3"
 unicode-normalization.workspace = true
 sha2.workspace = true
-tokenizers.workspace = true
 tree-sitter = "=0.27.0"
 rustpython-ruff_python_parser = "=0.16.10"
 blake2 = "0.10"

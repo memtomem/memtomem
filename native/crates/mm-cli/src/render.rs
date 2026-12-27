@@ -1,5 +1,6 @@
 //! `render_search_results`: one search in each of the five formats.
 
+use mm_core::labels::LabelError;
 use mm_core::model::SearchResult;
 use mm_core::paths::py_path;
 use mm_core::py;
@@ -41,7 +42,7 @@ fn source_name(source: &str) -> &str {
     parts.next_back().unwrap_or(source)
 }
 
-fn heading(result: &SearchResult) -> String {
+fn heading(result: &SearchResult) -> Result<String, LabelError> {
     result.chunk.metadata.heading_hierarchy.join(" > ")
 }
 
@@ -51,19 +52,19 @@ pub fn render(
     format: Format,
     results: &[SearchResult],
     stats: &RetrievalStats,
-) -> String {
-    match format {
-        Format::Context => context(query, results),
-        Format::Smart => smart(query, results),
+) -> Result<String, LabelError> {
+    Ok(match format {
+        Format::Context => context(query, results)?,
+        Format::Smart => smart(query, results)?,
         Format::Json => json(results, stats),
         Format::Plain => plain(results),
         Format::Table => table(results, stats),
-    }
+    })
 }
 
-fn context(query: &str, results: &[SearchResult]) -> String {
+fn context(query: &str, results: &[SearchResult]) -> Result<String, LabelError> {
     if results.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let mut lines = vec![
         format!("## Relevant Memories (query: {query})"),
@@ -71,7 +72,7 @@ fn context(query: &str, results: &[SearchResult]) -> String {
     ];
     for r in results {
         let source = py_path(&r.chunk.metadata.source_file);
-        let heading = heading(r);
+        let heading = heading(r)?;
         let title = if heading.is_empty() {
             &source
         } else {
@@ -87,12 +88,12 @@ fn context(query: &str, results: &[SearchResult]) -> String {
         lines.push(py::strip(&r.chunk.content).to_owned());
         lines.push(String::new());
     }
-    lines.join("\n") + "\n"
+    Ok(lines.join("\n") + "\n")
 }
 
-fn smart(query: &str, results: &[SearchResult]) -> String {
+fn smart(query: &str, results: &[SearchResult]) -> Result<String, LabelError> {
     if results.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let mut groups: Vec<(&str, Vec<&SearchResult>)> = Vec::new();
     for r in results {
@@ -110,13 +111,13 @@ fn smart(query: &str, results: &[SearchResult]) -> String {
         lines.push(format!("### [{namespace}]"));
         for r in group {
             let source = py_path(&r.chunk.metadata.source_file);
-            let heading = heading(r);
+            let heading = heading(r)?;
             let label = if heading.is_empty() {
                 source_name(&source)
             } else {
                 &heading
             };
-            let tags = r.chunk.metadata.tags.join(", ");
+            let tags = r.chunk.metadata.tags.join(", ")?;
             let tags = if tags.is_empty() {
                 tags
             } else {
@@ -132,7 +133,7 @@ fn smart(query: &str, results: &[SearchResult]) -> String {
             lines.push(String::new());
         }
     }
-    lines.join("\n") + "\n"
+    Ok(lines.join("\n") + "\n")
 }
 
 fn json(results: &[SearchResult], stats: &RetrievalStats) -> String {

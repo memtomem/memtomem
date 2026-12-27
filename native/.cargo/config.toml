@@ -1,11 +1,16 @@
 # The macOS version and the Windows C runtime match native/tools/build-onnxruntime.sh, whose
 # library is linked into the program.
 [env]
+# Matches native/tools/build-onnxruntime.sh, whose library is linked into the program.
 MACOSX_DEPLOYMENT_TARGET = "14.0"
+# SQLite counts its memory under one lock, for which the threads of a large scan wait longer than
+# they read. Nothing asks for the counts.
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS"
 # Nothing unwinds through the C libraries, so the musl builds leave their tables out.
 CFLAGS_x86_64_unknown_linux_musl = "-fno-asynchronous-unwind-tables -fno-unwind-tables"
 CFLAGS_aarch64_unknown_linux_musl = "-fno-asynchronous-unwind-tables -fno-unwind-tables"
 
+# Matches native/tools/build-onnxruntime.sh.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 

@@ -1,12 +1,13 @@
-//! The parts of Click the `search` command shows: its option parser, usage errors and help page.
+//! The parts of Click the commands of this program show: its option parser and usage errors.
 
 use mm_core::py;
+use mm_index::cli::args::close_matches;
 
 /// How a command line ends before the command runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stop {
-    /// `--help`: this text on stdout, exit 0.
-    Help(String),
+    /// `--help`: the page of the command on stdout, exit 0.
+    Help,
     /// A usage error: this text on stderr, exit 2.
     Usage(String),
     /// Click accepts it and this program cannot; the reason.
@@ -53,10 +54,16 @@ enum Param {
     Scope,
     AsOf,
     Format,
+    Since,
+    Until,
+    Limit,
     Json,
     NoRerank,
     Translate,
-    Help,
+    ClaudeMcp,
+    McpClient,
+    Reconcile,
+    Apply,
 }
 
 struct Opt {
@@ -75,7 +82,7 @@ const fn opt(long: &'static str, short: Option<char>, takes_value: bool, param: 
     }
 }
 
-const OPTS: [Opt; 11] = [
+const SEARCH: [Opt; 10] = [
     opt("--top-k", Some('k'), true, Param::TopK),
     opt("--source-filter", Some('s'), true, Param::SourceFilter),
     opt("--tag-filter", Some('t'), true, Param::TagFilter),
@@ -86,22 +93,90 @@ const OPTS: [Opt; 11] = [
     opt("--json", None, false, Param::Json),
     opt("--no-rerank", None, false, Param::NoRerank),
     opt("--translate", None, true, Param::Translate),
-    opt("--help", Some('h'), false, Param::Help),
 ];
 
-/// Reads the arguments after `search`. `prog` is what the program was called as.
-pub fn parse_search(prog: &str, args: &[String], columns: usize) -> Result<SearchArgs, Stop> {
-    // Click attaches the command to these errors only, and prints the others without its usage.
-    let usage = |message: String| {
+/// The options as they were given, and the other words.
+type Given<'a> = (Vec<(Param, String)>, Vec<&'a str>);
+
+/// How the errors of one command begin.
+#[derive(Clone, Copy)]
+struct Usage<'a> {
+    prog: &'a str,
+    command: &'a str,
+    /// What follows the command in its usage line.
+    takes: &'a str,
+}
+
+impl Usage<'_> {
+    fn error(self, message: String) -> Stop {
+        let Usage {
+            prog,
+            command,
+            takes,
+        } = self;
         Stop::Usage(format!(
-            "Usage: {prog} search [OPTIONS] QUERY\nTry '{prog} search --help' for help.\n\n\
+            "Usage: {prog} {command} {takes}\nTry '{prog} {command} --help' for help.\n\n\
              Error: {message}\n"
         ))
-    };
+    }
+
+    fn invalid(self, hint: &str, value: &str, what: &str) -> Stop {
+        let value = py::repr_str(value);
+        self.error(format!("Invalid value for {hint}: {value} {what}"))
+    }
+
+    fn integer(self, hint: &str, value: &str) -> Result<i64, Stop> {
+        match py::int_from_str(value) {
+            Ok(k) => i64::try_from(k).map_err(|_| Stop::Unsupported(HUGE)),
+            Err(py::IntError::TooLarge) => Err(Stop::Unsupported(HUGE)),
+            Err(py::IntError::Invalid) => Err(self.invalid(hint, value, "is not a valid integer.")),
+        }
+    }
+
+    fn format(self, value: &str, known: &[(&str, Format)]) -> Result<Format, Stop> {
+        self.choice("'--format'", value, known)
+    }
+
+    fn choice<T: Copy>(self, hint: &str, value: &str, known: &[(&str, T)]) -> Result<T, Stop> {
+        let found = known.iter().find(|(name, _)| *name == value);
+        found.map(|(_, meant)| *meant).ok_or_else(|| {
+            let names: Vec<_> = known.iter().map(|(n, _)| format!("'{n}'")).collect();
+            let what = format!("is not one of {}.", names.join(", "));
+            self.invalid(hint, value, &what)
+        })
+    }
+
+    fn no_words(self, words: &[&str]) -> Result<(), Stop> {
+        let plural = match words.len() {
+            0 => return Ok(()),
+            1 => "",
+            _ => "s",
+        };
+        let words = words.join(" ");
+        Err(self.error(format!("Got unexpected extra argument{plural} ({words})")))
+    }
+}
+
+/// Click reads the parameters in the order they were first given, each at its last value.
+fn settled(given: &[(Param, String)]) -> Vec<(Param, &str)> {
+    let mut read: Vec<(Param, &str)> = Vec::new();
+    for (param, value) in given {
+        match read.iter_mut().find(|(known, _)| known == param) {
+            Some((_, last)) => *last = value,
+            None => read.push((*param, value)),
+        }
+    }
+    read
+}
+
+fn split<'a>(usage: Usage, opts: &[Opt], args: &'a [String]) -> Result<Given<'a>, Stop> {
+    // Click attaches the command to these errors only, and prints the others without its usage.
+    let usage = |message| usage.error(message);
     let bare = |message: String| Stop::Usage(format!("Error: {message}\n"));
 
     let mut given: Vec<(Param, String)> = Vec::new();
     let mut positional: Vec<&str> = Vec::new();
+    let mut help = false;
     let mut rest: std::collections::VecDeque<&str> = args.iter().map(String::as_str).collect();
     while let Some(arg) = rest.pop_front() {
         if arg == "--" {
@@ -122,36 +197,51 @@ pub fn parse_search(prog: &str, args: &[String], columns: usize) -> Result<Searc
                 py::repr_str(shown)
             ))
         };
-        if let Some(found) = OPTS.iter().find(|o| o.long == name) {
+        let no_value = || {
+            bare(format!(
+                "Option {} does not take a value.",
+                py::repr_str(name)
+            ))
+        };
+        if name == "--help" {
+            if explicit.is_some() {
+                return Err(no_value());
+            }
+            help = true;
+            continue;
+        }
+        if let Some(found) = opts.iter().find(|o| o.long == name) {
             let value = match (found.takes_value, explicit) {
                 (true, Some(value)) => value,
                 (true, None) => rest.pop_front().ok_or_else(|| needs(name))?,
                 (false, None) => "",
-                (false, Some(_)) => {
-                    return Err(bare(format!(
-                        "Option {} does not take a value.",
-                        py::repr_str(name)
-                    )));
-                }
+                (false, Some(_)) => return Err(no_value()),
             };
             given.push((found.param, value.to_owned()));
             continue;
         }
         if arg.starts_with("--") {
             let message = format!("No such option {}.", py::repr_str(name));
-            return Err(usage(match close_matches(name).as_slice() {
-                [] => message,
-                [one] => format!("{message} Did you mean '{one}'?"),
-                many => {
-                    let many: Vec<_> = many.iter().map(|m| format!("'{m}'")).collect();
-                    format!("{message} (Did you mean one of: {}?)", many.join(", "))
-                }
-            }));
+            return Err(usage(
+                match close_matches(name, opts.iter().map(|o| o.long).chain(["--help"])).as_slice()
+                {
+                    [] => message,
+                    [one] => format!("{message} Did you mean '{one}'?"),
+                    many => {
+                        let many: Vec<_> = many.iter().map(|m| format!("'{m}'")).collect();
+                        format!("{message} (Did you mean one of: {}?)", many.join(", "))
+                    }
+                },
+            ));
         }
         let mut letters = arg[1..].chars();
         while let Some(letter) = letters.next() {
             let shown = format!("-{letter}");
-            let Some(found) = OPTS.iter().find(|o| o.short == Some(letter)) else {
+            if letter == 'h' {
+                help = true;
+                continue;
+            }
+            let Some(found) = opts.iter().find(|o| o.short == Some(letter)) else {
                 return Err(usage(format!("No such option {}.", py::repr_str(&shown))));
             };
             if !found.takes_value {
@@ -169,9 +259,20 @@ pub fn parse_search(prog: &str, args: &[String], columns: usize) -> Result<Searc
         }
     }
 
-    if given.iter().any(|(param, _)| *param == Param::Help) {
-        return Err(Stop::Help(search_help(prog, columns)));
+    if help {
+        return Err(Stop::Help);
     }
+    Ok((given, positional))
+}
+
+/// Reads the arguments after `search`. `prog` is what the program was called as.
+pub fn parse_search(prog: &str, args: &[String]) -> Result<SearchArgs, Stop> {
+    let usage = Usage {
+        prog,
+        command: "search",
+        takes: "[OPTIONS] QUERY",
+    };
+    let (given, positional) = split(usage, &SEARCH, args)?;
     let mut parsed = SearchArgs {
         query: String::new(),
         top_k: 10,
@@ -185,66 +286,29 @@ pub fn parse_search(prog: &str, args: &[String], columns: usize) -> Result<Searc
         translate: false,
     };
     let mut as_json = false;
-    // Click reads the parameters in the order they were first given, each at its last value.
-    let mut read: Vec<Param> = Vec::new();
-    for (param, _) in &given {
-        if read.contains(param) {
-            continue;
-        }
-        read.push(*param);
-        let last = given.iter().rev().find(|(other, _)| other == param);
-        let value = last.map(|(_, value)| value.clone()).unwrap_or_default();
-        let invalid = |hint: &str, what: String| {
-            usage(format!(
-                "Invalid value for {hint}: {} {what}",
-                py::repr_str(&value)
-            ))
-        };
+    for (param, value) in settled(&given) {
+        let text = || Some(value.to_owned());
         match param {
-            Param::TopK => {
-                parsed.top_k = match py::int_from_str(&value) {
-                    Ok(k) => i64::try_from(k).map_err(|_| Stop::Unsupported(HUGE))?,
-                    Err(py::IntError::TooLarge) => return Err(Stop::Unsupported(HUGE)),
-                    Err(py::IntError::Invalid) => {
-                        return Err(invalid(
-                            "'--top-k' / '-k'",
-                            "is not a valid integer.".into(),
-                        ));
-                    }
-                };
-            }
-            Param::SourceFilter => parsed.source_filter = Some(value),
-            Param::TagFilter => parsed.tag_filter = Some(value),
-            Param::Namespace => parsed.namespace = Some(value),
-            Param::Scope => parsed.scope = Some(value),
-            Param::AsOf => parsed.as_of = Some(value),
-            Param::Format => match FORMATS.iter().find(|(name, _)| *name == value) {
-                Some((_, format)) => parsed.format = *format,
-                None => {
-                    let names: Vec<_> = FORMATS.iter().map(|(n, _)| format!("'{n}'")).collect();
-                    return Err(invalid(
-                        "'--format'",
-                        format!("is not one of {}.", names.join(", ")),
-                    ));
-                }
-            },
+            Param::TopK => parsed.top_k = usage.integer("'--top-k' / '-k'", value)?,
+            Param::SourceFilter => parsed.source_filter = text(),
+            Param::TagFilter => parsed.tag_filter = text(),
+            Param::Namespace => parsed.namespace = text(),
+            Param::Scope => parsed.scope = text(),
+            Param::AsOf => parsed.as_of = text(),
+            Param::Format => parsed.format = usage.format(value, &FORMATS)?,
             Param::Json => as_json = true,
             Param::NoRerank => parsed.no_rerank = true,
             Param::Translate if value == "en" => parsed.translate = true,
-            Param::Translate => return Err(invalid("'--translate'", "is not 'en'.".into())),
-            Param::Help => {}
+            Param::Translate => {
+                return Err(usage.invalid("'--translate'", value, "is not 'en'."));
+            }
+            _ => {}
         }
     }
     let Some((query, extra)) = positional.split_first() else {
-        return Err(usage("Missing argument 'QUERY'.".into()));
+        return Err(usage.error("Missing argument 'QUERY'.".into()));
     };
-    if !extra.is_empty() {
-        let plural = if extra.len() == 1 { "" } else { "s" };
-        return Err(usage(format!(
-            "Got unexpected extra argument{plural} ({})",
-            extra.join(" ")
-        )));
-    }
+    usage.no_words(extra)?;
     parsed.query = (*query).to_owned();
     if as_json {
         parsed.format = Format::Json;
@@ -252,162 +316,200 @@ pub fn parse_search(prog: &str, args: &[String], columns: usize) -> Result<Searc
     Ok(parsed)
 }
 
-const HUGE: &str = "a result count of more than 63 bits";
-
-/// `difflib.get_close_matches(word, long_options)`, sorted.
-fn close_matches(word: &str) -> Vec<&'static str> {
-    let word: Vec<char> = word.chars().collect();
-    let mut scored: Vec<(f64, &str)> = OPTS
-        .iter()
-        .map(|o| {
-            let option: Vec<char> = o.long.chars().collect();
-            let total = (option.len() + word.len()) as f64;
-            (2.0 * matching(&option, &word) as f64 / total, o.long)
-        })
-        .filter(|(score, _)| *score >= 0.6)
-        .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(a.1)));
-    scored.truncate(3);
-    let mut names: Vec<_> = scored.into_iter().map(|(_, name)| name).collect();
-    names.sort_unstable();
-    names
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallArgs {
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: i64,
+    pub source_filter: Option<String>,
+    pub tag_filter: Option<String>,
+    pub namespace: Option<String>,
+    pub scope: Option<String>,
+    pub format: Format,
 }
 
-/// The characters `difflib.SequenceMatcher` pairs up: the longest common block, the earliest of
-/// equals, and the same again on each side of it.
-fn matching(a: &[char], b: &[char]) -> usize {
-    let (mut best_a, mut best_b, mut best) = (0, 0, 0);
-    let mut ending = vec![0; b.len() + 1];
-    for (i, x) in a.iter().enumerate() {
-        let mut next = vec![0; b.len() + 1];
-        for (j, y) in b.iter().enumerate() {
-            if x == y {
-                let length = ending[j] + 1;
-                next[j + 1] = length;
-                if length > best {
-                    (best_a, best_b, best) = (i + 1 - length, j + 1 - length, length);
-                }
-            }
-        }
-        ending = next;
-    }
-    if best == 0 {
-        return 0;
-    }
-    best + matching(&a[..best_a], &b[..best_b]) + matching(&a[best_a + best..], &b[best_b + best..])
-}
-
-/// Each option's column and its help. A soft hyphen marks where a word may also break.
-const OPTIONS: &[(&str, &str)] = &[
-    ("-k, --top-k INTEGER", "Number of results"),
-    ("-s, --source-filter TEXT", "Source file filter"),
-    (
-        "-t, --tag-filter TEXT",
-        "Tag filter (comma-\u{ad}separated)",
-    ),
-    (
-        "-n, --namespace TEXT",
-        "Namespace filter: single value, comma list (work,personal), or glob (proj:*) — the two spellings cannot be combined. When omitted, system namespaces (archive:*, agent-\u{ad}runtime:*) are hidden.",
-    ),
-    (
-        "--scope TEXT",
-        "Scope filter (ADR-0011): single value, comma list (``user,project_local``), or glob (``project_*``). When omitted, in-\u{ad}project searches return user + this project's tiers; out-\u{ad}of-\u{ad}project searches return user only.",
-    ),
-    (
-        "--as-of TEXT",
-        "Temporal bound (YYYY-\u{ad}MM-\u{ad}DD or YYYY-\u{ad}QN). Default = now. Filters validity windows and anchors time-\u{ad}decay scoring to that instant instead of the wall clock.",
-    ),
-    (
-        "--format [table|json|plain|context|smart]",
-        "Output format: table (aligned columns), json (machine-\u{ad}readable), plain (bare source+content lines), context (markdown 'Relevant Memories' block ready to paste into a prompt), smart (namespace-\u{ad}grouped, relevance-\u{ad}tiered truncation).  [default: table]",
-    ),
-    (
-        "--json",
-        "Output results as JSON (shorthand for --format json).",
-    ),
-    (
-        "--no-rerank",
-        "Skip cross-\u{ad}encoder reranking for this query (faster, lower precision; otherwise follows server config).",
-    ),
-    (
-        "--translate [en]",
-        "Search the original query and its English translation using the configured LLM.",
-    ),
-    ("-h, --help", "Show this message and exit."),
+const RECALL: [Opt; 9] = [
+    opt("--since", None, true, Param::Since),
+    opt("--until", None, true, Param::Until),
+    opt("--limit", Some('l'), true, Param::Limit),
+    opt("--source-filter", Some('s'), true, Param::SourceFilter),
+    opt("--tag-filter", Some('t'), true, Param::TagFilter),
+    opt("--namespace", Some('n'), true, Param::Namespace),
+    opt("--scope", None, true, Param::Scope),
+    opt("--format", None, true, Param::Format),
+    opt("--json", None, false, Param::Json),
 ];
 
-const EPILOG: &str = "  Examples:
+pub fn parse_recall(prog: &str, args: &[String]) -> Result<RecallArgs, Stop> {
+    let usage = Usage {
+        prog,
+        command: "recall",
+        takes: "[OPTIONS]",
+    };
+    let (given, words) = split(usage, &RECALL, args)?;
+    let mut parsed = RecallArgs {
+        since: None,
+        until: None,
+        limit: 20,
+        source_filter: None,
+        tag_filter: None,
+        namespace: None,
+        scope: None,
+        format: Format::Table,
+    };
+    let mut as_json = false;
+    for (param, value) in settled(&given) {
+        let text = || Some(value.to_owned());
+        match param {
+            Param::Since => parsed.since = text(),
+            Param::Until => parsed.until = text(),
+            Param::Limit => parsed.limit = usage.integer("'--limit' / '-l'", value)?,
+            Param::SourceFilter => parsed.source_filter = text(),
+            Param::TagFilter => parsed.tag_filter = text(),
+            Param::Namespace => parsed.namespace = text(),
+            Param::Scope => parsed.scope = text(),
+            Param::Format => parsed.format = usage.format(value, &FORMATS[..3])?,
+            Param::Json => as_json = true,
+            _ => {}
+        }
+    }
+    usage.no_words(&words)?;
+    if as_json {
+        parsed.format = Format::Json;
+    }
+    Ok(parsed)
+}
 
-    mm search \"payment timeout\"
-    mm search \"onboarding flow\" --tag-filter onboarding --top-k 5
-    mm search \"incident\" --scope project_shared --format context
-    mm search \"캐시 무효화\" --translate en
-";
-
-/// The page `--help` prints on a terminal of this many columns.
-fn search_help(prog: &str, columns: usize) -> String {
-    const COLUMN: usize = 30;
-    const GAP: usize = 2;
-    let width = (columns.clamp(2, 80) - 2).max(50);
-    let mut page = format!(
-        "Usage: {prog} search [OPTIONS] QUERY\n\n  Search the knowledge base.\n\nOptions:\n"
-    );
-    let indent = " ".repeat(COLUMN + GAP + 2);
-    for (option, help) in OPTIONS {
-        page += &format!("  {option}");
-        let length = option.chars().count();
-        if length <= COLUMN {
-            page += &" ".repeat(COLUMN + GAP - length);
+/// The arguments of a command that only chooses between a table and JSON: whether it is JSON.
+pub fn parse_shown(prog: &str, command: &str, args: &[String]) -> Result<bool, Stop> {
+    const SHOWN: [Opt; 2] = [
+        opt("--format", None, true, Param::Format),
+        opt("--json", None, false, Param::Json),
+    ];
+    let usage = Usage {
+        prog,
+        command,
+        takes: "[OPTIONS]",
+    };
+    let (given, words) = split(usage, &SHOWN, args)?;
+    let mut json = false;
+    for (param, value) in settled(&given) {
+        if param == Param::Format {
+            json |= usage.format(value, &FORMATS[..2])? == Format::Json;
         } else {
-            page += &format!("\n{indent}");
+            json = true;
         }
-        page += &wrap(help, (width - COLUMN - GAP - 2).max(10)).join(&format!("\n{indent}"));
-        page.push('\n');
     }
-    page + "\n" + EPILOG
+    usage.no_words(&words)?;
+    Ok(json)
 }
 
-/// `textwrap.TextWrapper.wrap` for text whose break points are marked.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut chunks: Vec<String> = Vec::new();
-    for word in text.split(' ') {
-        if word.is_empty() {
-            // Two spaces in a row are one chunk.
-            chunks.push("  ".into());
-            continue;
-        }
-        if chunks.last().is_some_and(|last| last != "  ") {
-            chunks.push(" ".into());
-        }
-        chunks.extend(word.split('\u{ad}').map(str::to_owned));
-    }
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut length = 0;
-    for mut chunk in chunks {
-        loop {
-            let size = chunk.chars().count();
-            if length + size <= width {
-                break;
-            }
-            // A chunk no line can hold is cut where this line ends.
-            if size > width {
-                let head: String = chunk.chars().take(width - length).collect();
-                chunk.drain(..head.len());
-                line += &head;
-            }
-            lines.push(line.trim_end_matches(' ').to_owned());
-            line.clear();
-            length = 0;
-        }
-        if length == 0 && chunk.trim().is_empty() {
-            continue;
-        }
-        length += chunk.chars().count();
-        line += &chunk;
-    }
-    if !line.is_empty() {
-        lines.push(line.trim_end_matches(' ').to_owned());
-    }
-    lines
+/// The agent whose settings `doctor` looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    Claude,
+    Agy,
+    Codex,
 }
+
+/// Which of two registrations stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    Manual,
+    Plugin,
+}
+
+pub struct DoctorArgs {
+    pub client: Option<Client>,
+    pub reconcile: Option<Keep>,
+    pub apply: bool,
+    pub json: bool,
+}
+
+/// Reads the arguments after `doctor`.
+pub fn parse_doctor(prog: &str, args: &[String]) -> Result<DoctorArgs, Stop> {
+    const DOCTOR: [Opt; 5] = [
+        opt("--claude-mcp", None, false, Param::ClaudeMcp),
+        opt("--mcp-client", None, true, Param::McpClient),
+        opt("--reconcile", None, true, Param::Reconcile),
+        opt("--apply", None, false, Param::Apply),
+        opt("--json", None, false, Param::Json),
+    ];
+    let usage = Usage {
+        prog,
+        command: "doctor",
+        takes: "[OPTIONS]",
+    };
+    let (given, words) = split(usage, &DOCTOR, args)?;
+    let (mut claude, mut client, mut reconcile) = (false, None, None);
+    let (mut apply, mut json) = (false, false);
+    for (param, value) in settled(&given) {
+        match param {
+            Param::ClaudeMcp => claude = true,
+            Param::McpClient => {
+                let known = [
+                    ("claude", Client::Claude),
+                    ("agy", Client::Agy),
+                    ("codex", Client::Codex),
+                ];
+                client = Some(usage.choice("'--mcp-client'", value, &known)?);
+            }
+            Param::Reconcile => {
+                let known = [("keep-manual", Keep::Manual), ("keep-plugin", Keep::Plugin)];
+                reconcile = Some(usage.choice("'--reconcile'", value, &known)?);
+            }
+            Param::Apply => apply = true,
+            _ => json = true,
+        }
+    }
+    usage.no_words(&words)?;
+    let refuse = |text: &str| Err(usage.error(text.into()));
+    if claude && client.is_some() {
+        return refuse("Use either --claude-mcp or --mcp-client.");
+    }
+    let client = if claude { Some(Client::Claude) } else { client };
+    if reconcile.is_some() && client.is_none() {
+        return refuse("--reconcile requires --mcp-client or --claude-mcp.");
+    }
+    if apply && reconcile.is_none() {
+        return refuse("--apply requires --reconcile.");
+    }
+    Ok(DoctorArgs {
+        client,
+        reconcile,
+        apply,
+        json,
+    })
+}
+
+/// The words after `config set`: the key and the value.
+pub fn parse_set(prog: &str, args: &[String]) -> Result<[String; 2], Stop> {
+    let usage = Usage {
+        prog,
+        command: "config set",
+        takes: "[OPTIONS] KEY VALUE",
+    };
+    let (_, words) = split(usage, &[], args)?;
+    match words.as_slice() {
+        [] => Err(usage.error("Missing argument 'KEY'.".into())),
+        [_] => Err(usage.error("Missing argument 'VALUE'.".into())),
+        [key, value] => Ok([(*key).to_owned(), (*value).to_owned()]),
+        [_, _, more @ ..] => usage.no_words(more).map(|()| Default::default()),
+    }
+}
+
+/// The keys after `config unset`.
+pub fn parse_unset(prog: &str, args: &[String]) -> Result<Vec<String>, Stop> {
+    let usage = Usage {
+        prog,
+        command: "config unset",
+        takes: "[OPTIONS] KEYS...",
+    };
+    let (_, words) = split(usage, &[], args)?;
+    if words.is_empty() {
+        return Err(usage.error("Missing argument 'KEYS...'.".into()));
+    }
+    Ok(words.into_iter().map(str::to_owned).collect())
+}
+
+const HUGE: &str = "a result count of more than 63 bits";

@@ -1,47 +1,29 @@
-//! What a store at schema version 3 holds, and creating one.
-//!
-//! Opening a store in Python also migrates it. Only two of those writes are done here: creating
-//! a store where there is none, and stamping an empty one. For every other one [`outdated`]
-//! names the reason, and the store is left as it is for the Python program to open once.
+//! What a store at schema version 3 holds, creating one, and whether one has to be upgraded.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use mm_core::isotime::{now_us, utc_isoformat};
+use mm_core::isotime::now_us;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 use crate::identity::{Configured, Stamp, complete};
+use crate::write::utc_stamp;
 
 pub const SCHEMA_VERSION: i64 = 3;
 
 const DDL: &str = include_str!("../schema/v3.sql");
 const OBJECTS: &str = include_str!("../schema/v3.objects");
 
-/// The one-time passes over old rows that `create_tables` runs, by the key that records them.
-const PASSES: [(&str, &str); 5] = [
-    (
-        "chunk_links_backfill_v1",
-        "share links have not been back-filled",
-    ),
-    (
-        "tags_unicode_repair_v1",
-        "escaped tags have not been repaired",
-    ),
-    (
-        "chunk_timestamps_utc_repair_v1",
-        "timestamps have not been rewritten as UTC",
-    ),
-    (
-        "fts_source_text_v1",
-        "the keyword index still holds full paths",
-    ),
-    (
-        "origin_backfill_v1",
-        "consolidation summaries have not been adopted",
-    ),
+/// The keys that record the one-time passes of `create_tables` over old rows.
+const PASSES: [&str; 5] = [
+    "chunk_links_backfill_v1",
+    "tags_unicode_repair_v1",
+    "chunk_timestamps_utc_repair_v1",
+    "fts_source_text_v1",
+    "origin_backfill_v1",
 ];
 
-fn meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     db.query_row(
         "SELECT value FROM _memtomem_meta WHERE key = ?",
         [key],
@@ -84,47 +66,55 @@ pub(crate) fn version(db: &Connection) -> StoreResult<Option<(Option<i64>, Strin
     Ok(meta(db, "schema_version")?.map(|text| (crate::identity::stamp_int(Some(&text)), text)))
 }
 
+/// `check_schema_downgrade`.
+pub(crate) fn check_downgrade(db: &Connection) -> StoreResult<()> {
+    match version(db)? {
+        Some((Some(stored), _)) if stored > SCHEMA_VERSION => {
+            Err(StoreError::SchemaDowngrade(format!(
+                "This database has schema version {stored}, but this memtomem binary only \
+                 supports up to {SCHEMA_VERSION}. The database was created or migrated by a \
+                 newer memtomem release. Upgrade memtomem to open it: 'uv tool upgrade \
+                 memtomem' or 'pip install -U memtomem'."
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn is_empty(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row("SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)", [], |r| {
         r.get(0)
     })
 }
 
-/// Why Python would write to this store on opening it; empty when it would not.
-pub(crate) fn outdated(
-    db: &Connection,
-    stamp: &Stamp,
-    cfg: &Configured,
-    extract_entities: bool,
-) -> StoreResult<Vec<String>> {
-    let mut why: Vec<String> = Vec::new();
+/// Whether `create_tables` would change this store. The answer is `false` only when none of its
+/// statements would.
+pub(crate) fn outdated(db: &Connection, cfg: &Configured) -> StoreResult<bool> {
     match version(db)? {
         Some((_, text)) if text == SCHEMA_VERSION.to_string() => {}
-        Some((Some(v), _)) if v < SCHEMA_VERSION => why.push(format!("its schema version is {v}")),
-        _ => why.push("it has no readable schema version".into()),
+        _ => return Ok(true),
     }
     let mut found: HashSet<String> = HashSet::new();
-    let mut index_sql: HashMap<String, String> = HashMap::new();
+    let mut run_index = String::new();
     let mut stmt = db.prepare("SELECT type, name, sql FROM sqlite_master")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let (kind, name): (String, String) = (row.get(0)?, row.get(1)?);
         if name == "idx_query_history_run_id" {
-            index_sql.insert(
-                name.clone(),
-                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            );
+            run_index = row.get::<_, Option<String>>(2)?.unwrap_or_default();
         }
         found.insert(format!("{kind}\t{name}"));
     }
     drop(rows);
+    if run_index.to_uppercase().contains("WHERE") {
+        return Ok(true);
+    }
     let mut columns = db.prepare("SELECT name FROM pragma_table_info(?)")?;
     for line in OBJECTS.lines() {
         let mut cells = line.split('\t');
         let (kind, name) = (cells.next().unwrap_or(""), cells.next().unwrap_or(""));
         if !found.contains(&format!("{kind}\t{name}")) {
-            why.push(format!("{kind} {name} is missing"));
-            continue;
+            return Ok(true);
         }
         if kind != "table" {
             continue;
@@ -132,32 +122,15 @@ pub(crate) fn outdated(
         let have: HashSet<String> = columns
             .query_map([name], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        for column in cells
-            .next()
-            .unwrap_or("")
-            .split(',')
-            .filter(|c| !have.contains(*c))
-        {
-            why.push(format!("column {name}.{column} is missing"));
+        let mut wanted = cells.next().unwrap_or("").split(',');
+        if wanted.any(|c| !have.contains(c)) {
+            return Ok(true);
         }
     }
-    if !why.is_empty() {
-        return Ok(why);
-    }
-    if index_sql
-        .values()
-        .any(|sql| sql.to_uppercase().contains("WHERE"))
-    {
-        why.push("the query history index is a partial one".into());
-    }
-    for (key, reason) in PASSES {
+    for key in PASSES {
         if meta(db, key)?.as_deref() != Some("done") {
-            why.push(reason.into());
+            return Ok(true);
         }
-    }
-    let entities = meta(db, "entity_backfill_v1")?;
-    if extract_entities && !matches!(entities.as_deref(), Some("done" | "stale")) {
-        why.push("entities have not been extracted from its older chunks".into());
     }
     if db.query_row(
         "SELECT EXISTS (SELECT 1 FROM memory_candidates \
@@ -165,32 +138,42 @@ pub(crate) fn outdated(
         [],
         |r| r.get(0),
     )? {
-        why.push("a memory candidate has no claim time".into());
+        return Ok(true);
     }
-    let vectors = found.contains("table\tchunks_vec");
+    let stamp = stamp(db)?;
     match crate::identity::stamp_int(stamp.dimension.as_ref()) {
-        None => why.push("its embedding dimension is not recorded".into()),
-        Some(dim) if dim > 0 && !vectors => why.push("its vector table is missing".into()),
+        None => return Ok(true),
+        Some(dim) if dim > 0 && !found.contains("table\tchunks_vec") => return Ok(true),
         Some(_) => {}
     }
-    if stamp.max_tokens.is_some() && crate::identity::stamp_int(stamp.max_tokens.as_ref()).is_none()
-    {
-        why.push("its embedding token limit is unreadable".into());
-    }
     let recorded = stamp.provider.is_some() || stamp.model.is_some();
-    if !recorded && !(cfg.provider.is_empty() && cfg.model.is_empty()) {
-        why.push("its embedding model is not recorded".into());
+    let named = !(cfg.provider.is_empty() && cfg.model.is_empty());
+    let policy = stamp.policy.is_some() || cfg.policy.is_empty();
+    // Either is written only under conditions that the upgrade itself reads.
+    Ok((!recorded && named) || !policy)
+}
+
+/// One object of a store at this version.
+pub(crate) struct Statement {
+    pub name: &'static str,
+    head: &'static str,
+    rest: &'static str,
+}
+
+impl Statement {
+    pub(crate) fn if_not_exists(&self) -> String {
+        format!("{}IF NOT EXISTS {}", self.head, self.rest)
     }
-    if stamp.policy.is_none() && !cfg.policy.is_empty() && recorded {
-        let provider = stamp.provider.as_deref().unwrap_or("");
-        let fold = |p: &str| mm_core::py::strip(p).to_lowercase();
-        let other = !complete(provider, stamp.model.as_deref().unwrap_or(""))
-            || fold(provider) != fold(&cfg.provider);
-        if !(vectors && other) {
-            why.push("its embedding policy is not recorded".into());
-        }
-    }
-    Ok(why)
+}
+
+/// Every object in the order `create_tables` makes them, but for the vector table, whose
+/// definition has the store's dimension in it.
+pub(crate) fn statements() -> impl Iterator<Item = Statement> {
+    let names = OBJECTS.lines().filter_map(|line| line.split('\t').nth(1));
+    DDL.split("\n;;\n").zip(names).map(|(sql, name)| {
+        let (head, rest) = sql.split_at(sql.find(name).unwrap_or(0));
+        Statement { name, head, rest }
+    })
 }
 
 /// `create_tables` on an empty database, and the entity marker its first open leaves.
@@ -209,36 +192,37 @@ pub(crate) fn create(
             create_vectors(&tx, cfg.dimension)?;
         }
     }
-    let put = |key: &str, value: &str| {
-        tx.execute(
-            "INSERT INTO _memtomem_meta(key, value) VALUES (?, ?)",
-            params![key, value],
-        )
-    };
-    put("embedding_dimension", &cfg.dimension.to_string())?;
+    put(&tx, "embedding_dimension", &cfg.dimension.to_string())?;
     put_identity(&tx, cfg)?;
-    for (key, _) in PASSES {
-        put(key, "done")?;
+    for key in PASSES {
+        put(&tx, key, "done")?;
     }
-    put("schema_version", &SCHEMA_VERSION.to_string())?;
-    let now = now_us();
-    let mut at = utc_isoformat(now);
-    if now % 1_000_000 == 0 {
-        at = at.replace("+00:00", ".000000+00:00");
-    }
-    put("schema_migrated_at", &at)?;
-    put("schema_migrated_from", "none")?;
-    put("schema_migrated_by", env!("CARGO_PKG_VERSION"))?;
+    put(&tx, "schema_version", &SCHEMA_VERSION.to_string())?;
+    record_migration(&tx, "none", now_us())?;
     if extract_entities {
-        put("entity_backfill_v1", "done")?;
+        put(&tx, "entity_backfill_v1", "done")?;
     }
     tx.commit()?;
     Ok(true)
 }
 
-fn create_vectors(db: &Connection, dimension: i64) -> rusqlite::Result<()> {
+/// Sets one row of `_memtomem_meta`.
+pub(crate) fn put(db: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    db.prepare_cached("INSERT OR REPLACE INTO _memtomem_meta(key, value) VALUES (?, ?)")?
+        .execute(params![key, value])?;
+    Ok(())
+}
+
+/// `_record_schema_migration`: when, from what and by which release the schema stamp moved.
+pub(crate) fn record_migration(db: &Connection, from: &str, at: i64) -> rusqlite::Result<()> {
+    put(db, "schema_migrated_at", &utc_stamp(at))?;
+    put(db, "schema_migrated_from", from)?;
+    put(db, "schema_migrated_by", env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn create_vectors(db: &Connection, dimension: i64) -> rusqlite::Result<()> {
     db.execute_batch(&format!(
-        "CREATE VIRTUAL TABLE chunks_vec\n            USING vec0(embedding float[{dimension}])"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec\n            USING vec0(embedding float[{dimension}])"
     ))
 }
 
@@ -254,10 +238,7 @@ fn put_identity(db: &Connection, cfg: &Configured) -> rusqlite::Result<()> {
         ("embedding_max_sequence_tokens", max.as_deref()),
     ] {
         if let Some(value) = value.filter(|v| !v.is_empty()) {
-            db.execute(
-                "INSERT OR REPLACE INTO _memtomem_meta(key, value) VALUES (?, ?)",
-                params![key, value],
-            )?;
+            put(db, key, value)?;
         }
     }
     Ok(())

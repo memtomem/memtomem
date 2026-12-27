@@ -96,7 +96,8 @@ impl Errors<'_> {
 
     fn unknown(&self, name: &str) -> Stop {
         let message = format!("No such option {}.", py::repr_str(name));
-        self.usage(match close_matches(name).as_slice() {
+        let near = close_matches(name, OPTS.iter().map(|o| o.0));
+        self.usage(match near.as_slice() {
             _ if !name.starts_with("--") => message,
             [] => message,
             [one] => format!("{message} Did you mean '{one}'?"),
@@ -381,23 +382,36 @@ fn agent_refusal(ns: &str, segments: &[&str], shown: &str) -> String {
     )
 }
 
-/// `difflib.get_close_matches(word, long_options)`, sorted.
-fn close_matches(word: &str) -> Vec<&'static str> {
+/// How alike `difflib.SequenceMatcher` finds each name, those of at least `cutoff`, best first.
+fn alike<'n>(word: &str, names: impl Iterator<Item = &'n str>, cutoff: f64) -> Vec<(f64, &'n str)> {
     let word: Vec<char> = word.chars().collect();
-    let mut scored: Vec<(f64, &str)> = OPTS
-        .iter()
-        .map(|o| {
-            let option: Vec<char> = o.0.chars().collect();
-            let total = (option.len() + word.len()) as f64;
-            (2.0 * matching(&option, &word) as f64 / total, o.0)
+    let mut scored: Vec<(f64, &str)> = names
+        .map(|name| {
+            let letters: Vec<char> = name.chars().collect();
+            let total = (letters.len() + word.len()) as f64;
+            (2.0 * matching(&letters, &word) as f64 / total, name)
         })
-        .filter(|(score, _)| *score >= 0.6)
+        .filter(|(score, _)| *score >= cutoff)
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(a.1)));
-    scored.truncate(3);
-    let mut names: Vec<_> = scored.into_iter().map(|(_, name)| name).collect();
+    scored
+}
+
+/// `difflib.get_close_matches(word, names)`, sorted.
+pub fn close_matches<'n>(word: &str, names: impl Iterator<Item = &'n str>) -> Vec<&'n str> {
+    let scored = alike(word, names, 0.6);
+    let mut names: Vec<_> = scored.into_iter().take(3).map(|(_, name)| name).collect();
     names.sort_unstable();
     names
+}
+
+/// `difflib.get_close_matches(word, names, n=1, cutoff=cutoff)`.
+pub fn closest<'n>(
+    word: &str,
+    names: impl Iterator<Item = &'n str>,
+    cutoff: f64,
+) -> Option<&'n str> {
+    alike(word, names, cutoff).first().map(|(_, name)| *name)
 }
 
 /// The characters `difflib.SequenceMatcher` pairs up: the longest common block, the earliest of

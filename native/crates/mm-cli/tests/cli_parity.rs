@@ -32,9 +32,18 @@ mod handoff {
     }
 
     fn mm() -> Command {
+        // A command that stops being handed off must not reach the home of whoever runs this.
+        let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("handoff-home");
+        std::fs::create_dir_all(&home).expect("a home");
         let mut mm = Command::new(env!("CARGO_BIN_EXE_mm"));
-        mm.env_remove("MEMTOMEM_PYTHON_MM")
-            .env_remove("MEMTOMEM_NATIVE_PASSED");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("MEMTOMEM_") {
+                mm.env_remove(name);
+            }
+        }
+        mm.current_dir(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home);
         mm
     }
 
@@ -52,7 +61,7 @@ mod handoff {
                 PathBuf::from("/nowhere")
             };
             let mut child = mm()
-                .args(["index", "a b", "", "--x=*"])
+                .args(["warmup", "a b", "", "--x=*"])
                 .env("PATH", format!("{}:/bin:/usr/bin", path.display()))
                 .env(
                     variable,
@@ -77,10 +86,21 @@ mod handoff {
             assert_eq!(output.status.code(), Some(7));
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
-                "<index><a b><><--x=*>input"
+                "<warmup><a b><><--x=*>input"
             );
             assert_eq!(String::from_utf8_lossy(&output.stderr), "told\n");
         }
+    }
+
+    /// The help of the Python program does not list them, and an agent stops at a hook that ends
+    /// with 2.
+    #[test]
+    fn commands_of_this_program_alone_are_known() {
+        let hook = mm().args(["hook", "Stop"]).output().expect("mm runs");
+        assert_eq!(hook.status.code(), Some(0));
+        let resident = mm().arg("__resident").output().expect("mm runs");
+        let said = String::from_utf8_lossy(&resident.stderr);
+        assert!(!said.contains("No such command"), "{said}");
     }
 
     #[test]
@@ -98,7 +118,7 @@ mod handoff {
             }
         }
         let output = mm()
-            .arg("index")
+            .arg("warmup")
             .env("PATH", &directory)
             .output()
             .expect("mm runs");

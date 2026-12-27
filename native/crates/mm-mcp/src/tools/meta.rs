@@ -12,12 +12,11 @@ const MAX_NAME: usize = 64;
 const MAX_LISTED: usize = 5;
 const LIST_ALL: &str = "Use action='help' to list all.";
 
-#[derive(Debug, PartialEq)]
 pub enum Do {
     /// Answered here.
     Reply(String),
     /// A registered action, under its registered name.
-    Run(&'static str),
+    Run(&'static Action),
 }
 
 fn too_long(name: &str) -> String {
@@ -63,7 +62,7 @@ pub fn mem_do(args: &Args) -> Do {
         return Do::Reply(help(args.dict("params").unwrap_or_default()));
     }
     match resolve(&action) {
-        Some(found) => Do::Run(&found.name),
+        Some(found) => Do::Run(found),
         None => Do::Reply(format!(
             "Error: unknown action '{action}'.{} {LIST_ALL}",
             unknown_hint(&action)

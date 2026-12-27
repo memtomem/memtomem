@@ -4,7 +4,10 @@
 use mm_core::filter::{NamespaceFilter, ScopeFilter, SearchMetadataFilter};
 use mm_core::model::SearchResult;
 
-use crate::{Filters, KnnRequest, Scan, Store, StoreConfig};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{Desk, Filters, KnnRequest, Scan, Store, StoreConfig};
 
 struct Temp {
     dir: std::path::PathBuf,
@@ -127,7 +130,25 @@ fn everywhere(name: &str, rows: &[Row], sql: &str, filters: Filters, want: &[&st
         {
             assert_eq!(got, want, "{read}, {scan:?}");
         }
+        if cfg!(unix) && scan == Scan::Parallel {
+            through_a_desk(t, filters, want);
+        }
     }
+}
+
+/// The two large reads once more, made by a [`Desk`].
+fn through_a_desk(mut t: Temp, filters: Filters, want: &[&str]) {
+    let answers = Arc::new(AtomicUsize::new(0));
+    let (desk, counted) = (Desk::default(), answers.clone());
+    t.store.messenger = Some(Box::new(move |question| {
+        let answer = Some(desk.answer(question)).filter(|a| !a.is_empty())?;
+        counted.fetch_add(1, Ordering::SeqCst);
+        Some(answer)
+    }));
+    let [bm25, dense, _] = seen(&t.store, filters);
+    assert_eq!(bm25, want, "bm25, desk");
+    assert_eq!(dense, want, "dense, desk");
+    assert_eq!(answers.load(Ordering::SeqCst), 2);
 }
 
 const TIERS: [Row; 4] = [
@@ -342,7 +363,9 @@ fn tag_expansion_reads_only_what_the_search_could_return() {
     let sql = "UPDATE chunks SET tags='[\"secret\"]' WHERE source_file<>'/n/plain.md'; \
                INSERT INTO held_sources VALUES ('/n/held.md', '', '', 'source_missing')";
     let t = store("expansion", Scan::Parallel, &rows, sql);
-    assert_eq!(t.store.tags_by_count(None, None, None).unwrap(), ["t"]);
+    let tags = t.store.tags_by_count(None, None, None).unwrap();
+    let tags: Vec<_> = tags.iter().map(mm_core::pyjson::Val::py_repr).collect();
+    assert_eq!(tags, ["'t'"]);
 }
 
 /// The neighbours of the first row and the visible total around it.
@@ -365,7 +388,7 @@ fn window(name: &str, hold: &str) -> (Vec<String>, i64) {
     let anchors = [id(0)];
     let windows = t
         .store
-        .context_windows("/n/file.md", &anchors, 5, None, &[], None, None, None)
+        .context_windows("/n/file.md", &anchors, 5, None, &[], None, None, None, true)
         .unwrap();
     let rows = windows[&anchors[0]].clone().unwrap();
     let after = rows
@@ -395,4 +418,101 @@ fn a_context_window_hides_and_does_not_count_what_a_search_hides() {
     }
     let hold = "INSERT INTO held_sources VALUES ('/n/file.md', '', '', 'redaction_blocked')";
     assert_eq!(window("window-all", hold), (vec![], 0));
+}
+
+#[test]
+fn a_damaged_timestamp_does_not_stop_the_walk_over_chunks_without_entities() {
+    let sql = "UPDATE chunks SET created_at = 'soon'; UPDATE chunks SET updated_at = x'00'";
+    let kept = store("bare", Scan::Sql, &[PLAIN, PLAIN], sql);
+    assert_eq!(kept.store.chunks_missing_entities(0, 10).unwrap().len(), 2);
+}
+
+/// Each value gets a stand-in, in the words Python logs, and none of them hides the row.
+#[test]
+fn damaged_fields_are_read_as_python_reads_them() {
+    let sql = "UPDATE chunks SET tags = 'x', heading_hierarchy = '[', chunk_type = 'mystery', \
+               created_at = 'soon', updated_at = '2026-01-01T00:00:00Z' WHERE rowid = 1; \
+               UPDATE chunks SET tags = '{}', heading_hierarchy = '7', chunk_type = x'00', \
+               created_at = x'00', updated_at = '2026-01-01T01:00:00.5-03:30' WHERE rowid = 2";
+    for scan in [Scan::Parallel, Scan::Sql] {
+        let two = [PLAIN, ("b", "user", None, "default", None, "/n/b.md")];
+        let kept = store("damaged", scan, &two, sql);
+        let mut found = kept
+            .store
+            .bm25_search("needle", 9, &Filters::default(), false)
+            .unwrap();
+        found.sort_by(|a, b| a.chunk.id.cmp(&b.chunk.id));
+        let [a, b] = [&found[0].chunk, &found[1].chunk];
+        for chunk in [a, b] {
+            assert!(chunk.metadata.tags.is_empty() && chunk.metadata.heading_hierarchy.is_empty());
+            assert_eq!(chunk.metadata.chunk_type, "raw_text");
+            assert!(mm_core::isotime::parse_iso(&chunk.created_at).is_some());
+        }
+        assert_eq!(a.updated_at, "2026-01-01T00:00:00+00:00");
+        assert_eq!(b.updated_at, "2026-01-01T01:00:00.500000-03:30");
+        let first = id(0);
+        assert_eq!(
+            a.warnings,
+            [
+                format!("Corrupted heading_hierarchy for chunk {first}"),
+                format!("Unknown chunk_type 'mystery' for chunk {first}"),
+                format!("Corrupted tags for chunk {first}"),
+                format!("Corrupted created_at for chunk {first}"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_tag_that_no_set_holds_fails_the_leg_that_filters_after_the_read() {
+    let sql = "UPDATE chunks SET tags = '[\"t\", [1]]'";
+    let meta = SearchMetadataFilter {
+        tags_any: vec!["t".into()],
+        ..Default::default()
+    };
+    let filters = Filters {
+        metadata: Some(&meta),
+        ..Default::default()
+    };
+    for scan in [Scan::Parallel, Scan::Sql] {
+        let kept = store("nested-tag", scan, &[PLAIN], sql);
+        assert_eq!(
+            kept.store
+                .bm25_search("needle", 9, &filters, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        let dense = kept.store.dense_search(&KnnRequest {
+            embedding: &VECTOR,
+            top_k: 9,
+            filters,
+            exhaustive: false,
+            escalate: true,
+            probe: None,
+        });
+        let error = dense.unwrap_err();
+        assert_eq!(error.python_type(), "TypeError");
+        assert_eq!(error.to_string(), "unhashable type: 'list'");
+        let tags = kept.store.tag_counts(None, None, None).unwrap();
+        let tags: Vec<_> = tags.iter().map(|(tag, n)| (tag.py_repr(), *n)).collect();
+        assert_eq!(tags, [("'[1]'".into(), 1), ("'t'".into(), 1)]);
+    }
+}
+
+#[test]
+fn a_damaged_search_history_ends_the_listing() {
+    let sql = "INSERT INTO query_history (query_text, query_embedding, result_chunk_ids, \
+               result_scores, created_at, run_id, project_key, legacy_unscoped) \
+               VALUES ('q', x'', '[1, 2]', 'x', '2026-01-01', 'r', 'user', 0)";
+    let kept = store("history", Scan::Sql, &[PLAIN], sql);
+    let listed = || kept.store.past_searches(5, None, None);
+    let error = listed().unwrap_err();
+    assert!(
+        matches!(error, crate::write::WriteError::Raised("ValueError", _)),
+        "{error}"
+    );
+    let mend = "UPDATE query_history SET result_scores = ''";
+    kept.store.write(|db| Ok(db.execute_batch(mend)?)).unwrap();
+    assert_eq!(listed().unwrap()[0].results, 2);
 }

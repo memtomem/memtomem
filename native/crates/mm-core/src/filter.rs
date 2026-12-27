@@ -25,20 +25,20 @@ impl fmt::Display for InvalidFilter {
 
 impl std::error::Error for InvalidFilter {}
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NamespaceFilter {
     pub namespaces: Vec<String>,
     pub pattern: Option<String>,
     pub exclude_prefixes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScopeFilter {
     pub scopes: Vec<String>,
     pub pattern: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SearchMetadataFilter {
     pub source_exact: Vec<String>,
     pub chunk_types: Vec<String>,

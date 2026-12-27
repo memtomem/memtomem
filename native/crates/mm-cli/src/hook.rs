@@ -10,18 +10,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mm_core::isotime::{now_unix, utc_isoformat_seconds};
-use mm_core::paths::{expanduser, py_path};
+use mm_core::paths::{Env, expanduser, py_path};
 use mm_core::py;
 use mm_core::pyjson::{self, JsonError, Val};
 
 use crate::search::{self, Failure};
-use crate::{click, handoff, index, output};
+use crate::{click, engine, handoff, index, output};
 
 const MAX_QUERY_CHARS: usize = 500;
 const MAX_CONTEXT_CHARS: usize = 10_000;
 /// A prompt this long or shorter says too little to search for.
 const SHORT_PROMPT_CHARS: usize = 20;
 const SEARCH_TIME: Duration = Duration::from_secs(4);
+const PREPARE_TIME: Duration = Duration::from_secs(3);
 const INDEX_TIME: Duration = Duration::from_secs(8);
 const FLUSH_TIME: Duration = Duration::from_secs(9);
 
@@ -145,7 +146,11 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         "Stop" => index_run(&["index", "--flush"], FLUSH_TIME),
-        // What SessionStart checks, a second program of the right version, is this one.
+        // What Python checks here, a second program of the right version, is this one.
+        "SessionStart" => {
+            limit(PREPARE_TIME, "prepare");
+            engine::prepare(&Env::process());
+        }
         _ => {}
     }
     0
@@ -155,11 +160,24 @@ pub fn run(args: &[String]) -> i32 {
 fn limit(time: Duration, command: &'static str) {
     std::thread::spawn(move || {
         std::thread::sleep(time);
-        if !ENDED.swap(true, Ordering::SeqCst) {
+        if ENDED.swap(true, Ordering::SeqCst) {
+            // The answer won by a moment and is being written.
+            std::thread::sleep(Duration::from_secs(1));
+        } else {
             log(&format!("command {command} failed to run: TimeoutExpired"));
         }
         std::process::exit(0);
     });
+}
+
+/// Claims the end of the hook for the answer. When the time limit was first, its thread is about
+/// to log that and exit, which returning from here could cut short.
+fn end() {
+    if ENDED.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 fn user_prompt(prompt: &str) {
@@ -178,18 +196,23 @@ fn user_prompt(prompt: &str) {
     // The words go through the command line's own parser: a prompt that begins with a hyphen
     // means there what it means to `mm search`.
     let args = [query, "--top-k", "3", "--format", "context"].map(str::to_owned);
-    match click::parse_search("mm", &args, output::columns()) {
+    match click::parse_search("mm", &args) {
         Ok(args) => match search::find(&args, &mut Vec::new()) {
             Ok(found) => {
-                let text = output::piped(&found.text).into_owned();
-                emit_search(Ok((0, text)));
+                emit_search(Ok(match &found.text {
+                    Ok(text) => (0, output::piped(text).into_owned()),
+                    Err(_) => (1, String::new()),
+                }));
                 // The agent waits for this process and drops its output after eight seconds.
                 found.settle(Duration::from_secs(1));
             }
             Err(Failure::Command { .. }) => emit_search(Ok((1, String::new()))),
             Err(Failure::NeedsPython(_)) => search_with_python(&args_of(query), begun),
         },
-        Err(click::Stop::Help(page)) => emit_search(Ok((0, page))),
+        Err(click::Stop::Help) => {
+            let page = crate::help::command_page("mm", "search", output::columns());
+            emit_search(Ok((0, page)));
+        }
         Err(click::Stop::Usage(_)) => emit_search(Ok((2, String::new()))),
         Err(click::Stop::Unsupported(_)) => search_with_python(&args_of(query), begun),
     }
@@ -206,9 +229,7 @@ fn search_with_python(args: &[&str], begun: Instant) {
 
 /// The context to add, from the exit code and the output of a search.
 fn emit_search(outcome: Result<(i32, String), String>) {
-    if ENDED.swap(true, Ordering::SeqCst) {
-        return;
-    }
+    end();
     let text = match outcome {
         Ok((0, text)) => universal_newlines(&text),
         Ok((code, _)) => return log(&format!("command search returned {code}")),
@@ -253,9 +274,7 @@ fn index_run(args: &[&str], time: Duration) {
         Ok(code) => Ok((code, String::new())),
         Err(index::NeedsPython(_)) => python(args, time.saturating_sub(begun.elapsed())),
     };
-    if ENDED.swap(true, Ordering::SeqCst) {
-        return;
-    }
+    end();
     match ended {
         Ok((0, _)) => {}
         Ok((code, _)) => log(&format!("command index returned {code}")),

@@ -6,8 +6,10 @@ use crate::protocol::serve;
 use crate::server::Server;
 use crate::surface::Exposure;
 use mm_core::model::{Chunk, ChunkMetadata, SearchResult};
+use mm_core::pyjson::Val;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +31,7 @@ fn note() -> Chunk {
         content: "blue pipeline".into(),
         created_at: "2026-01-02T03:04:05+00:00".into(),
         updated_at: "2026-01-02T03:04:05+00:00".into(),
+        warnings: Vec::new(),
         metadata: ChunkMetadata {
             source_file: "/notes/a.md".into(),
             namespace: "default".into(),
@@ -129,16 +132,13 @@ impl Backend for Fake {
     fn namespaces(&self) -> Answer<Vec<(String, i64)>> {
         self.answer(vec![("default".into(), 1)])
     }
-    fn tags(&self) -> Answer<Vec<(String, i64)>> {
+    fn tags(&self) -> Answer<Vec<(Val, i64)>> {
         self.answer(Vec::new())
-    }
-    fn writable_namespace(&self, namespace: Option<&str>) -> Answer<Option<String>> {
-        self.answer(namespace.map(str::to_owned))
     }
     fn index(&self, _: &IndexRequest, _: &Cancel) -> Answer<IndexOutcome> {
         self.answer(IndexOutcome::default())
     }
-    fn add(&self, request: &AddRequest, _: &Cancel) -> Answer<AddOutcome> {
+    fn add(&self, request: &AddRequest, _: &Cancel, _: &AtomicBool) -> Answer<AddOutcome> {
         self.added.lock().unwrap().push(request.clone());
         self.answer(AddOutcome::Added(Added {
             target: "/notes/b.md".into(),
@@ -301,7 +301,7 @@ fn a_store_that_is_not_served_is_refused_with_its_reason() {
     });
     let frames = [
         call(1, "mem_search", r#"{"query":"blue"}"#),
-        call(2, "mem_do", r#"{"action":"tag_list"}"#),
+        call(2, "mem_do", r#"{"action":"entity_scan"}"#),
         r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"memtomem://stats"}}"#
             .into(),
     ];
@@ -313,7 +313,7 @@ fn a_store_that_is_not_served_is_refused_with_its_reason() {
     );
     let said = text(&replies[1]);
     assert!(
-        said.starts_with("Error: action 'tag_list' is not built into"),
+        said.starts_with("Error: action 'entity_scan' is not built into"),
         "{said}"
     );
     assert!(

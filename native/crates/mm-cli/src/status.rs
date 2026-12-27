@@ -1,6 +1,6 @@
 //! `collect_status_report`: what `mem_status` shows.
 
-use mm_core::config::{IndexingConfig, LoadDiagnostic};
+use mm_core::config::{Config, IndexingConfig, LoadDiagnostic};
 use mm_core::paths::{expanduser_in, resolve};
 use mm_core::project_context::resolve_project_context_root;
 use mm_core::py;
@@ -27,6 +27,7 @@ fn warning(parts: &[(&str, &str)]) -> Json {
 pub fn report(
     engine: &Engine,
     indexing: &IndexingConfig,
+    bound: Option<&std::path::Path>,
     reset_fix: Option<String>,
 ) -> Answer<Json> {
     let config = &engine.config;
@@ -47,8 +48,12 @@ pub fn report(
         .ok()
         .and_then(|cwd| resolve(&cwd).ok());
     let dirs = &indexing.project_memory_dirs;
-    let project = resolve_project_context_root(&engine.env, dirs, None)
-        .map_err(|error| Failure::NotServed(error.to_string()))?;
+    let is_bound = bound.is_some();
+    let project = match bound {
+        Some(bound) => Some(bound.to_owned()),
+        None => resolve_project_context_root(&engine.env, dirs, None)
+            .map_err(|error| Failure::NotServed(error.to_string()))?,
+    };
     let through_worktree = matches!((&project, &cwd), (Some(p), Some(c)) if !c.starts_with(p));
     let shown = |path: std::path::PathBuf| Json::str(path.to_string_lossy());
     let resolved = |dirs: &[String]| {
@@ -125,7 +130,9 @@ pub fn report(
                 ("project_context_root", project.map_or(Json::Null, shown)),
                 (
                     "project_context_source",
-                    Json::str(if through_worktree {
+                    Json::str(if is_bound {
+                        "bound"
+                    } else if through_worktree {
                         "linked_worktree"
                     } else {
                         "cwd"
@@ -357,4 +364,80 @@ fn warnings(engine: &Engine, store: &StoreReport, reset_fix: Option<String>) -> 
         ]));
     }
     out
+}
+
+/// `collect_runtime_profile`. The model runtime is a part of this program, so it is always
+/// available and has no version of its own; the Korean tokenizer is not in it.
+pub fn profile(config: &Config) -> Json {
+    let (search, embedding) = (&config.search, &config.embedding);
+    let mode = match (
+        search.enable_bm25,
+        search.enable_dense && embedding.provider != "none",
+    ) {
+        (true, true) => "hybrid",
+        (true, false) => "bm25_only",
+        (false, true) => "dense_only",
+        (false, false) => "disabled",
+    };
+    let korean = search.tokenizer == "kiwipiepy";
+    let fastembed = [
+        ("embedding", embedding.provider == "onnx"),
+        (
+            "rerank",
+            config.rerank.enabled && config.rerank.provider == "fastembed",
+        ),
+    ];
+    let named = |names: &[(&str, bool)]| {
+        let names = names.iter().filter(|(_, on)| *on);
+        Json::List(names.map(|(name, _)| Json::str(*name)).collect())
+    };
+    let dependency = |available, needed: &[(&str, bool)]| {
+        Json::dict([
+            ("available", Json::Bool(available)),
+            ("version", Json::Null),
+            ("required_for", named(needed)),
+        ])
+    };
+    let weights = search.rrf_weights.iter().map(|w| Json::Float(*w));
+    Json::dict([
+        ("schema_version", Json::Int(1)),
+        ("config_state", Json::str("ok")),
+        (
+            "embedding",
+            Json::dict([
+                ("provider", Json::str(&*embedding.provider)),
+                ("model", Json::str(&*embedding.model)),
+                ("dimension", Json::Int(embedding.dimension)),
+            ]),
+        ),
+        (
+            "search",
+            Json::dict([
+                ("rrf_k", Json::Int(search.rrf_k)),
+                ("rrf_weights", Json::List(weights.collect())),
+                ("bm25_candidates", Json::Int(search.bm25_candidates)),
+                ("dense_candidates", Json::Int(search.dense_candidates)),
+                ("enable_bm25", Json::Bool(search.enable_bm25)),
+                ("enable_dense", Json::Bool(search.enable_dense)),
+                ("tokenizer", Json::str(&*search.tokenizer)),
+                ("configured_mode", Json::str(mode)),
+                ("effective_mode", Json::str(mode)),
+            ]),
+        ),
+        (
+            "rerank",
+            Json::dict([
+                ("enabled", Json::Bool(config.rerank.enabled)),
+                ("provider", Json::str(&*config.rerank.provider)),
+            ]),
+        ),
+        (
+            "dependencies",
+            Json::dict([
+                ("fastembed", dependency(true, &fastembed)),
+                ("kiwipiepy", dependency(false, &[("tokenizer", korean)])),
+            ]),
+        ),
+        ("missing_extras", named(&[("korean", korean)])),
+    ])
 }

@@ -11,6 +11,7 @@ pub mod gitignore;
 pub mod locks;
 pub mod namespace;
 mod pass;
+pub mod reassign;
 pub mod roots;
 mod written;
 
@@ -22,7 +23,7 @@ use crate::chunking::{ChunkOptions, Draft};
 use gitignore::ExcludeSpec;
 use mm_core::config::Sections;
 use mm_core::embed::Embedder;
-use mm_core::error::{Class, CoreError};
+use mm_core::error::{Class, CoreError, exception_repr, os_class_of};
 use mm_core::paths::{Env, expanduser_in, is_link_loop, means_absent, norm_path};
 use mm_core::py::repr_str;
 use mm_store::Store;
@@ -211,6 +212,8 @@ pub struct RunStats {
     /// The chunks the append of [`Written::append_region`] became.
     pub appended_chunk_ids: Vec<String>,
     pub appended_attribution: Attribution,
+    /// `write_contexts`: a digest of the body and headings of each chunk that was written.
+    pub write_contexts: Vec<(String, String)>,
 }
 
 /// How far a run is, for a progress display.
@@ -245,12 +248,23 @@ impl<'e> Engine<'e> {
         embedder: Option<&'e dyn Embedder>,
         tokenizer: Option<&Path>,
     ) -> Result<Self, EngineError> {
+        let engine = Self::before_keys(env, options, store, embedder, tokenizer)?;
+        engine.check_keys()?;
+        Ok(engine)
+    }
+
+    /// An engine for [`Engine::needs_python`]. It must not index before [`Engine::check_keys`],
+    /// which reads every source key of the store.
+    pub(crate) fn before_keys(
+        env: &'e Env,
+        options: EngineOptions,
+        store: &'e Store,
+        embedder: Option<&'e dyn Embedder>,
+        tokenizer: Option<&Path>,
+    ) -> Result<Self, EngineError> {
         if let Some(why) = options.refusal() {
             return Err(EngineError::NeedsPython(why));
         }
-        store
-            .check_source_keys()
-            .map_err(|e| EngineError::NeedsPython(e.to_string()))?;
         let budget = match (options.chunks.hard_max_chunk_tokens, tokenizer) {
             (0, _) => None,
             (_, None) => {
@@ -279,6 +293,13 @@ impl<'e> Engine<'e> {
         })
     }
 
+    pub(crate) fn check_keys(&self) -> Result<(), EngineError> {
+        self.store
+            .settle_source_keys()
+            .map(|_| ())
+            .map_err(|e| EngineError::Failed(e.to_string()))
+    }
+
     fn roots(&self) -> Roots<'_> {
         Roots::new(self.env, self.options.index_roots(), &self.user_spec)
     }
@@ -303,6 +324,18 @@ impl<'e> Engine<'e> {
             let why = self.file_needs_python(&file, &roots, walk_root)?;
             Some((file, why))
         }))
+    }
+
+    /// [`Engine::needs_python`] for a path that is only being queued. Whether a file is excluded
+    /// takes a look at every root, so it is asked only about one that needs Python.
+    pub(crate) fn queued_needs_python(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(PathBuf, String)>, EngineError> {
+        if path.is_file() && !self.content_needs_python(path) {
+            return Ok(None);
+        }
+        self.needs_python(path, false)
     }
 
     /// `index_path_stream`. Files are indexed one after another.
@@ -388,6 +421,15 @@ impl<'e> Engine<'e> {
     /// `index_file(path, path_scope="explicit")`: one file wherever it lies, or the removal of a
     /// vanished one from search.
     pub fn index_file(&self, path: &Path, run: &RunOptions) -> Result<RunStats, EngineError> {
+        self.one_file(path, run, false)
+    }
+
+    /// [`Self::index_file`] for a caller that holds the file's runtime lock and sidecar.
+    pub fn index_file_held(&self, path: &Path, run: &RunOptions) -> Result<RunStats, EngineError> {
+        self.one_file(path, run, true)
+    }
+
+    fn one_file(&self, path: &Path, run: &RunOptions, held: bool) -> Result<RunStats, EngineError> {
         let started = std::time::Instant::now();
         let given = expanduser_in(self.env, path)?;
         roots::unicode(&given)?;
@@ -402,7 +444,11 @@ impl<'e> Engine<'e> {
             return Ok(stats);
         }
         let work = resolve_path(&given)?;
-        let done = self.index_one(&work, &roots, &request, run, None);
+        let done = if held {
+            self.index_held(&work, &roots, &request, run)
+        } else {
+            self.index_one(&work, &roots, &request, run, None)
+        };
         Ok(self.single(done, &work, &given, started))
     }
 
@@ -493,7 +539,10 @@ impl<'e> Engine<'e> {
             retryable,
         };
         let from_engine = |e: EngineError| {
-            let class = match e {
+            let class = match &e {
+                EngineError::Failed(message) if message.starts_with("[Errno ") => {
+                    os_class_of(message)
+                }
                 EngineError::Retryable(_) => "NamespaceResolutionError",
                 EngineError::ProjectDir(_) => "ProjectDirUnavailable",
                 EngineError::Failed(_) | EngineError::NeedsPython(_) | EngineError::Cancelled => {
@@ -501,10 +550,11 @@ impl<'e> Engine<'e> {
                 }
             };
             debounce::Failure {
-                message: format!("{class}({})", repr_str(&e.to_string())),
+                message: exception_repr(class, &e.to_string()),
                 retryable: true,
             }
         };
+        self.check_keys().map_err(from_engine)?;
         let target = expanduser_in(self.env, Path::new(path))
             .and_then(|p| resolve_path(&p))
             .map_err(|e| from_engine(e.into()))?;
@@ -581,7 +631,7 @@ fn raised(error: &FileError, name: &str) -> Option<debounce::Failure> {
     match error {
         FileError::Unsupported(_) => None,
         FileError::Failed { class, message, .. } => Some(debounce::Failure {
-            message: format!("{class}({})", repr_str(message)),
+            message: exception_repr(class, message),
             retryable: *class != pass::MIXED,
         }),
         FileError::Blocked {
@@ -625,6 +675,7 @@ impl RunStats {
         self.current_files += usize::from(o.current);
         self.relinked_files += usize::from(o.relinked);
         self.new_chunk_ids.extend(o.new_chunk_ids);
+        self.write_contexts.extend(o.contexts);
         self.warnings.extend(o.warnings);
         unchanged.extend(o.unchanged_ids);
         if o.retryable {

@@ -178,7 +178,7 @@ impl LocalEmbedder {
             (dir, graph)
         };
         let options = SessionOptions {
-            threads: self.settings.threads,
+            threads: self.threads(),
             cpu_mem_arena: self.settings.onnx_cpu_mem_arena,
         };
         load(
@@ -188,6 +188,22 @@ impl LocalEmbedder {
             self.spec.tokenizer,
             self.settings.max_sequence_tokens,
         )
+    }
+
+    /// The runtime's own choice is every core, which is slower for a text as short as E5 takes:
+    /// the threads wait for the last of them, all the more on a busy machine. How the work is
+    /// split could change the last bits of a sum, so this stays with the model and the platform
+    /// whose vectors were compared for every count from 1 to 8 and the runtime's choice.
+    fn threads(&self) -> usize {
+        const ENOUGH: usize = 6;
+        let compared = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && self.spec.id == catalog::E5_MODEL
+            && self.settings.onnx_variant == "fp32";
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        if self.settings.threads == 0 && compared && cores > ENOUGH {
+            return ENOUGH;
+        }
+        self.settings.threads
     }
 
     fn embed(

@@ -25,7 +25,8 @@ pub struct Observation {
     pub result_scores: Vec<f64>,
     /// JSON text with sorted keys.
     pub observation_json: String,
-    pub result_snapshot_json: String,
+    /// `None` for a snapshot with half a surrogate pair, which Python fails to write.
+    pub result_snapshot_json: Option<String>,
     pub project_root: Option<String>,
     /// The caller's scope argument, `None` when there was none.
     pub scope: Option<Vec<String>>,
@@ -91,6 +92,10 @@ impl Store {
                 o.created_at
             ))
         })?;
+        let snapshot = o.result_snapshot_json.as_ref().ok_or_else(|| {
+            let text = "surrogates not allowed";
+            StoreError::Raised("UnicodeEncodeError", text.into())
+        })?;
         let created_at = utc_isoformat_seconds(at.utc_us.div_euclid(1_000_000));
         let cutoff = utc_isoformat_seconds(now_unix() - HISTORY_MAX_AGE_DAYS * 86_400);
         let vector: Vec<u8> = o
@@ -113,7 +118,7 @@ impl Store {
                     json_array(o.result_scores.iter().map(|s| json_float(*s))),
                     o.run_id,
                     o.observation_json,
-                    o.result_snapshot_json,
+                    snapshot,
                     project_boundary_key(o.project_root.as_deref()),
                     effective_scope(o.scope.as_deref(), o.project_root.as_deref()),
                     created_at,

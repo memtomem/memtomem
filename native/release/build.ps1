@@ -4,9 +4,10 @@
 #   release\build.ps1 [-Target x86_64-pc-windows-msvc] [-Out <dir>] [-Cache <dir>]
 #
 # It writes what release/build.sh writes, with a .zip in place of the .tar.gz. SIGN_COMMAND, when
-# set, is run with the path of mm.exe before the program is measured.
+# set, is run with the path of mm.exe before the program is measured. Give a short -Cache such as
+# C:\mm: ONNX Runtime's build repeats its own path in the names of its files.
 param(
-    [ValidateSet("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")]
+    [ValidateSet("x86_64-pc-windows-msvc")]
     [string]$Target = "x86_64-pc-windows-msvc",
     [string]$Out,
     [string]$Cache
@@ -38,8 +39,10 @@ if (-not (Test-Path "$Ort\KEY") -or (Get-Content "$Ort\KEY") -ne $Key) {
     if (Test-Path $Ort) { Remove-Item -Recurse -Force $Ort }
     # By its path: the `bash` that Windows itself has starts WSL.
     $Bash = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) "bin\bash.exe"
-    Invoke-Checked $Bash @("$Native\tools\build-onnxruntime.sh", "--target", $Target,
-        "--out", $Ort, "--work", "$Cache\onnxruntime-work")
+    # A shell script takes paths with forward slashes.
+    $Unix = { param($Path) $Path.Replace("\", "/") }
+    Invoke-Checked $Bash @((& $Unix "$Native\tools\build-onnxruntime.sh"), "--target", $Target,
+        "--out", (& $Unix $Ort), "--work", (& $Unix "$Cache\onnxruntime-work"))
     Set-Content "$Ort\KEY" $Key
 }
 

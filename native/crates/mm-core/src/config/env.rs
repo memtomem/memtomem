@@ -122,7 +122,7 @@ impl Loader<'_> {
         if !errors.is_empty() {
             return Err(Invalid::Errors(errors).raise("Mem2MemConfig"));
         }
-        match self.apply_e5_defaults(&mut raw) {
+        match self.apply_e5_defaults(&mut raw, true) {
             Err(CoreError::Raised {
                 class: Class::Value,
                 message,

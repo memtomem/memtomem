@@ -269,15 +269,6 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
@@ -1023,6 +1014,7 @@ name = "mm-cli"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "getrandom 0.3.4",
  "libc",
  "mm-core",
  "mm-embed",
@@ -1030,7 +1022,9 @@ dependencies = [
  "mm-mcp",
  "mm-search",
  "mm-store",
+ "mm-watch",
  "rusqlite",
+ "serde",
  "serde_json",
 ]
 
@@ -1039,10 +1033,13 @@ name = "mm-core"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "getrandom 0.3.4",
  "libc",
+ "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "unicode-normalization",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1053,10 +1050,11 @@ dependencies = [
  "cc",
  "libc",
  "mm-core",
+ "mm-tokens",
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tokenizers",
  "unicode-normalization",
  "ureq",
@@ -1099,13 +1097,13 @@ dependencies = [
  "mm-core",
  "mm-grammars",
  "mm-store",
+ "mm-tokens",
  "rustpython-ruff_python_ast",
  "rustpython-ruff_python_parser",
  "rustpython-ruff_text_size",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror",
- "tokenizers",
  "tree-sitter",
  "unicode-normalization",
 ]
@@ -1115,10 +1113,9 @@ name = "mm-mcp"
 version = "0.8.0"
 dependencies = [
  "getrandom 0.3.4",
- "libc",
  "mm-core",
- "sha2 0.10.9",
- "windows-sys 0.61.2",
+ "mm-store",
+ "sha2",
 ]
 
 [[package]]
@@ -1131,7 +1128,7 @@ dependencies = [
  "mm-core",
  "mm-store",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "unicode-normalization",
 ]
 
@@ -1143,8 +1140,21 @@ dependencies = [
  "libsqlite3-sys",
  "mm-core",
  "rusqlite",
+ "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
+]
+
+[[package]]
+name = "mm-tokens"
+version = "0.8.0"
+dependencies = [
+ "libc",
+ "mm-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokenizers",
 ]
 
 [[package]]
@@ -1940,23 +1950,12 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.2",
+ "cpufeatures",
  "digest 0.11.3",
 ]
 

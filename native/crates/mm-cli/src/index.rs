@@ -13,7 +13,7 @@ use crate::{engine, output};
 /// Why the command did not run here.
 pub struct NeedsPython(pub String);
 
-struct Std;
+pub struct Std;
 
 impl Console for Std {
     fn out(&mut self, text: &str) {
@@ -50,7 +50,7 @@ impl Console for Silent {
     }
 }
 
-struct Local;
+pub struct Local;
 
 impl Models for Local {
     fn embedder(

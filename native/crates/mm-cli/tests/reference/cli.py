@@ -94,11 +94,19 @@ def use(root):
 
 WORDS = ["--top-k", "-k", "-k5", "--top-k=7", "5", "x", "--format", "json", "table", "bad", "--json", "--json=1", "--no-rerank",
          "-n", "-t", "a", "--tag", "--name", "--namespaces", "--", "-", "", "--translate", "en", "--as-of", "2025-Q1", "nope", "-z",
-         "-h", "--help", "--scope", "user", "User", "project_*,user", "a*,b", "-s", "--frmat=json", "--no-reran", "--scop", "--=x",
+         "-h", "--help", "--help=1", "-hz", "-h=", "--hel", "--scope", "user", "User", "project_*,user", "a*,b", "-s", "--frmat=json", "--no-reran", "--scop", "--=x",
          "--sco pe", "-nk", "1_0", "\u0663", "--\u00e9", "--as_of", "--topk", "--source", "--tag-filters", "-k=5", "it's", "--it's",
          "!system", "!system,a", "\u200b", "--rerank", "--format=smart"]
 for _ in range(count):
     compare("command line", ["search", *rng.choices(WORDS, k=rng.randrange(6))])
+GROUPS = [[], [], ["config"], ["agent"], ["context", "projects"], ["search"], ["recall"], ["index"], ["status"], ["config", "show"]]
+MORE = ["--help", "-h", "--help=1", "-hz", "-zh", "-h=", "--zzz", "-z", "--hel", "--version", "--versio", "--version=1", "--=", "--", "-", "x"]
+for _ in range(count // 4):
+    line = [*rng.choice(GROUPS), rng.choice(["--help", "-h"]), *rng.choices(MORE, k=rng.randrange(4))]
+    # Only what ends before a command would run.
+    if (at := line.index(rng.choice([a for a in line if a in ("--help", "-h")]))) and rng.random() < 0.5:
+        line.insert(at, rng.choice(["--zzz", "-z", "--hel"]))
+    compare("help line", line)
 for columns in [*range(1, 100, 3), 0, -5, "x", ""]:
     compare("help", ["search", "--help"], env={"COLUMNS": str(columns)})
 for args in (["--version"], ["version"], ["--version", "search"]):

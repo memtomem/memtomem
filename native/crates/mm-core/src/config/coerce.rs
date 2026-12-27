@@ -226,7 +226,7 @@ fn list_items(value: &Val) -> Result<Vec<Val>> {
     }
 }
 
-fn to_strings(value: &Val, recovered: Option<Vec<String>>) -> Result<Vec<String>> {
+pub(super) fn to_strings(value: &Val, recovered: Option<Vec<String>>) -> Result<Vec<String>> {
     if let Some(recovered) = recovered {
         return Ok(recovered);
     }

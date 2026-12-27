@@ -1,7 +1,8 @@
 //! `SqliteBackend.initialize` for a search: the open, the version fence and the mismatch record.
 
+use std::ffi::CStr;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use mm_core::paths::{expanduser, fold_path_form, py_path};
@@ -10,13 +11,15 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
+use crate::desk::Messenger;
 use crate::error::{StoreError, StoreResult};
 use crate::identity::{
     Configured, Mismatch, Stamp, model_mismatch_for_stamp, policies_differ, stamp_int,
 };
 use crate::listed::namespaces_admit;
 use crate::row::Columns;
-use crate::{ffi, schema};
+use crate::snapshot::{ROWS_PER_CONNECTION, rows};
+use crate::{ffi, rekey, schema, upgrade};
 
 /// How long a statement waits for another process's lock, as in Python.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -64,7 +67,12 @@ pub struct Store {
     pub(crate) known_fts: bool,
     readers: Mutex<Vec<Connection>>,
     writer: Mutex<Option<Connection>>,
-    keys: OnceLock<Result<(), String>>,
+    /// The source keys have been looked at.
+    keys: Mutex<bool>,
+    /// Reaches a process that reads faster than this one can.
+    pub(crate) messenger: Option<Messenger>,
+    /// Readers map the file, which pays for a store that is read again and again.
+    mapped: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -73,6 +81,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) fn connect(path: &str, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(db)
+}
+
+fn connect_with(vfs: &CStr, path: &str, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let flags = flags | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags_and_vfs(path, flags, vfs)?;
     db.busy_timeout(BUSY_TIMEOUT)?;
     Ok(db)
 }
@@ -105,13 +120,13 @@ fn equip(db: &Connection) -> rusqlite::Result<()> {
     rusqlite::vtab::array::load_module(db)
 }
 
-fn downgrade_message(stored: i64) -> String {
-    format!(
-        "This database has schema version {stored}, but this memtomem binary only supports up to \
-         {}. The database was created or migrated by a newer memtomem release. Upgrade memtomem \
-         to open it: 'uv tool upgrade memtomem' or 'pip install -U memtomem'.",
-        schema::SCHEMA_VERSION
-    )
+/// Maps the database into memory, which pays only for a read of a large part of it: every
+/// connection has a mapping of its own.
+pub(crate) fn map_file(db: &Connection) -> rusqlite::Result<()> {
+    if cfg!(unix) {
+        db.pragma_update(None, "mmap_size", 1_i64 << 34)?;
+    }
+    Ok(())
 }
 
 const LEGACY_FTS: &str =
@@ -142,8 +157,9 @@ fn known_fts(db: &Connection) -> rusqlite::Result<bool> {
 impl Store {
     /// Opens the configured store as the Python CLI does, creating it when there is none.
     ///
-    /// [`StoreError::NeedsPython`] means Python would migrate the store on this open. Nothing
-    /// has been written then.
+    /// A store an older memtomem made is upgraded, as Python does on opening it. The entities of
+    /// its notes are left to the caller ([`Store::entity_backfill`]), as Python leaves them to
+    /// what it starts after the store.
     pub fn open(cfg: &StoreConfig) -> StoreResult<Self> {
         if cfg.fts_tokenizer != "unicode61" {
             return Err(StoreError::NeedsPython(format!(
@@ -176,12 +192,9 @@ impl Store {
         let db = connect(&path, flags).map_err(|e| StoreError::from(e).startup("open"))?;
         owner_only(Path::new(&path));
         equip(&db).map_err(|e| StoreError::from(e).startup("extension"))?;
-        match schema::version(&db).map_err(|e| e.startup("extension"))? {
-            Some((Some(v), _)) if v > schema::SCHEMA_VERSION => {
-                return Err(StoreError::SchemaDowngrade(downgrade_message(v)));
-            }
-            _ => {}
-        }
+        schema::check_downgrade(&db).map_err(|e| e.startup("extension"))?;
+        upgrade::refuse_under_live_peers(&db, Path::new(&path))
+            .map_err(|e| e.startup("extension"))?;
         let configured = Configured {
             dimension: cfg.dimension as i64,
             provider: cfg.embedding_provider.clone(),
@@ -199,26 +212,19 @@ impl Store {
         configured: Configured,
     ) -> StoreResult<Self> {
         let at_schema = |e: StoreError| e.startup("schema");
-        let mut fresh = schema::is_empty(&db).map_err(|e| at_schema(e.into()))?;
-        if fresh {
-            writable_wal(&db)?;
-            // Another process may have created the store meanwhile; what it made is judged then.
-            fresh = schema::create(&db, &configured, cfg.extract_entities).map_err(at_schema)?;
-        }
-        if !fresh {
-            // A table that is absent is reported with every other missing one.
-            let stamp = schema::stamp(&db).unwrap_or_default();
-            let why = schema::outdated(&db, &stamp, &configured, cfg.extract_entities)
-                .map_err(at_schema)?;
-            if !why.is_empty() {
-                return Err(StoreError::NeedsPython(format!(
-                    "this store has to be upgraded by the Python program first: {}",
-                    why.join("; ")
-                )));
+        writable_wal(&db)?;
+        let ready = (|| {
+            // Another process may create the store meanwhile; what it made is judged then.
+            if schema::is_empty(&db)? && schema::create(&db, &configured, cfg.extract_entities)? {
+                return Ok(());
             }
-            writable_wal(&db)?;
-            schema::adopt_stamp(&db, &configured).map_err(at_schema)?;
-        }
+            schema::adopt_stamp(&db, &configured)?;
+            if schema::outdated(&db, &configured)? {
+                upgrade::run(&db, &configured)?;
+            }
+            Ok(())
+        })();
+        ready.map_err(at_schema)?;
         Self::describe(db, path, cfg, configured).map_err(at_schema)
     }
 
@@ -229,6 +235,9 @@ impl Store {
         configured: Configured,
     ) -> StoreResult<Self> {
         let stamp = schema::stamp(&db)?;
+        if stamp.max_tokens.is_some() && stamp_int(stamp.max_tokens.as_ref()).is_none() {
+            return Err(upgrade::unreadable());
+        }
         let dim = stamp_int(stamp.dimension.as_ref()).unwrap_or(configured.dimension);
         let mismatch = Mismatch {
             dimension: (dim != configured.dimension).then_some((dim, configured.dimension)),
@@ -267,8 +276,51 @@ impl Store {
             known_fts,
             readers: Mutex::new(Vec::new()),
             writer: Mutex::new(Some(db)),
-            keys: OnceLock::new(),
+            keys: Mutex::new(false),
+            messenger: None,
+            mapped: false,
         })
+    }
+
+    /// The part of a store that the large reads need, for a [`crate::Desk`]. Nothing is judged:
+    /// the process that asks has opened the store itself.
+    pub(crate) fn attach(path: &str, dimension: usize) -> StoreResult<Self> {
+        let db = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        equip(&db)?;
+        let cfg = StoreConfig {
+            sqlite_path: path.to_owned(),
+            dimension,
+            embedding_provider: String::new(),
+            embedding_model: String::new(),
+            embedding_policy_fingerprint: String::new(),
+            embedding_max_sequence_tokens: None,
+            fts_tokenizer: String::new(),
+            bm25_path_fallback: true,
+            extract_entities: false,
+        };
+        let configured = Configured {
+            dimension: dimension as i64,
+            provider: String::new(),
+            model: String::new(),
+            policy: String::new(),
+            max_tokens: None,
+        };
+        let mut store = Self::describe(db, path.to_owned(), &cfg, configured)?;
+        // Nothing here writes.
+        *lock(&store.writer) = None;
+        store.dimension = dimension;
+        store.mapped = true;
+        Ok(store)
+    }
+
+    pub(crate) fn schema_version(&self) -> StoreResult<i64> {
+        self.read(|db| Ok(db.query_row("PRAGMA schema_version", [], |r| r.get(0))?))
+    }
+
+    /// Lets another process make the large reads.
+    pub fn with_messenger(mut self, messenger: Messenger) -> Self {
+        self.messenger = Some(messenger);
+        self
     }
 
     /// Chooses how the large scans run.
@@ -308,38 +360,49 @@ impl Store {
         self.has_vectors
     }
 
-    /// Fails when a source is stored under a key Python would move on opening the store: on
-    /// macOS, one spelled in a Unicode form that is not NFC. The answer is kept; the first call
-    /// reads every source key once and is best made while something else runs.
-    pub fn check_source_keys(&self) -> StoreResult<()> {
+    /// Whether reading all of it takes less than opening another connection.
+    pub fn is_small(&self) -> StoreResult<bool> {
+        self.read(|db| Ok(rows(db)? < ROWS_PER_CONNECTION))
+    }
+
+    /// Moves the sources stored under a key Python would move on opening the store: on macOS, one
+    /// spelled in a Unicode form that is not NFC. Returns whether any did, which what was read
+    /// before does not show. Only the first call looks; it reads every source key once and is
+    /// best made while something else runs.
+    pub fn settle_source_keys(&self) -> StoreResult<bool> {
         if !mm_core::paths::FOLDS_UNICODE_FORMS {
-            return Ok(());
+            return Ok(false);
         }
-        if self.keys.get().is_none() {
-            let db = self.lease()?;
-            let moved = legacy_key(&db)?;
-            self.give_back(db);
-            let _ = self.keys.set(match moved {
-                false => Ok(()),
-                true => Err(
-                    "a source is stored under an unfolded Unicode path, which the \
-                             Python program moves when it opens the store"
-                        .to_owned(),
-                ),
-            });
+        let mut settled = lock(&self.keys);
+        if *settled {
+            return Ok(false);
         }
-        match self.keys.get() {
-            Some(Err(why)) => Err(StoreError::NeedsPython(why.clone())),
-            _ => Ok(()),
+        if self.ask_keys() {
+            *settled = true;
+            return Ok(false);
         }
+        let moved = if self.read(legacy_key)? {
+            self.write(rekey::run).map_err(|e| e.startup("schema"))? > 0
+        } else {
+            false
+        };
+        *settled = true;
+        Ok(moved)
     }
 
     /// Opens a query-only connection, as `_open_read_connection` does.
     pub(crate) fn open_reader(&self) -> StoreResult<Connection> {
         // Without CREATE: a store removed meanwhile is an error, not a new empty one.
-        let db = connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+        let db = match ffi::map_vfs().filter(|_| self.mapped) {
+            Some(vfs) => connect_with(vfs, &self.path, flags)?,
+            None => connect(&self.path, flags)?,
+        };
         equip(&db)?;
         db.pragma_update(None, "query_only", true)?;
+        if self.mapped {
+            map_file(&db)?;
+        }
         Ok(db)
     }
 
@@ -417,7 +480,12 @@ fn writable_wal(db: &Connection) -> StoreResult<()> {
 }
 
 /// Whether any stored source key is not the key this platform folds it to.
-fn legacy_key(db: &Connection) -> StoreResult<bool> {
+pub(crate) fn legacy_key(db: &Connection) -> StoreResult<bool> {
+    // One transaction for all the statements: beginning one costs more than the statement.
+    let _snapshot = match db.is_autocommit() {
+        true => Some(db.unchecked_transaction()?),
+        false => None,
+    };
     let mut next = db.prepare(
         "SELECT source_file FROM chunks WHERE source_file > ? \
                                ORDER BY source_file LIMIT 1",

@@ -3,6 +3,8 @@
 //! process because its input closes.
 
 use crate::json::{Json, Reader};
+use mm_core::paths::Env;
+use mm_core::python::installed;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -235,7 +237,7 @@ fn read_replies(mut from: impl BufRead, state: &Mutex<State>, generation: u64) {
 }
 
 /// The Python server: `MEMTOMEM_PYTHON_SERVER`, or the first `memtomem-server` on `PATH` that is
-/// not this program under another name.
+/// not this program under another name, or the one uv or pipx installed.
 pub fn find() -> Option<PathBuf> {
     if std::env::var_os(PARENT_VARIABLE).is_some() {
         return None;
@@ -258,6 +260,7 @@ pub fn find() -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
         .find(|p| is_program(p) && p.canonicalize().ok() != own && !is_native(p))
+        .or_else(|| installed(&Env::process(), "memtomem-server"))
 }
 
 /// Whether a file is a copy of this program: the installer may link or copy it to this name.

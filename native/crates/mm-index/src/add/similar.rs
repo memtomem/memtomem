@@ -115,6 +115,7 @@ impl Adder<'_> {
             None,
             None,
             None,
+            true,
         )?;
         let Some(Some(window)) = windows.get(&chunk.id) else {
             return Ok(false);
@@ -122,16 +123,19 @@ impl Adder<'_> {
         let Some(next) = window.after.first() else {
             return Ok(true);
         };
-        let opens_entry = next
-            .metadata
-            .heading_hierarchy
-            .last()
-            .is_some_and(|heading| heading.starts_with("## "));
+        let headings = &next.metadata.heading_hierarchy;
+        let opens_entry = match headings.last_for("startswith")? {
+            Some(heading) => heading.starts_with("## "),
+            None => false,
+        };
+        if !opens_entry {
+            return Ok(false);
+        }
+        if after_untagged_header(&next.content).is_some() {
+            return Ok(true);
+        }
         // A tagged entry's header is not in its chunk; a tag of its own marks where it begins.
-        let own_tag = |tag: &String| !chunk.metadata.tags.contains(tag);
-        Ok(opens_entry
-            && (after_untagged_header(&next.content).is_some()
-                || next.metadata.tags.iter().any(own_tag)))
+        Ok(next.metadata.tags.adds_to(&chunk.metadata.tags)?)
     }
 }
 

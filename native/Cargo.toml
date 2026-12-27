@@ -14,6 +14,7 @@ mm-store = { path = "crates/mm-store" }
 mm-search = { path = "crates/mm-search" }
 mm-embed = { path = "crates/mm-embed" }
 mm-index = { path = "crates/mm-index" }
+mm-tokens = { path = "crates/mm-tokens" }
 mm-grammars = { path = "crates/mm-grammars" }
 mm-mcp = { path = "crates/mm-mcp" }
 mm-watch = { path = "crates/mm-watch" }
@@ -22,7 +23,7 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 unicode-normalization = "0.1.26"
-sha2 = "0.10.9"
+sha2 = "0.11"
 libc = "0.2.191"
 # The tag the Python package's `tokenizers` 0.23.3 wheel was built from. crates.io stops at 0.23.2,
 # which truncates a query and document that are both over the limit differently.

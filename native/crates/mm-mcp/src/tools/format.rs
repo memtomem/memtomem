@@ -1,13 +1,14 @@
 //! `server/formatters.py`.
 
-use crate::backend::{display_path, short_path};
+use crate::backend::{Answer, display_path, short_path};
 use crate::dates::DateTime;
 use crate::json::Json;
 use crate::text::{head, len, round, tail};
+use mm_core::labels::Labels;
 use mm_core::model::{Chunk, ChunkMetadata, SearchResult};
 
-pub fn hierarchy(meta: &ChunkMetadata) -> String {
-    meta.heading_hierarchy.join(" > ")
+pub fn hierarchy(meta: &ChunkMetadata) -> Answer<String> {
+    Ok(meta.heading_hierarchy.join(" > ")?)
 }
 
 pub fn namespace_badge(meta: &ChunkMetadata) -> String {
@@ -27,17 +28,21 @@ pub fn clip(content: &str, limit: usize) -> String {
     }
 }
 
-pub fn results(found: &[SearchResult], verbose: bool) -> String {
+pub fn results(found: &[SearchResult], verbose: bool) -> Answer<String> {
     let one = if verbose {
         verbose_result
     } else {
         compact_result
     };
-    let parts: Vec<String> = found.iter().map(one).collect();
-    format!("Found {} results:\n\n{}", found.len(), parts.join("\n\n"))
+    let parts = found.iter().map(one).collect::<Answer<Vec<_>>>()?;
+    Ok(format!(
+        "Found {} results:\n\n{}",
+        found.len(),
+        parts.join("\n\n")
+    ))
 }
 
-fn compact_result(r: &SearchResult) -> String {
+fn compact_result(r: &SearchResult) -> Answer<String> {
     let meta = &r.chunk.metadata;
     let mut header = format!(
         "[{}] {:.2} |{} {}",
@@ -46,11 +51,12 @@ fn compact_result(r: &SearchResult) -> String {
         namespace_badge(meta),
         short_path(&meta.source_file)
     );
-    if !hierarchy(meta).is_empty() {
-        header += &format!(" > {}", hierarchy(meta));
+    let hierarchy = hierarchy(meta)?;
+    if !hierarchy.is_empty() {
+        header += &format!(" > {hierarchy}");
     }
     let body = clip(&r.chunk.content, 500);
-    match &r.context {
+    Ok(match &r.context {
         Some(c) if !c.window_before.is_empty() || !c.window_after.is_empty() => {
             let mut parts = vec![format!(
                 "{header} [{}/{}]",
@@ -70,10 +76,10 @@ fn compact_result(r: &SearchResult) -> String {
             parts.join("\n")
         }
         _ => format!("{header}\n{body}"),
-    }
+    })
 }
 
-fn verbose_result(r: &SearchResult) -> String {
+fn verbose_result(r: &SearchResult) -> Answer<String> {
     let meta = &r.chunk.metadata;
     let mut header = format!(
         "**[{}]** score={:.4} | id={} |{} {}",
@@ -83,11 +89,12 @@ fn verbose_result(r: &SearchResult) -> String {
         namespace_badge(meta),
         display_path(&meta.source_file)
     );
-    if !hierarchy(meta).is_empty() {
-        header += &format!(" | {}", hierarchy(meta));
+    let hierarchy = hierarchy(meta)?;
+    if !hierarchy.is_empty() {
+        header += &format!(" | {hierarchy}");
     }
     let body = format!("```\n{}\n```", clip(&r.chunk.content, 500));
-    match &r.context {
+    Ok(match &r.context {
         Some(c) if !c.window_before.is_empty() || !c.window_after.is_empty() => {
             let position = format!("[chunk {}/{}]", c.chunk_position, c.total_chunks_in_file);
             let mut parts = vec![format!("{header} {position}")];
@@ -112,7 +119,7 @@ fn verbose_result(r: &SearchResult) -> String {
             parts.join("\n")
         }
         _ => format!("{header}\n{body}"),
-    }
+    })
 }
 
 type Entry = Vec<(String, Json)>;
@@ -121,17 +128,23 @@ fn put(entry: &mut Entry, key: &str, value: Json) {
     entry.push((key.to_owned(), value));
 }
 
+fn labels(labels: &Labels) -> Answer<Json> {
+    Ok(Json::List(
+        labels.values()?.into_iter().map(Json::from).collect(),
+    ))
+}
+
 fn texts(items: &[String]) -> Json {
     Json::List(items.iter().map(Json::str).collect())
 }
 
-fn source_fields(entry: &mut Entry, meta: &ChunkMetadata) {
+fn source_fields(entry: &mut Entry, meta: &ChunkMetadata) -> Answer<()> {
     put(
         entry,
         "source_file",
         Json::str(display_path(&meta.source_file)),
     );
-    put(entry, "heading_hierarchy", texts(&meta.heading_hierarchy));
+    put(entry, "heading_hierarchy", labels(&meta.heading_hierarchy)?);
     put(entry, "start_line", Json::Int(meta.start_line));
     put(entry, "end_line", Json::Int(meta.end_line));
     if meta.scope != "user" {
@@ -145,6 +158,7 @@ fn source_fields(entry: &mut Entry, meta: &ChunkMetadata) {
             put(entry, key, Json::Int(at));
         }
     }
+    Ok(())
 }
 
 /// Keys that are present only when the chunk has them.
@@ -173,7 +187,7 @@ pub struct Envelope<'a> {
     pub recorded: Option<bool>,
 }
 
-pub fn structured(found: &[SearchResult], envelope: &Envelope) -> String {
+pub fn structured(found: &[SearchResult], envelope: &Envelope) -> Answer<String> {
     let entries = found.iter().map(|r| {
         let meta = &r.chunk.metadata;
         let mut entry = Entry::new();
@@ -184,19 +198,23 @@ pub fn structured(found: &[SearchResult], envelope: &Envelope) -> String {
             "source",
             Json::str(short_path(&meta.source_file)),
         );
-        put(&mut entry, "hierarchy", Json::str(hierarchy(meta)));
+        put(&mut entry, "hierarchy", Json::str(hierarchy(meta)?));
         put(&mut entry, "namespace", Json::str(&meta.namespace));
         put(&mut entry, "chunk_id", Json::str(&r.chunk.id));
         put(&mut entry, "content", Json::str(&r.chunk.content));
-        source_fields(&mut entry, meta);
+        source_fields(&mut entry, meta)?;
         optional_fields(&mut entry, meta);
         if r.via_session_summary {
             put(&mut entry, "via_session_summary", Json::Bool(true));
         }
-        Json::Dict(entry)
+        Ok(Json::Dict(entry))
     });
     let mut payload = Entry::new();
-    put(&mut payload, "results", Json::List(entries.collect()));
+    put(
+        &mut payload,
+        "results",
+        Json::List(entries.collect::<Answer<_>>()?),
+    );
     for (key, value) in [
         ("score_scale", envelope.score_scale),
         ("reranker", envelope.reranker),
@@ -212,7 +230,7 @@ pub fn structured(found: &[SearchResult], envelope: &Envelope) -> String {
     if !envelope.hints.is_empty() {
         put(&mut payload, "hints", texts(envelope.hints));
     }
-    Json::Dict(payload).dumps(false)
+    Ok(Json::Dict(payload).dumps(false))
 }
 
 /// `created_at.isoformat()`; text that does not parse is shown as stored.
@@ -220,7 +238,7 @@ fn isoformat(stored: &str) -> String {
     DateTime::parse(stored).map_or_else(|| stored.to_owned(), |d| d.isoformat())
 }
 
-pub fn recall_structured(chunks: &[Chunk], hints: &[String]) -> String {
+pub fn recall_structured(chunks: &[Chunk], hints: &[String]) -> Answer<String> {
     let entries = chunks.iter().map(|c| {
         let meta = &c.metadata;
         let mut entry = Entry::new();
@@ -231,28 +249,32 @@ pub fn recall_structured(chunks: &[Chunk], hints: &[String]) -> String {
             "source",
             Json::str(short_path(&meta.source_file)),
         );
-        put(&mut entry, "hierarchy", Json::str(hierarchy(meta)));
+        put(&mut entry, "hierarchy", Json::str(hierarchy(meta)?));
         put(&mut entry, "content", Json::str(&c.content));
         put(
             &mut entry,
             "created_at",
             Json::str(isoformat(&c.created_at)),
         );
-        put(&mut entry, "tags", texts(&meta.tags));
-        source_fields(&mut entry, meta);
+        put(&mut entry, "tags", labels(&meta.tags)?);
+        source_fields(&mut entry, meta)?;
         optional_fields(&mut entry, meta);
-        Json::Dict(entry)
+        Ok(Json::Dict(entry))
     });
     let mut payload = Entry::new();
     put(&mut payload, "kind", Json::str("recall"));
-    put(&mut payload, "results", Json::List(entries.collect()));
+    put(
+        &mut payload,
+        "results",
+        Json::List(entries.collect::<Answer<_>>()?),
+    );
     if !hints.is_empty() {
         put(&mut payload, "hints", texts(hints));
     }
-    Json::Dict(payload).dumps(false)
+    Ok(Json::Dict(payload).dumps(false))
 }
 
-pub fn recall_compact(chunks: &[Chunk]) -> Vec<String> {
+pub fn recall_compact(chunks: &[Chunk]) -> Answer<Vec<String>> {
     let mut parts = Vec::with_capacity(chunks.len());
     for (i, chunk) in chunks.iter().enumerate() {
         let meta = &chunk.metadata;
@@ -264,37 +286,38 @@ pub fn recall_compact(chunks: &[Chunk]) -> Vec<String> {
             namespace_badge(meta),
             display_path(&meta.source_file)
         );
-        if !hierarchy(meta).is_empty() {
-            part += &format!(" | {}", hierarchy(meta));
+        let hierarchy = hierarchy(meta)?;
+        if !hierarchy.is_empty() {
+            part += &format!(" | {hierarchy}");
         }
         if !meta.tags.is_empty() {
-            part += &format!("  tags: {}", meta.tags.join(", "));
+            part += &format!("  tags: {}", meta.tags.join(", ")?);
         }
         part += &format!("\n```\n{}\n```", clip(&chunk.content, 400));
         parts.push(part);
     }
-    parts
+    Ok(parts)
 }
 
 /// The chunk resource's JSON.
-pub fn chunk_resource(chunk: &Chunk) -> String {
+pub fn chunk_resource(chunk: &Chunk) -> Answer<String> {
     let meta = &chunk.metadata;
-    Json::dict([
+    Ok(Json::dict([
         ("id", Json::str(&chunk.id)),
         ("content", Json::str(&chunk.content)),
         ("retrieval_context", Json::str(&meta.retrieval_context)),
         ("redaction_count", Json::Int(meta.redaction_count)),
         ("source_read_only", Json::Bool(meta.source_read_only)),
         ("source_file", Json::str(&meta.source_file)),
-        ("heading_hierarchy", texts(&meta.heading_hierarchy)),
-        ("tags", texts(&meta.tags)),
+        ("heading_hierarchy", labels(&meta.heading_hierarchy)?),
+        ("tags", labels(&meta.tags)?),
         ("namespace", Json::str(&meta.namespace)),
         ("start_line", Json::Int(meta.start_line)),
         ("end_line", Json::Int(meta.end_line)),
         ("created_at", Json::str(isoformat(&chunk.created_at))),
         ("updated_at", Json::str(isoformat(&chunk.updated_at))),
     ])
-    .dumps_indented()
+    .dumps_indented())
 }
 
 /// `(max 10,000 characters, got N)` and the like count characters, not bytes.

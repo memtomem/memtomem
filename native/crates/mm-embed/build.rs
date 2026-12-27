@@ -11,6 +11,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=MM_ORT_DIR");
     println!("cargo::rerun-if-env-changed=MM_REQUIRE_ORT");
     println!("cargo::rerun-if-changed=src/ort/shim.c");
+    println!("cargo::rerun-if-changed=src/ort/apple_log_sink.cc");
     let var = |name: &str| env::var(name).unwrap_or_default();
     let target = var("TARGET");
     let dir = env::var_os("MM_ORT_DIR")
@@ -45,6 +46,13 @@ fn main() {
         .include(dir.join("include"))
         .define("ORT_API_MANUAL_INIT", None)
         .compile("mm_ort_shim");
+    if var("CARGO_CFG_TARGET_OS") == "macos" {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .file("src/ort/apple_log_sink.cc")
+            .compile("mm_ort_log_sink");
+    }
     println!(
         "cargo::rustc-link-search=native={}",
         dir.join("lib").display()
@@ -53,7 +61,6 @@ fn main() {
     match var("CARGO_CFG_TARGET_OS").as_str() {
         "macos" => {
             println!("cargo::rustc-link-lib=c++");
-            println!("cargo::rustc-link-lib=framework=Foundation");
         }
         "linux" => {
             // A static libstdc++ keeps the program free of the host's C++ runtime.

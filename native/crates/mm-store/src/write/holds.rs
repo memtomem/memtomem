@@ -3,7 +3,7 @@
 //! Every method takes the stored key as given. Resolving it again could name a link's target.
 
 use super::{WriteResult, Writer, now_stamp};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Why a source is held (`storage/source_holds.py`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,19 +48,24 @@ pub(super) fn rank(reason: &str) -> u8 {
     }
 }
 
+/// `_bump_source_visibility`.
+pub(crate) fn bump_visibility(db: &Connection, source: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO _memtomem_meta(key, value) VALUES ('source_visibility_epoch', '1') \
+         ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO source_visibility_generations(source_file, generation) VALUES (?, 1) \
+         ON CONFLICT(source_file) DO UPDATE SET generation=generation+1",
+        [source],
+    )?;
+    Ok(())
+}
+
 impl Writer<'_> {
     pub(super) fn bump_visibility(&self, source: &str) -> WriteResult<()> {
-        self.db.execute(
-            "INSERT INTO _memtomem_meta(key, value) VALUES ('source_visibility_epoch', '1') \
-             ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
-            [],
-        )?;
-        self.db.execute(
-            "INSERT INTO source_visibility_generations(source_file, generation) VALUES (?, 1) \
-             ON CONFLICT(source_file) DO UPDATE SET generation=generation+1",
-            [source],
-        )?;
-        Ok(())
+        Ok(bump_visibility(self.db, source)?)
     }
 
     pub(super) fn clear_visibility(&self, source: &str) -> WriteResult<bool> {

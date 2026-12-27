@@ -49,37 +49,6 @@ extern "C" fn mm_iswlower(c: u32) -> i32 {
     is_in(&LOWER, c).into()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classes_are_those_of_glibc() {
-        let class = |c: char| {
-            let c = c as u32;
-            [
-                mm_iswalpha(c),
-                mm_iswalnum(c),
-                mm_iswspace(c),
-                mm_iswupper(c),
-                mm_iswlower(c),
-            ]
-        };
-        assert_eq!(class('a'), [1, 1, 0, 0, 1]);
-        assert_eq!(class('7'), [0, 1, 0, 0, 0]);
-        assert_eq!(class('\u{85}'), [0; 5]); // musl: a space
-        assert_eq!(class('\u{1680}'), [0, 0, 1, 0, 0]); // musl: no space
-        assert_eq!(class('\u{a0}'), [0, 0, 0, 0, 0]);
-        assert_eq!(class('\u{363}'), [1, 1, 0, 0, 0]); // musl: punctuation
-        assert_eq!(class('\u{aa}'), [1, 1, 0, 0, 1]); // musl: lower case
-        assert_eq!(class('가'), [1, 1, 0, 0, 0]);
-        assert!(!ascii_only(true));
-        assert_eq!(class('가'), [0; 5]);
-        assert_eq!(class('a'), [1, 1, 0, 0, 1]);
-        ascii_only(false);
-    }
-}
-
 #[rustfmt::skip]
 static ALPHA: [u32; 1602] = [
     0x41, 0x5b, 0x61, 0x7b, 0xaa, 0xab, 0xb5, 0xb6, 0xba, 0xbb, 0xc0, 0xd7, 0xd8, 0xf7, 0xf8, 0x2c2,
@@ -459,3 +428,34 @@ static LOWER: [u32; 1350] = [
     0x1d7c4, 0x1d7ca, 0x1d7cb, 0x1d7cc, 0x1df00, 0x1df0a, 0x1df0b, 0x1df1f, 0x1df25, 0x1df2b,
     0x1e030, 0x1e06e, 0x1e922, 0x1e944,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classes_are_those_of_glibc() {
+        let class = |c: char| {
+            let c = c as u32;
+            [
+                mm_iswalpha(c),
+                mm_iswalnum(c),
+                mm_iswspace(c),
+                mm_iswupper(c),
+                mm_iswlower(c),
+            ]
+        };
+        assert_eq!(class('a'), [1, 1, 0, 0, 1]);
+        assert_eq!(class('7'), [0, 1, 0, 0, 0]);
+        assert_eq!(class('\u{85}'), [0; 5]); // musl: a space
+        assert_eq!(class('\u{1680}'), [0, 0, 1, 0, 0]); // musl: no space
+        assert_eq!(class('\u{a0}'), [0, 0, 0, 0, 0]);
+        assert_eq!(class('\u{363}'), [1, 1, 0, 0, 0]); // musl: punctuation
+        assert_eq!(class('\u{aa}'), [1, 1, 0, 0, 1]); // musl: lower case
+        assert_eq!(class('가'), [1, 1, 0, 0, 0]);
+        assert!(!ascii_only(true));
+        assert_eq!(class('가'), [0; 5]);
+        assert_eq!(class('a'), [1, 1, 0, 0, 1]);
+        ascii_only(false);
+    }
+}

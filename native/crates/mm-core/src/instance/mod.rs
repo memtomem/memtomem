@@ -7,8 +7,10 @@
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod platform;
+pub mod report;
 
-use crate::dates::DateTime;
+use crate::py;
+use crate::pyjson;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -46,6 +48,20 @@ fn procid() -> &'static str {
     ID.get_or_init(|| random_hex4().unwrap_or_else(|_| format!("{:08x}", std::process::id())))
 }
 
+/// `_test_runtime_dir_override`: another place for tests, which counts only under pytest's marker.
+fn test_runtime_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("_MEMTOMEM_TEST_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
+    std::env::var_os("PYTEST_CURRENT_TEST").map(|_| dir.into())
+}
+
+fn runtime_dir() -> io::Result<PathBuf> {
+    test_runtime_dir().map_or_else(platform::runtime_dir, Ok)
+}
+
+fn legacy_runtime_dirs() -> Vec<PathBuf> {
+    test_runtime_dir().map_or_else(platform::legacy_runtime_dirs, |_| Vec::new())
+}
+
 /// `validate_runtime_dir`: whether `path` exists; an error when it is not ours alone.
 fn validate_dir(path: &Path) -> io::Result<bool> {
     let found = match path.symlink_metadata() {
@@ -53,11 +69,42 @@ fn validate_dir(path: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if platform::is_redirect(&found, path) || !found.is_dir() {
-        let text = format!("runtime dir {} is not a private directory", path.display());
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
+    let (target, quoted) = (
+        py::scrub_text(&path.to_string_lossy()).into_owned(),
+        quoted(path),
+    );
+    let refuse = |text| Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
+    if found.is_symlink() {
+        return refuse(format!(
+            "runtime dir {target} is a symlink; refusing to follow. Remove it: rm -f -- {quoted}"
+        ));
+    }
+    if platform::is_redirect(&found, path) {
+        return refuse(format!(
+            "runtime dir {target} is a junction; refusing to follow. Remove it: rmdir -- {quoted}"
+        ));
+    }
+    if !found.is_dir() {
+        return refuse(format!(
+            "runtime dir {target} exists but is not a directory. Remove it: rm -f -- {quoted}"
+        ));
     }
     platform::check_private(path, &found).map(|()| true)
+}
+
+/// `shlex.quote`.
+fn quoted(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c);
+    if !path.is_empty() && path.chars().all(plain) {
+        return path.into_owned();
+    }
+    format!("'{}'", path.replace('\'', "'\"'\"'"))
+}
+
+/// The number of names a file has.
+pub fn link_count(path: &Path) -> io::Result<u64> {
+    platform::link_count(path)
 }
 
 fn ensure_dir(path: &Path) -> io::Result<()> {
@@ -78,7 +125,7 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
 
 /// The directory every memtomem process of this user meets in, created when missing.
 pub fn ensure_runtime_dir() -> io::Result<PathBuf> {
-    let dir = platform::runtime_dir()?;
+    let dir = runtime_dir()?;
     ensure_dir(&dir)?;
     Ok(dir)
 }
@@ -105,6 +152,11 @@ pub fn store_digest(db: &Path) -> Option<String> {
     }
     let (dev, ino) = platform::identity(db, true).ok()?;
     Some(digest16(format!("{dev}:{ino}").as_bytes()))
+}
+
+/// `lstat` for the device and the file number, `None` where the volume gives no number.
+pub fn file_id(path: &Path) -> io::Result<Option<(u64, u128)>> {
+    Ok(Some(platform::identity(path, false)?).filter(|(_, file)| *file != 0))
 }
 
 /// Take a lock, polling until `deadline`. `Ok(false)` is contention.
@@ -240,7 +292,7 @@ fn register(
 /// `register_server_presence`: this process is a server, whatever store it opens later.
 pub fn register_presence(store: Option<&Path>) -> Option<Registered> {
     let digest = path_digest(store).unwrap_or_else(|| UNKNOWN_STORE.into());
-    let root = platform::runtime_dir().ok()?;
+    let root = runtime_dir().ok()?;
     register(&root, "presence", &digest, PRESENCE_BUDGET, true)
         .ok()
         .flatten()
@@ -249,7 +301,7 @@ pub fn register_presence(store: Option<&Path>) -> Option<Registered> {
 /// `register_instance`: this process has the store at `db` open.
 pub fn register_store(db: &Path) -> Option<Registered> {
     let digest = store_digest(db)?;
-    let root = platform::runtime_dir().ok()?;
+    let root = runtime_dir().ok()?;
     for _ in 0..REGISTRATION_ATTEMPTS {
         match register(&root, "instances", &digest, LOCK_BUDGET, false) {
             Ok(None) => {}
@@ -297,7 +349,7 @@ pub enum PidClaim {
     Taken(PathBuf),
 }
 
-pub fn claim_pid_file(store: Option<&Path>, started: &DateTime) -> io::Result<PidClaim> {
+pub fn claim_pid_file(store: Option<&Path>, started: &str) -> io::Result<PidClaim> {
     let name = path_digest(store).map_or("server.pid".into(), |d| format!("server-{d}.pid"));
     let path = ensure_runtime_dir()?.join(name);
     let deadline = Instant::now() + PID_LOCK_BUDGET;
@@ -317,12 +369,7 @@ pub fn claim_pid_file(store: Option<&Path>, started: &DateTime) -> io::Result<Pi
         file.set_len(0)?;
         file.rewind()?;
         // Line 2 is where the Web UI keeps its port.
-        write!(
-            file,
-            "{}\n\n{}\n{birth}\n",
-            std::process::id(),
-            started.isoformat()
-        )?;
+        write!(file, "{}\n\n{}\n{birth}\n", std::process::id(), started)?;
         file.flush()?;
         return Ok(PidClaim::Held(PidFile {
             path,
@@ -472,47 +519,75 @@ fn live_at(
     Ok(complete)
 }
 
-/// `enumerate_live_instances`: every process that has the store open, this one included, or
-/// `None` when the answer would be a guess.
-pub fn live_instances(store: &Path) -> Option<Vec<Entry>> {
-    let digest = store_digest(store)?;
+/// `enumerate_live_instances`: the processes seen to have the store open, this one included, and
+/// whether that is all of them.
+fn enumerate(digest: &str) -> (Vec<Entry>, bool) {
     let deadline = Instant::now() + LOCK_BUDGET;
-    let canonical = platform::runtime_dir().ok()?;
-    let mut roots = vec![canonical.clone()];
-    for dir in platform::legacy_runtime_dirs() {
-        if !roots.contains(&dir) && validate_dir(&dir).ok()? {
-            roots.push(dir);
+    let Ok(canonical) = runtime_dir() else {
+        return (Vec::new(), false);
+    };
+    let mut complete = true;
+    let mut roots = vec![canonical];
+    for dir in legacy_runtime_dirs() {
+        if !roots.contains(&dir) {
+            match validate_dir(&dir) {
+                Ok(true) => roots.push(dir),
+                Ok(false) => {}
+                Err(_) => complete = false,
+            }
         }
     }
     let mut found = Vec::new();
     for root in roots {
-        if !live_at(&root, &digest, deadline, &mut found).ok()? {
-            return None;
-        }
+        complete &= live_at(&root, digest, deadline, &mut found).unwrap_or(false);
     }
     found.sort();
-    Some(found)
+    (found, complete)
+}
+
+/// Every process that has the store open, this one included, or `None` when the answer would be
+/// a guess.
+pub fn live_instances(store: &Path) -> Option<Vec<Entry>> {
+    let (found, complete) = enumerate(&store_digest(store)?);
+    complete.then_some(found)
+}
+
+/// The pids of the other processes seen to have the store open, and whether that is all of them.
+/// `None` for a store without a file.
+pub fn live_peers(store: &Path) -> Option<(Vec<u64>, bool)> {
+    let (found, complete) = enumerate(&store_digest(store)?);
+    let mut pids: Vec<u64> = found
+        .into_iter()
+        .filter(|e| e.procid != procid())
+        .map(|e| e.pid)
+        .collect();
+    pids.dedup();
+    Some((pids, complete))
 }
 
 /// `_web_ui_identity`: the running Web UI's `(pid, procid)`. Its held `web.pid` proves that it
 /// runs, and `web.json` beside it names it.
 pub fn web_ui() -> Option<(u64, String)> {
-    let dir = platform::runtime_dir().ok()?;
+    let dir = runtime_dir().ok()?;
     let pid_path = dir.join("web.pid");
     let file = platform::open_lock_file(&pid_path, false).ok()?;
     if platform::try_lock(&file, false).ok()? {
         return None;
     }
     let text = std::fs::read_to_string(dir.join("web.json")).ok()?;
-    let record = crate::json::Reader::PYTHON.parse(&text)?;
-    let pid = u64::try_from(record.get("pid")?.as_i64()?).ok()?;
+    let record = pyjson::loads(&text).ok()?;
+    let record = record.as_dict()?;
+    let pyjson::Val::Int(pid) = pyjson::get(record, "pid")? else {
+        return None;
+    };
+    let pid = u64::try_from(*pid).ok()?;
     // Windows cannot read a file another process has locked; the record then stands alone.
     if let Ok(held) = std::fs::read_to_string(&pid_path)
         && held.lines().next().and_then(|l| l.trim().parse().ok()) != Some(pid)
     {
         return None;
     }
-    Some((pid, record.get("procid")?.as_str()?.to_owned()))
+    Some((pid, pyjson::get(record, "procid")?.as_str()?.to_owned()))
 }
 
 /// Everything a serving process holds from before its store opens until it has closed.
@@ -522,7 +597,7 @@ pub struct Claims {
 }
 
 /// The startup claims of `_claim_store_pid_file`, with the warnings it logs.
-pub fn claim_store(store: Option<&Path>, started: &DateTime) -> io::Result<Claims> {
+pub fn claim_store(store: Option<&Path>, started: &str) -> io::Result<Claims> {
     let _held = platform::hold_signals();
     install_signal_handlers();
     let presence = register_presence(store);

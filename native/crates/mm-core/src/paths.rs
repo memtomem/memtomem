@@ -149,9 +149,19 @@ fn user_dir(env: &Env, user: &str) -> Option<OsString> {
     (home.file_name()? == current).then(|| home.with_file_name(user).into())
 }
 
+/// Names that were found not to be links, for resolving many paths of one tree at one moment.
+/// It must not outlive that moment: any name can become a link later.
+#[derive(Debug, Default)]
+pub struct NotLinks(#[cfg_attr(windows, expect(dead_code))] std::collections::HashSet<OsString>);
+
 /// `os.path.realpath(p, strict=strict)`.
 #[cfg(unix)]
 pub fn realpath(p: &Path, strict: bool) -> std::io::Result<PathBuf> {
+    walk(p, strict, None)
+}
+
+#[cfg(unix)]
+fn walk(p: &Path, strict: bool, mut plain: Option<&mut NotLinks>) -> std::io::Result<PathBuf> {
     use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
 
@@ -192,6 +202,12 @@ pub fn realpath(p: &Path, strict: bool) -> std::io::Result<PathBuf> {
             continue;
         }
         let next = path.join(&name);
+        if let Some(NotLinks(names)) = &plain
+            && names.contains(next.as_os_str())
+        {
+            path = next;
+            continue;
+        }
         let target = std::fs::symlink_metadata(&next).and_then(|found| {
             if !found.is_symlink() {
                 if strict && names_left > 0 && !found.is_dir() {
@@ -206,7 +222,12 @@ pub fn realpath(p: &Path, strict: bool) -> std::io::Result<PathBuf> {
         });
         match target {
             Ok(None) => match seen.get(&next) {
-                None => path = next,
+                None => {
+                    if let Some(NotLinks(names)) = &mut plain {
+                        names.insert(next.clone().into_os_string());
+                    }
+                    path = next;
+                }
                 Some(Some(done)) => path = done.clone(),
                 Some(None) => {
                     if strict {
@@ -267,12 +288,28 @@ pub fn realpath(p: &Path, strict: bool) -> std::io::Result<PathBuf> {
 
 /// `p.resolve()`.
 pub fn resolve(p: &Path) -> Result<PathBuf> {
-    realpath(p, false).map_err(|error| match error.kind() {
+    realpath(p, false).map_err(|error| unresolved(&error, p))
+}
+
+/// [`resolve`] for one of many paths that are resolved together.
+pub fn resolve_among(p: &Path, plain: &mut NotLinks) -> Result<PathBuf> {
+    #[cfg(unix)]
+    let resolved = walk(p, false, Some(plain));
+    #[cfg(windows)]
+    let resolved = {
+        let _ = plain;
+        realpath(p, false)
+    };
+    resolved.map_err(|error| unresolved(&error, p))
+}
+
+fn unresolved(error: &std::io::Error, p: &Path) -> CoreError {
+    match error.kind() {
         std::io::ErrorKind::InvalidInput => {
             CoreError::raised(Class::Value, "lstat: embedded null character in path")
         }
-        _ => CoreError::os(&error, p),
-    })
+        _ => CoreError::os(error, p),
+    }
 }
 
 /// macOS volumes treat the NFC and NFD spellings of a name as one.
@@ -289,7 +326,12 @@ pub fn fold_path_form(path: &str) -> Cow<'_, str> {
 
 /// `norm_path`. A name that is not Unicode is spelled with replacement characters.
 pub fn norm_path(p: &Path) -> Result<String> {
-    let resolved = match resolve(p) {
+    norm_resolved(p, resolve(p))
+}
+
+/// [`norm_path`] of `p`, whose [`resolve`] is `resolved`.
+fn norm_resolved(p: &Path, resolved: Result<PathBuf>) -> Result<String> {
+    let resolved = match resolved {
         Err(CoreError::Raised {
             class: Class::Os, ..
         }) => p.to_owned(),
@@ -300,7 +342,13 @@ pub fn norm_path(p: &Path) -> Result<String> {
 
 /// `norm_dir_prefix`, for the text of a configured directory.
 pub fn norm_dir_prefix(env: &Env, d: &str) -> Result<String> {
-    let mut base = norm_path(&expanduser_in(env, Path::new(d))?)?;
+    let expanded = expanduser_in(env, Path::new(d))?;
+    prefix_of_resolved(&expanded, resolve(&expanded))
+}
+
+/// `norm_dir_prefix` of a directory without `~`, whose [`resolve`] is `resolved`.
+pub fn prefix_of_resolved(expanded: &Path, resolved: Result<PathBuf>) -> Result<String> {
+    let mut base = norm_resolved(expanded, resolved)?;
     if !base.ends_with(std::path::MAIN_SEPARATOR) {
         base.push(std::path::MAIN_SEPARATOR);
     }
@@ -336,5 +384,60 @@ pub fn stat_if_present(path: &Path) -> Result<Option<std::fs::Metadata>> {
         Ok(found) => Ok(Some(found)),
         Err(error) if means_absent(&error) => Ok(None),
         Err(error) => Err(CoreError::os(&error, path)),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{NotLinks, resolve, resolve_among};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    #[test]
+    fn paths_resolved_together_resolve_as_alone() {
+        let root = std::env::temp_dir().join(format!("mm-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::create_dir_all(root.join("shut/in")).unwrap();
+        std::fs::write(root.join("a/file"), "").unwrap();
+        for (link, target) in [
+            ("up", ".."),
+            ("a/b/back", "../.."),
+            ("a/over", "b/c"),
+            ("loop", "loop"),
+            ("one", "two"),
+            ("two", "one/x"),
+            ("gone", "nowhere/at/all"),
+            ("a/shut", "../shut/in"),
+            ("abs", root.to_str().unwrap()),
+        ] {
+            symlink(target, root.join(link)).unwrap();
+        }
+        let shut = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(root.join("shut"), shut).unwrap();
+        let names = [
+            "", ".", "..", "a", "b", "c", "over", "back", "up", "loop", "one", "two", "gone",
+            "shut", "in", "abs", "file", "new",
+        ];
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for first in names {
+            for second in names {
+                for third in names {
+                    paths.push(root.join(format!("{first}/{second}/{third}")));
+                }
+            }
+        }
+        // Each order fills the memory differently.
+        for _ in 0..2 {
+            let mut plain = NotLinks::default();
+            for path in &paths {
+                let together = resolve_among(path, &mut plain).unwrap();
+                assert_eq!(together, resolve(path).unwrap(), "{}", path.display());
+            }
+            paths.reverse();
+        }
+        let open = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(root.join("shut"), open).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

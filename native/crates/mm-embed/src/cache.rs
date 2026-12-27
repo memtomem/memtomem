@@ -182,12 +182,15 @@ pub fn hex(bytes: &[u8]) -> String {
         })
 }
 
-/// Checks every pinned file: a commit cannot change on the Hub, but a cached copy can.
+/// Checks every pinned file: a commit cannot change on the Hub, but a cached copy can. One that
+/// nothing has written to since it was last read is not read again.
 fn verify(snapshot: &Path, files: &ModelFiles) -> Result<(), String> {
+    let known = mm_tokens::cache::directory();
     for (name, sha) in files.files {
         let Some(expected) = sha else { continue };
         let path = snapshot.join(name);
-        let actual = sha256_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let actual = mm_tokens::cache::digest(&path, known.as_deref())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if actual != *expected {
             return Err(format!(
                 "Pinned model artifact checksum mismatch: {}",

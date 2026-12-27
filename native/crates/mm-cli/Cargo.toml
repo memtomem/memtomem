@@ -12,8 +12,11 @@ mm-search.workspace = true
 mm-embed.workspace = true
 mm-index.workspace = true
 mm-mcp.workspace = true
+mm-watch.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+getrandom = "0.3"
 rusqlite.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -5,13 +5,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rusqlite::Connection;
 
 use crate::error::StoreResult;
-use crate::open::Store;
+use crate::open::{Store, map_file};
 
 /// Read connections, each inside a transaction that sees the same commit.
 pub(crate) struct Snapshot<'s> {
     store: &'s Store,
     conns: Vec<Connection>,
 }
+
+/// Rows that are worth another thread. A connection costs as much as reading some thousands.
+pub(crate) const ROWS_PER_CONNECTION: usize = 4000;
 
 /// How often a commit may land between the openings before the plain statement is used instead.
 const ATTEMPTS: usize = 3;
@@ -22,15 +25,27 @@ fn begin(db: &Connection) -> rusqlite::Result<()> {
     db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
 }
 
+/// The highest row number, which is no less than the count and is found without counting.
+pub(crate) fn rows(db: &Connection) -> rusqlite::Result<usize> {
+    let highest: Option<i64> = db.query_row("SELECT max(rowid) FROM chunks", [], |r| r.get(0))?;
+    Ok(usize::try_from(highest.unwrap_or(0)).unwrap_or(0))
+}
+
 fn data_version(db: &Connection) -> rusqlite::Result<i64> {
     db.query_row("PRAGMA data_version", [], |r| r.get(0))
 }
 
 impl<'s> Snapshot<'s> {
-    /// `None` when other connections kept committing while this was being taken.
+    /// At most `width` connections, as many as the store is large enough to keep busy. `None`
+    /// when other connections kept committing while this was being taken.
     pub fn take(store: &'s Store, width: usize) -> StoreResult<Option<Self>> {
-        let width = width.max(1);
         let guard = store.lease()?;
+        let width = width.clamp(1, 1 + rows(&guard)? / ROWS_PER_CONNECTION);
+        if width == 1 {
+            begin(&guard)?;
+            let conns = vec![guard];
+            return Ok(Some(Self { store, conns }));
+        }
         let mut conns = open_all(store, width)?;
         for _ in 0..ATTEMPTS {
             // `data_version` moves on `guard` exactly when another connection commits. Unmoved
@@ -51,13 +66,10 @@ impl<'s> Snapshot<'s> {
         Ok(None)
     }
 
-    /// Maps the database into memory, which pays only for a read of a large part of it: every
-    /// connection has a mapping of its own.
+    /// [`map_file`] for every connection.
     pub fn map_file(&self) -> StoreResult<()> {
-        if cfg!(unix) {
-            for db in &self.conns {
-                db.pragma_update(None, "mmap_size", 1_i64 << 34)?;
-            }
+        for db in &self.conns {
+            map_file(db)?;
         }
         Ok(())
     }

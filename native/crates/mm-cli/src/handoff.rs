@@ -7,6 +7,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use mm_core::paths::Env;
+use mm_core::python::installed;
+
 /// Names the Python `mm` to use.
 const CHOICE: &str = "MEMTOMEM_PYTHON_MM";
 /// The native programs a hand-off already went through. Two installed copies would otherwise
@@ -25,7 +28,7 @@ fn passed() -> Vec<PathBuf> {
     passed
 }
 
-fn is_program(path: &Path) -> bool {
+pub fn is_program(path: &Path) -> bool {
     let Ok(found) = std::fs::metadata(path) else {
         return false;
     };
@@ -49,12 +52,17 @@ fn on_path(passed: &[PathBuf]) -> Option<PathBuf> {
         .find(|path| std::fs::canonicalize(path).is_ok_and(|path| !passed.contains(&path)))
 }
 
+/// The Python `mm` of this machine.
+pub fn python() -> Option<PathBuf> {
+    command(&[]).map(|command| command.get_program().into())
+}
+
 /// The command that runs the Python program with these arguments, or `None` without one.
 fn command(args: &[OsString]) -> Option<Command> {
     let passed = passed();
     let program = match std::env::var_os(CHOICE).filter(|path| !path.is_empty()) {
         Some(path) => PathBuf::from(path),
-        None => on_path(&passed)?,
+        None => on_path(&passed).or_else(|| installed(&Env::process(), "mm"))?,
     };
     let mut command = Command::new(program);
     command.args(args);
@@ -97,36 +105,40 @@ fn become_command(mut command: Command) -> std::io::Error {
 /// Runs the Python program and returns its exit code and its stdout, or why there is none. It is
 /// killed when `time` is over.
 pub fn captured(args: &[OsString], time: Duration) -> Result<(i32, Vec<u8>), String> {
-    let mut command = command(args).ok_or("no Python memtomem was found to do it")?;
+    let command = command(args).ok_or("no Python memtomem was found to do it")?;
+    collected(command, time).map(|(code, stdout, _)| (code, stdout))
+}
+
+/// The exit code, the stdout and the stderr of a program, which is killed when `time` is over.
+pub fn collected(mut command: Command, time: Duration) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Result<Vec<u8>, String>> {
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+            let _ = send.send(read.map(|_| bytes).map_err(|error| error.to_string()));
+        });
+        receive
+    }
     let begun = Instant::now();
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| error.to_string())?;
-    let (send, receive) = mpsc::channel();
-    let mut stdout = child.stdout.take();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let read = stdout.as_mut().map(|out| out.read_to_end(&mut bytes));
-        let _ = send.send(match read {
-            Some(Err(error)) => Err(error.to_string()),
-            _ => Ok(bytes),
-        });
-    });
-    let output = receive.recv_timeout(time);
-    // A closed stdout is not yet an end.
-    while output.is_ok() && begun.elapsed() < time {
-        match child.try_wait() {
-            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
-            Ok(Some(status)) => {
-                return Ok((
-                    status.code().unwrap_or(-1),
-                    output.unwrap_or(Ok(Vec::new()))?,
-                ));
+    let pipes = (read(child.stdout.take()), read(child.stderr.take()));
+    let left = || time.saturating_sub(begun.elapsed());
+    let stdout = pipes.0.recv_timeout(left());
+    let stderr = pipes.1.recv_timeout(left());
+    if let (Ok(stdout), Ok(stderr)) = (stdout, stderr) {
+        // Closed pipes are not yet an end.
+        while begun.elapsed() < time {
+            match child.try_wait() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Ok(Some(status)) => return Ok((status.code().unwrap_or(-1), stdout?, stderr?)),
+                Err(error) => return Err(error.to_string()),
             }
-            Err(error) => return Err(error.to_string()),
         }
     }
     let _ = child.kill();

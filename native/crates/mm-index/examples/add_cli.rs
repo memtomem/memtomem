@@ -1,12 +1,15 @@
 //! `mm add` and `mem_add` with a deterministic embedder, for tests/parity-add/run.py.
 //!
 //! `add ARGS` is the command, and `@add JSON` one tool call. MM_TEST_NOW_US and MM_TEST_UNIQUE
-//! fix the clock and the UUID of an entry.
+//! fix the clock and the UUID of an entry. `@edit`, `@delete` and `@batch_add` are the other tools.
 
 use mm_core::config::Config;
 use mm_core::embed::{Embedder, EmbeddingIdentity};
 use mm_core::paths::Env;
-use mm_index::add::{AddRequest, Adder, Failed, Outcome, Sources, cli as add_cli};
+use mm_index::add::rewrite::Edit;
+use mm_index::add::{
+    AddRequest, Adder, BatchRequest, Failed, Item, Outcome, Sources, cli as add_cli,
+};
 use mm_index::cli::{Components, Console, Fail, Models};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -103,7 +106,7 @@ fn sources() -> Sources {
 }
 
 /// `Err(None)` when the call is Python's to answer.
-fn add(text: &str) -> Result<String, Option<String>> {
+fn call(tool: &str, text: &str) -> Result<String, Option<String>> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| Some(e.to_string()))?;
     let string = |key: &str| v[key].as_str().map(str::to_owned);
     let flag = |key: &str| v[key] == true;
@@ -140,8 +143,51 @@ fn add(text: &str) -> Result<String, Option<String>> {
         tokenizer: parts.tokenizer.as_deref(),
         sources: sources(),
         cancel: None,
+        bound: None,
+        appended: None,
     };
-    let done = adder.add(&request, &mut log);
+    let id = string("chunk_id").unwrap_or_default();
+    let confirm = request.confirm_project_shared;
+    let done = match tool {
+        "@edit" => {
+            let edit = Edit {
+                content: v["new_content"].as_str().unwrap_or_default(),
+                base_hash: v["base_hash"].as_str(),
+                force_unsafe: request.force_unsafe,
+            };
+            let done = adder.edit(&id, &id, &edit, confirm, &mut log);
+            done.map(Outcome::Refused)
+        }
+        "@delete" => {
+            let done = match (string("source_file"), string("namespace")) {
+                (Some(path), _) => adder.delete_source(&path, confirm, &mut log),
+                (_, Some(name)) => adder.delete_namespace(&name, confirm, &mut log),
+                _ => adder.delete_chunk(&id, &id, confirm, &mut log),
+            };
+            done.map(Outcome::Refused)
+        }
+        "@batch_add" => {
+            let entries = v["entries"].as_array().into_iter().flatten();
+            let batch = BatchRequest {
+                items: entries
+                    .map(|entry| Item {
+                        title: entry["key"].as_str().map(str::to_owned),
+                        content: entry["value"].as_str().unwrap_or_default().to_owned(),
+                        tags: Vec::new(),
+                    })
+                    .collect(),
+                file: request.file,
+                namespace: request.namespace,
+                force_unsafe: request.force_unsafe,
+                scope: request.scope,
+                confirm_project_shared: confirm,
+                idempotency_key: request.idempotency_key,
+                allow_namespace_mix: request.allow_namespace_mix,
+            };
+            adder.add_batch(&batch, &mut log)
+        }
+        _ => adder.add(&request, &mut log),
+    };
     for line in &log {
         eprintln!("{line}");
     }
@@ -185,17 +231,19 @@ fn main() {
                 NEEDS_PYTHON
             })
         }
-        Some((first, rest)) if first == "@add" && rest.len() == 1 => match add(&rest[0]) {
-            Ok(reply) => {
-                println!("{}", serde_json::json!({ "reply": reply }));
-                0
+        Some((first, rest)) if first.starts_with('@') && rest.len() == 1 => {
+            match call(first, &rest[0]) {
+                Ok(reply) => {
+                    println!("{}", serde_json::json!({ "reply": reply }));
+                    0
+                }
+                Err(None) => NEEDS_PYTHON,
+                Err(Some(e)) => {
+                    eprintln!("{e}");
+                    1
+                }
             }
-            Err(None) => NEEDS_PYTHON,
-            Err(Some(e)) => {
-                eprintln!("{e}");
-                1
-            }
-        },
+        }
         _ => 2,
     };
     std::process::exit(code);

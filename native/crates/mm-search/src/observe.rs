@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use mm_core::isotime::{now_unix, utc_isoformat_seconds};
 use mm_core::model::SearchResult;
 use mm_core::py::{push_json_float, push_json_str};
+use mm_core::pyjson::{Val, dumps};
 use mm_core::stats::RetrievalStats;
 use mm_store::{Observation, Store};
 use sha2::{Digest, Sha256};
@@ -54,6 +55,7 @@ enum Json<'a> {
     Int(i64),
     Float(f64),
     Str(&'a str),
+    Val(Val),
     List(Vec<Json<'a>>),
     /// In the order it is written; callers sort the keys where Python does.
     Dict(Vec<(&'static str, Json<'a>)>),
@@ -71,6 +73,7 @@ impl<'a> Json<'a> {
             Self::Int(n) => out.push_str(&n.to_string()),
             Self::Float(x) => push_json_float(out, *x),
             Self::Str(s) => push_json_str(out, s, false),
+            Self::Val(value) => *out += &dumps(value, None, false),
             Self::List(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -219,31 +222,25 @@ pub(crate) fn observe(
     ])
     .text(", ", ": ");
     let shown = head(ran.results.iter().collect(), ran.top_k);
-    let snapshot = Json::List(
-        shown
-            .iter()
-            .map(|r| {
-                let meta = &r.chunk.metadata;
-                let name = meta.source_file.rsplit(std::path::MAIN_SEPARATOR).next();
-                let headings = meta
-                    .heading_hierarchy
-                    .iter()
-                    .map(|h| Json::Str(h))
-                    .collect();
-                Json::Dict(vec![
-                    ("chunk_id", Json::Str(&r.chunk.id)),
-                    ("rank", count(r.rank)),
-                    ("score", Json::Float(r.score)),
-                    ("source_name", Json::Str(name.unwrap_or(""))),
-                    ("content_hash", Json::Str(&r.chunk.content_hash)),
-                    ("heading_hierarchy", Json::List(headings)),
-                    ("namespace", Json::Str(&meta.namespace)),
-                    ("language", Json::Str(&meta.language)),
-                ])
-            })
-            .collect(),
-    )
-    .text(", ", ": ");
+    let snapshot: Option<Vec<_>> = shown
+        .iter()
+        .map(|r| {
+            let meta = &r.chunk.metadata;
+            let name = meta.source_file.rsplit(std::path::MAIN_SEPARATOR).next();
+            let headings = meta.heading_hierarchy.values().ok()?;
+            Some(Json::Dict(vec![
+                ("chunk_id", Json::Str(&r.chunk.id)),
+                ("rank", count(r.rank)),
+                ("score", Json::Float(r.score)),
+                ("source_name", Json::Str(name.unwrap_or(""))),
+                ("content_hash", Json::Str(&r.chunk.content_hash)),
+                ("heading_hierarchy", Json::Val(Val::List(headings))),
+                ("namespace", Json::Str(&meta.namespace)),
+                ("language", Json::Str(&meta.language)),
+            ]))
+        })
+        .collect();
+    let snapshot = snapshot.map(|rows| Json::List(rows).text(", ", ": "));
     Some(Box::new(Observation {
         run_id: run_id()?,
         query_text: ran.query.to_owned(),

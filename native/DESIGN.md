@@ -37,9 +37,10 @@ output bytes on stdout, the hints on stderr, and the exit code.
 
 | Crate | Holds | Python source |
 |---|---|---|
-| `mm-core` | models, filters, `py`, config loading and validation, paths, project context | `models.py`, `config.py`, `runtime/project_context.py`, `memory_scope.py`, `storage/sqlite_helpers.py` (paths) |
+| `mm-core` | models, filters, `py`, config loading and validation, paths, project context, the registry of processes that use a store | `models.py`, `config.py`, `runtime/project_context.py`, `memory_scope.py`, `storage/sqlite_helpers.py` (paths), `_instance_registry.py` |
 | `mm-store` | opening a store, SQL for reads and writes, schema and migrations, holds | `storage/` |
 | `mm-search` | the pipeline stages in their fixed order, hints | `search/`, `services/search_service.py` |
+| `mm-tokens` | reading a `tokenizer.json` quickly: compiled vocabularies, remembered digests | the `tokenizers` wheel |
 | `mm-embed` | tokenizer, ONNX inference, model cache, the resident process that keeps a model warm | `embedding/`, `search/reranker/`, `server/daemon.py` |
 | `mm-index` | chunkers, privacy gate, index engine, debounce queue | `chunking/`, `privacy.py`, `indexing/` |
 | `mm-grammars` | the tree-sitter grammars with compressed tables, unpacked at first use | `chunking/code_languages.py` (grammar packages) |
@@ -47,14 +48,20 @@ output bytes on stdout, the hints on stderr, and the exit code.
 | `mm-mcp` | stdio MCP server, tool registry, tools | `server/` |
 | `mm-cli` | commands, hooks, installer, hand-off to Python for commands not ported | `cli/`, the automation plugin |
 
-Crates depend downwards only: {core, grammars}, store, {search, index, embed}, watch, mcp, cli. `mm-watch` and `mm-mcp` do not know each other: `mm-cli` starts
+Crates depend downwards only: {core, grammars}, {store, tokens}, {search, index, embed}, watch, mcp, cli. `mm-watch` and `mm-mcp` do not know each other: `mm-cli` starts
 `mm_watch::FileWatcher` once the store is open and gives its `gaps()` to `Backend::undone`.
 
 ## Dense search in 50 ms
 
 A new process cannot load a model in 50 ms. A resident process holds it and answers over a local
 socket (a named pipe on Windows) that only the owner can open. A caller that finds none starts one
-and waits for it, so the first call after a boot is slower and never less complete.
+and waits for it, so the first call after a boot is slower and never less complete. The
+SessionStart hook starts one without waiting, which hides that from most sessions.
+
+On macOS and Linux it also makes the large reads of a search (`mm-store/src/desk.rs`), because it
+can keep connections and a mapping of the database. It keeps no data: each read has a transaction
+of its own and runs the same code, with the same filters in the SQL, as in the caller. When it has
+no answer, or the path names other files there, the caller reads the store itself.
 
 ## Output contract
 
@@ -73,13 +80,34 @@ and waits for it, so the first call after a boot is slower and never less comple
 
 `native/plugins/memtomem-automation` is the automation plugin for a machine with this executable.
 It has the name of the published plugin (`packages/memtomem-claude-automation-plugin`), so that one
-is replaced by the other and a prompt is never searched twice; the installer picks it when it
-installs the native program. Its hooks start `memtomem-hook`, a name that the Python package does
+is replaced by the other and a prompt is never searched twice. Like the Python setup, `mm setup`
+connects the server and installs no hooks. Its hooks start `memtomem-hook`, a name that the Python package does
 not have: Claude Code blocks a prompt when its hook exits with 2, which is what a Python `mm` does
 with a command it does not know.
 
 A hook exits with 0 whatever happens, and says in `hook.log` what went wrong. `MEMTOMEM_PYTHON_MM`
 and `MEMTOMEM_PYTHON_SERVER` name the Python programs that do what is not here yet.
+
+## Installing
+
+`install/install.sh` and `install/install.ps1` download the archive of `release/`, compare it with
+`SHA256SUMS` of the same release, put the program and its names in one directory, and run
+`mm setup`. They replace only files they wrote, listed in a receipt, and the links that uv or pipx
+made to the Python program, which `--uninstall` puts back. `mm_core::python` finds a Python program
+whose links were taken.
+
+`mm setup` (`mm-cli/src/setup/`) creates a keyword store, connects the agents and shows a memory.
+Only then does it download the model, load it, and name it in the settings and the store in one
+step: whatever stops it earlier leaves keyword search. A registration is replaced only when
+`~/.memtomem/setup.json` has it and it is still as written; undo follows the same rule. It is not in
+`surface.json` until the Python program that file is taken from has the command.
+
+## Tests and the user's home
+
+A test never runs `mm`, the server or a hook with the home of the person who runs it. Every
+spawned process gets a scratch `HOME` (and `USERPROFILE`), a scratch working directory and no
+inherited `MEMTOMEM_*` variable. Start `cargo test` with a scratch `HOME` as well, with
+`CARGO_HOME` and `RUSTUP_HOME` pointing at the real ones.
 
 ## Release
 

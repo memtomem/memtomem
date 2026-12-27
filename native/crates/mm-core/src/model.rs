@@ -1,15 +1,19 @@
 //! `memtomem.models`: the chunk and the search result.
 
+use serde::{Deserialize, Serialize};
+
+use crate::labels::Labels;
+
 /// `ChunkMetadata`. Paths stay as the stored string: that spelling is the row's key.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChunkMetadata {
     pub source_file: String,
-    pub heading_hierarchy: Vec<String>,
+    pub heading_hierarchy: Labels,
     pub chunk_type: String,
     pub start_line: i64,
     pub end_line: i64,
     pub language: String,
-    pub tags: Vec<String>,
+    pub tags: Labels,
     pub namespace: String,
     pub overlap_before: i64,
     pub overlap_after: i64,
@@ -27,7 +31,7 @@ pub struct ChunkMetadata {
 }
 
 /// `Chunk`. Timestamps keep the stored ISO-8601 text; parse at the point of use.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Chunk {
     pub id: String,
     pub content: String,
@@ -35,6 +39,9 @@ pub struct Chunk {
     pub metadata: ChunkMetadata,
     pub created_at: String,
     pub updated_at: String,
+    /// What Python logs of the stored fields it could not read and gave a stand-in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

@@ -2,7 +2,7 @@
 //! for one content under one policy.
 
 use super::{WriteResult, Writer};
-use mm_core::py::push_json_str;
+use mm_core::py::{push_json_float, push_json_str, repr_bytes};
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -43,7 +43,11 @@ impl Writer<'_> {
                 match row.get_ref(i)? {
                     ValueRef::Null => json.push_str("null"),
                     ValueRef::Integer(n) => json.push_str(&n.to_string()),
-                    other => push_json_str(&mut json, other.as_str().unwrap_or_default(), true),
+                    ValueRef::Real(x) => push_json_float(&mut json, x),
+                    ValueRef::Text(_) => {
+                        push_json_str(&mut json, &crate::row::get::<String>(row, i)?, true)
+                    }
+                    ValueRef::Blob(bytes) => push_json_str(&mut json, &repr_bytes(bytes), true),
                 }
             }
             json.push(']');

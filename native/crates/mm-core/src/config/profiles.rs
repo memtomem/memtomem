@@ -175,8 +175,8 @@ fn e5_tokenizer_path(env: &Env, embedding: &Section) -> Result<String> {
 }
 
 impl Loader<'_> {
-    /// `apply_e5_defaults`.
-    pub(crate) fn apply_e5_defaults(&mut self, config: &mut Raw) -> Result<()> {
+    /// `apply_e5_defaults`, or without `validate` `fill_e5_defaults`.
+    pub(crate) fn apply_e5_defaults(&mut self, config: &mut Raw, validate: bool) -> Result<()> {
         let defaults = e5_indexing_defaults(self.env, config.get("embedding"))?;
         let is_e5 = !defaults.is_empty();
         let indexing = config.get_mut("indexing");
@@ -190,6 +190,9 @@ impl Loader<'_> {
             if !indexing.is_set(field) {
                 indexing.put(field, value);
             }
+        }
+        if !validate {
+            return Ok(());
         }
         if is_e5 {
             if indexing.str("chunk_input_prefix") != "passage: " {

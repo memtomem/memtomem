@@ -18,8 +18,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
 
@@ -164,6 +164,44 @@ pub fn parent_pid() -> u32 {
 
 /// NTFS refuses to delete an open file.
 pub const UNLINK_WHILE_OPEN: bool = false;
+
+/// `None` when that cannot be told.
+pub fn is_running(pid: u32) -> Option<bool> {
+    const INVALID_PARAMETER: i32 = 87;
+    const ACCESS_DENIED: i32 = 5;
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: the handle is closed before its result is looked at.
+    let read = unsafe {
+        let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return match io::Error::last_os_error().raw_os_error() {
+                Some(INVALID_PARAMETER) => Some(false),
+                Some(ACCESS_DENIED) => Some(true),
+                _ => None,
+            };
+        }
+        let mut code = 0;
+        let read = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        read.then_some(code)
+    };
+    read.map(|code| code == STILL_ACTIVE)
+}
+
+pub fn link_count(path: &Path) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = File::open(path)?;
+    // SAFETY: the structure is plain data that the call fills.
+    unsafe {
+        let mut found: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle(), &mut found) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(found.nNumberOfLinks.into())
+    }
+}
 
 pub fn process_birth(pid: u32) -> Option<String> {
     // SAFETY: the handle is closed on every path out of `token`.

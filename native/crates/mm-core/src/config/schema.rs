@@ -62,6 +62,13 @@ pub(crate) struct Section {
     pub set: Vec<bool>,
 }
 
+impl std::fmt::Debug for Section {
+    /// Names only: a value can be a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.spec.name)
+    }
+}
+
 impl Section {
     pub fn defaults(spec: &'static SectionSpec) -> Self {
         Section {

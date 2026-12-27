@@ -5,6 +5,7 @@
 //! `MM_BRIDGE` is the interpreter and `MM_BRIDGE_SCRIPT` the script.
 
 use mm_core::model::{Chunk, ChunkMetadata, ContextInfo, SearchResult};
+use mm_core::pyjson::Val;
 use mm_mcp::backend::*;
 use mm_mcp::json::{Json, Reader};
 use std::io::{BufRead, BufReader, Write};
@@ -69,12 +70,13 @@ fn chunk(v: &Json) -> Chunk {
         content_hash: String::new(),
         created_at: text(v, "created_at"),
         updated_at: text(v, "updated_at"),
+        warnings: Vec::new(),
         metadata: ChunkMetadata {
             source_file: text(v, "source_file"),
-            heading_hierarchy: texts(v, "heading_hierarchy"),
+            heading_hierarchy: texts(v, "heading_hierarchy").into(),
             start_line: int(v, "start_line"),
             end_line: int(v, "end_line"),
-            tags: texts(v, "tags"),
+            tags: texts(v, "tags").into(),
             namespace: text(v, "namespace"),
             scope: text(v, "scope"),
             valid_from_unix: v.get("valid_from_unix").and_then(Json::as_i64),
@@ -355,13 +357,9 @@ impl Backend for Bridge {
         self.pairs("namespaces")
     }
 
-    fn tags(&self) -> Answer<Vec<(String, i64)>> {
-        self.pairs("tags")
-    }
-
-    fn writable_namespace(&self, namespace: Option<&str>) -> Answer<Option<String>> {
-        let v = self.ask("writable_namespace", [("namespace", some(namespace))])?;
-        Ok(v.as_str().map(str::to_owned))
+    fn tags(&self) -> Answer<Vec<(Val, i64)>> {
+        let tags = self.pairs("tags")?;
+        Ok(tags.into_iter().map(|(t, n)| (Val::Str(t), n)).collect())
     }
 
     fn index(&self, r: &IndexRequest, _: &Cancel) -> Answer<IndexOutcome> {
@@ -407,10 +405,16 @@ impl Backend for Bridge {
                 exempted_files: n("exempted_files"),
                 exempted_paths: texts(&s, "exempted_paths"),
             },
+            ..Default::default()
         })
     }
 
-    fn add(&self, r: &AddRequest, _: &Cancel) -> Answer<AddOutcome> {
+    fn add(
+        &self,
+        r: &AddRequest,
+        _: &Cancel,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Answer<AddOutcome> {
         let tags = r
             .tags
             .as_ref()
@@ -458,6 +462,7 @@ impl Backend for Bridge {
             },
             notices: texts(&a, "notices"),
             similar: items(&a, "similar").iter().filter_map(near).collect(),
+            ..Default::default()
         }))
     }
 }

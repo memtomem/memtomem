@@ -510,9 +510,20 @@ fn drain(queue: &Path, ready: impl Fn(&Entry, f64) -> bool, indexer: Indexer) ->
     })
 }
 
-/// The queued paths, read without the lock.
-pub fn paths(queue: &Path) -> Res<Vec<String>> {
-    Ok(load(queue)?.into_iter().map(|(path, _)| path).collect())
+/// The queued paths a drain that begins now indexes: all of them, or with `written` those silent
+/// for its window once its path has been queued again. One that another drain has claimed is left
+/// to it. Read without the lock; an entry that is due soon is counted.
+pub fn due(queue: &Path, written: Option<(f64, &str)>) -> Res<Vec<String>> {
+    const SOON_S: f64 = 2.0;
+    let mut entries = load(queue)?;
+    let now = now();
+    entries.retain(|(path, e)| match written {
+        Some((window, written)) if path == written => SOON_S >= window,
+        _ if !e.claimable(now + SOON_S).unwrap_or(true) => false,
+        Some((window, _)) => now + SOON_S - e.last_seen >= window,
+        None => true,
+    });
+    Ok(entries.into_iter().map(|(path, _)| path).collect())
 }
 
 /// `status_snapshot`: read without the lock, for display only.
@@ -530,4 +541,55 @@ pub fn status(queue: &Path) -> Res<Status> {
         oldest_path: oldest.map(|o| o.0.clone()),
         queue_path: queue.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{due, now};
+    use serde_json::{Map, json};
+
+    #[test]
+    fn a_queued_path_is_due_when_a_drain_would_index_it() {
+        let queue = std::env::temp_dir().join(format!("mm-due-{}.json", std::process::id()));
+        let written = |ages: &[(&str, f64)]| {
+            let entries: Map<_, _> = ages
+                .iter()
+                .map(|(path, age)| {
+                    let at = now() - age;
+                    (
+                        (*path).to_owned(),
+                        json!({"first_seen": at, "last_seen": at}),
+                    )
+                })
+                .collect();
+            let text = json!({"version": 2, "entries": entries}).to_string();
+            std::fs::write(&queue, text).unwrap();
+        };
+        written(&[
+            ("/old", 60.0),
+            ("/soon", 4.0),
+            ("/new", 0.5),
+            ("/again", 60.0),
+        ]);
+        assert_eq!(due(&queue, None).unwrap().len(), 4);
+        // Queueing `/again` starts its time anew.
+        let found = |window| due(&queue, Some((window, "/again"))).unwrap();
+        assert_eq!(found(5.0), ["/old", "/soon"]);
+        assert_eq!(found(3600.0), [""; 0]);
+        assert_eq!(found(0.0).len(), 4);
+        let claimed = |ago: f64| {
+            let at = now() - ago;
+            let entry =
+                json!({"first_seen": 1.0, "last_seen": 1.0, "claim_id": "x", "claimed_at": at});
+            let text = json!({"version": 2, "entries": {"/a": entry}}).to_string();
+            std::fs::write(&queue, text).unwrap();
+            due(&queue, None).unwrap().len()
+        };
+        assert_eq!(claimed(10.0), 0);
+        assert_eq!(claimed(3599.0), 1);
+        // A claim from the future is for the drain to refuse.
+        assert_eq!(claimed(-60.0), 1);
+        std::fs::remove_file(&queue).unwrap();
+        assert!(due(&queue, None).unwrap().is_empty());
+    }
 }

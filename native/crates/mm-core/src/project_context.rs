@@ -22,13 +22,13 @@ const CONTEXT_UNRESOLVED: &str = "The working directory cannot be resolved, so t
     it, from a directory that exists. On a stdio MCP server, mem_do(action=\"project_bind\", \
     params={\"project_root\": \"<absolute path>\"}) names the project instead.";
 
-const WORKTREES_UNREADABLE: &str = "A registered project's list of git worktrees could not be \
+pub const WORKTREES_UNREADABLE: &str = "A registered project's list of git worktrees could not be \
     read, so whether the working directory is one of that project's worktrees is unknown and a \
     project-tier scope cannot be limited to it. Leave the project tiers out of scope (omit it, or \
     pass \"user\"), or make the .git directory of every registered project, and each linked \
     worktree it lists with the .git file in it, readable to memtomem and try again.";
 
-const WORKTREE_OWNER_AMBIGUOUS: &str = "Two registered projects list the same git worktree, so \
+pub const WORKTREE_OWNER_AMBIGUOUS: &str = "Two registered projects list the same git worktree, so \
     which of them the working directory belongs to is unknown and a project-tier scope cannot be \
     limited to it. Leave the project tiers out of scope (omit it, or pass \"user\"). Keep one of \
     those projects in indexing.project_memory_dirs and try again.";

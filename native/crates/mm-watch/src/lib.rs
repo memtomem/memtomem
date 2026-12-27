@@ -348,7 +348,7 @@ pub fn gaps(config: &Sections, report: Option<&Report>) -> Vec<Gap> {
     out
 }
 
-/// Makes the reranker load its model, for instance by scoring one text.
+/// Makes the reranker load its model, by scoring one text.
 pub type Loader = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 /// `spawn_warmup`: loads the local models now instead of on the first search. Called at the

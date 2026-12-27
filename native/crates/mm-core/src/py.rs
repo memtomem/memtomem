@@ -407,6 +407,29 @@ pub fn scrub_text(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `repr(bytes)`.
+pub fn repr_bytes(bytes: &[u8]) -> String {
+    let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = format!("b{quote}");
+    for &b in bytes {
+        match b {
+            b'\t' => out += "\\t",
+            b'\n' => out += "\\n",
+            b'\r' => out += "\\r",
+            b'\\' => out += "\\\\",
+            b' '..=b'~' if char::from(b) == quote => out.extend(['\\', quote]),
+            b' '..=b'~' => out.push(b.into()),
+            _ => out += &format!("\\x{b:02x}"),
+        }
+    }
+    out.push(quote);
+    out
+}
+
 /// Appends `s` as `json.dumps` writes a string.
 pub fn push_json_str(out: &mut String, s: &str, ensure_ascii: bool) {
     out.push('"');
@@ -444,6 +467,12 @@ pub fn push_json_float(out: &mut String, x: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_are_shown_as_python_shows_them() {
+        assert_eq!(repr_bytes(b"a\n\xff\\'"), r#"b"a\n\xff\\'""#);
+        assert_eq!(repr_bytes(b"'\""), r#"b'\'"'"#);
+    }
 
     #[test]
     fn information_separators_are_space() {

@@ -6,6 +6,7 @@
 //! then the higher offset first, which is how `min_idx` and `merge_sorted_lists` resolve ties.
 
 use std::cmp::Ordering;
+use std::sync::{Mutex, PoisonError};
 
 use mm_core::model::{Chunk, SearchResult};
 use mm_core::sources::match_source_filter_value;
@@ -67,7 +68,10 @@ impl Store {
         let mut found = found?;
         let tags = tags_of(req.filters.metadata);
         if !tags.is_empty() {
-            found.retain(|(c, _)| c.metadata.tags.iter().any(|t| tags.contains(t)));
+            for (chunk, _) in &found {
+                chunk.metadata.tags.check_set()?;
+            }
+            found.retain(|(c, _)| tags.iter().any(|tag| c.metadata.tags.contains(tag)));
         }
         if let Some(filter) = req.filters.source_filter.filter(|s| !s.is_empty()) {
             found.retain(|(c, _)| match_source_filter_value(filter, &c.metadata.source_file));
@@ -94,10 +98,13 @@ impl Store {
                 stored: self.dimension,
             });
         }
-        if self.scan == Scan::Parallel
-            && let Some(found) = self.nearest_parallel(req)?
-        {
-            return Ok(found);
+        if self.scan == Scan::Parallel {
+            if let Some(found) = self.ask_nearest(req) {
+                return Ok(found);
+            }
+            if let Some(found) = self.nearest_parallel(req)? {
+                return Ok(found);
+            }
         }
         self.nearest_sql(req)
     }
@@ -177,7 +184,10 @@ impl Store {
     }
 
     /// `None` when the vector table is not of the shape this reads.
-    fn nearest_parallel(&self, req: &KnnRequest) -> StoreResult<Option<Vec<(Chunk, f64)>>> {
+    pub(crate) fn nearest_parallel(
+        &self,
+        req: &KnnRequest,
+    ) -> StoreResult<Option<Vec<(Chunk, f64)>>> {
         let Some(mut snap) = Snapshot::take(self, threads(THREADS))? else {
             return Ok(None);
         };
@@ -238,6 +248,28 @@ fn count(row: &rusqlite::Row) -> rusqlite::Result<usize> {
         .map(|n| usize::try_from(n).unwrap_or(0))
 }
 
+/// Room for the vectors of one chunk, over a megabyte, which the threads of later scans reuse.
+struct Buffer(Vec<f32>);
+
+static BUFFERS: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::new());
+
+impl Buffer {
+    fn take() -> Self {
+        let idle = BUFFERS.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        Self(idle.unwrap_or_default())
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        let buffer = std::mem::take(&mut self.0);
+        BUFFERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(buffer);
+    }
+}
+
 /// The chunks of a `vec0(embedding float[N])` table, in the order vec0 scans them.
 struct VectorChunks {
     ids: Vec<i64>,
@@ -289,11 +321,9 @@ impl VectorChunks {
         let numbered: Vec<(u32, i64)> = (0..).zip(self.ids.iter().copied()).collect();
         let bytes = self.size * query.len() * 4;
         let parts = snap.map(&numbered, |db, (seq, id)| {
-            thread_local! {
-                static BUFFER: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-            }
-            let mut stmt = db
-                .prepare_cached("SELECT validity, rowids FROM chunks_vec_chunks WHERE chunk_id=?")?;
+            let mut stmt = db.prepare_cached(
+                "SELECT validity, rowids FROM chunks_vec_chunks WHERE chunk_id=?",
+            )?;
             let mut rows = stmt.query([id])?;
             let Some(row) = rows.next()? else {
                 return Ok(None);
@@ -303,7 +333,10 @@ impl VectorChunks {
             if valid.len() * 8 != self.size || rowids.len() != self.size * 8 {
                 return Ok(None);
             }
-            let used = valid.iter().rposition(|b| *b != 0).map_or(0, |i| (i + 1) * 8);
+            let used = valid
+                .iter()
+                .rposition(|b| *b != 0)
+                .map_or(0, |i| (i + 1) * 8);
             let blob = db.blob_open(
                 rusqlite::MAIN_DB,
                 "chunks_vec_vector_chunks00",
@@ -314,11 +347,16 @@ impl VectorChunks {
             if blob.len() != bytes {
                 return Ok(None);
             }
-            BUFFER.with_borrow_mut(|buffer| {
+            let mut buffer = Buffer::take();
+            {
+                let buffer = &mut buffer.0;
                 buffer.resize(used * query.len(), 0.0);
                 // SAFETY: f32 has no invalid bit patterns, and the slice covers the buffer.
                 let raw = unsafe {
-                    std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len() * 4)
+                    std::slice::from_raw_parts_mut(
+                        buffer.as_mut_ptr().cast::<u8>(),
+                        buffer.len() * 4,
+                    )
                 };
                 blob.read_at_exact(raw, 0)?;
                 let mut out = vec![0.0; used];
@@ -342,7 +380,7 @@ impl VectorChunks {
                     });
                 }
                 Ok(Some(near))
-            })
+            }
         })?;
         Ok(parts
             .into_iter()

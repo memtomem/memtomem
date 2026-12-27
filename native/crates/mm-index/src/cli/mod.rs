@@ -7,11 +7,12 @@
 
 pub mod args;
 mod bar;
-mod interrupt;
+pub mod interrupt;
 mod report;
 
 pub use args::{IndexArgs, Stop, parse};
 
+use crate::backfill_entities;
 use crate::engine::debounce::{self, DrainResult, ErrorKind, QueueError};
 use crate::engine::{Engine, EngineError, EngineOptions, Event, RunOptions, RunStats};
 use bar::Bar;
@@ -67,6 +68,8 @@ pub(crate) const STORAGE_HINT: &str =
     "storage backend error — run `mm status` to check the DB path and health.";
 pub(crate) const LOCKED_HINT: &str = "another process is writing to the database (MCP server, mm web, or the \
     watchdog) — stop it and retry. On POSIX, `ps aux | grep memtomem` finds live writers.";
+const BLOCKED_HINT: &str =
+    "an older memtomem server may still have this database open — stop it, then retry.";
 const DOWNGRADE_HINT: &str = "the database was written by a newer memtomem — upgrade this binary \
     (`mm upgrade`) instead of downgrading the data.";
 pub(crate) const RETRY_HINT: &str =
@@ -113,6 +116,7 @@ impl From<StoreError> for Fail {
             StoreError::NeedsPython(why) => Self::NeedsPython(why.clone()),
             StoreError::Config(_) => Self::hinted(e, CONFIG_HINT),
             StoreError::SchemaDowngrade(_) => Self::hinted(e, DOWNGRADE_HINT),
+            StoreError::MigrationBlocked(_) => Self::hinted(e, BLOCKED_HINT),
             _ if e.retryable() => Self::hinted(e, LOCKED_HINT),
             StoreError::Startup { .. } => Self::hinted(e, STORAGE_HINT),
             _ => Self::defect(e.to_string()),
@@ -299,6 +303,7 @@ impl Components {
         };
         let store = Store::open(&store_config(&config, policy))?;
         store.check_write_lock()?;
+        backfill_entities(&store, config.indexing.extract_entities);
         if store.embedding_mismatch().is_some() {
             return Err(Fail::NeedsPython(
                 "the store's embedding settings differ from the configured ones".into(),
@@ -314,7 +319,13 @@ impl Components {
     }
 
     pub fn engine<'e>(&'e self, env: &'e Env) -> Result<Engine<'e>, Fail> {
-        Ok(Engine::new(
+        let engine = self.engine_before_keys(env)?;
+        engine.check_keys()?;
+        Ok(engine)
+    }
+
+    fn engine_before_keys<'e>(&'e self, env: &'e Env) -> Result<Engine<'e>, Fail> {
+        Ok(Engine::before_keys(
             env,
             self.options.clone(),
             &self.store,
@@ -492,12 +503,25 @@ fn drain(
     let opened = Components::open(env, models, log);
     let ready = match &opened {
         Ok(parts) => {
-            let engine = parts.engine(env)?;
-            let mut paths = debounce::paths(&queue).unwrap_or_default();
-            paths.extend(queued.iter().map(|q| q.1.clone()));
-            for path in paths {
+            let engine = parts.engine_before_keys(env)?;
+            let written = queued
+                .as_ref()
+                .map(|(window, path)| (*window, path.as_str()));
+            // Most hooks find nothing to index yet. What waits is checked when its time comes; a
+            // new path at once, because one that only Python can index would hold up the others.
+            let due = debounce::due(&queue, written).unwrap_or_default();
+            if !due.is_empty() {
+                engine.check_keys()?;
+            }
+            let due = due
+                .iter()
+                .map(|path| engine.needs_python(Path::new(path), false));
+            let new = queued
+                .iter()
+                .map(|(_, path)| engine.queued_needs_python(Path::new(path)));
+            for asked in due.chain(new) {
                 // A path that cannot be looked at fails in the drain, which records why.
-                if let Ok(Some((file, why))) = engine.needs_python(Path::new(&path), false) {
+                if let Ok(Some((file, why))) = asked {
                     return Err(Fail::NeedsPython(format!("{}: {why}", file.display())));
                 }
             }

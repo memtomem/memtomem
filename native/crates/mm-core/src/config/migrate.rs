@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::Layer;
 use super::{Loader, NOT_AN_OBJECT, Raw, SPECS, Snapshot, is_dir};
 use crate::error::{Class, CoreError, Result, os_error_text};
-use crate::paths::{expanduser_in, py_path, resolve, stat_if_present};
+use crate::paths::{Env, expanduser_in, py_path, resolve, stat_if_present};
 use crate::pyjson::{self, Val, get, set};
 
 const LOCK_BUDGET: Duration = Duration::from_secs(5);
@@ -31,40 +31,40 @@ fn children(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-impl Loader<'_> {
-    /// `_canonical_provider_dirs`.
-    fn provider_dirs(&self) -> Result<Vec<PathBuf>> {
-        let expand = |path: &str| expanduser_in(self.env, Path::new(path));
-        let mut found = Vec::new();
-        let projects = expand("~/.claude/projects")?;
-        if is_dir(&projects)? {
-            for project in children(&projects)? {
-                if !is_dir(&project)? {
-                    continue;
-                }
-                let memory = project.join("memory");
-                // A glob that cannot list the directory matches nothing.
-                let has_markdown = || {
-                    std::fs::read_dir(&memory).is_ok_and(|entries| {
-                        entries
-                            .flatten()
-                            .any(|e| e.file_name().as_encoded_bytes().ends_with(b".md"))
-                    })
-                };
-                if is_dir(&memory)? && has_markdown() {
-                    found.push(memory);
-                }
+/// `_canonical_provider_dirs`: the memory folders of the coding agents, those that exist.
+pub fn provider_dirs(env: &Env) -> Result<Vec<PathBuf>> {
+    let expand = |path: &str| expanduser_in(env, Path::new(path));
+    let mut found = Vec::new();
+    let projects = expand("~/.claude/projects")?;
+    if is_dir(&projects)? {
+        for project in children(&projects)? {
+            if !is_dir(&project)? {
+                continue;
+            }
+            let memory = project.join("memory");
+            // A glob that cannot list the directory matches nothing.
+            let has_markdown = || {
+                std::fs::read_dir(&memory).is_ok_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|e| e.file_name().as_encoded_bytes().ends_with(b".md"))
+                })
+            };
+            if is_dir(&memory)? && has_markdown() {
+                found.push(memory);
             }
         }
-        for path in ["~/.claude/plans", "~/.codex/memories"] {
-            let path = expand(path)?;
-            if is_dir(&path)? {
-                found.push(path);
-            }
-        }
-        Ok(found)
     }
+    for path in ["~/.claude/plans", "~/.codex/memories"] {
+        let path = expand(path)?;
+        if is_dir(&path)? {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
 
+impl Loader<'_> {
     pub(super) fn migrate_auto_discover_once(&mut self, raw: &mut Raw, file: &Path) -> Result<()> {
         if !raw.get("indexing").bool("auto_discover") {
             return Ok(());
@@ -78,17 +78,12 @@ impl Loader<'_> {
         {
             return Ok(());
         }
-        if cfg!(windows) {
-            return Err(CoreError::unsupported(
-                "saving the auto_discover migration on Windows",
-            ));
-        }
         let mut dirs = raw.get("indexing").list("memory_dirs").to_vec();
         let known = dirs
             .iter()
             .map(|dir| resolve(&expanduser_in(self.env, Path::new(&dir.py_str()))?))
             .collect::<Result<Vec<_>>>()?;
-        for dir in self.provider_dirs()? {
+        for dir in provider_dirs(self.env)? {
             if !known.contains(&resolve(&dir)?) {
                 dirs.push(Val::Path(text(&dir)?));
             }
@@ -103,7 +98,7 @@ impl Loader<'_> {
     /// `_persist_auto_discover_migration`.
     fn persist_migration(&mut self, raw: &Raw, file: &Path, dirs: Vec<Val>) -> Result<()> {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let _lock = match Lock::take(&file.with_file_name(format!(".{name}.lock")))? {
+        let _lock = match Lock::take(file, LOCK_BUDGET)? {
             Some(lock) => lock,
             None => {
                 self.warn(format!(
@@ -154,7 +149,7 @@ impl Loader<'_> {
 
     /// `_read_config_for_save`: the file's content, or why it must be left alone.
     #[allow(clippy::type_complexity)]
-    fn read_for_save(
+    pub(super) fn read_for_save(
         &self,
         raw: &Raw,
         file: &Path,
@@ -206,12 +201,8 @@ impl Loader<'_> {
     }
 
     /// `_relativize_config_paths_in_place`.
-    fn relativize(&self, data: &mut [(String, Val)]) -> Result<()> {
-        let home = expanduser_in(self.env, Path::new("~")).ok();
-        let home = home
-            .map(|home| text(&home))
-            .transpose()?
-            .map(|home| py_path(&home));
+    pub(super) fn relativize(&self, data: &mut [(String, Val)]) -> Result<()> {
+        let home = home(self.env)?;
         let portable = |value: &mut Val| {
             if let Val::Str(path) = value {
                 *path = portable_path(path, home.as_deref());
@@ -246,27 +237,86 @@ fn cannot_be_used(name: &str, reason: &str) -> String {
     )
 }
 
-/// `_portable_path_str` on POSIX.
+fn home(env: &Env) -> Result<Option<String>> {
+    let home = expanduser_in(env, Path::new("~")).ok();
+    Ok(home
+        .map(|home| text(&home))
+        .transpose()?
+        .map(|home| py_path(&home)))
+}
+
+/// A path as the settings spell it: from `~` when it is in the home directory.
+pub fn portable(env: &Env, path: &Path) -> Result<String> {
+    Ok(portable_path(&text(path)?, home(env)?.as_deref()))
+}
+
+/// Replaces the settings file with `data`. The caller holds [`Lock`].
+pub fn write_json(path: &Path, data: &Val) -> Result<()> {
+    write_atomically(path, &pyjson::dumps(data, Some(2), true))
+        .map_err(|(error, at)| CoreError::os(&error, &at))
+}
+
+/// The lock of the settings file at `path`.
+pub fn lock(path: &Path) -> Result<Option<Lock>> {
+    Lock::take(path, LOCK_BUDGET)
+}
+
+/// `_portable_path_str`: under the home directory a path is saved as `~/...`.
 fn portable_path(path: &str, home: Option<&str>) -> String {
-    let Some(home) = home.filter(|_| path.starts_with('/')) else {
-        return path.to_owned();
+    let under = |home| {
+        if path.starts_with('~') {
+            None
+        } else if cfg!(windows) {
+            under_windows_home(&py_path(path), home)
+        } else {
+            under_home(path, home)
+        }
     };
-    let normal = py_path(path);
+    home.and_then(under).unwrap_or_else(|| path.to_owned())
+}
+
+fn under_home(path: &str, home: &str) -> Option<String> {
+    let normal = py_path(path.starts_with('/').then_some(path)?);
     if normal == home {
-        return "~".into();
+        return Some("~".into());
     }
-    let home = home.strip_suffix('/').unwrap_or(home);
-    match normal
-        .strip_prefix(home)
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
-        Some(rest) => format!("~/{rest}"),
-        None => path.to_owned(),
+    let rest = normal.strip_prefix(home.strip_suffix('/').unwrap_or(home))?;
+    rest.strip_prefix('/').map(|rest| format!("~/{rest}"))
+}
+
+/// The drive or share is compared without case and the names with it: a directory can have a
+/// sibling whose name differs in case only.
+fn under_windows_home(normal: &str, home: &str) -> Option<String> {
+    fn split(path: &str) -> Option<(&str, &str)> {
+        let drive = match path.strip_prefix(r"\\") {
+            None => path.find(':')? + 1,
+            Some(share) => {
+                let server = share.find('\\')? + 1;
+                let name = &share[server..];
+                2 + server + name.find('\\').unwrap_or(name.len())
+            }
+        };
+        let (drive, rest) = path.split_at(drive);
+        Some((drive, rest.strip_prefix('\\')?))
     }
+    let (drive, rest) = split(normal)?;
+    let (home_drive, home) = split(home)?;
+    if crate::py::casefold(drive) != crate::py::casefold(home_drive) {
+        return None;
+    }
+    if rest == home {
+        return Some("~".into());
+    }
+    let rest = if home.is_empty() {
+        rest
+    } else {
+        rest.strip_prefix(home)?.strip_prefix('\\')?
+    };
+    Some(format!("~/{}", rest.replace('\\', "/")))
 }
 
 /// `refuse_nonfinite_numbers`: where the data holds a number JSON does not have.
-fn nonfinite_places(data: &[(String, Val)]) -> Option<String> {
+pub(super) fn nonfinite_places(data: &[(String, Val)]) -> Option<String> {
     fn holds(value: &Val) -> bool {
         match value {
             Val::Float(f) => !f.is_finite(),
@@ -304,7 +354,10 @@ fn nonfinite_places(data: &[(String, Val)]) -> Option<String> {
 }
 
 /// `_atomic_write_json`: a private temporary file beside `path`, renamed over it.
-fn write_atomically(path: &Path, content: &str) -> Result<(), (std::io::Error, PathBuf)> {
+pub(super) fn write_atomically(
+    path: &Path,
+    content: &str,
+) -> Result<(), (std::io::Error, PathBuf)> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -337,11 +390,16 @@ fn write_atomically(path: &Path, content: &str) -> Result<(), (std::io::Error, P
 }
 
 /// `_config_write_lock`: the sidecar lock every writer of the file takes. Dropping it unlocks.
-struct Lock(#[allow(dead_code)] std::fs::File);
+pub struct Lock(#[allow(dead_code)] std::fs::File);
 
 impl Lock {
-    /// `None` when another process kept it for the whole budget.
-    fn take(path: &Path) -> Result<Option<Self>> {
+    /// The lock of `config`. `None` when another process kept it for the whole budget.
+    pub fn take(config: &Path, budget: Duration) -> Result<Option<Self>> {
+        let name = config.file_name().unwrap_or_default().to_string_lossy();
+        let path = &config.with_file_name(format!(".{name}.lock"));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| CoreError::os(&error, parent))?;
+        }
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -349,7 +407,7 @@ impl Lock {
         let file = options
             .open(path)
             .map_err(|error| CoreError::os(&error, path))?;
-        let deadline = Instant::now() + LOCK_BUDGET;
+        let deadline = Instant::now() + budget;
         let mut delay = Duration::from_millis(50);
         loop {
             match file.try_lock() {
@@ -366,6 +424,36 @@ impl Lock {
                     delay = (delay * 2).min(Duration::from_millis(500));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{under_home, under_windows_home};
+
+    #[test]
+    fn paths_under_home_are_saved_relative_to_it() {
+        let windows = [
+            (r"C:\Users\Me\notes\a", Some("~/notes/a")),
+            (r"c:\Users\Me\notes", Some("~/notes")),
+            (r"C:\Users\Me", Some("~")),
+            (r"C:\users\me\notes", None),
+            (r"C:\Users\Mental", None),
+            (r"D:\Users\Me\notes", None),
+            (r"C:notes", None),
+            (r"\\host\share\notes", None),
+        ];
+        for (path, want) in windows {
+            let found = under_windows_home(path, r"C:\Users\Me");
+            assert_eq!(found.as_deref(), want, "{path}");
+        }
+        let share = under_windows_home(r"\\HOST\share\me\a", r"\\host\share\me");
+        assert_eq!(share.as_deref(), Some("~/a"));
+        if cfg!(unix) {
+            assert_eq!(under_home("/h/me//a", "/h/me").as_deref(), Some("~/a"));
+            assert_eq!(under_home("/h/men", "/h/me"), None);
+            assert_eq!(under_home("a", "/h/me"), None);
         }
     }
 }

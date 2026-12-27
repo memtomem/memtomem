@@ -2,6 +2,7 @@
 //! CPython's `repr`, and the three output layouts (`model_dump_json`, `json.dumps`, `indent=2`).
 
 use crate::text::{float_repr, str_repr};
+use mm_core::pyjson::{self, Val};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -19,6 +20,25 @@ pub enum Json {
     Dict(Vec<(String, Json)>),
     /// Text that is already JSON in the target layout.
     Raw(Cow<'static, str>),
+}
+
+impl From<Val> for Json {
+    fn from(value: Val) -> Self {
+        match value {
+            Val::None => Json::Null,
+            Val::Bool(b) => Json::Bool(b),
+            Val::Int(n) => i64::try_from(n).map_or_else(|_| Json::Big(n.to_string()), Json::Int),
+            Val::Float(x) => Json::Float(x),
+            Val::Str(s) | Val::Path(s) => Json::Str(s),
+            Val::List(items) => Json::List(items.into_iter().map(Json::from).collect()),
+            Val::Dict(items) => {
+                let items = items.into_iter();
+                Json::Dict(items.map(|(key, value)| (key, value.into())).collect())
+            }
+            Val::Set(items) => Json::List(items.into_iter().map(Json::Str).collect()),
+            Val::Rule(rule) => pyjson::rule_dict(&rule).into(),
+        }
+    }
 }
 
 impl Json {

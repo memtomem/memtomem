@@ -13,6 +13,7 @@ pub mod structured;
 
 use crate::text::pyval::ParseError;
 use crate::text::{FileName, content_hash, newlines};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Why a file has no chunks here.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -97,6 +98,27 @@ pub struct Draft {
     pub source_read_only: bool,
     /// Microseconds since the epoch, from the entry's `> created:` line.
     pub entry_created_at: Option<i64>,
+    pub made: Made,
+}
+
+/// The place of a chunk among those this process made. Python dates a chunk when it makes the
+/// object, so the chunks of one file differ in time in the order they were cut, merged and split,
+/// and a recall lists them in it.
+#[derive(Debug, Clone, Copy)]
+pub struct Made(pub u64);
+
+impl Made {
+    fn now() -> Made {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        Made(COUNT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// It says nothing about what a chunk holds.
+impl PartialEq for Made {
+    fn eq(&self, _: &Made) -> bool {
+        true
+    }
 }
 
 pub const RAW_TEXT: &str = "raw_text";
@@ -123,6 +145,7 @@ impl Draft {
             retrieval_context: String::new(),
             source_read_only: false,
             entry_created_at: None,
+            made: Made::now(),
         }
     }
 
@@ -132,6 +155,7 @@ impl Draft {
             content_hash: content_hash(&content),
             content,
             line_map: None,
+            made: Made::now(),
             ..self.clone()
         }
     }
@@ -225,6 +249,27 @@ pub fn chunk_text(
     match budget {
         Some(budget) => bounded::bound_chunks(file, chunks, budget, false),
         None => Ok(chunks),
+    }
+}
+
+/// Why [`chunk_content`] leaves the text to Python, if it does. Reading a tokenizer costs more
+/// than everything else a hook does, so no tokens are counted for the kinds of file whose answer
+/// does not depend on them.
+pub fn refusal(
+    file: &FileName,
+    content: &str,
+    o: &ChunkOptions,
+    budget: Option<&bounded::TokenBudget>,
+) -> Option<String> {
+    let ext = file.suffix_lower();
+    let tried = match budget {
+        Some(_) if languages::is_code(&ext) => bounded::code_refusal(&ext, content),
+        Some(budget) if ext == ".json" => bounded::chunk_json(file, content, o, budget).map(drop),
+        _ => chunk_registered(file, content, o).map(drop),
+    };
+    match tried {
+        Err(ChunkError::Unsupported(why)) => Some(why),
+        _ => None,
     }
 }
 

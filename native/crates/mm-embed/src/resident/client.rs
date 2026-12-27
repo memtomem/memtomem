@@ -72,6 +72,16 @@ impl Client {
             .is_ok_and(|mut stream| self.exchange(&mut stream, &Request::Stop).is_ok())
     }
 
+    /// Sends a running process something that is not about its model. `None` when none runs or it
+    /// has no answer.
+    pub fn other(&self, body: &[u8]) -> Option<Vec<u8>> {
+        let mut stream = self.connect().ok()?;
+        match self.exchange(&mut stream, &Request::Other(body.to_vec())) {
+            Ok(Reply::Other(answer)) if !answer.is_empty() => Some(answer),
+            _ => None,
+        }
+    }
+
     fn connect(&self) -> io::Result<sys::Stream> {
         sys::connect(&self.files.dir, &self.files.key)
     }
@@ -271,6 +281,19 @@ impl ResidentEmbedder {
             identity,
             here: OnceLock::new(),
         })
+    }
+
+    /// Starts the process and has it load the model, without waiting for either to be ready for a
+    /// question. Nothing happens when one runs already, or when the model would be downloaded:
+    /// that is for the first question to do, which can tell its user.
+    pub fn prepare(&self) -> io::Result<()> {
+        let here = LocalEmbedder::new(self.settings.clone(), Box::new(|_, _, _| {}));
+        if !here.is_ok_and(|model| model.is_downloaded()) || self.client.connect().is_ok() {
+            return Ok(());
+        }
+        let mut stream = self.client.start()?;
+        self.client.exchange(&mut stream, &Request::Prepare)?;
+        Ok(())
     }
 
     pub fn client(&self) -> &Client {

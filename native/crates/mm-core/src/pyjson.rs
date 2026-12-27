@@ -181,18 +181,17 @@ pub fn loads_replacing(text: &str) -> Result<(Val, Option<&'static str>), JsonEr
             0,
         ));
     }
-    let mut parser = Parser {
-        text,
-        bytes: text.as_bytes(),
-        unsupported: None,
-    };
-    let start = parser.skip_space(0);
-    let (value, end) = parser.value(start, 0)?;
-    let end = parser.skip_space(end);
-    if end != text.len() {
-        return Err(decode_error("Extra data", text, end));
-    }
+    let mut parser = Parser::new(text);
+    let value = parser.whole()?;
     Ok((value, parser.unsupported))
+}
+
+/// `json.loads(text)` with an `object_pairs_hook` that refuses a key that comes twice in one
+/// object. `None` when the text is refused.
+pub fn loads_unique(text: &str) -> Option<Val> {
+    let mut parser = Parser::new(text);
+    let value = parser.whole().ok()?;
+    (!parser.repeats && !text.starts_with('\u{feff}')).then_some(value)
 }
 
 /// `at` is a byte offset at a character boundary, or one past it inside an escape.
@@ -211,11 +210,34 @@ struct Parser<'a> {
     bytes: &'a [u8],
     /// A value CPython holds and `Val` cannot. Reported only when the rest of the text parses.
     unsupported: Option<&'static str>,
+    /// Some object has a key twice.
+    repeats: bool,
 }
 
 type Parsed<T> = Result<(T, usize), JsonError>;
 
+impl<'a> Parser<'a> {
+    fn new(text: &'a str) -> Self {
+        Parser {
+            text,
+            bytes: text.as_bytes(),
+            unsupported: None,
+            repeats: false,
+        }
+    }
+}
+
 impl Parser<'_> {
+    fn whole(&mut self) -> Result<Val, JsonError> {
+        let start = self.skip_space(0);
+        let (value, end) = self.value(start, 0)?;
+        let end = self.skip_space(end);
+        if end != self.text.len() {
+            return Err(decode_error("Extra data", self.text, end));
+        }
+        Ok(value)
+    }
+
     fn skip_space(&self, mut at: usize) -> usize {
         while matches!(self.bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             at += 1;
@@ -314,6 +336,7 @@ impl Parser<'_> {
                 return self.fail("Expecting ':' delimiter", at);
             }
             let (value, end) = self.value(self.skip_space(at + 1), depth + 1)?;
+            self.repeats |= get(&items, &key).is_some();
             set(&mut items, &key, value);
             at = self.skip_space(end);
             match self.bytes.get(at) {

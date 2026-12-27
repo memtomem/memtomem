@@ -23,8 +23,13 @@ pub enum Request {
         query: String,
         documents: Vec<String>,
     },
+    /// Load the model; answered before that is done.
+    Prepare,
     Status,
     Stop,
+    /// For the program around this crate, which gives it its meaning.
+    #[serde(skip)]
+    Other(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +52,8 @@ pub enum Reply {
     Vectors(Vec<Vec<f32>>),
     Status(Status),
     Failed(EmbedError),
+    /// The answer to [`Request::Other`].
+    Other(Vec<u8>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,7 +95,7 @@ fn read_frame(input: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     if length == 0 || length > MAX_FRAME {
         return Err(invalid("message has an impossible length"));
     }
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(length.min(1 << 20));
     input.take(length as u64).read_to_end(&mut body)?;
     if body.len() != length {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -102,12 +109,16 @@ fn json(value: &impl Serialize) -> io::Result<Vec<u8>> {
 }
 
 pub fn send(out: &mut impl Write, request: &Request) -> io::Result<()> {
-    write_frame(out, b'?', &json(request)?)
+    match request {
+        Request::Other(body) => write_frame(out, b'x', body),
+        request => write_frame(out, b'?', &json(request)?),
+    }
 }
 
 pub fn receive(input: &mut impl Read) -> io::Result<Request> {
     match read_frame(input)? {
         (b'?', body) => Ok(serde_json::from_slice(&body)?),
+        (b'x', body) => Ok(Request::Other(body)),
         _ => Err(invalid("not a request")),
     }
 }
@@ -117,6 +128,7 @@ pub fn answer(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
         Reply::Working(progress) => write_frame(out, b'.', &json(progress)?),
         Reply::Warning(text) => write_frame(out, b'w', text.as_bytes()),
         Reply::Status(status) => write_frame(out, b's', &json(status)?),
+        Reply::Other(body) => write_frame(out, b'x', body),
         Reply::Vectors(rows) => {
             let width = rows.first().map_or(0, Vec::len);
             if rows.iter().any(|row| row.len() != width) {
@@ -145,6 +157,7 @@ pub fn hear(input: &mut impl Read) -> io::Result<Reply> {
         b'.' => Reply::Working(serde_json::from_slice(&body)?),
         b'w' => Reply::Warning(String::from_utf8_lossy(&body).into_owned()),
         b's' => Reply::Status(serde_json::from_slice(&body)?),
+        b'x' => Reply::Other(body),
         b'v' => {
             let (width, data) = body
                 .split_first_chunk::<4>()

@@ -23,7 +23,8 @@ NATIVE = Path(__file__).resolve().parent.parent
 TEXTS = NATIVE / "release" / "licenses"
 LICENCE_FILE = re.compile(r"^(licen[cs]e|copying|notice|copyright|unlicense)", re.IGNORECASE)
 # Crates published without their licence file; the texts come from the tag of the same release.
-KEPT = {"rustpython-ruff_": "ruff"} | {
+# The objc2 crates name MIT there without its text, which their repository holds since ee9a7ada2.
+KEPT = {"rustpython-ruff_": "ruff", "objc2-": "objc2"} | {
     name: name
     for name in (
         "tree-sitter-cpp",
@@ -69,7 +70,10 @@ def texts(package):
                 files = {TEXTS / name}
     if not files:
         sys.exit(f"no licence text for {package['name']} {package['version']}")
-    return [p.read_text("utf-8", "replace").strip() for p in sorted(files)]
+    found = [p.read_text("utf-8", "replace").strip() for p in sorted(files)]
+    if not all(found):
+        sys.exit(f"an empty licence text for {package['name']} {package['version']}")
+    return found
 
 
 def html_text(path):

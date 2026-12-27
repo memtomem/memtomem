@@ -55,6 +55,77 @@ pub enum LockFailure {
     Other(String),
 }
 
+/// Why the source of a chunk was not rewritten. Nothing was written, but for `Write`.
+#[derive(Debug)]
+pub enum RewriteError<E> {
+    /// The path is gone, or a directory above it.
+    Removed(String),
+    /// Something else answers to the path.
+    Replaced(String),
+    /// Of a size, or with a number of names, that is not written in place.
+    Refused(String),
+    NotUtf8,
+    /// The caller's own reason.
+    Edit(E),
+    Open(std::io::Error),
+    /// The file may hold part of the result.
+    Write(std::io::Error),
+}
+
+/// What an in-place rewrite read and wrote, as the indexer reads text.
+pub struct Rewritten {
+    pub base: String,
+    pub result: String,
+}
+
+/// `RestoreOutcome`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restored {
+    Yes,
+    Unverified,
+    Removed,
+    Replaced,
+    Failed,
+}
+
+/// The locks of a source that is there already.
+pub enum Present<T> {
+    Done(T),
+    /// Another process kept a lock for longer than the time limit.
+    Busy,
+    Other(String),
+}
+
+/// `hard_linked_source_detail`.
+fn hard_linked(names: u64) -> String {
+    format!(
+        "source_hard_linked: the source file has {names} hard-linked names, and memtomem does not \
+         keep writes through different names from overwriting each other, so nothing was written. \
+         Keep one name and remove the others, then retry through the name you kept; if the \
+         entries to change were indexed under a removed name, reindex the kept name first."
+    )
+}
+
+/// `source_too_large_detail`.
+pub fn too_large_to_rewrite() -> String {
+    format!(
+        "source_too_large: the source file is larger than the indexer reads (max {} MB), so it \
+         cannot be rewritten from here and was left as it is. Split the file, reindex the parts, \
+         then find the entry again.",
+        MAX_BYTES / 1024 / 1024
+    )
+}
+
+/// `rewrite_too_large_detail`.
+fn result_too_large() -> String {
+    format!(
+        "source_too_large: this change would make the source file larger than the indexer reads \
+         (max {} MB), so nothing was written. A shorter change can be made; to add more, split \
+         the file first and reindex the parts.",
+        MAX_BYTES / 1024 / 1024
+    )
+}
+
 /// `_MAX_INDEX_FILE_BYTES`.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -87,20 +158,25 @@ pub fn on_disk(text: &str) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-pub use unix::{Locked, append, lock, read};
+pub use unix::{Locked, append, in_turn, lock, lock_present, read, restore, rewrite};
 
 #[cfg(not(unix))]
-pub use elsewhere::{Locked, append, lock, read};
+pub use elsewhere::{Locked, append, in_turn, lock, lock_present, read, restore, rewrite};
 
 #[cfg(unix)]
 mod unix {
-    use super::{AppendError, Identity, Judged, LockFailure, ReadError, on_disk, size_refusal};
+    use super::{
+        AppendError, Identity, Judged, LockFailure, MAX_BYTES, Present, ReadError, Restored,
+        RewriteError, Rewritten, hard_linked, on_disk, result_too_large, size_refusal,
+        too_large_to_rewrite,
+    };
+    use crate::add::write::fault;
     use crate::engine::locks;
     use mm_core::paths::{fold_path_form, resolve};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::ffi::{CString, OsStr};
     use std::fs::{File, Metadata, OpenOptions, TryLockError};
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read, Seek, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -368,14 +444,7 @@ mod unix {
         };
         let found = file.metadata().map_err(AppendError::Open)?;
         if found.nlink() > 1 {
-            return Err(AppendError::Refused(format!(
-                "source_hard_linked: the source file has {} hard-linked names, and memtomem does \
-                 not keep writes through different names from overwriting each other, so nothing \
-                 was written. Keep one name and remove the others, then retry through the name \
-                 you kept; if the entries to change were indexed under a removed name, reindex \
-                 the kept name first.",
-                found.nlink()
-            )));
+            return Err(AppendError::Refused(hard_linked(found.nlink())));
         }
         if let Some(refusal) = size_refusal(found.len(), size) {
             return Err(AppendError::Refused(refusal));
@@ -392,6 +461,17 @@ mod unix {
         let turns = turns.get_or_insert_default();
         turns.retain(|_, held| Arc::strong_count(held) > 1);
         Arc::clone(turns.entry(path.to_owned()).or_default())
+    }
+
+    /// `f` while no other change of these files runs in this process. A change takes one file and
+    /// no second, so taking many in their order cannot wait in a circle.
+    pub fn in_turn<T>(paths: &BTreeSet<PathBuf>, f: impl FnOnce() -> T) -> T {
+        let turns: Vec<_> = paths.iter().map(|path| turn(path)).collect();
+        let _turns: Vec<_> = turns
+            .iter()
+            .map(|turn| turn.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect();
+        f()
     }
 
     /// Proof that both of the file's locks are held.
@@ -442,18 +522,143 @@ mod unix {
         }
         Ok(f(&Locked(())))
     }
+
+    /// `async_memory_file_lock` around `f`, which is told whether the lock beside the file is
+    /// held: there is none once the directory is gone, and none is made then. Without it `f`
+    /// may not write to the file.
+    pub fn lock_present<T>(path: &Path, f: impl FnOnce(bool) -> T) -> Present<T> {
+        let Ok(source) = resolve(path) else {
+            return Present::Other(format!("could not resolve {}", path.display()));
+        };
+        let turn = turn(&source);
+        let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + BUDGET;
+        let failed = |e| match e {
+            locks::LockError::Timeout(_) => Present::Busy,
+            locks::LockError::Io(why) => Present::Other(why),
+        };
+        let _runtime = match locks::detached(&source, deadline) {
+            Ok(held) => held,
+            Err(e) => return failed(e),
+        };
+        match locks::sidecar(&locks::sidecar_path(&source), deadline) {
+            Ok(locks::Sidecar::Held(_held)) => Present::Done(f(true)),
+            Ok(_) if source.parent().is_some_and(Path::is_dir) => Present::Other(format!(
+                "the directory of {} was replaced while its lock was taken",
+                source.display()
+            )),
+            Ok(_) => Present::Done(f(false)),
+            Err(e) => failed(e),
+        }
+    }
+
+    /// `_rewrite_in_place`: `edit` gets the text and gives the new one. The file is opened, not
+    /// made, and must be the one that was judged.
+    pub fn rewrite<E>(
+        path: &Path,
+        expected: Option<Identity>,
+        edit: impl FnOnce(&str) -> Result<String, E>,
+    ) -> Result<Rewritten, RewriteError<E>> {
+        let shown = path.display();
+        let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(e) if has_errno(&e, &[libc::ENOENT, libc::ENOTDIR]) => {
+                return Err(RewriteError::Removed(format!(
+                    "{shown} was removed before the edit was written; nothing was recreated"
+                )));
+            }
+            Err(e) if has_errno(&e, &[libc::EISDIR]) || path.is_dir() => {
+                return Err(RewriteError::Replaced(format!(
+                    "{shown} is a directory, not the file that was read; nothing was written"
+                )));
+            }
+            Err(e) if has_errno(&e, &[libc::ENXIO, libc::ELOOP]) => {
+                return Err(RewriteError::Replaced(format!(
+                    "{shown} is no longer a regular file; nothing was written"
+                )));
+            }
+            Err(e) => return Err(RewriteError::Open(e)),
+        };
+        let found = file.metadata().map_err(RewriteError::Open)?;
+        if !found.is_file() || expected.is_some() && identity(&found) != expected {
+            return Err(RewriteError::Replaced(format!(
+                "{shown} is no longer the file that was read; nothing was written"
+            )));
+        }
+        if found.nlink() > 1 {
+            return Err(RewriteError::Refused(hard_linked(found.nlink())));
+        }
+        let mut data = Vec::new();
+        if found.len() <= MAX_BYTES {
+            let mut limited = (&file).take(MAX_BYTES + 1);
+            limited.read_to_end(&mut data).map_err(RewriteError::Open)?;
+        }
+        if found.len().max(data.len() as u64) > MAX_BYTES {
+            return Err(RewriteError::Refused(too_large_to_rewrite()));
+        }
+        if std::str::from_utf8(&data).is_err() {
+            return Err(RewriteError::NotUtf8);
+        }
+        let base = crate::text::indexer_text(&data);
+        let result = edit(&base).map_err(RewriteError::Edit)?;
+        let bytes = on_disk(&result);
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(RewriteError::Refused(result_too_large()));
+        }
+        let written = file.rewind().and_then(|()| file.set_len(0)).and_then(|()| {
+            fault("truncated");
+            file.write_all(&bytes)
+        });
+        written.map_err(RewriteError::Write)?;
+        Ok(Rewritten { base, result })
+    }
+
+    /// `restore_pre_image_quietly`. It makes nothing and never fails.
+    pub fn restore(path: &Path, before: &Judged) -> Restored {
+        let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(e) if has_errno(&e, &[libc::ENOENT, libc::ENOTDIR]) => return Restored::Removed,
+            Err(e) if has_errno(&e, &[libc::EISDIR]) || path.is_dir() => {
+                return Restored::Replaced;
+            }
+            Err(_) => return Restored::Failed,
+        };
+        let Ok(found) = file.metadata() else {
+            return Restored::Failed;
+        };
+        if !found.is_file() || before.identity.is_some() && identity(&found) != before.identity {
+            return Restored::Replaced;
+        }
+        if found.nlink() > 1 {
+            return Restored::Failed;
+        }
+        match file.set_len(0).and_then(|()| file.write_all(&before.data)) {
+            Err(_) => Restored::Failed,
+            Ok(()) if before.identity.is_none() => Restored::Unverified,
+            Ok(()) => Restored::Yes,
+        }
+    }
 }
 
 /// Without directory descriptors the guarantees above need another implementation. There is none
 /// yet, so the lock is refused and the caller hands the write to Python.
 #[cfg(not(unix))]
 mod elsewhere {
-    use super::{AppendError, Identity, Judged, LockFailure, ReadError};
-    use std::path::Path;
+    use super::{
+        AppendError, Identity, Judged, LockFailure, Present, ReadError, Restored, RewriteError,
+        Rewritten,
+    };
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
 
     const WHY: &str = "adding an entry on this platform is not in the native program yet";
 
     pub struct Locked(());
+
+    /// No file is changed here, so there is nobody to wait for.
+    pub fn in_turn<T>(_: &BTreeSet<PathBuf>, f: impl FnOnce() -> T) -> T {
+        f()
+    }
 
     pub fn lock<T>(_: &Path, _: impl FnOnce(&Locked) -> T) -> Result<T, LockFailure> {
         Err(LockFailure::Other(WHY.into()))
@@ -465,5 +670,44 @@ mod elsewhere {
 
     pub fn append(_: &Path, _: &str, _: &Judged) -> Result<Option<Identity>, AppendError> {
         Err(AppendError::Open(std::io::Error::other(WHY)))
+    }
+
+    pub fn lock_present<T>(_: &Path, _: impl FnOnce(bool) -> T) -> Present<T> {
+        Present::Other(WHY.into())
+    }
+
+    pub fn rewrite<E>(
+        _: &Path,
+        _: Option<Identity>,
+        _: impl FnOnce(&str) -> Result<String, E>,
+    ) -> Result<Rewritten, RewriteError<E>> {
+        Err(RewriteError::Open(std::io::Error::other(WHY)))
+    }
+
+    pub fn restore(_: &Path, _: &Judged) -> Restored {
+        Restored::Failed
+    }
+}
+
+#[cfg(all(test, unix))]
+mod turns {
+    use super::in_turn;
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_change_of_many_files_waits_for_the_one_under_way() {
+        let one = BTreeSet::from(["/turns/a.md".into()]);
+        let many = BTreeSet::from(["/turns/a.md".into(), "/turns/b.md".into()]);
+        let (send, receive) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let waited = in_turn(&one, || {
+                scope.spawn(|| in_turn(&many, || send.send(()).unwrap()));
+                receive.recv_timeout(Duration::from_millis(200)).is_err()
+            });
+            assert!(waited);
+            assert!(receive.recv_timeout(Duration::from_secs(10)).is_ok());
+        });
     }
 }

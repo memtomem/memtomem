@@ -1,0 +1,26 @@
+Usage: {prog} setup [OPTIONS]
+
+  Set up memtomem without questions, connect your agents, and check it works.
+
+Options:
+  --preset [minimal|english]  Search setup for a new store: english (keyword
+                              and semantic search; downloads a model of about
+                              490 MB) or minimal (keyword search). Default:
+                              english. An existing store keeps its settings,
+                              except that english adds the model to one with
+                              keyword search.
+  --memory-dir TEXT           Notes directory for a new store.
+  --agents / --no-agents      Connect the coding agents found on this machine.
+  --undo                      Remove the memtomem entry mm setup added to an
+                              agent's settings file. For an agent it connected
+                              through that agent's own command, print the
+                              command for you to run. Memories and settings
+                              are kept.
+  -h, --help                  Show this message and exit.
+
+  Examples:
+
+    mm setup                    # store, memories, agents, check
+    mm setup --preset minimal   # keyword search, no model download
+    mm setup --preset english   # add semantic search to a keyword store
+    mm setup --undo             # remove its entries from agent settings

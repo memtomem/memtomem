@@ -144,8 +144,15 @@ impl ResidentOptions {
 
     /// Starts the running executable again as `<exe> <args>`.
     pub fn current_exe(args: &[&str]) -> std::io::Result<Self> {
+        let mut program = std::env::current_exe()?;
+        // Linux says so of a program that was replaced while it runs. The new one is at the path.
+        if cfg!(target_os = "linux")
+            && let Some(path) = program.to_str().and_then(|p| p.strip_suffix(" (deleted)"))
+        {
+            program = path.into();
+        }
         Ok(Self {
-            program: std::env::current_exe()?,
+            program,
             args: args.iter().map(|a| a.to_string()).collect(),
             runtime_dir: None,
             idle_exit: Self::DEFAULT_IDLE,

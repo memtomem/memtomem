@@ -1,21 +1,22 @@
 //! One server process: which calls it answers itself, which go to Python, and what it holds
 //! while its store is open.
 
-use crate::args;
+use crate::args::{self, Unfit};
 use crate::backend::{Answer, Backend, Cancel, Duties, Failure, Undone};
 use crate::dates::DateTime;
 use crate::forward::{Forwarder, Reply, Ticket};
-use crate::instance::{self, Barrier, Claims, Registered};
 use crate::json::Json;
+use crate::state::{Ambient, State};
 use crate::surface::{Exposure, surface};
 use crate::tools::{self, Context, ResourceError, meta};
-use std::path::PathBuf;
+use mm_core::instance::{self, Barrier, Claims, Registered};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Actions that leave something in the memory of the process that ran them: a session, the
-/// current namespace, a bound project, a changed setting. After one of them only the Python
-/// server knows where a note belongs or what a caller may read, so it answers every call.
+/// current namespace, a bound project, a changed setting. After the Python server ran one, only
+/// it knows where a note belongs or what a caller may read, so it answers every call.
 const STATEFUL: &[&str] = &[
     "config",
     "embedding_reset",
@@ -24,6 +25,37 @@ const STATEFUL: &[&str] = &[
     "reset",
     "session_end",
     "session_start",
+];
+
+/// Calls that add chunks and can be told the namespace to add them to.
+const NAMES_ITS_NAMESPACE: &[&str] = &["batch_add", "fetch", "mem_add", "procedure_save"];
+/// Calls that add chunks where the session's agent says, with no argument to say it with.
+const ADDS_WITHOUT_NAMING: &[&str] = &[
+    "candidate_review",
+    "mem_index",
+    "reflect_save",
+    "scratch_promote",
+];
+/// Calls that change chunks and leave no event of their own in a session (`untracked_write`), and
+/// those whose event the Python server cannot write into a session it does not know.
+const UNTRACKED: &[&str] = &[
+    "agent_share",
+    "cleanup_orphans",
+    "consolidate_apply",
+    "decay_expire",
+    "decision_record",
+    "dedup_merge",
+    "dedup_remove",
+    "delete",
+    "edit",
+    "hermes_mirror_apply",
+    "import",
+    "import_notion",
+    "import_obsidian",
+    "ingest",
+    "ns_assign",
+    "ns_delete",
+    "ns_rename",
 ];
 
 /// Where calls go, given the state above.
@@ -52,8 +84,9 @@ struct Open {
 pub struct Server {
     backend: Arc<dyn Backend>,
     pub exposure: Exposure,
-    forwarder: Forwarder,
+    forwarder: Arc<Forwarder>,
     home: Arc<AtomicU8>,
+    state: Arc<State>,
     open: Mutex<Option<Open>>,
     claims: Mutex<Option<Claims>>,
     mismatch_announced: AtomicBool,
@@ -84,8 +117,38 @@ pub enum Route {
 }
 
 pub enum Work {
-    Tool(&'static str, args::Args, Vec<(String, Json)>),
+    Call(Call),
     Resource(String),
+}
+
+pub struct Call {
+    run: Run,
+    /// The tool the client named, and its arguments as they came.
+    tool: &'static str,
+    given: Vec<(String, Json)>,
+    args: args::Args,
+    ambient: Ambient,
+}
+
+#[derive(Clone, Copy)]
+enum Run {
+    Core(&'static str),
+    Action(&'static str),
+}
+
+impl Run {
+    fn name(self) -> &'static str {
+        match self {
+            Run::Core(name) | Run::Action(name) => name,
+        }
+    }
+}
+
+impl Work {
+    /// Changes what the calls after it see, so they may not start before it is done.
+    pub fn is_in_order(&self) -> bool {
+        matches!(self, Work::Call(Call { run: Run::Action(name), .. }) if STATEFUL.contains(name))
+    }
 }
 
 pub fn error(code: i64, message: &str, data: Option<Json>) -> Json {
@@ -111,8 +174,9 @@ impl Server {
         Server {
             backend,
             exposure,
-            forwarder: Forwarder::new(python, lost),
+            forwarder: Arc::new(Forwarder::new(python, lost)),
             home,
+            state: Arc::default(),
             open: Mutex::new(None),
             claims: Mutex::new(None),
             mismatch_announced: AtomicBool::new(false),
@@ -123,7 +187,7 @@ impl Server {
     /// leaves both to the Python server.
     pub fn claim(&self, started: &DateTime) -> std::io::Result<()> {
         if let Some(store) = self.backend.store_path() {
-            let claims = instance::claim_store(Some(&store), started)?;
+            let claims = instance::claim_store(Some(&store), &started.isoformat())?;
             *self.claims.lock().unwrap_or_else(PoisonError::into_inner) = Some(claims);
         }
         Ok(())
@@ -131,8 +195,17 @@ impl Server {
 
     /// Close what the process holds, in the order Python closes it.
     pub fn close(&self) {
+        self.backend.stop();
         *self.open.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *self.claims.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Opens the store before the first call when the backend has work to do by then.
+    pub fn open_early(&self) {
+        if self.backend.opens_early() && self.at(home::HERE) {
+            // The call that needs the store meets the same failure and answers with it.
+            let _ = self.open_store();
+        }
     }
 
     fn open_store(&self) -> Answer<()> {
@@ -257,7 +330,9 @@ impl Server {
 
     fn status_warnings(&self) -> Vec<Json> {
         let mut out = Vec::new();
-        out.extend(self.concurrent_writers());
+        let child = self.forwarder.pid().map(u64::from);
+        let store = self.backend.open_path();
+        out.extend(store.and_then(|store| concurrent_writers(&store, child)));
         for duty in self.missing_duties() {
             out.push(Json::dict([
                 ("kind", Json::str(duty.kind)),
@@ -266,57 +341,6 @@ impl Server {
             ]));
         }
         out
-    }
-
-    /// `_collect_concurrent_writers`. The Python server this one started is part of it.
-    fn concurrent_writers(&self) -> Option<Json> {
-        let mut found = instance::live_instances(&self.backend.open_path()?)?;
-        let child = self.forwarder.pid().map(u64::from);
-        found.retain(|e| Some(e.pid) != child);
-        found.dedup_by(|a, b| a.procid == b.procid);
-        let web = instance::web_ui();
-        let before = found.len();
-        found.retain(|e| {
-            Some((e.pid, e.procid.as_str())) != web.as_ref().map(|(p, i)| (*p, i.as_str()))
-        });
-        let web = web.filter(|_| found.len() < before);
-        if found.len() < 2 {
-            return None;
-        }
-        let pids: Vec<String> = found.iter().map(|e| e.pid.to_string()).collect();
-        let mut detail = format!(
-            "{} live memtomem-server processes (pids {}) have this store open. Expected when \
-             multiple editor sessions are open; with a single session it often means one client \
-             has two memtomem registrations (e.g. manual + plugin).",
-            found.len(),
-            pids.join(", ")
-        );
-        if let Some((pid, _)) = web {
-            detail += &format!(" The Web UI (pid {pid}) also has it open.");
-        }
-        let same_parent = found.iter().all(|e| e.ppid == found[0].ppid);
-        if same_parent {
-            detail += " All entries recorded the same parent PID.";
-        }
-        let mut items = vec![
-            ("kind".to_owned(), Json::str("concurrent_server_writers")),
-            ("detail".to_owned(), Json::Str(detail)),
-            (
-                "fix".to_owned(),
-                Json::str(
-                    "If unintended, keep exactly one memtomem registration in your MCP client and \
-                     restart it — see the coexistence guide.",
-                ),
-            ),
-            (
-                "doc".to_owned(),
-                Json::str("docs/guides/mcp-clients.md#one-server-at-a-time"),
-            ),
-        ];
-        if same_parent {
-            items.push(("same_parent".into(), Json::str("true")));
-        }
-        Some(Json::Dict(items))
     }
 
     /// Route `tools/call`. Runs on the reading thread, so that calls after a stateful one go
@@ -340,16 +364,40 @@ impl Server {
             Some(Ok(args)) => args,
             None => {
                 let action = tool.name.strip_prefix("mem_").unwrap_or(&tool.name);
-                return self.run_action(&tool.name, action, given, finish);
+                if !self.runs_here(action) {
+                    return Route::Sent(self.leave(&tool.name, action, given, finish));
+                }
+                return match args::check(tool, &given) {
+                    Ok(args) => self.work_on(Run::Action(action), &tool.name, args, given, finish),
+                    Err(text) => {
+                        finish(Outcome::Refused(text));
+                        Route::Sent(None)
+                    }
+                };
             }
         };
         if name == "mem_do" {
-            return match meta::mem_do(&args) {
+            let action = match meta::mem_do(&args) {
                 meta::Do::Reply(text) => {
+                    finish(Outcome::Text(text));
+                    return Route::Sent(None);
+                }
+                meta::Do::Run(action) => action,
+            };
+            let run = &action.name;
+            if !self.runs_here(run) {
+                return Route::Sent(self.leave(&tool.name, run, given, finish));
+            }
+            let params = args.dict("params").unwrap_or_default();
+            return match args::for_action(action, params) {
+                Ok(args) => self.work_on(Run::Action(run), &tool.name, args, given, finish),
+                Err(Unfit::Reply(text)) => {
                     finish(Outcome::Text(text));
                     Route::Sent(None)
                 }
-                meta::Do::Run(action) => self.run_action(name, action, given, finish),
+                Err(Unfit::Python(why)) => {
+                    Route::Sent(self.hand_over(&tool.name, run, given, &why, finish))
+                }
             };
         }
         let webhook = self.forwarder.available()
@@ -360,28 +408,80 @@ impl Server {
             return Route::Sent(None);
         }
         if !self.at(home::HERE) || webhook {
-            return Route::Sent(self.forward_tool(&tool.name, given, finish));
+            return Route::Sent(self.leave(&tool.name, &tool.name, given, finish));
         }
-        Route::Work(Work::Tool(&tool.name, args, given), finish)
+        self.work_on(Run::Core(&tool.name), &tool.name, args, given, finish)
     }
 
-    fn run_action(
+    fn runs_here(&self, action: &str) -> bool {
+        self.at(home::HERE) && tools::is_native(action)
+    }
+
+    fn work_on(
         &self,
-        tool: &str,
-        action: &str,
+        run: Run,
+        tool: &'static str,
+        args: args::Args,
         given: Vec<(String, Json)>,
         finish: Finish,
     ) -> Route {
-        if !self.forwarder.available() {
-            finish(Outcome::Text(no_python(action)));
-            return Route::Sent(None);
+        let writes = matches!(run.name(), "mem_add" | "mem_index" | "batch_add");
+        let call = Call {
+            run,
+            tool,
+            given,
+            args,
+            ambient: self.state.ambient(writes),
+        };
+        Route::Work(Work::Call(call), finish)
+    }
+
+    /// A call this process cannot answer after all: Python's answer, or `why` without one.
+    fn hand_over(
+        &self,
+        tool: &str,
+        name: &str,
+        given: Vec<(String, Json)>,
+        why: &str,
+        finish: Finish,
+    ) -> Option<Ticket> {
+        if self.forwarder.available() {
+            return self.leave(tool, name, given, finish);
         }
-        if !STATEFUL.contains(&action) {
+        finish(Outcome::Text(format!(
+            "Error: {name}: {why}. {PYTHON_HELP}"
+        )));
+        None
+    }
+
+    /// Send a call to the Python server. `name` is the action, or the tool of a core call.
+    fn leave(
+        &self,
+        tool: &str,
+        name: &str,
+        given: Vec<(String, Json)>,
+        finish: Finish,
+    ) -> Option<Ticket> {
+        if !self.forwarder.available() {
+            finish(Outcome::Text(no_python(name)));
+            return None;
+        }
+        if !STATEFUL.contains(&name) {
             if self.at(home::LOST) {
                 finish(Outcome::Text(LOST.into()));
-                return Route::Sent(None);
+                return None;
             }
-            return Route::Sent(self.forward_tool(tool, given, finish));
+            return match self.carry_session(tool, name, given, finish) {
+                Ok((given, finish)) => self.forward_tool(tool, given, finish),
+                Err(finish) => {
+                    finish(Outcome::Text(session_stays(name)));
+                    None
+                }
+            };
+        }
+        if self.at(home::HERE) && self.state.session().is_some() {
+            finish(Outcome::Text(session_stays(name)));
+            return None;
         }
         self.delegate();
         let home = Arc::clone(&self.home);
@@ -392,7 +492,77 @@ impl Server {
             }
             finish(outcome);
         });
-        Route::Sent(self.forward_tool(tool, given, arrived))
+        self.forward_tool(tool, given, arrived)
+    }
+
+    /// The Python server does not know a session that was opened here. What the session does for
+    /// a call is done to the call instead: its agent's namespace is named in it, and the session
+    /// is told that its record is short. `Err` when a call cannot name the namespace.
+    fn carry_session(
+        &self,
+        tool: &str,
+        name: &str,
+        mut given: Vec<(String, Json)>,
+        finish: Finish,
+    ) -> Result<(Vec<(String, Json)>, Finish), Finish> {
+        let ambient = self.state.ambient(false);
+        if !self.at(home::HERE) || ambient.session.is_none() {
+            return Ok((given, finish));
+        }
+        let names = NAMES_ITS_NAMESPACE.contains(&name);
+        let agent = ambient.agent_namespace();
+        if agent.is_some() && !names && ADDS_WITHOUT_NAMING.contains(&name) {
+            return Err(finish);
+        }
+        if let Some(agent) = agent.filter(|_| names) {
+            let params = if tool == "mem_do" {
+                let params = given.iter_mut().find(|(key, _)| key == "params");
+                params.and_then(|(_, params)| match params {
+                    Json::Dict(items) => Some(items),
+                    _ => None,
+                })
+            } else {
+                Some(&mut given)
+            };
+            if let Some(params) = params {
+                let named = |v: &Json| !v.is_null() && v.as_str() != Some("");
+                let own = params.iter().any(|(k, v)| k == "namespace" && named(v));
+                if !own {
+                    params.retain(|(k, _)| k != "namespace");
+                    params.push(("namespace".into(), Json::Str(agent)));
+                }
+            }
+        }
+        let changes = names || ADDS_WITHOUT_NAMING.contains(&name) || UNTRACKED.contains(&name);
+        let Some(session) = changes.then(|| self.state.begin_untracked()).flatten() else {
+            return Ok((given, finish));
+        };
+        let (state, backend) = (Arc::clone(&self.state), Arc::clone(&self.backend));
+        let told = move |outcome| {
+            if let Ok(store) = backend.store() {
+                state.mark_incomplete(store, &session);
+            }
+            state.end_untracked(&session);
+            finish(outcome);
+        };
+        Ok((given, Box::new(told)))
+    }
+
+    /// The project and the namespace that were set here, as the calls that set them.
+    fn state_to_carry(&self) -> Vec<Json> {
+        let call = |action: &str, key: &str, value: String| {
+            let params = Json::dict([(key, Json::Str(value))]);
+            let given = Json::dict([("action", Json::str(action)), ("params", params)]);
+            Json::dict([("name", Json::str("mem_do")), ("arguments", given)])
+        };
+        if self.at(home::THERE) {
+            return Vec::new();
+        }
+        let bound = self.backend.bound_project();
+        let bound = bound.map(|root| call("project_bind", "project_root", root));
+        let namespace = self.state.namespace();
+        let namespace = namespace.map(|name| call("ns_set", "namespace", name));
+        namespace.into_iter().chain(bound).collect()
     }
 
     fn forward_tool(
@@ -411,7 +581,8 @@ impl Server {
                 Reply::Lost(why) => Outcome::Text(format!("Error (retryable): {why}")),
             });
         };
-        self.forwarder.request("tools/call", params, Box::new(done))
+        let before = self.state_to_carry();
+        send_after(&self.forwarder, before, params, Box::new(done))
     }
 
     pub fn read(&self, uri: &str, finish: Finish) -> Route {
@@ -443,28 +614,39 @@ impl Server {
     pub fn work(&self, work: Work, cancel: &Cancel, finish: Finish, sent: &dyn Fn(Ticket)) {
         let open = || self.open_store();
         let warnings = || self.status_warnings();
+        let ambient = match &work {
+            Work::Call(call) => call.ambient.clone(),
+            Work::Resource(_) => self.state.ambient(false),
+        };
         let cx = Context {
             backend: &*self.backend,
             cancel,
             open: &open,
             mismatch_announced: &self.mismatch_announced,
             status_warnings: &warnings,
+            state: &self.state,
+            ambient: &ambient,
         };
         match work {
-            Work::Tool(name, args, given) => {
-                match tools::call(name, &args, &cx).unwrap_or_else(|| {
+            Work::Call(call) => {
+                let name = call.run.name();
+                let done = match call.run {
+                    Run::Core(name) => tools::call(name, &call.args, &cx),
+                    Run::Action(name) => tools::action(name, &call.args, &cx),
+                };
+                match done.unwrap_or_else(|| {
                     Err(Failure::NotServed(format!(
                         "{name} is not built into this server"
                     )))
                 }) {
                     Ok(text) => finish(Outcome::Text(text)),
-                    Err(Failure::NotServed(_)) if self.forwarder.available() => {
-                        self.forward_tool(name, given, finish).inspect(|t| sent(*t));
-                    }
                     Err(Failure::NotServed(why)) => {
-                        finish(Outcome::Text(format!(
-                            "Error: {name}: {why}. {PYTHON_HELP}"
-                        )));
+                        self.hand_over(call.tool, name, call.given, &why, finish)
+                            .inspect(|t| sent(*t));
+                    }
+                    // `mem_do` takes a `TypeError` for one about the parameters it passed on.
+                    Err(Failure::Type(why)) if call.tool == "mem_do" => {
+                        finish(Outcome::Text(args::bad_parameter(name, &why)));
                     }
                     Err(failure) => finish(Outcome::Text(failure.reply())),
                 }
@@ -488,6 +670,99 @@ impl Server {
     pub fn cancel_forwarded(&self, ticket: Ticket) {
         self.forwarder.cancel(ticket);
     }
+}
+
+/// `_collect_concurrent_writers`. `child` is the Python server that the
+/// asking one started, and a part of it.
+pub fn concurrent_writers(store: &Path, child: Option<u64>) -> Option<Json> {
+    let mut found = instance::live_instances(store)?;
+    found.retain(|e| Some(e.pid) != child);
+    found.dedup_by(|a, b| a.procid == b.procid);
+    let web = instance::web_ui();
+    let before = found.len();
+    found.retain(|e| {
+        Some((e.pid, e.procid.as_str())) != web.as_ref().map(|(p, i)| (*p, i.as_str()))
+    });
+    let web = web.filter(|_| found.len() < before);
+    if found.len() < 2 {
+        return None;
+    }
+    let pids: Vec<String> = found.iter().map(|e| e.pid.to_string()).collect();
+    let mut detail = format!(
+        "{} live memtomem-server processes (pids {}) have this store open. Expected when \
+         multiple editor sessions are open; with a single session it often means one client \
+         has two memtomem registrations (e.g. manual + plugin).",
+        found.len(),
+        pids.join(", ")
+    );
+    if let Some((pid, _)) = web {
+        detail += &format!(" The Web UI (pid {pid}) also has it open.");
+    }
+    let same_parent = found.iter().all(|e| e.ppid == found[0].ppid);
+    if same_parent {
+        detail += " All entries recorded the same parent PID.";
+    }
+    let mut items = vec![
+        ("kind".to_owned(), Json::str("concurrent_server_writers")),
+        ("detail".to_owned(), Json::Str(detail)),
+        (
+            "fix".to_owned(),
+            Json::str(
+                "If unintended, keep exactly one memtomem registration in your MCP client and \
+                 restart it — see the coexistence guide.",
+            ),
+        ),
+        (
+            "doc".to_owned(),
+            Json::str("docs/guides/mcp-clients.md#one-server-at-a-time"),
+        ),
+    ];
+    if same_parent {
+        items.push(("same_parent".into(), Json::str("true")));
+    }
+    Some(Json::Dict(items))
+}
+
+/// One request after the other: the Python server runs the calls of a client side by side.
+fn send_after(
+    forwarder: &Arc<Forwarder>,
+    mut before: Vec<Json>,
+    params: Json,
+    done: Box<dyn FnOnce(Reply) + Send>,
+) -> Option<Ticket> {
+    let Some(first) = before.pop() else {
+        return forwarder.request("tools/call", params, done);
+    };
+    let again = Arc::clone(forwarder);
+    let next = move |reply| {
+        let refused = match &reply {
+            Reply::Result(result) => is_error_text(result),
+            Reply::Error(_) | Reply::Lost(_) => true,
+        };
+        if refused {
+            return done(reply);
+        }
+        send_after(&again, before, params, done);
+    };
+    forwarder.request("tools/call", first, Box::new(next))
+}
+
+/// Whether a tool's reply is one of memtomem's `Error` texts.
+fn is_error_text(result: &Json) -> bool {
+    let text = match result.get("content") {
+        Some(Json::List(blocks)) => blocks.first().and_then(|b| b.get("text")),
+        _ => None,
+    };
+    text.and_then(Json::as_str)
+        .is_none_or(|text| text.starts_with("Error"))
+}
+
+fn session_stays(name: &str) -> String {
+    format!(
+        "Error: {name} is run by the Python memtomem server, which does not know the session that \
+         is open here. Nothing was read or written. End the session \
+         (mem_do(action=\"session_end\")), then call it again."
+    )
 }
 
 fn resource_error(code: i64, text: &str, uri: &str) -> Json {

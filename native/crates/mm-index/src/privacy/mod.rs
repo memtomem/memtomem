@@ -196,7 +196,8 @@ pub struct Verdict {
     pub audit: Option<String>,
 }
 
-fn exemption_covers(hits: &[Hit]) -> bool {
+/// Whether every hit is one of the two rules that also match prose about a credential.
+pub fn exemption_covers(hits: &[Hit]) -> bool {
     !hits.is_empty()
         && hits
             .iter()

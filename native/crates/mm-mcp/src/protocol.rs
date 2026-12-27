@@ -345,6 +345,8 @@ pub fn serve(server: Server, mut input: impl BufRead, output: File) {
         output: Output::new(output),
         in_flight: Mutex::default(),
     });
+    let early = Arc::clone(&shared);
+    std::thread::spawn(move || early.server.open_early());
     let mut connection = Connection {
         shared: Arc::clone(&shared),
         workers: Arc::default(),
@@ -661,6 +663,11 @@ impl Connection {
                 if let Some(ticket) = ticket {
                     self.shared.note_ticket(&pending, ticket);
                 }
+            }
+            Route::Work(work, finish) if work.is_in_order() => {
+                let sent = |ticket| self.shared.note_ticket(&pending, ticket);
+                let server = &self.shared.server;
+                server.work(work, &pending.cancel, finish, &sent);
             }
             Route::Work(work, finish) => {
                 let shared = Arc::clone(&self.shared);

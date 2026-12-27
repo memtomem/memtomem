@@ -7,15 +7,16 @@ const INDEX_HINT: &str = "No results found. See `mm status` to confirm your inde
 const MAX_LISTED: usize = 8;
 
 /// The `-n 3` typed for `-k 3`.
-fn count_flag_suggestion(namespace: &str) -> Option<String> {
+fn count_flag_suggestion(namespace: &str, count_flag: &str) -> Option<String> {
     let digits = py::strip(namespace);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let count = digits.trim_start_matches('0');
     // `int()` refuses more digits than this.
-    (!count.is_empty() && digits.len() <= 4300)
-        .then(|| format!("'-n' is --namespace, not the result count: did you mean `-k {count}`?"))
+    (!count.is_empty() && digits.len() <= 4300).then(|| {
+        format!("'-n' is --namespace, not the result count: did you mean `{count_flag} {count}`?")
+    })
 }
 
 fn plural(count: i64, noun: &str) -> String {
@@ -26,12 +27,13 @@ fn plural(count: i64, noun: &str) -> String {
     }
 }
 
-/// `explain_empty_result` for `mm search`. `namespace` is the one the query ran with, `known`
+/// `explain_empty_result`. `namespace` is the one the query ran with, `known`
 /// what the store lists, and `filters` the options as they were typed.
 pub fn explain(
     namespace: Option<&str>,
     known: &[(String, i64)],
     filters: &[(&str, &str)],
+    count_flag: &str,
 ) -> String {
     if known.is_empty() {
         return INDEX_HINT.into();
@@ -54,7 +56,7 @@ pub fn explain(
         if known.len() > MAX_LISTED {
             text += &format!(", … (+{} more)", known.len() - MAX_LISTED);
         }
-        if let Some(suggestion) = count_flag_suggestion(name) {
+        if let Some(suggestion) = count_flag_suggestion(name, count_flag) {
             text += &format!("\n{suggestion}");
         }
         return text;

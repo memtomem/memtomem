@@ -6,6 +6,7 @@
 //! that file's values for the section are used, and the load goes on with a warning.
 
 mod coerce;
+mod edit;
 mod env;
 mod migrate;
 mod pattern;
@@ -16,6 +17,11 @@ mod validate;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+pub use edit::{
+    Attribute, EditError, EnvBinding, MUTABLE, Receipt, SaveError, default_value, edit_file,
+    env_bindings, is_field, is_mutable, mutable_fields,
+};
+pub use migrate::{Lock, lock, portable, provider_dirs, write_json};
 pub use profiles::embedding_policy_fingerprint;
 pub use schema::*;
 
@@ -44,10 +50,28 @@ pub struct LoadDiagnostic {
     pub layer: Layer,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub sections: Sections,
+    /// `model_dump()`: every field, with its credentials.
+    pub dumped: Val,
     pub load_diagnostics: Vec<LoadDiagnostic>,
+    raw: Raw,
+}
+
+impl Config {
+    fn from_raw(raw: Raw) -> Result<Self> {
+        let section = |section: &Section| {
+            let fields = dump(section, |_, _| true);
+            (section.spec.name.to_owned(), Val::Dict(fields))
+        };
+        Ok(Config {
+            sections: Sections::from_raw(&raw.sections)?,
+            dumped: Val::Dict(raw.sections.iter().map(section).collect()),
+            load_diagnostics: raw.diagnostics.clone(),
+            raw,
+        })
+    }
 }
 
 impl std::ops::Deref for Config {
@@ -66,7 +90,7 @@ pub struct Load {
 }
 
 /// The sections before they are typed, in `SPECS` order.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Raw {
     sections: Vec<Section>,
     diagnostics: Vec<LoadDiagnostic>,
@@ -100,6 +124,8 @@ pub(crate) struct Loader<'a> {
     /// Deprecations the last validation raised. Python shows them for `config.json` only.
     deprecations: Vec<&'static str>,
     warned_extensions: HashSet<(String, bool)>,
+    /// Read in place of `config.json`.
+    candidate: Option<Val>,
 }
 
 impl Invalid {
@@ -122,19 +148,26 @@ pub fn override_path(env: &Env) -> Result<PathBuf> {
 /// With `migrate`, a config that still has `indexing.auto_discover` on is rewritten the way
 /// Python rewrites it; a reader that must not write passes `false`.
 pub fn load(env: &Env, migrate: bool) -> Load {
-    let mut loader = Loader {
-        env,
-        vars: env::Vars::default(),
-        warnings: Vec::new(),
-        deprecations: Vec::new(),
-        warned_extensions: HashSet::new(),
-    };
-    let config = loader.build(migrate).and_then(|raw| {
-        Ok(Config {
-            sections: Sections::from_raw(&raw.sections)?,
-            load_diagnostics: raw.diagnostics,
-        })
-    });
+    load_layers(env, migrate, true, None)
+}
+
+/// The same with `validate_profile=False`, to show settings that no model can run with. It writes
+/// nothing.
+pub fn load_to_show(env: &Env) -> Load {
+    load_layers(env, false, false, None)
+}
+
+/// The same as [`load`] once `config.json` holds `data`, to refuse it before it is written.
+pub fn load_candidate(env: &Env, data: Val) -> Load {
+    load_layers(env, false, true, Some(data))
+}
+
+fn load_layers(env: &Env, migrate: bool, validate_profile: bool, candidate: Option<Val>) -> Load {
+    let mut loader = Loader::new(env);
+    loader.candidate = candidate;
+    let config = loader
+        .build(migrate, validate_profile)
+        .and_then(Config::from_raw);
     Load {
         config,
         warnings: loader.warnings,
@@ -232,6 +265,7 @@ pub(crate) fn dump(section: &Section, keep: impl Fn(usize, &Val) -> bool) -> Vec
         .collect()
 }
 
+#[derive(Clone)]
 enum FileError {
     /// `strerror`, and `str(exc)`.
     Os(String, String),
@@ -239,6 +273,7 @@ enum FileError {
 }
 
 /// One read of a config file, shared by profile resolution and the load.
+#[derive(Clone)]
 struct Snapshot {
     path: String,
     data: Result<Val, FileError>,
@@ -358,6 +393,19 @@ struct Reporting {
     on: bool,
 }
 
+impl<'a> Loader<'a> {
+    fn new(env: &'a Env) -> Self {
+        Loader {
+            env,
+            vars: env::Vars::default(),
+            warnings: Vec::new(),
+            deprecations: Vec::new(),
+            warned_extensions: HashSet::new(),
+            candidate: None,
+        }
+    }
+}
+
 impl Loader<'_> {
     fn warn(&mut self, message: String) {
         self.warnings.push(message);
@@ -381,31 +429,61 @@ impl Loader<'_> {
     }
 
     /// `_build_config`.
-    fn build(&mut self, migrate: bool) -> Result<Raw> {
+    fn build(&mut self, migrate: bool, validate_profile: bool) -> Result<Raw> {
         let override_path = override_path(self.env)?;
-        let override_file = Snapshot::read_optional(&override_path)?;
+        let override_file = match self.candidate.take() {
+            Some(data) => Some(Snapshot {
+                path: override_path.to_string_lossy().into_owned(),
+                data: Ok(data),
+            }),
+            None => Snapshot::read_optional(&override_path)?,
+        };
+        let read = || read_fragments(self.env);
+        let mut raw = self.replay(override_file.as_ref(), read)?;
+        let usable = override_file.is_some_and(|file| matches!(file.data, Ok(Val::Dict(_))));
+        if usable && migrate {
+            self.migrate_auto_discover_once(&mut raw, &override_path)?;
+        }
+        self.apply_e5_defaults(&mut raw, validate_profile)?;
+        Ok(raw)
+    }
+
+    /// Every layer of a load, without the values a model profile generates at the end.
+    fn replay(
+        &mut self,
+        override_file: Option<&Snapshot>,
+        fragments: impl FnOnce() -> Result<Vec<Snapshot>>,
+    ) -> Result<Raw> {
         self.vars = env::Vars::read(self.env)?;
         let mut raw = self.read_environment()?;
-        let fragments = read_fragments(self.env)?;
-        let identity = self.embedding_identity(&raw, &fragments, override_file.as_ref())?;
-        for fragment in &fragments {
+        let fragments = fragments()?;
+        let identity = self.embedding_identity(&raw, &fragments, override_file)?;
+        self.apply_layers(&mut raw, override_file, &fragments, &identity)?;
+        Ok(raw)
+    }
+
+    fn apply_layers(
+        &mut self,
+        raw: &mut Raw,
+        override_file: Option<&Snapshot>,
+        fragments: &[Snapshot],
+        identity: &Section,
+    ) -> Result<()> {
+        for fragment in fragments {
             let to = Reporting {
                 layer: Layer::ConfigD,
                 on: true,
             };
-            self.apply_fragment(&mut raw, fragment, Some(&identity), to)?;
+            self.apply_fragment(raw, fragment, Some(identity), to)?;
         }
-        if let Some(file) = &override_file {
+        if let Some(file) = override_file {
             let to = Reporting {
                 layer: Layer::ConfigJson,
                 on: true,
             };
-            if self.apply_override(&mut raw, file, Some(&identity), to)? && migrate {
-                self.migrate_auto_discover_once(&mut raw, &override_path)?;
-            }
+            self.apply_override(raw, file, Some(identity), to)?;
         }
-        self.apply_e5_defaults(&mut raw)?;
-        Ok(raw)
+        Ok(())
     }
 
     /// `_resolve_embedding_context`: the embedding section all layers together select.
@@ -513,14 +591,14 @@ impl Loader<'_> {
             && !matches!(get(payload, FIELD), Some(Val::List(items)) if items.is_empty())
     }
 
-    /// `_apply_override_snapshot` for one file. Returns whether it could be read as sections.
+    /// `_apply_override_snapshot` for one file.
     fn apply_override(
         &mut self,
         raw: &mut Raw,
         file: &Snapshot,
         identity: Option<&Section>,
         to: Reporting,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let path = &file.path;
         if let Some(reason) = file.unusable_reason() {
             Self::diagnose(raw, to, None, path, &reason);
@@ -530,14 +608,14 @@ impl Loader<'_> {
                 to,
                 format!("Failed to read config overrides from {path}: {error}"),
             );
-            return Ok(false);
+            return Ok(());
         }
         if !matches!(file.data, Ok(Val::Dict(_))) {
             self.report(
                 to,
                 format!("Config overrides in {path} are not a JSON object (ignored)"),
             );
-            return Ok(false);
+            return Ok(());
         }
         for (name, updates) in file.sections() {
             let Some((at, updates)) = self.section_updates(raw, name, updates, path, to) else {
@@ -610,7 +688,7 @@ impl Loader<'_> {
                 Err(Invalid::Core(error)) => return Err(error),
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// The known section `updates` is for, reporting anything else.

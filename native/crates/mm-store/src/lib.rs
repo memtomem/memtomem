@@ -6,10 +6,14 @@
 // This lint overflows the stack of clippy 0.1.100 on rusqlite's `Params` bounds.
 #![allow(clippy::needless_borrows_for_generic_args)]
 
+pub mod actions;
 mod bm25;
 #[cfg(test)]
 mod boundary_tests;
 mod dense;
+mod desk;
+#[cfg(all(test, unix))]
+mod desk_tests;
 mod error;
 mod ffi;
 mod fts_index;
@@ -18,19 +22,26 @@ mod ledger;
 mod listed;
 mod open;
 mod read;
+mod rekey;
+mod restamp;
 mod row;
 mod schema;
+pub mod sessions;
 mod snapshot;
 pub mod sql;
+mod upgrade;
 pub mod write;
 mod writes;
 
+pub use desk::{Desk, Messenger};
 pub use error::{StoreError, StoreResult};
 pub use identity::{Mismatch, model_mismatch_for_stamp};
 pub use ledger::Claim;
 pub use listed::{SourceFileRow, StoreReport};
 pub use open::{Scan, Store, StoreConfig};
 pub use read::{ContextWindowRows, KnnRequest};
+pub use restamp::change_empty_identity;
+pub use row::uuid_str;
 pub use rusqlite;
 pub use sql::Filters;
 pub use writes::Observation;

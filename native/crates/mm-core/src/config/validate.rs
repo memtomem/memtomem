@@ -79,6 +79,15 @@ pub(crate) fn error_text(title: &str, errors: &[LineError]) -> String {
     text
 }
 
+/// `validation_error_message(exc)`: the messages without the fields they are about.
+pub(crate) fn plain_message(errors: &[LineError]) -> String {
+    let line = |error: &LineError| {
+        let msg = error.msg.strip_prefix("Value error, ");
+        msg.unwrap_or(&error.msg).to_owned()
+    };
+    errors.iter().map(line).collect::<Vec<_>>().join("; ")
+}
+
 /// `validation_error_message(exc, fields=True)`.
 pub(crate) fn error_message(errors: &[LineError]) -> String {
     let line = |error: &LineError| {

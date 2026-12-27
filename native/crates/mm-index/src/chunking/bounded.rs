@@ -5,13 +5,16 @@ use super::languages::{self, Spec};
 use super::{ChunkError, ChunkOptions, Chunked, Draft, RAW_TEXT, python_ast};
 use crate::text::json::{Duplicates, raw_decode};
 use crate::text::pyval::{ParseError, PyVal};
-use crate::text::{FileName, is_blank, is_space, json_unicode, newlines, sha256_hex, splitlines};
+use crate::text::{FileName, is_blank, is_space, json_unicode, newlines, splitlines};
+use mm_core::config::profiles::E5_TOKENIZER_SHA256;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use tokenizers::Tokenizer;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub struct TokenBudget {
-    tokenizer: Tokenizer,
+    path: PathBuf,
+    /// Read when the first text is counted: most runs find no file that needs chunking.
+    tokenizer: OnceLock<Result<mm_tokens::Tokenizer, String>>,
     /// SHA-256 of the tokenizer file.
     pub fingerprint: String,
     body: usize,
@@ -63,31 +66,51 @@ impl<'t> Text<'t> {
 }
 
 impl TokenBudget {
-    /// `path` is a `tokenizer.json`.
+    /// `path` is a `tokenizer.json`. One that is not a pinned file is read at once, because only
+    /// that tells whether it can be used.
     pub fn load(path: &Path, o: &ChunkOptions) -> Chunked<TokenBudget> {
-        let bytes = std::fs::read(path)
+        let fingerprint = mm_tokens::cache::digest(path, mm_tokens::cache::directory().as_deref())
             .map_err(|e| ChunkError::Failed(format!("cannot read the chunk tokenizer: {e}")))?;
-        let mut tokenizer = Tokenizer::from_bytes(&bytes)
-            .map_err(|e| ChunkError::Failed(format!("cannot load the chunk tokenizer: {e}")))?;
-        tokenizer.with_truncation(None).map_err(|e| {
-            ChunkError::Failed(format!("cannot configure the chunk tokenizer: {e}"))
-        })?;
-        tokenizer.with_padding(None);
-        if o.hard_max_chunk_tokens < 1 {
-            return Err(failed("an exact token budget must be positive"));
-        }
-        Ok(TokenBudget {
-            tokenizer,
-            fingerprint: sha256_hex(&bytes),
+        let pinned = fingerprint == E5_TOKENIZER_SHA256;
+        let budget = TokenBudget {
+            path: path.to_owned(),
+            tokenizer: OnceLock::new(),
+            fingerprint,
             body: o.hard_max_chunk_tokens,
             context: o.chunk_context_tokens,
             model: o.chunk_model_tokens,
             input_prefix: o.chunk_input_prefix.clone(),
-        })
+        };
+        if !pinned {
+            budget.tokenizer()?;
+        }
+        if o.hard_max_chunk_tokens < 1 {
+            return Err(failed("an exact token budget must be positive"));
+        }
+        Ok(budget)
+    }
+
+    fn tokenizer(&self) -> Chunked<&mm_tokens::Tokenizer> {
+        let read = || {
+            let (mut tokenizer, digest) = mm_tokens::load(&self.path)
+                .map_err(|e| format!("cannot load the chunk tokenizer: {e}"))?;
+            if digest != self.fingerprint {
+                return Err("the chunk tokenizer changed while it was in use".into());
+            }
+            tokenizer
+                .with_truncation(None)
+                .map_err(|e| format!("cannot configure the chunk tokenizer: {e}"))?;
+            tokenizer.with_padding(None);
+            Ok(tokenizer)
+        };
+        self.tokenizer
+            .get_or_init(read)
+            .as_ref()
+            .map_err(|e| ChunkError::Failed(e.clone()))
     }
 
     fn encode(&self, text: &str, special: bool) -> Chunked<usize> {
-        self.tokenizer
+        self.tokenizer()?
             .encode_fast(text, special)
             .map(|e| e.len())
             .map_err(|e| ChunkError::Failed(format!("tokenizer: {e}")))
@@ -529,6 +552,29 @@ fn packing_ceiling(o: &ChunkOptions, budget: &TokenBudget) -> usize {
     }
 }
 
+/// Where each line of `text` starts, in characters, and where the `len` characters end.
+fn line_offsets(text: &str, len: usize) -> Vec<usize> {
+    let mut lines = vec![0];
+    lines.extend(
+        text.chars()
+            .enumerate()
+            .filter(|c| c.1 == '\n')
+            .map(|c| c.0 + 1),
+    );
+    if lines.last() != Some(&len) {
+        lines.push(len);
+    }
+    lines
+}
+
+/// The one step of [`chunk_code`] that can leave a text to Python.
+pub fn code_refusal(ext: &str, text: &str) -> Chunked<()> {
+    if is_blank(text) || !languages::is_python(ext) {
+        return Ok(());
+    }
+    python_ast::structure(text, &line_offsets(text, Text::new(text).len())).map(drop)
+}
+
 pub fn chunk_code(
     file: &FileName,
     text: &str,
@@ -540,16 +586,7 @@ pub fn chunk_code(
     }
     let t = Text::new(text);
     let len = t.len();
-    let mut lines = vec![0];
-    lines.extend(
-        text.chars()
-            .enumerate()
-            .filter(|c| c.1 == '\n')
-            .map(|c| c.0 + 1),
-    );
-    if lines.last() != Some(&len) {
-        lines.push(len);
-    }
+    let lines = line_offsets(text, len);
     let ext = file.suffix_lower();
     let mut language = languages::language_for(&ext);
     let python = languages::is_python(&ext);

@@ -9,6 +9,7 @@ publish = false
 mm-core.workspace = true
 libsqlite3-sys = "0.41"
 rusqlite = { workspace = true, features = ["array", "blob"] }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 

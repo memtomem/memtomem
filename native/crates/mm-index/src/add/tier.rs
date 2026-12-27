@@ -152,7 +152,7 @@ impl<'a> Tiers<'a> {
     }
 
     /// `project_tier_owning`: the deepest registered directory over `path` decides.
-    fn owner(&self, path: &Path) -> Step<Owned<Option<&'static str>>> {
+    pub fn owner(&self, path: &Path) -> Step<Owned<Option<&'static str>>> {
         let mut roots = Vec::new();
         for root in self.registered()? {
             roots.push((root, parts(root)?, folded(root)?));
@@ -456,7 +456,7 @@ fn is_link(entry: &Path) -> bool {
     }
 }
 
-const EMPTY: &str = "indexing.memory_dirs is empty — no memory directories configured. Run 'mm \
+pub const EMPTY: &str = "indexing.memory_dirs is empty — no memory directories configured. Run 'mm \
     init' first or add a directory to ~/.memtomem/config.json.";
 const NO_FILE: &str = "file= names no file; nothing was written.";
 const UNRESOLVED_SPELLING: &str = "file= must be spelled as the path it resolves to, with no \

@@ -1,16 +1,25 @@
 //! The core tools. Each takes checked arguments and answers with the text Python answers with.
 
 pub mod add;
+mod admin;
+mod change;
 pub mod format;
 mod index;
+mod library;
+mod listing;
 pub mod meta;
 mod read;
 mod search;
+mod session;
 pub mod status;
+mod tags;
+mod temporal;
 
 use crate::args::Args;
-use crate::backend::{Answer, Backend, Cancel, Mismatch};
+use crate::backend::{Answer, Backend, Cancel, Failure, Mismatch};
 use crate::json::Json;
+use crate::names;
+use crate::state::{Ambient, State};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a tool call runs against.
@@ -23,6 +32,9 @@ pub struct Context<'a> {
     pub mismatch_announced: &'a AtomicBool,
     /// Lines that say what this server does not do in the background.
     pub status_warnings: &'a dyn Fn() -> Vec<Json>,
+    pub state: &'a State,
+    /// The state this call runs under.
+    pub ambient: &'a Ambient,
 }
 
 impl Context<'_> {
@@ -73,6 +85,15 @@ pub fn mismatch_block(m: &Mismatch) -> String {
     )
 }
 
+/// `writable_namespace_arg`.
+fn writable_namespace(args: &Args) -> Answer<Option<String>> {
+    let given = args.optional("namespace").filter(|name| !name.is_empty());
+    if let Some(name) = &given {
+        names::writable(name).map_err(Failure::Known)?;
+    }
+    Ok(given)
+}
+
 /// An integer argument inside `min..=max`, or its text for the refusal.
 fn within(value: &Json, min: i64, max: i64) -> Result<i64, String> {
     match value.as_i64() {
@@ -103,6 +124,62 @@ pub fn call(name: &str, args: &Args, cx: &Context) -> Option<Answer<String>> {
         "mem_add" => add::add(args, cx),
         _ => return None,
     })
+}
+
+type Action = fn(&Args, &Context) -> Answer<String>;
+
+/// The `mem_do` actions this server has.
+const ACTIONS: &[(&str, Action)] = &[
+    ("activity", temporal::activity),
+    ("batch_add", change::batch_add),
+    ("delete", change::delete),
+    ("edit", change::edit),
+    ("config", admin::config),
+    ("agent_register", library::agent_register),
+    ("agent_search", library::agent_search),
+    ("entity_search", listing::entity_search),
+    ("expand", library::expand),
+    ("importance_scan", listing::importance_scan),
+    ("increment_access", library::increment_access),
+    ("link", library::link),
+    ("ns_assign", library::namespace_assign),
+    ("ns_delete", library::namespace_delete),
+    ("ns_get", |_, cx| session::namespace_get(cx)),
+    ("ns_list", |_, cx| session::namespace_list(cx)),
+    ("ns_rename", library::namespace_rename),
+    ("ns_set", session::namespace_set),
+    ("ns_update", library::namespace_update),
+    ("policy_delete", listing::policy_delete),
+    ("policy_list", listing::policy_list),
+    ("project_bind", session::project_bind),
+    ("related", library::related),
+    ("schedule_delete", listing::schedule_delete),
+    ("schedule_list", |_, cx| listing::schedule_list(cx)),
+    ("scratch_get", session::scratch_get),
+    ("scratch_set", session::scratch_set),
+    ("search_feedback", library::search_feedback),
+    ("search_history", library::search_history),
+    ("search_suggest", library::search_suggest),
+    ("session_end", session::end),
+    ("session_list", session::list),
+    ("session_start", session::start),
+    ("tag_delete", tags::delete),
+    ("tag_list", |_, cx| library::tag_list(cx)),
+    ("tag_merge", tags::merge),
+    ("tag_rename", tags::rename),
+    ("timeline", temporal::timeline),
+    ("unlink", library::unlink),
+    ("update_coverage", admin::update_coverage),
+    ("version", |_, cx| admin::version(cx)),
+];
+
+pub fn is_native(action: &str) -> bool {
+    ACTIONS.iter().any(|(name, _)| *name == action)
+}
+
+pub fn action(name: &str, args: &Args, cx: &Context) -> Option<Answer<String>> {
+    let (_, run) = ACTIONS.iter().find(|(own, _)| *own == name)?;
+    Some(run(args, cx))
 }
 
 pub use read::{ResourceError, resource};

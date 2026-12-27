@@ -3,12 +3,16 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mm_core::embed::{Embedder, EmbeddingIdentity};
 use mm_core::isotime::parse_iso;
+use mm_core::labels::Labels;
 use mm_core::model::{Chunk, SearchResult};
 use mm_core::py;
+use mm_core::pyjson::Val;
 use mm_core::sources::{
     match_source_filter_value, norm_path, normalize_source_roots, source_is_excluded,
 };
@@ -18,7 +22,7 @@ use mm_search::{
     NamesArg, PipelineConfig, RerankError, Reranker, SearchError, SearchOutcome, SearchPipeline,
     SearchRequest, ServiceRequest, run_search,
 };
-use mm_store::{Scan, Store, StoreConfig, StoreError};
+use mm_store::{Desk, Scan, Store, StoreConfig, StoreError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -32,10 +36,6 @@ struct Vectors {
 impl Embedder for Vectors {
     fn identity(&self) -> &EmbeddingIdentity {
         &self.identity
-    }
-
-    fn embed_probe(&self, text: &str) -> anyhow::Result<Vec<f32>> {
-        self.embed_query(text)
     }
 
     fn embed_query(&self, text: &str) -> anyhow::Result<Vec<f32>> {
@@ -58,6 +58,10 @@ impl Embedder for Vectors {
 
     fn embed_documents(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         texts.iter().map(|t| self.embed_query(t)).collect()
+    }
+
+    fn embed_probe(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        self.embed_query(text)
     }
 }
 
@@ -260,6 +264,13 @@ fn service_request(v: &Value) -> ServiceRequest {
     }
 }
 
+fn labels(labels: &Labels) -> Vec<String> {
+    match labels.values() {
+        Ok(values) => values.iter().map(Val::py_repr).collect(),
+        Err(_) => vec!["for Python".into()],
+    }
+}
+
 fn result_json(r: &SearchResult) -> Value {
     let ids = |chunks: &[Chunk]| chunks.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
     let m = &r.chunk.metadata;
@@ -273,8 +284,8 @@ fn result_json(r: &SearchResult) -> Value {
             ids(&c.window_before), ids(&c.window_after), c.chunk_position, c.total_chunks_in_file
         ])),
         "chunk": [
-            r.chunk.content, r.chunk.content_hash, m.source_file, m.heading_hierarchy,
-            m.chunk_type, m.start_line, m.end_line, m.language, m.tags, m.namespace,
+            r.chunk.content, r.chunk.content_hash, m.source_file, labels(&m.heading_hierarchy),
+            m.chunk_type, m.start_line, m.end_line, m.language, labels(&m.tags), m.namespace,
             m.overlap_before, m.overlap_after, m.valid_from_unix, m.valid_to_unix, m.scope,
             m.project_root, m.origin, m.source_span_hash, m.retrieval_context,
             m.redaction_count, m.source_read_only
@@ -312,6 +323,9 @@ fn error_json(kind: &str, message: String) -> Value {
 
 fn search_error(e: &SearchError) -> Value {
     let kind = match e {
+        SearchError::Store(StoreError::Raised(class, text)) => {
+            return error_json("crash", format!("{class}({})", py::repr_str(text)));
+        }
         SearchError::Filter(_) => "filter",
         SearchError::Weight(_) => "weight",
         SearchError::Argument(_) => "argument",
@@ -333,6 +347,8 @@ fn store_error(e: &StoreError) -> Value {
 #[derive(Default)]
 struct Session {
     stores: HashMap<String, Store>,
+    /// How many reads the desk made, and how many it left to the store.
+    desk: Arc<(Desk, AtomicUsize, AtomicUsize)>,
 }
 
 impl Session {
@@ -343,7 +359,17 @@ impl Session {
                 Some("sql") => Scan::Sql,
                 _ => Scan::Parallel,
             };
-            let store = Store::open(&store_config(v))?.with_scan(scan);
+            let mut store = Store::open(&store_config(v))?.with_scan(scan);
+            // With MM_DESK the large reads are made as the resident process makes them.
+            if std::env::var_os("MM_DESK").is_some() {
+                let desk = self.desk.clone();
+                store = store.with_messenger(Box::new(move |question| {
+                    let answer = desk.0.answer(question);
+                    let count = [&desk.1, &desk.2][usize::from(answer.is_empty())];
+                    count.fetch_add(1, Ordering::Relaxed);
+                    (!answer.is_empty()).then_some(answer)
+                }));
+            }
             self.stores.insert(key.clone(), store);
         }
         Ok(&self.stores[&key])
@@ -394,7 +420,9 @@ impl Session {
             "stats": stats_json(&outcome.stats),
             "hints": hints,
         });
-        let log = outcome.writes.settle(store, Duration::from_secs(10));
+        let mut log = outcome.writes.settle(store, Duration::from_secs(10));
+        // The rows left behind tell of these, and Python only logs them.
+        log.retain(|line| !line.starts_with("search observation persistence failed"));
         if log.is_empty() {
             answer
         } else {
@@ -450,5 +478,9 @@ fn main() {
         {
             break;
         }
+    }
+    let (made, left) = (&session.desk.1, &session.desk.2);
+    if std::env::var_os("MM_DESK").is_some() {
+        eprintln!("desk: {made:?} reads made, {left:?} left");
     }
 }

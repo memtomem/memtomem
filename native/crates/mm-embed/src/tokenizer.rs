@@ -2,10 +2,11 @@
 //! package uses.
 
 use crate::catalog::TokenizerSource;
+use mm_tokens::Tokenizer;
 use serde_json::Value;
 use std::path::Path;
 use tokenizers::{
-    AddedToken, EncodeInput, Encoding, PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer,
+    AddedToken, EncodeInput, Encoding, PaddingDirection, PaddingParams, PaddingStrategy,
     TruncationDirection, TruncationParams, pad_encodings,
 };
 
@@ -66,8 +67,7 @@ fn added_token(value: &Value) -> Option<AddedToken> {
 impl TextTokenizer {
     /// `cap` is `embedding.max_sequence_tokens`; 0 keeps the model's own limit.
     pub fn load(dir: &Path, source: TokenizerSource, cap: usize) -> Result<Self, String> {
-        let mut inner =
-            Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
+        let (mut inner, _) = mm_tokens::load(&dir.join("tokenizer.json"))?;
         let (limit, direction, padding) = match source {
             TokenizerSource::Config => Self::from_config(&mut inner, dir)?,
             TokenizerSource::Fixed {

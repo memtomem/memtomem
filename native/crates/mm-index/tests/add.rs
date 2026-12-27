@@ -74,6 +74,8 @@ impl Home {
             tokenizer: None,
             sources: Sources::default(),
             cancel: Some(&AtomicBool::new(cancelled)),
+            bound: None,
+            appended: None,
         };
         adder.add(request, &mut Vec::new())
     }
@@ -206,4 +208,39 @@ fn links_are_not_followed() {
         refused(home.add(&parts, &through), why);
     }
     assert_eq!(home.text("outside.md"), "outside\n");
+}
+
+/// Python asks of each entry whether it is a file, and of a file's directory whether it is one;
+/// neither answer is taken for "no" when it cannot be had.
+#[cfg(unix)]
+#[test]
+fn what_cannot_be_checked_is_an_error_and_not_an_absence() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let home = Home::new("shut");
+    let shut = home.root.join("shut");
+    std::fs::create_dir_all(shut.join("in")).unwrap();
+    std::fs::write(shut.join("in/n.md"), "# n\n").unwrap();
+    std::fs::create_dir_all(home.root.join("mem/node_modules/p")).unwrap();
+    // Neither the name nor the place of the link is one that is indexed.
+    let link = home.root.join("mem/node_modules/p/link");
+    symlink(shut.join("in"), &link).unwrap();
+    let parts = home.open();
+    let engine = parts.engine(&home.env).unwrap();
+    let mode = |mode| std::fs::set_permissions(&shut, PermissionsExt::from_mode(mode)).unwrap();
+    let walk = || engine.needs_python(&home.root.join("mem"), true);
+    walk().unwrap();
+    mode(0);
+    let is_root = std::fs::metadata(shut.join("in")).is_ok();
+    let walked = walk().map_err(|e| e.to_string());
+    let file = shut.join("in/n.md");
+    let queued = engine.index_queued(&file.to_string_lossy(), None, false);
+    mode(0o700);
+    if is_root {
+        return;
+    }
+    let want = format!("[Errno 13] Permission denied: '{}'", link.display());
+    assert_eq!(walked.unwrap_err(), want);
+    let failure = queued.expect_err("a failure");
+    assert_eq!(failure.message, "PermissionError(13, 'Permission denied')");
+    assert!(failure.retryable);
 }

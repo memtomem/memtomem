@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use mm_core::error::{Class, CoreError};
 use mm_core::filter::{NamespaceFilter, ScopeFilter, parse_as_of_bound, validate_scope_vocabulary};
+use mm_core::labels::LabelError;
 use mm_core::paths::Env;
 use mm_core::project_context::resolve_project_context_root;
 use mm_search::{PendingWrites, SearchError, ServiceRequest, run_search};
@@ -29,6 +30,8 @@ const STORAGE_HINT: &str =
     "storage backend error — run `mm status` to check the DB path and health.";
 const LOCKED_HINT: &str = "another process is writing to the database (MCP server, mm web, or the \
     watchdog) — stop it and retry. On POSIX, `ps aux | grep memtomem` finds live writers.";
+const BLOCKED_HINT: &str =
+    "an older memtomem server may still have this database open — stop it, then retry.";
 const DOWNGRADE_HINT: &str = "the database was written by a newer memtomem — upgrade this binary \
     (`mm upgrade`) instead of downgrading the data.";
 const NO_TABLE_HINT: &str = "the database looks uninitialized — run `mm init`, then \
@@ -36,7 +39,7 @@ const NO_TABLE_HINT: &str = "the database looks uninitialized — run `mm init`,
 
 impl Failure {
     /// A `ClickException`.
-    fn told(message: impl Into<String>) -> Self {
+    pub fn told(message: impl Into<String>) -> Self {
         Failure::Command {
             message: message.into(),
             handled: true,
@@ -47,7 +50,7 @@ impl Failure {
         Failure::told(format!("{message}\n  Hint: {hint}"))
     }
 
-    fn defect(message: impl Into<String>) -> Self {
+    pub fn defect(message: impl Into<String>) -> Self {
         Failure::Command {
             message: message.into(),
             handled: false,
@@ -78,6 +81,7 @@ impl From<StoreError> for Failure {
             StoreError::NeedsPython(why) => Failure::NeedsPython(why.clone()),
             StoreError::Config(_) => Failure::hinted(error, CONFIG_HINT),
             StoreError::SchemaDowngrade(_) => Failure::hinted(error, DOWNGRADE_HINT),
+            StoreError::MigrationBlocked(_) => Failure::hinted(error, BLOCKED_HINT),
             StoreError::Startup {
                 reason_code: "storage_locked",
                 ..
@@ -86,7 +90,9 @@ impl From<StoreError> for Failure {
             | StoreError::QueryDimension { .. }
             | StoreError::ExhaustiveLimit { .. }
             | StoreError::StaleQuery(_) => Failure::hinted(error, STORAGE_HINT),
-            StoreError::Value(message) => Failure::defect(message.clone()),
+            StoreError::Value(message) | StoreError::Raised(_, message) => {
+                Failure::defect(message.clone())
+            }
             StoreError::Sqlite(sqlite) => {
                 let message = error.to_string();
                 let lowered = message.to_lowercase();
@@ -152,7 +158,8 @@ impl From<OpenError> for Failure {
 
 /// A search that ran: what it prints, and the writes to make after that.
 pub struct Found {
-    pub text: String,
+    /// What Python raises where it cannot print a result.
+    pub text: Result<String, String>,
     notices: Vec<String>,
     engine: Engine,
     writes: PendingWrites,
@@ -187,14 +194,17 @@ pub fn run(args: &SearchArgs) -> Result<i32, String> {
             for notice in &found.notices {
                 output::stderr(&format!("{}\n", output::yellow(notice)));
             }
-            let written = if found.text.is_empty() {
-                Ok(())
-            } else {
-                output::stdout(&found.text)
+            // Click ends quietly with 1 when the reader of a pipe has gone.
+            let failed = match &found.text {
+                Ok(text) if text.is_empty() => false,
+                Ok(text) => output::stdout(text).is_err(),
+                Err(message) => {
+                    output::stderr(&format!("Error: {message}\n"));
+                    true
+                }
             };
             write_log(&found.settle(WRITE_WAIT));
-            // Click ends quietly with 1 when the reader of a pipe has gone.
-            Ok(i32::from(written.is_err()))
+            Ok(i32::from(failed))
         }
         Err(Failure::NeedsPython(why)) => Err(why),
         Err(Failure::Command { message, handled }) => {
@@ -212,7 +222,7 @@ pub fn run(args: &SearchArgs) -> Result<i32, String> {
 }
 
 /// What Python logs as warnings. The mark keeps them apart from the hints a program may read.
-fn write_log(log: &[String]) {
+pub fn write_log(log: &[String]) {
     for line in log {
         output::stderr(&format!("warning: {line}\n"));
     }
@@ -309,12 +319,18 @@ pub fn find(args: &SearchArgs, log: &mut Vec<String>) -> Result<Found, Failure> 
             namespace,
             &store.list_listed_namespaces()?,
             &typed,
+            "-k",
         ));
     }
 
+    let text = match render::render(&args.query, args.format, &found.results, &found.stats) {
+        Ok(text) => Ok(text),
+        Err(LabelError::Raised(_, message)) => Err(message),
+        Err(LabelError::NeedsPython(why)) => return Err(Failure::NeedsPython(why)),
+    };
     log.extend(found.log);
     Ok(Found {
-        text: render::render(&args.query, args.format, &found.results, &found.stats),
+        text,
         notices,
         writes: found.writes,
         engine,

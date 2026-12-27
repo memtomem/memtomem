@@ -8,10 +8,13 @@
 //! A write this program cannot make exactly as Python does ends in [`Failed::NeedsPython`], and
 //! nothing is in the file or the ledger then.
 
+mod batch;
 pub mod cli;
 mod entry;
 mod file;
+pub mod rewrite;
 mod similar;
+pub mod summary;
 mod tier;
 mod write;
 
@@ -29,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use tier::Tiers;
 
+pub use batch::{BatchRequest, Item};
 pub use file::Identity;
 use write::{Job, Surface, Target};
 
@@ -53,6 +57,8 @@ pub struct AddRequest {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Added {
     pub target: String,
+    /// How many entries a batch had, and how many of them had something to write.
+    pub batch: Option<(usize, usize)>,
     /// The namespace the entry was stored under.
     pub namespace: String,
     pub indexed_chunks: usize,
@@ -66,11 +72,28 @@ pub struct Added {
     pub similar: Vec<(f64, String)>,
     /// Every chunk the re-index of the file made.
     pub new_chunk_ids: Vec<String>,
+    /// `write_contexts` of the re-index.
+    pub contexts: Vec<(String, String)>,
+    /// The chunks hold more or less than this entry (`_flag_imprecise_write`).
+    pub imprecise: bool,
 }
 
 impl Added {
     /// The part of the reply that the ledger keeps for a replay.
     pub fn base_reply(&self) -> String {
+        if let Some((given, written)) = self.batch {
+            let mut out = format!(
+                "Batch add complete ({given} entries) → {}\n- Namespace: {}\n- Chunks indexed: {}",
+                self.target, self.namespace, self.indexed_chunks
+            );
+            if given > written {
+                out += &format!("\n- Skipped: {} entries (empty content)", given - written);
+            }
+            for notice in &self.notices {
+                out += &format!("\n- {notice}");
+            }
+            return out;
+        }
         let count = self.entry_chunk_ids.len();
         let chunks = match (self.indexed, self.attribution) {
             (false, _) => "unknown (this write did not index the file)".to_owned(),
@@ -156,6 +179,17 @@ impl From<WriteError> for Halt {
     }
 }
 
+fn outcome(done: Result<Added, Halt>) -> Result<Outcome, Failed> {
+    match done {
+        Ok(added) => Ok(Outcome::Added(added)),
+        Err(Halt::Refused(text)) => Ok(Outcome::Refused(text)),
+        Err(Halt::Replayed(stored)) => Ok(Outcome::Replayed(stored)),
+        Err(Halt::Refuse { text, .. }) => Ok(Outcome::Refused(format!("Error: {text}"))),
+        Err(Halt::Fail(failed)) => Err(failed),
+        Err(Halt::NeedsPython(why)) => Err(Failed::NeedsPython(why)),
+    }
+}
+
 /// What an entry takes from outside its arguments.
 #[derive(Clone, Copy)]
 pub struct Sources {
@@ -191,13 +225,20 @@ pub struct Adder<'a> {
     pub sources: Sources,
     /// Set from elsewhere, it stops a call that has not written yet.
     pub cancel: Option<&'a AtomicBool>,
+    /// The project this process is bound to, in place of the working directory's.
+    pub bound: Option<&'a Path>,
+    /// Is set once the entry is in the file, whatever happens after that.
+    pub appended: Option<&'a AtomicBool>,
 }
 
 const MAX_CONTENT_LENGTH: usize = 100_000;
 const MAX_KEY_LENGTH: usize = 256;
 
 impl Adder<'_> {
-    fn project(&self) -> Result<Option<PathBuf>, CoreError> {
+    pub(crate) fn project(&self) -> Result<Option<PathBuf>, CoreError> {
+        if let Some(bound) = self.bound {
+            return Ok(Some(bound.to_owned()));
+        }
         let dirs = &self.config.indexing.project_memory_dirs;
         resolve_project_context_root(self.env, dirs, None)
     }
@@ -210,14 +251,7 @@ impl Adder<'_> {
     /// `_mem_add_core`, for `mem_add`. What Python logs as warnings is added to `log`.
     pub fn add(&self, request: &AddRequest, log: &mut Vec<String>) -> Result<Outcome, Failed> {
         let key = request.idempotency_key.as_deref();
-        match self.settled(key, self.add_or_halt(request, log)) {
-            Ok(added) => Ok(Outcome::Added(added)),
-            Err(Halt::Refused(text)) => Ok(Outcome::Refused(text)),
-            Err(Halt::Replayed(stored)) => Ok(Outcome::Replayed(stored)),
-            Err(Halt::Refuse { text, .. }) => Ok(Outcome::Refused(format!("Error: {text}"))),
-            Err(Halt::Fail(failed)) => Err(failed),
-            Err(Halt::NeedsPython(why)) => Err(Failed::NeedsPython(why)),
-        }
+        outcome(self.settled(Surface::Mcp, key, self.add_or_halt(request, log)))
     }
 
     fn add_or_halt(&self, request: &AddRequest, log: &mut Vec<String>) -> Result<Added, Halt> {
@@ -244,7 +278,7 @@ impl Adder<'_> {
             return Err(Halt::NeedsPython("webhooks".into()));
         }
         if let Some(key) = key
-            && let Some(stored) = self.store.ledger_result(write::LEDGER_TOOL, key)?
+            && let Some(stored) = self.store.ledger_result(Surface::Mcp.ledger(), key)?
         {
             return Err(Halt::Replayed(stored));
         }
@@ -257,19 +291,7 @@ impl Adder<'_> {
         let tiers = Tiers::new(self.env, &self.config.indexing);
         let today = self.today();
         let asked = request.scope.as_str();
-        let mut explicit = None;
-        if let Some(file) = request.file.as_deref().filter(|file| !file.is_empty()) {
-            let project = if asked == "user" {
-                None
-            } else {
-                match self.project() {
-                    Ok(project) => project,
-                    Err(CoreError::Unsupported(why)) => return Err(Halt::NeedsPython(why)),
-                    Err(_) => return Err(Halt::refuse(tier::UNRESOLVABLE_ROOTS)),
-                }
-            };
-            explicit = Some(tiers.explicit_file(file, asked, project.as_deref())?);
-        }
+        let explicit = self.explicit(&tiers, request.file.as_deref(), asked)?;
         let (scope, mut project) = match &explicit {
             Some((_, (scope, project))) => (*scope, project.as_ref().map(PathBuf::from)),
             None => (asked, None),
@@ -329,20 +351,15 @@ impl Adder<'_> {
         let target = match explicit {
             Some((path, _)) => Target::Chosen(path),
             None => {
-                let base = if scope == "user" {
-                    tiers.user_base()?
-                } else {
-                    project = self.project()?;
-                    let base = tiers.project_base(scope, project.as_deref())?;
-                    tiers.require_registered(&base, scope)?;
-                    base
-                };
+                let (base, of) = self.day_base(&tiers, scope)?;
+                project = of;
                 Target::DayFile { base, date: today }
             }
         };
         let job = Job {
             surface: Surface::Mcp,
-            entry,
+            entries: &[entry],
+            given: 1,
             scope,
             target,
             namespace: request.namespace.as_deref().filter(|ns| !ns.is_empty()),
@@ -362,5 +379,40 @@ impl Adder<'_> {
             }
         }
         Ok(added)
+    }
+
+    /// `_judge_explicit_file`: the file the caller named, and the tier it is in.
+    fn explicit(
+        &self,
+        tiers: &Tiers,
+        file: Option<&str>,
+        asked: &str,
+    ) -> Result<Option<(PathBuf, tier::Tier)>, Halt> {
+        let Some(file) = file.filter(|file| !file.is_empty()) else {
+            return Ok(None);
+        };
+        let project = if asked == "user" {
+            None
+        } else {
+            match self.project() {
+                Ok(project) => project,
+                Err(CoreError::Unsupported(why)) => return Err(Halt::NeedsPython(why)),
+                Err(_) => return Err(Halt::refuse(tier::UNRESOLVABLE_ROOTS)),
+            }
+        };
+        tiers
+            .explicit_file(file, asked, project.as_deref())
+            .map(Some)
+    }
+
+    /// The directory of a tier's day files, and the project it belongs to.
+    fn day_base(&self, tiers: &Tiers, scope: &str) -> Result<(PathBuf, Option<PathBuf>), Halt> {
+        if scope == "user" {
+            return Ok((tiers.user_base()?, None));
+        }
+        let project = self.project()?;
+        let base = tiers.project_base(scope, project.as_deref())?;
+        tiers.require_registered(&base, scope)?;
+        Ok((base, project))
     }
 }

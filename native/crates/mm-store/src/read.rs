@@ -7,17 +7,23 @@ use mm_core::embed::EmbeddingIdentity;
 use mm_core::filter::{NamespaceFilter, ScopeFilter, SearchMetadataFilter, parse_tag_filter};
 use mm_core::model::Chunk;
 use mm_core::py;
+use mm_core::pyjson::Val;
 use mm_core::sources::{escape_like, norm_path};
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
+use crate::bm25::threads;
 use crate::error::{StoreError, StoreResult};
-use crate::open::Store;
+use crate::open::{Scan, Store};
 use crate::row::{Columns, to_chunk};
+use crate::snapshot::{ROWS_PER_CONNECTION, Snapshot};
 use crate::sql::{self, Arg, Filters, Frag};
 
 /// Ids per `IN` list, under the variable limit of every SQLite Python supports.
 const BATCH: usize = 900;
+const TAG_THREADS: usize = 12;
+/// Row numbers further apart than this are not worth splitting by.
+const MAX_RANGES: i64 = 100_000;
 
 /// `ContextWindowRows`.
 #[derive(Debug, Clone, Default)]
@@ -85,6 +91,24 @@ pub(crate) fn chunks(
         out.push(to_chunk(row, columns)?);
     }
     Ok(out)
+}
+
+/// The rows whose tags a caller may learn.
+fn tag_predicate(
+    scope: Option<&ScopeFilter>,
+    project_root: Option<&str>,
+    ns: Option<&NamespaceFilter>,
+) -> Frag {
+    let mut cond = sql::scope_context(scope, project_root, "c.");
+    if let Some(frag) = ns
+        .map(|ns| sql::namespace(ns, ""))
+        .filter(|f| !f.sql.is_empty())
+    {
+        cond.sql = format!("{} AND ({})", cond.sql, frag.sql);
+        cond.params.extend(frag.params);
+    }
+    cond.sql = format!("{} AND {}", cond.sql, sql::visible_source("c."));
+    cond
 }
 
 impl Store {
@@ -352,51 +376,125 @@ impl Store {
         scope: Option<&ScopeFilter>,
         project_root: Option<&str>,
         ns: Option<&NamespaceFilter>,
-    ) -> StoreResult<Vec<String>> {
+    ) -> StoreResult<Vec<Val>> {
         let counts = self.tag_counts(scope, project_root, ns)?;
         Ok(counts.into_iter().map(|(tag, _)| tag).collect())
     }
 
-    /// `get_tag_counts`.
+    /// `get_tag_counts`. A tag that is not text is the value SQLite makes of it.
     pub fn tag_counts(
         &self,
         scope: Option<&ScopeFilter>,
         project_root: Option<&str>,
         ns: Option<&NamespaceFilter>,
-    ) -> StoreResult<Vec<(String, i64)>> {
-        let mut cond = sql::scope_context(scope, project_root, "c.");
-        if let Some(frag) = ns
-            .map(|ns| sql::namespace(ns, ""))
-            .filter(|f| !f.sql.is_empty())
-        {
-            cond.sql = format!("{} AND ({})", cond.sql, frag.sql);
-            cond.params.extend(frag.params);
+    ) -> StoreResult<Vec<(Val, i64)>> {
+        let texts = |counts: Vec<(String, i64)>| {
+            let counts = counts.into_iter();
+            counts.map(|(tag, n)| (Val::Str(tag), n)).collect()
+        };
+        if self.scan == Scan::Parallel {
+            if let Some(counts) = self.ask_tags(scope, project_root, ns) {
+                return Ok(texts(counts));
+            }
+            // Whatever is unusual about a store shows again, in the right words, below.
+            if let Ok(Some(counts)) = self.tag_counts_parallel(scope, project_root, ns) {
+                return Ok(texts(counts));
+            }
         }
+        let cond = tag_predicate(scope, project_root, ns);
         let sql = format!(
-            "SELECT value, COUNT(*) as cnt FROM chunks c, json_each(c.tags) WHERE {} AND {} \
+            "SELECT value, COUNT(*) as cnt FROM chunks c, json_each(c.tags) WHERE {} \
              GROUP BY value ORDER BY cnt DESC, value ASC",
-            cond.sql,
-            sql::visible_source("c.")
+            cond.sql
         );
         self.read(|db| {
             let mut stmt = db.prepare(&sql)?;
             let mut out = Vec::new();
             let mut rows = stmt.query(params_from_iter(cond.params.iter()))?;
             while let Some(row) = rows.next()? {
-                match row.get::<_, Value>(0)? {
-                    Value::Text(tag) => out.push((tag, row.get(1)?)),
-                    _ => {
-                        return Err(StoreError::NeedsPython(
-                            "a stored tag is not text, which only the Python program reads".into(),
-                        ));
-                    }
-                }
+                let tag = match row.get_ref(0)? {
+                    ValueRef::Null => Val::None,
+                    ValueRef::Integer(n) => Val::Int(n.into()),
+                    ValueRef::Real(x) => Val::Float(x),
+                    ValueRef::Text(_) | ValueRef::Blob(_) => Val::Str(crate::row::get(row, 0)?),
+                };
+                out.push((tag, row.get(1)?));
             }
             Ok(out)
         })
+        .map_err(|e| match e {
+            // One value that is no JSON fails the statement for every row.
+            StoreError::Sqlite(e) if e.to_string().contains("malformed JSON") => {
+                StoreError::Raised("OperationalError", "malformed JSON".into())
+            }
+            other => other,
+        })
     }
 
-    /// `get_context_windows` with `hide_unavailable`: one entry per anchor, `None` for an id
+    /// [`Store::tag_counts`], split over the threads by row number. The rows are counted by their
+    /// whole list of tags, few of which differ, and SQLite takes each list apart once. `None` for
+    /// a value whose place in the order only the plain statement knows.
+    pub(crate) fn tag_counts_parallel(
+        &self,
+        scope: Option<&ScopeFilter>,
+        project_root: Option<&str>,
+        ns: Option<&NamespaceFilter>,
+    ) -> StoreResult<Option<Vec<(String, i64)>>> {
+        let Some(mut snap) = Snapshot::take(self, threads(TAG_THREADS))? else {
+            return Ok(None);
+        };
+        let cond = tag_predicate(scope, project_root, ns);
+        let sql = format!(
+            "SELECT c.tags, COUNT(*) FROM chunks c WHERE c.rowid BETWEEN ? AND ? \
+             AND c.tags <> '[]' AND {} GROUP BY c.tags",
+            cond.sql
+        );
+        let (low, high): (Option<i64>, Option<i64>) =
+            snap.first()
+                .query_row("SELECT min(rowid), max(rowid) FROM chunks", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        let (Some(low), Some(high)) = (low, high) else {
+            return Ok(Some(Vec::new()));
+        };
+        if high.saturating_sub(low) / ROWS_PER_CONNECTION as i64 > MAX_RANGES {
+            return Ok(None);
+        }
+        let ranges: Vec<(i64, i64)> = (low..=high)
+            .step_by(ROWS_PER_CONNECTION)
+            .map(|from| (from, from.saturating_add(ROWS_PER_CONNECTION as i64 - 1)))
+            .collect();
+        let parts = snap.map(&ranges, |db, (from, to)| {
+            let mut params = vec![Value::Integer(*from), Value::Integer(*to)];
+            params.extend(cond.params.iter().cloned());
+            let mut stmt = db.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<(Value, i64)>, _>>()?)
+        })?;
+        let mut lists: HashMap<String, i64> = HashMap::new();
+        for (list, count) in parts.into_iter().flatten() {
+            let Value::Text(list) = list else {
+                return Ok(None);
+            };
+            *lists.entry(list).or_default() += count;
+        }
+        let mut split = snap.first().prepare("SELECT value FROM json_each(?)")?;
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        for (list, count) in &lists {
+            let mut tags = split.query([list])?;
+            while let Some(row) = tags.next()? {
+                let Value::Text(tag) = row.get(0)? else {
+                    return Ok(None);
+                };
+                *counts.entry(tag).or_default() += count;
+            }
+        }
+        let mut counts: Vec<(String, i64)> = counts.into_iter().collect();
+        counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(Some(counts))
+    }
+
+    /// `get_context_windows`: one entry per anchor, `None` for an id
     /// that is no row of the file.
     #[allow(clippy::too_many_arguments)]
     pub fn context_windows(
@@ -409,14 +507,15 @@ impl Store {
         scope: Option<&ScopeFilter>,
         project_root: Option<&str>,
         as_of_unix: Option<i64>,
+        hide_unavailable: bool,
     ) -> StoreResult<HashMap<String, Option<ContextWindowRows>>> {
         let source = norm_path(source_file);
         let vis = sql::neighbor_visibility(ns, system_prefixes, scope, project_root, as_of_unix);
-        let screen = format!(
-            "{} AND {}",
-            sql::not_withheld("chunks."),
-            sql::visible_source("chunks.")
-        );
+        let mut screen = sql::not_withheld("chunks.");
+        if hide_unavailable {
+            screen += " AND ";
+            screen += &sql::visible_source("chunks.");
+        }
         let sql = format!(
             "SELECT id, start_line, rid, vis, COALESCE(visible_before, 0), visible_all FROM (\
              SELECT id, start_line, rid, vis, SUM(vis) OVER (ORDER BY start_line, rid \

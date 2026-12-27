@@ -55,6 +55,7 @@ pub fn search(args: &Args, cx: &Context) -> Answer<String> {
         source_filter: args.optional("source_filter"),
         tag_filter: args.optional("tag_filter"),
         namespace: args.optional("namespace"),
+        current_namespace: cx.ambient.namespace.clone(),
         as_of: args.optional("as_of"),
         bm25_weight: args.number("bm25_weight"),
         dense_weight: args.number("dense_weight"),
@@ -78,17 +79,17 @@ pub fn search(args: &Args, cx: &Context) -> Answer<String> {
             .source_filter
             .as_deref()
             .is_some_and(|f| !f.is_empty());
-        return Ok(empty(
+        return empty(
             filtered,
             structured,
             &found.stats,
             found.hints,
             request.record,
-        ));
+        );
     }
     let stats = &found.stats;
     if structured {
-        return Ok(format::structured(
+        return format::structured(
             &found.results,
             &Envelope {
                 hints: &found.hints,
@@ -97,10 +98,10 @@ pub fn search(args: &Args, cx: &Context) -> Answer<String> {
                 query_run_id: stats.query_run_id.as_deref(),
                 recorded: Some(request.record),
             },
-        ));
+        );
     }
     let verbose = layout == "verbose";
-    let mut out = format::results(&found.results, verbose);
+    let mut out = format::results(&found.results, verbose)?;
     if stats.bm25_error.is_some() && !verbose {
         out += "\n\n(Note: keyword index unavailable — results from semantic search only)";
     }
@@ -142,7 +143,7 @@ fn empty(
     stats: &SearchStats,
     mut hints: Vec<String>,
     recorded: bool,
-) -> String {
+) -> Answer<String> {
     let filter_note = (filtered && stats.fused_total > 0).then(|| {
         format!(
             "No results match your filters ({} results found before filtering). \
@@ -185,7 +186,7 @@ fn empty(
         }
         (None, None) => "No results found.".into(),
     });
-    message + &hint_tail(&hints)
+    Ok(message + &hint_tail(&hints))
 }
 
 pub fn recall(args: &Args, cx: &Context) -> Answer<String> {
@@ -217,7 +218,7 @@ pub fn recall(args: &Args, cx: &Context) -> Answer<String> {
     {
         return Ok("Error: 'since' must be earlier than 'until'.".into());
     }
-    let namespace = named("namespace");
+    let namespace = named("namespace").or_else(|| cx.ambient.namespace.clone());
     let source_filter = args.optional("source_filter");
     let found = cx.backend.recall(&RecallRequest {
         since: from.map(|d| d.isoformat()),
@@ -231,7 +232,7 @@ pub fn recall(args: &Args, cx: &Context) -> Answer<String> {
     let mut hints: Vec<String> = found.hidden_hint.into_iter().collect();
     hints.extend(cx.announce_mismatch()?);
     if args.string("output_format") == "structured" {
-        return Ok(format::recall_structured(&found.chunks, &hints));
+        return format::recall_structured(&found.chunks, &hints);
     }
     let tail = hint_tail(&hints);
     if found.chunks.is_empty() {
@@ -262,6 +263,6 @@ pub fn recall(args: &Args, cx: &Context) -> Answer<String> {
     }
     Ok(format!(
         "{header}:\n\n{}{tail}",
-        format::recall_compact(&found.chunks).join("\n\n")
+        format::recall_compact(&found.chunks)?.join("\n\n")
     ))
 }

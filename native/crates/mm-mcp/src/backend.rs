@@ -5,7 +5,11 @@
 //! unchanged, so a backend can be partial without ever being approximate.
 
 use crate::json::Json;
-use mm_core::model::{Chunk, SearchResult};
+use mm_core::labels::LabelError;
+use mm_core::model::{Chunk, ContextInfo, SearchResult};
+use mm_core::pyjson::Val;
+use mm_store::Store;
+use mm_store::actions::FoundEntity;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +27,10 @@ impl Cancel {
     pub fn is_set(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+
+    pub fn flag(&self) -> &AtomicBool {
+        &self.0
+    }
 }
 
 /// Why a call has no result. The first four are the prefixes of `public_error_reply`.
@@ -30,6 +38,8 @@ impl Cancel {
 pub enum Failure {
     /// `ValueError`, `StorageError`, `ConfigError` and the other types whose text is shown as is.
     Known(String),
+    /// `TypeError`.
+    Type(String),
     Retryable(String),
     Permanent(String),
     /// Any other exception: its class name and its text.
@@ -43,11 +53,22 @@ impl Failure {
     /// The reply of `error_handler.public_error_reply`.
     pub fn reply(&self) -> String {
         match self {
-            Failure::Known(text) => format!("Error: {text}"),
+            Failure::Known(text) | Failure::Type(text) => format!("Error: {text}"),
             Failure::Retryable(text) => format!("Error (retryable): {text}"),
             Failure::Permanent(text) => format!("Error (permanent): {text}"),
             Failure::Internal(class, text) => format!("Error: internal error ({class}: {text})"),
             Failure::NotServed(reason) => format!("Error: {reason}"),
+        }
+    }
+}
+
+impl From<LabelError> for Failure {
+    fn from(error: LabelError) -> Self {
+        match error {
+            LabelError::Raised("TypeError", text) => Failure::Type(text),
+            LabelError::Raised("ValueError", text) => Failure::Known(text),
+            LabelError::Raised(class, text) => Failure::Internal(class.into(), text),
+            LabelError::NeedsPython(why) => Failure::NotServed(why),
         }
     }
 }
@@ -64,6 +85,8 @@ pub struct SearchRequest {
     pub source_filter: Option<String>,
     pub tag_filter: Option<String>,
     pub namespace: Option<String>,
+    /// The namespace to search when the call names none.
+    pub current_namespace: Option<String>,
     pub as_of: Option<String>,
     pub bm25_weight: Option<f64>,
     pub dense_weight: Option<f64>,
@@ -173,8 +196,10 @@ pub struct IndexRequest {
     pub path: String,
     pub recursive: bool,
     pub force: bool,
-    /// Already passed through [`Backend::writable_namespace`].
+    /// Already passed through `writable_namespace_arg`.
     pub namespace: Option<String>,
+    /// For files the store has no chunks of, when the call names none.
+    pub session_namespace: Option<String>,
     pub auto_tag: bool,
 }
 
@@ -209,6 +234,9 @@ pub struct IndexOutcome {
     pub stats: IndexStats,
     /// What tagging did, when `auto_tag` was asked for and something was indexed.
     pub auto_tagged: Option<AutoTagged>,
+    pub new_chunk_ids: Vec<String>,
+    /// A digest of body and headings for each chunk that was written.
+    pub contexts: Vec<(String, String)>,
 }
 
 /// `AutoTagStats` of a run that writes, which keeps no samples.
@@ -225,7 +253,7 @@ pub struct AddRequest {
     pub title: Option<String>,
     pub tags: Option<Vec<String>>,
     pub file: Option<String>,
-    /// Already passed through [`Backend::writable_namespace`].
+    /// Already passed through `writable_namespace_arg`.
     pub namespace: Option<String>,
     pub template: Option<String>,
     pub force_unsafe: bool,
@@ -259,6 +287,141 @@ pub struct Added {
     pub notices: Vec<String>,
     /// Near-duplicates, best first: the dense score and the chunk's content.
     pub similar: Vec<(f64, String)>,
+    /// The chunks a session's event names.
+    pub recorded_ids: Vec<String>,
+    pub contexts: Vec<(String, String)>,
+    /// Those chunks hold more or less than this entry.
+    pub imprecise: bool,
+}
+
+/// A change of chunks that are stored. Ids are canonical; `shown` is the id as it was given.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    Edit {
+        id: String,
+        shown: String,
+        content: String,
+        base_hash: Option<String>,
+        force_unsafe: bool,
+        confirm_project_shared: bool,
+    },
+    DeleteChunk {
+        id: String,
+        shown: String,
+        confirm_project_shared: bool,
+    },
+    DeleteSource {
+        path: String,
+        confirm_project_shared: bool,
+    },
+    DeleteNamespace {
+        namespace: String,
+        confirm_project_shared: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchItem {
+    pub title: Option<String>,
+    pub content: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchRequest {
+    pub items: Vec<BatchItem>,
+    pub file: Option<String>,
+    /// Already passed through `writable_namespace_arg`.
+    pub namespace: Option<String>,
+    pub force_unsafe: bool,
+    pub scope: String,
+    pub confirm_project_shared: bool,
+    pub idempotency_key: Option<String>,
+    pub allow_namespace_mix: bool,
+}
+
+/// A batch that landed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchAdded {
+    pub reply: String,
+    /// `false` when every entry was empty.
+    pub wrote: bool,
+    pub recorded_ids: Vec<String>,
+    pub contexts: Vec<(String, String)>,
+    pub imprecise: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchOutcome {
+    Added(BatchAdded),
+    Refused(String),
+    Replayed(String),
+}
+
+/// The search behind `mem_timeline`. The dates are bounds in UTC, the later one exclusive.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TopicRequest {
+    pub topic: String,
+    pub top_k: i64,
+    pub namespace: Option<String>,
+    pub scope: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+}
+
+/// What `mem_entity_search` looks for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EntityRequest {
+    pub kind: Option<String>,
+    pub value: Option<String>,
+    pub namespace: Option<String>,
+    pub scope: Option<String>,
+    pub limit: i64,
+}
+
+/// `mem_ns_rename` and `mem_ns_assign`, past their argument checks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NamespaceMove {
+    Rename {
+        old: String,
+        new: String,
+    },
+    Assign {
+        to: String,
+        source_filter: Option<String>,
+        from: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NamespaceMoved {
+    pub chunks: usize,
+    pub duplicates: usize,
+    pub metadata_renamed: bool,
+    pub merged: bool,
+}
+
+/// What a session's summary is kept with.
+pub struct SummaryJob<'a> {
+    pub session: &'a str,
+    pub agent: Option<&'a str>,
+    pub summary: &'a str,
+    pub events: usize,
+    pub force_unsafe: bool,
+}
+
+/// The file that keeps a summary, as the redaction guard read it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryArchive {
+    pub content: String,
+    pub target: PathBuf,
+    pub namespace: String,
+}
+
+pub struct GuardedSummary {
+    /// The summary may be kept nowhere.
+    pub blocked: bool,
+    pub archive: Option<SummaryArchive>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,9 +483,7 @@ pub struct Undone {
 
 /// One open store. Calls arrive on several threads at once.
 ///
-/// The caller's project is the one of the server's working directory: a session, a current
-/// namespace or a bound project only ever exists in the Python server, which then answers every
-/// call.
+/// The caller's project is the bound one, or the one of the server's working directory.
 pub trait Backend: Send + Sync {
     /// The configured store file with links resolved, for the pid file and the registry. `None`
     /// when it has no name. Called before the handshake, so it must not open or create it.
@@ -337,6 +498,14 @@ pub trait Backend: Send + Sync {
 
     fn duties(&self) -> Duties;
 
+    /// Whether the store is opened at the start, for work that does not wait for a call.
+    fn opens_early(&self) -> bool {
+        false
+    }
+
+    /// Ends the work between calls, before the store stops being advertised.
+    fn stop(&self) {}
+
     /// For a backend that watches files and runs scheduled work itself: what of it is left
     /// undone now. The list replaces the warnings that [`Duties`] leads to, except those on
     /// webhooks and warm-up. `None` is a backend that does none of this work.
@@ -344,9 +513,90 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// The opened store itself, for what is a plain read or write of its tables.
+    fn store(&self) -> Answer<&Store> {
+        Err(Failure::NotServed("there is no store of its own".into()))
+    }
+
+    /// `resolve_directory_argument`: whether `value` names a directory, for the argument `name`.
+    fn check_directory(&self, _value: &str, _name: &str) -> Answer<()> {
+        Err(Failure::NotServed("there are no projects".into()))
+    }
+
+    /// `mem_project_bind`, past its argument check: the whole reply.
+    fn bind_project(&self, _directory: &str) -> Answer<String> {
+        Err(Failure::NotServed("there are no projects".into()))
+    }
+
+    /// `caller_boundary`: the project whose rows the caller may read, or `None`.
+    fn boundary(&self) -> Answer<Option<String>> {
+        Err(Failure::NotServed("there are no projects".into()))
+    }
+
+    /// The chunks around the one with this id, `None` when its file does not have it.
+    fn expand(&self, _source: &str, _id: &str, _window: i64) -> Answer<Option<ContextInfo>> {
+        Err(Failure::NotServed("there is no store of its own".into()))
+    }
+
+    /// The redaction guard over what a namespace is called. `Known` when it refuses.
+    fn guard_label(&self, _text: &str, _surface: &str) -> Answer<()> {
+        Err(Failure::NotServed("there is no redaction guard".into()))
+    }
+
+    /// `config.model_dump()`, with its credentials.
+    fn settings(&self) -> Answer<Val> {
+        Err(Failure::NotServed("there is no configuration".into()))
+    }
+
+    /// `mem_config` with a value: the whole reply.
+    fn set_config(&self, _key: &str, _value: &Val, _persist: bool) -> Answer<String> {
+        Err(Failure::NotServed("there is no configuration".into()))
+    }
+
+    /// `collect_runtime_profile`. It opens nothing.
+    fn runtime_profile(&self) -> Answer<Json> {
+        Err(Failure::NotServed("there is no configuration".into()))
+    }
+
+    /// `config.importance.weights`, as far as `compute_importance` reads them.
+    fn importance_weights(&self) -> Answer<[f64; 4]> {
+        Err(Failure::NotServed("there is no configuration".into()))
+    }
+
+    fn bound_project(&self) -> Option<String> {
+        None
+    }
+
+    /// Why no model summarizes a session that ends without a summary. `NotServed` when one does.
+    fn auto_summary(&self) -> Answer<&'static str> {
+        Err(Failure::NotServed("there are no sessions".into()))
+    }
+
+    /// `_guard_and_prepare_summary`. What cannot be judged is blocked.
+    fn guard_summary(&self, _job: &SummaryJob) -> Answer<GuardedSummary> {
+        Err(Failure::NotServed("there is nowhere to write".into()))
+    }
+
+    /// `_write_summary_archive`: the chunks it became, or `None` when it was not indexed.
+    fn write_summary(&self, _archive: &SummaryArchive, _force: bool) -> Answer<Option<i64>> {
+        Err(Failure::NotServed("there is nowhere to write".into()))
+    }
+
     fn search(&self, request: &SearchRequest, cancel: &Cancel) -> Answer<SearchOutcome>;
+    /// `SearchPipeline.search` with bounds on the creation date and no hints.
+    fn topic(&self, _request: &TopicRequest) -> Answer<Vec<SearchResult>> {
+        Err(Failure::NotServed("there is no store of its own".into()))
+    }
     fn check_search(&self, request: &SearchRequest) -> Answer<()>;
     fn recall(&self, request: &RecallRequest) -> Answer<RecallOutcome>;
+    /// `NamespaceFilter.parse`, then the check of the scope, without the store.
+    fn check_filters(&self, _namespace: Option<&str>, _scope: Option<&str>) -> Answer<()> {
+        Err(Failure::NotServed("there is no store of its own".into()))
+    }
+    /// `storage.search_entities` for the caller's project.
+    fn entities(&self, _request: &EntityRequest) -> Answer<Vec<FoundEntity>> {
+        Err(Failure::NotServed("there is no store of its own".into()))
+    }
     /// `validate_scope_vocabulary` and `ScopeFilter.parse`, without the store.
     fn check_scope(&self, scope: Option<&str>) -> Answer<()>;
     fn source_page(&self, request: &SourcePageRequest) -> Answer<SourcePage>;
@@ -362,14 +612,43 @@ pub trait Backend: Send + Sync {
     /// `list_listed_namespaces`.
     fn namespaces(&self) -> Answer<Vec<(String, i64)>>;
     /// `get_tag_counts` inside the caller's project.
-    fn tags(&self) -> Answer<Vec<(String, i64)>>;
+    fn tags(&self) -> Answer<Vec<(Val, i64)>>;
 
-    /// `writable_namespace_arg`.
-    fn writable_namespace(&self, namespace: Option<&str>) -> Answer<Option<String>>;
     fn index(&self, request: &IndexRequest, cancel: &Cancel) -> Answer<IndexOutcome>;
     /// The write, from the redaction gate to the duplicate check. The ledger stores
     /// [`crate::tools::add::base_reply`] of the outcome.
-    fn add(&self, request: &AddRequest, cancel: &Cancel) -> Answer<AddOutcome>;
+    /// `appended` is set once the entry is in its file, whatever the answer is then.
+    fn add(
+        &self,
+        request: &AddRequest,
+        cancel: &Cancel,
+        appended: &AtomicBool,
+    ) -> Answer<AddOutcome>;
+
+    /// Changes chunks and, for one of them, the lines it has in its file: the whole reply.
+    /// `touched` is set once the stored chunks may no longer be what they were.
+    fn change(&self, _change: &Change, _cancel: &Cancel, _touched: &AtomicBool) -> Answer<String> {
+        Err(Failure::NotServed("there is nowhere to write".into()))
+    }
+
+    /// Moves stored chunks to another namespace. `Err` inside is a conflict that merging resolves.
+    fn move_namespace(
+        &self,
+        _what: &NamespaceMove,
+        _merge: bool,
+    ) -> Answer<Result<NamespaceMoved, String>> {
+        Err(Failure::NotServed("there is no store of its own".into()))
+    }
+
+    /// `mem_batch_add` past its argument checks. `appended` is as for [`Backend::add`].
+    fn batch_add(
+        &self,
+        _request: &BatchRequest,
+        _cancel: &Cancel,
+        _appended: &AtomicBool,
+    ) -> Answer<BatchOutcome> {
+        Err(Failure::NotServed("there is nowhere to write".into()))
+    }
 
     /// Another process wrote to the store on this server's behalf: drop cached results.
     fn invalidate(&self) {}
@@ -430,16 +709,13 @@ impl Backend for Unserved {
     fn namespaces(&self) -> Answer<Vec<(String, i64)>> {
         self.answer()
     }
-    fn tags(&self) -> Answer<Vec<(String, i64)>> {
-        self.answer()
-    }
-    fn writable_namespace(&self, _: Option<&str>) -> Answer<Option<String>> {
+    fn tags(&self) -> Answer<Vec<(Val, i64)>> {
         self.answer()
     }
     fn index(&self, _: &IndexRequest, _: &Cancel) -> Answer<IndexOutcome> {
         self.answer()
     }
-    fn add(&self, _: &AddRequest, _: &Cancel) -> Answer<AddOutcome> {
+    fn add(&self, _: &AddRequest, _: &Cancel, _: &AtomicBool) -> Answer<AddOutcome> {
         self.answer()
     }
 }

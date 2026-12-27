@@ -286,6 +286,36 @@ impl DateTime {
         format!("{y:04}-{m:02}-{d:02}")
     }
 
+    /// `(self - earlier).days`.
+    pub fn days_since(&self, earlier: &DateTime) -> i64 {
+        (self.instant() - earlier.instant()).div_euclid(DAY)
+    }
+
+    /// The same time of day, no earlier than the first day there is.
+    pub fn minus_days(&self, days: i64) -> DateTime {
+        DateTime {
+            day: (self.day - days).max(0),
+            ..*self
+        }
+    }
+
+    /// The year and the week of `isocalendar()`.
+    pub fn iso_week(&self) -> (i64, i64) {
+        // The Thursday of a week lies in the year the week belongs to; day 0 is a Monday.
+        let thursday = self.day.div_euclid(7) * 7 + 3;
+        let year = DateTime {
+            day: thursday,
+            ..*self
+        }
+        .ymd()
+        .0;
+        (year, (thursday - days_before_year(year)) / 7 + 1)
+    }
+
+    fn instant(&self) -> i64 {
+        self.day * DAY + self.micro - self.offset.unwrap_or(0)
+    }
+
     /// `isoformat()`.
     pub fn isoformat(&self) -> String {
         let clock = |micro: i64| {
@@ -325,8 +355,7 @@ impl DateTime {
 
 impl PartialOrd for DateTime {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        let instant = |d: &DateTime| d.day * DAY + d.micro - d.offset.unwrap_or(0);
-        instant(self).partial_cmp(&instant(other))
+        self.instant().partial_cmp(&other.instant())
     }
 }
 
@@ -344,6 +373,22 @@ fn number(text: &str, min: usize, max: usize) -> Option<i64> {
     (count >= min).then_some(value)
 }
 
+/// `YYYY-MM-DD`.
+fn is_calendar_date(parts: &[&str]) -> bool {
+    matches!(parts, [y, m, d]
+        if number(y, 4, 4).is_some() && number(m, 2, 2).is_some() && number(d, 2, 2).is_some())
+}
+
+/// `_names_a_whole_day`: a year, a month or a day, and no time.
+pub fn names_a_whole_day(raw: &str) -> bool {
+    let parts: Vec<&str> = py::strip(raw).split('-').collect();
+    match parts[..] {
+        [y] => number(y, 1, 4).is_some(),
+        [y, m] => number(y, 1, 4).is_some() && number(m, 1, 2).is_some(),
+        _ => is_calendar_date(&parts),
+    }
+}
+
 fn recall_bound(s: &str, end_of_period: bool) -> Option<DateTime> {
     if let Some(year) = number(s, 1, 4) {
         return DateTime::utc(year + i64::from(end_of_period), 1, 1);
@@ -358,8 +403,7 @@ fn recall_bound(s: &str, end_of_period: bool) -> Option<DateTime> {
             (false, _) => DateTime::utc(year, month, 1),
         };
     }
-    let calendar = matches!(parts[..], [y, m, d]
-        if number(y, 4, 4).is_some() && number(m, 2, 2).is_some() && number(d, 2, 2).is_some());
+    let calendar = is_calendar_date(&parts);
     if !calendar && is_date(s) {
         return None;
     }
@@ -369,6 +413,13 @@ fn recall_bound(s: &str, end_of_period: bool) -> Option<DateTime> {
     } else {
         Some(bound)
     }
+}
+
+/// The time that many minutes from now, as `isoformat(timespec="seconds")`; `None` past year 9999.
+pub fn minutes_from_now(minutes: i64) -> Option<String> {
+    const LAST: i64 = 253_402_300_799;
+    let at = mm_core::isotime::now_unix().checked_add(minutes.checked_mul(60)?)?;
+    (at <= LAST).then(|| mm_core::isotime::utc_isoformat_seconds(at))
 }
 
 /// `_parse_recall_date`: the bound in UTC, or the text of its `ValueError`.
@@ -402,6 +453,19 @@ mod tests {
         assert!(bound("9999-12-31T23:30:00-01:00", false).starts_with("Invalid date"));
         assert!(bound("20260406", false).starts_with("Invalid date: '20260406'."));
         assert!(bound("2026-W15", false).starts_with("Invalid date"));
+    }
+
+    #[test]
+    fn weeks_belong_to_the_year_of_their_thursday() {
+        for (day, week) in [
+            ("2024-12-30", (2025, 1)),
+            ("2027-01-03", (2026, 53)),
+            ("2021-01-03", (2020, 53)),
+            ("2026-12-27", (2026, 52)),
+            ("0001-01-01", (1, 1)),
+        ] {
+            assert_eq!(DateTime::parse(day).unwrap().iso_week(), week, "{day}");
+        }
     }
 
     #[test]

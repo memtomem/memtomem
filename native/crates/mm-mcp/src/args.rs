@@ -2,7 +2,8 @@
 //! the text of its `ValidationError`.
 
 use crate::json::{Json, Reader, integer};
-use crate::surface::Tool;
+use crate::surface::{Action, Pack, Tool};
+use crate::text::{len, str_repr};
 use std::fmt::Write;
 
 const DOCS: &str = "https://errors.pydantic.dev/2.14/v/";
@@ -17,6 +18,11 @@ impl Args {
             .iter()
             .find(|(k, _)| k == name)
             .map_or(&Json::Null, |(_, v)| v)
+    }
+
+    /// An argument as it came, `Null` when there is none.
+    pub fn given(&self, name: &str) -> &Json {
+        self.value(name)
     }
 
     pub fn string(&self, name: &str) -> String {
@@ -62,6 +68,17 @@ impl Args {
         }
     }
 
+    pub fn dicts(&self, name: &str) -> Vec<&[(String, Json)]> {
+        let Json::List(items) = self.value(name) else {
+            return Vec::new();
+        };
+        let dicts = items.iter().filter_map(|item| match item {
+            Json::Dict(fields) => Some(fields.as_slice()),
+            _ => None,
+        });
+        dicts.collect()
+    }
+
     pub fn dict(&self, name: &str) -> Option<&[(String, Json)]> {
         match self.value(name) {
             Json::Dict(items) => Some(items),
@@ -76,7 +93,10 @@ enum Kind {
     Int,
     Float,
     Bool,
+    /// `StrictBool`: a tool outside the core takes no other spelling of a boolean.
+    StrictBool,
     Strings,
+    Dicts,
     Dict,
     Choice(Vec<String>),
 }
@@ -98,7 +118,10 @@ fn kind(schema: &Json) -> (Kind, bool) {
         Some("integer") => Kind::Int,
         Some("number") => Kind::Float,
         Some("boolean") => Kind::Bool,
-        Some("array") => Kind::Strings,
+        Some("array") => match schema.get("items").and_then(|i| i.get("type")) {
+            Some(Json::Str(item)) if item == "object" => Kind::Dicts,
+            _ => Kind::Strings,
+        },
         Some("object") => Kind::Dict,
         _ => Kind::Str,
     };
@@ -131,7 +154,15 @@ pub fn check(tool: &Tool, given: &[(String, Json)]) -> Result<Args, String> {
     let mut problems = Vec::new();
     for (name, schema) in &tool.properties {
         let value = match given.iter().find(|(k, _)| k == name) {
-            Some((_, value)) => coerce(name, value, kind(schema), &mut problems),
+            Some((_, value)) => {
+                let kind = match kind(schema) {
+                    (Kind::Bool, nullable) if tool.pack != Pack::Core => {
+                        (Kind::StrictBool, nullable)
+                    }
+                    lax => lax,
+                };
+                coerce(name, value, kind, &mut problems)
+            }
             None if tool.required.contains(name) => {
                 problems.push(Problem {
                     place: name.clone(),
@@ -150,6 +181,151 @@ pub fn check(tool: &Tool, given: &[(String, Json)]) -> Result<Args, String> {
     } else {
         Err(report(&tool.name, &problems))
     }
+}
+
+/// Why the arguments of a `mem_do` action were not taken.
+pub enum Unfit {
+    /// Python's answer.
+    Reply(String),
+    /// Python runs the action with the value, and what it does then is its own.
+    Python(String),
+}
+
+/// What `mem_do` answers to a `TypeError`.
+pub fn bad_parameter(action: &str, why: &str) -> String {
+    format!(
+        "Error: invalid parameter for action '{action}' — {why}. Use action='help' with \
+         params={{\"action\": \"{action}\"}} for its parameters."
+    )
+}
+
+/// `validate_action_params` and what `mem_do` makes of its errors. The function behind an action
+/// gets its parameters as they came, so a value of another type than declared is Python's.
+pub fn for_action(action: &Action, given: &[(String, Json)]) -> Result<Args, Unfit> {
+    const MAX_NAME: usize = 64;
+    let bad = |why: String| Unfit::Reply(bad_parameter(&action.name, &why));
+    let longest = given.iter().map(|(name, _)| len(name)).max().unwrap_or(0);
+    if longest > MAX_NAME {
+        return Err(bad(format!(
+            "a parameter name is {longest} characters; registered names are at most {MAX_NAME}"
+        )));
+    }
+    if given.iter().any(|(name, _)| name == "ctx") {
+        return Err(Unfit::Python("a parameter named ctx".into()));
+    }
+    let declared = |name: &str| action.params.iter().find(|p| p.name == name);
+    for (name, value) in given {
+        let Some(param) = declared(name) else {
+            continue;
+        };
+        let is_boolean = param
+            .kind
+            .split(" = ")
+            .next()
+            .unwrap_or("")
+            .contains("bool");
+        if is_boolean && !matches!(value, Json::Bool(_)) {
+            let shown = describe(value).ok_or_else(|| Unfit::Python("a long value".into()))?;
+            return Err(Unfit::Reply(format!(
+                "error: {name} must be a literal boolean (true/false), got {shown}"
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(action.params.len());
+    for param in &action.params {
+        let (kind, default) = match param.kind.split_once(" = ") {
+            Some((kind, default)) => (kind, Some(default)),
+            None => (param.kind.as_str(), None),
+        };
+        let value = match (given.iter().find(|(name, _)| *name == param.name), default) {
+            (Some((_, value)), _) => {
+                // The one parameter that works with a value of any type.
+                let any = (action.name.as_str(), param.name.as_str()) == ("config", "value");
+                if !any && !fits(kind, value) {
+                    let name = &param.name;
+                    return Err(Unfit::Python(format!("{name} is not of the declared type")));
+                }
+                match value {
+                    Json::Int(n) if kind.starts_with("float") => Json::Float(*n as f64),
+                    _ => value.clone(),
+                }
+            }
+            (None, Some(default)) => {
+                literal(default, kind).ok_or_else(|| Unfit::Python(param.kind.clone()))?
+            }
+            // `Signature.bind` names the first missing parameter before an unknown one.
+            (None, None) => {
+                return Err(bad(format!(
+                    "missing a required argument: {}",
+                    str_repr(&param.name)
+                )));
+            }
+        };
+        out.push((param.name.clone(), value));
+    }
+    if let Some((name, _)) = given.iter().find(|(name, _)| declared(name).is_none()) {
+        return Err(bad(format!(
+            "got an unexpected keyword argument {}",
+            str_repr(name)
+        )));
+    }
+    Ok(Args(out))
+}
+
+/// A value of the declared type, which the function then uses as it is.
+fn fits(kind: &str, value: &Json) -> bool {
+    kind.split(" | ").any(|kind| match kind {
+        "None" => value.is_null(),
+        "bool" => matches!(value, Json::Bool(_)),
+        "int" => matches!(value, Json::Int(_)),
+        "float" => matches!(value, Json::Int(_) | Json::Float(_)),
+        "list[str]" => {
+            matches!(value, Json::List(items) if items.iter().all(|i| i.as_str().is_some()))
+        }
+        "list[dict]" => {
+            matches!(value, Json::List(items) if items.iter().all(|i| matches!(i, Json::Dict(_))))
+        }
+        "dict" => matches!(value, Json::Dict(_)),
+        _ => value.as_str().is_some(),
+    })
+}
+
+/// A default as the help page prints it.
+fn literal(text: &str, kind: &str) -> Option<Json> {
+    match text {
+        "None" => Some(Json::Null),
+        "True" => Some(Json::Bool(true)),
+        "False" => Some(Json::Bool(false)),
+        _ => match text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+            Some(text) => Some(Json::str(text)),
+            None if kind.starts_with("float") => text.parse().ok().map(Json::Float),
+            None => text.parse().ok().map(Json::Int),
+        },
+    }
+}
+
+/// `describe_value`, for what is short enough to be shown.
+fn describe(value: &Json) -> Option<String> {
+    const MAX_SHOWN: usize = 64;
+    let kind = value.type_name();
+    let items = match value {
+        Json::List(items) => Some(items.len()),
+        Json::Dict(items) => Some(items.len()),
+        _ => None,
+    };
+    if let Some(n) = items {
+        return Some(format!(
+            "{kind} of {n} item{}",
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+    let shown = value.repr();
+    if len(&shown) <= MAX_SHOWN {
+        return Some(format!("{kind} {shown}"));
+    }
+    value
+        .as_str()
+        .map(|text| format!("{kind} of {} characters", len(text)))
 }
 
 fn report(tool: &str, problems: &[Problem]) -> String {
@@ -246,7 +422,11 @@ fn coerce(
             Ok(found) => Json::Float(found),
             Err((message, kind)) => fail(here(), message, kind, value),
         },
-        Kind::Bool => match boolean(value) {
+        Kind::StrictBool if !matches!(value, Json::Bool(_)) => {
+            let message = "Input should be a valid boolean";
+            fail(here(), message, "bool_type", value)
+        }
+        Kind::Bool | Kind::StrictBool => match boolean(value) {
             Ok(found) => Json::Bool(found),
             Err((message, kind)) => fail(here(), message, kind, value),
         },
@@ -265,6 +445,23 @@ fn coerce(
                     if item.as_str().is_none() {
                         let place = format!("{name}.{i}");
                         fail(place, "Input should be a valid string", "string_type", item);
+                    }
+                }
+                value.clone()
+            }
+            _ => fail(here(), "Input should be a valid list", "list_type", value),
+        },
+        Kind::Dicts => match value {
+            Json::List(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if !matches!(item, Json::Dict(_)) {
+                        let place = format!("{name}.{i}");
+                        fail(
+                            place,
+                            "Input should be a valid dictionary",
+                            "dict_type",
+                            item,
+                        );
                     }
                 }
                 value.clone()

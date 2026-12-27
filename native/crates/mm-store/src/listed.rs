@@ -2,12 +2,14 @@
 
 use mm_core::filter::has_namespace_prefix;
 use mm_core::model::Chunk;
-use rusqlite::params_from_iter;
 use rusqlite::types::Value;
+use rusqlite::{Connection, params_from_iter};
 
 use crate::StoreResult;
 use crate::open::Store;
+use crate::row::Columns;
 use crate::sql;
+use crate::write::{WriteResult, Writer};
 
 /// `source_namespaces_admit`: whether a listing keeps a file, given its namespaces joined with
 /// commas. Without a namespace asked for, a file is left out when all of its own are hidden ones.
@@ -170,18 +172,7 @@ impl Store {
         id: &str,
         project_root: Option<&str>,
     ) -> StoreResult<Option<Chunk>> {
-        let scope = sql::scope_context(None, project_root, "");
-        let query = format!(
-            "SELECT * FROM chunks WHERE id=? AND {} AND ({})",
-            sql::not_withheld("chunks."),
-            scope.sql
-        );
-        let mut params = vec![Value::Text(id.to_owned())];
-        params.extend(scope.params);
-        self.read(|db| {
-            let mut found = crate::read::chunks(db, &self.columns, &query, &params)?;
-            Ok(found.pop())
-        })
+        self.read(|db| visible_chunk(db, &self.columns, id, project_root))
     }
 
     /// `get_stats`: all chunks, and the files they come from.
@@ -213,5 +204,35 @@ impl Store {
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
+    }
+}
+
+fn visible_chunk(
+    db: &Connection,
+    columns: &Columns,
+    id: &str,
+    project_root: Option<&str>,
+) -> StoreResult<Option<Chunk>> {
+    let scope = sql::scope_context(None, project_root, "");
+    let query = format!(
+        "SELECT * FROM chunks WHERE id=? AND {} AND ({})",
+        sql::not_withheld("chunks."),
+        scope.sql
+    );
+    let mut params = vec![Value::Text(id.to_owned())];
+    params.extend(scope.params);
+    Ok(crate::read::chunks(db, columns, &query, &params)?.pop())
+}
+
+impl Writer<'_> {
+    /// [`Store::visible_chunk`] inside a transaction, so what it answers is what a delete in
+    /// the same transaction removes.
+    pub fn visible_chunk(
+        &self,
+        id: &str,
+        project_root: Option<&str>,
+    ) -> WriteResult<Option<Chunk>> {
+        let (db, columns) = self.reading();
+        Ok(visible_chunk(db, columns, id, project_root)?)
     }
 }

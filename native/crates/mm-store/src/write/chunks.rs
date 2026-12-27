@@ -1,10 +1,13 @@
 //! `upsert_chunks`, its two metadata-only siblings, and the deletes.
 
 use super::{WriteError, WriteResult, Writer, int_array, text_array};
+use crate::error::StoreError;
 use crate::identity::{model_mismatch_for_stamp, policies_differ, stamp_int};
+use crate::row::{intact_labels, labels};
 use mm_core::isotime::{now_unix, utc_isoformat_seconds};
+use mm_core::labels::Labels;
 use mm_core::model::Chunk;
-use mm_core::py::push_json_str;
+use mm_core::pyjson::{Val, dumps};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 
@@ -25,8 +28,8 @@ pub struct ChunkWrite {
 pub struct StoredState {
     pub id: String,
     pub content_hash: String,
-    pub heading_hierarchy: Vec<String>,
-    pub tags: Vec<String>,
+    pub heading_hierarchy: Labels,
+    pub tags: Labels,
     pub valid_from_unix: Option<i64>,
     pub valid_to_unix: Option<i64>,
     pub retrieval_context: String,
@@ -35,33 +38,23 @@ pub struct StoredState {
 /// A source's stored chunks, in the order the table returns them.
 pub type IndexState = Vec<StoredState>;
 
-fn json_list(items: &[String]) -> String {
-    let mut out = String::from("[");
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        push_json_str(&mut out, item, true);
-    }
-    out.push(']');
-    out
-}
-
-/// A JSON array of strings, or empty for anything else, as the state reader treats it.
-fn string_list(text: &str) -> Option<Vec<String>> {
-    serde_json::from_str::<Vec<String>>(text).ok()
+/// `json.dumps(list(labels))`.
+fn json_list(labels: &Labels) -> WriteResult<String> {
+    let values = labels.values().map_err(StoreError::from)?;
+    Ok(dumps(&Val::List(values), None, true))
 }
 
 /// `Chunk.retrieval_content`.
-fn retrieval_content(c: &Chunk) -> String {
+fn retrieval_content(c: &Chunk) -> WriteResult<String> {
     let m = &c.metadata;
     if !m.retrieval_context.is_empty() {
-        return format!("{}\n\n{}", m.retrieval_context, c.content);
+        return Ok(format!("{}\n\n{}", m.retrieval_context, c.content));
     }
     if m.heading_hierarchy.is_empty() {
-        return c.content.clone();
+        return Ok(c.content.clone());
     }
-    format!("{}\n\n{}", m.heading_hierarchy.join(" > "), c.content)
+    let headings = m.heading_hierarchy.join(" > ").map_err(StoreError::from)?;
+    Ok(format!("{headings}\n\n{}", c.content))
 }
 
 /// `fts_source_text`: the file's name without its last suffix, on either separator.
@@ -84,19 +77,20 @@ impl Writer<'_> {
             "SELECT id, content_hash, heading_hierarchy, tags, valid_from_unix, valid_to_unix, \
              retrieval_context FROM chunks WHERE source_file=?",
         )?;
-        let rows = stmt.query_map([source_key], |r| {
-            let (heading, tags): (String, String) = (r.get(2)?, r.get(3)?);
-            Ok(StoredState {
+        let mut rows = stmt.query([source_key])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(StoredState {
                 id: r.get(0)?,
                 content_hash: r.get(1)?,
-                heading_hierarchy: string_list(&heading).unwrap_or_default(),
-                tags: string_list(&tags).unwrap_or_default(),
+                heading_hierarchy: labels(r, 2, Labels::read)?,
+                tags: labels(r, 3, Labels::read)?,
                 valid_from_unix: r.get(4)?,
                 valid_to_unix: r.get(5)?,
                 retrieval_context: r.get(6)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+            });
+        }
+        Ok(out)
     }
 
     fn rowids(&self, ids: &[&str]) -> WriteResult<HashMap<String, i64>> {
@@ -132,6 +126,7 @@ impl Writer<'_> {
             WriteError::StampChanged(m) => WriteError::StampChanged(format!(
                 "upsert_chunks failed, transaction rolled back: {m}"
             )),
+            other => other,
         })
     }
 
@@ -159,12 +154,12 @@ impl Writer<'_> {
                 c.content,
                 c.content_hash,
                 m.source_file,
-                json_list(&m.heading_hierarchy),
+                json_list(&m.heading_hierarchy)?,
                 m.chunk_type,
                 m.start_line,
                 m.end_line,
                 m.language,
-                json_list(&m.tags),
+                json_list(&m.tags)?,
                 m.namespace,
                 c.updated_at,
                 m.valid_from_unix,
@@ -186,7 +181,7 @@ impl Writer<'_> {
             .prepare_cached("UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?")?;
         for w in &updates {
             fts.execute(params![
-                retrieval_content(&w.chunk),
+                retrieval_content(&w.chunk)?,
                 fts_source_text(&w.chunk.metadata.source_file),
                 existing[&w.chunk.id],
             ])?;
@@ -212,12 +207,12 @@ impl Writer<'_> {
                 c.content,
                 c.content_hash,
                 m.source_file,
-                json_list(&m.heading_hierarchy),
+                json_list(&m.heading_hierarchy)?,
                 m.chunk_type,
                 m.start_line,
                 m.end_line,
                 m.language,
-                json_list(&m.tags),
+                json_list(&m.tags)?,
                 m.namespace,
                 c.created_at,
                 c.updated_at,
@@ -247,7 +242,7 @@ impl Writer<'_> {
             };
             fts.execute(params![
                 rowid,
-                retrieval_content(&w.chunk),
+                retrieval_content(&w.chunk)?,
                 fts_source_text(&w.chunk.metadata.source_file),
             ])?;
         }
@@ -390,18 +385,24 @@ impl Writer<'_> {
         let mut moved = 0;
         for c in chunks {
             let m = &c.metadata;
-            let stored: Option<(String, Option<i64>, Option<i64>)> = self
+            let stored = self
                 .db
                 .prepare_cached(
                     "SELECT tags, valid_from_unix, valid_to_unix FROM chunks WHERE id=?",
                 )?
-                .query_row([&c.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_row([&c.id], |r| {
+                    Ok((
+                        intact_labels(r, 0, Labels::read_array),
+                        r.get(1)?,
+                        r.get(2)?,
+                    ))
+                })
                 .optional()?;
             let Some((tags, from, to)) = stored else {
                 continue;
             };
-            let set = |tags: &[String]| tags.iter().cloned().collect::<HashSet<_>>();
-            let same = string_list(&tags).is_some_and(|t| set(&t) == set(&m.tags))
+            // An array that Python cannot make a set of is one to write again, like no array.
+            let same = tags?.is_some_and(|tags| tags.same_set(&m.tags))
                 && (from, to) == (m.valid_from_unix, m.valid_to_unix);
             if same {
                 continue;
@@ -411,7 +412,7 @@ impl Writer<'_> {
                     "UPDATE chunks SET tags=?, valid_from_unix=?, valid_to_unix=? WHERE id=?",
                 )?
                 .execute(params![
-                    json_list(&m.tags),
+                    json_list(&m.tags)?,
                     m.valid_from_unix,
                     m.valid_to_unix,
                     c.id
@@ -421,7 +422,7 @@ impl Writer<'_> {
         Ok(moved)
     }
 
-    fn delete_rows(&self, rows: &[(String, i64)]) -> WriteResult<()> {
+    pub(super) fn delete_rows(&self, rows: &[(String, i64)]) -> WriteResult<()> {
         let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         let rowids: Vec<i64> = rows.iter().map(|r| r.1).collect();
         self.db.execute(
@@ -447,6 +448,59 @@ impl Writer<'_> {
             [list],
             |r| r.get(0),
         )?)
+    }
+
+    /// `delete_chunks(finalize_emptied=True)`: a delete that no re-index follows.
+    pub fn delete_chunks_for_good(&self, ids: &[&str]) -> WriteResult<usize> {
+        let sources: Vec<String> = self
+            .db
+            .prepare_cached("SELECT DISTINCT source_file FROM chunks WHERE id IN rarray(?)")?
+            .query_map([text_array(ids)], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let deleted = self.delete_chunks(ids)?;
+        self.finish_emptied(&sources.iter().map(String::as_str).collect())?;
+        Ok(deleted)
+    }
+
+    /// Every distinct stored source key (`_stored_source_keys`).
+    pub fn source_keys(&self) -> WriteResult<Vec<String>> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT DISTINCT source_file FROM chunks")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn has_source(&self, source_key: &str) -> WriteResult<bool> {
+        self.has_chunks(source_key)
+    }
+
+    /// `list_scopes_by_source` for a stored key.
+    pub fn source_scopes(&self, source_key: &str) -> WriteResult<Vec<String>> {
+        self.scopes("source_file", source_key)
+    }
+
+    /// `list_scopes_by_namespace`.
+    /// `list_sources_by_namespace`.
+    pub fn namespace_sources(&self, namespace: &str) -> WriteResult<Vec<String>> {
+        let mut found = self
+            .db
+            .prepare_cached("SELECT DISTINCT source_file FROM chunks WHERE namespace=?")?;
+        let rows = found.query_map([namespace], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn namespace_scopes(&self, namespace: &str) -> WriteResult<Vec<String>> {
+        self.scopes("namespace", namespace)
+    }
+
+    fn scopes(&self, column: &str, value: &str) -> WriteResult<Vec<String>> {
+        let query = format!(
+            "SELECT DISTINCT COALESCE(NULLIF(scope, ''), 'user') FROM chunks WHERE {column}=?"
+        );
+        let mut stmt = self.db.prepare_cached(&query)?;
+        let rows = stmt.query_map([value], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// `delete_by_source` for a stored key: its chunks, its policy summary, its receipt, its
@@ -480,6 +534,31 @@ impl Writer<'_> {
         self.clear_visibility(source_key)?;
         if !self.has_chunks(&summary)? {
             self.clear_visibility(&summary)?;
+        }
+        Ok(rows.len())
+    }
+
+    /// `delete_by_namespace`: its chunks, the holds of the sources that had no others, and its
+    /// description.
+    pub fn delete_by_namespace(&self, namespace: &str) -> WriteResult<usize> {
+        let rows: Vec<(String, i64, String)> = self
+            .db
+            .prepare("SELECT id, rowid, source_file FROM chunks WHERE namespace=?")?
+            .query_map([namespace], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let sources: HashSet<&str> = rows.iter().map(|r| r.2.as_str()).collect();
+        let chunks: Vec<(String, i64)> = rows.iter().map(|r| (r.0.clone(), r.1)).collect();
+        if !chunks.is_empty() {
+            self.delete_rows(&chunks)?;
+        }
+        self.db.execute(
+            "DELETE FROM namespace_metadata WHERE namespace=?",
+            [namespace],
+        )?;
+        for source in sources {
+            if !self.has_chunks(source)? {
+                self.clear_visibility(source)?;
+            }
         }
         Ok(rows.len())
     }

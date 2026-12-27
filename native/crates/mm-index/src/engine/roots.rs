@@ -4,7 +4,10 @@ use super::gitignore::ExcludeSpec;
 use crate::chunking::{ChunkOptions, is_active};
 use crate::text::FileName;
 use mm_core::error::{Class, CoreError, Result};
-use mm_core::paths::{Env, expanduser_in, fold_path_form, means_absent, norm_dir_prefix, resolve};
+use mm_core::paths::{
+    Env, NotLinks, expanduser_in, fold_path_form, means_absent, norm_dir_prefix,
+    prefix_of_resolved, resolve, resolve_among,
+};
 use mm_core::py;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -107,6 +110,7 @@ pub struct Roots<'e> {
     user_spec: &'e ExcludeSpec,
     prefixes: RefCell<HashMap<usize, String>>,
     resolved: RefCell<HashMap<usize, PathBuf>>,
+    not_links: RefCell<NotLinks>,
     worktrees: RefCell<HashMap<PathBuf, bool>>,
     checkouts: RefCell<HashMap<PathBuf, bool>>,
 }
@@ -119,6 +123,7 @@ impl<'e> Roots<'e> {
             user_spec,
             prefixes: RefCell::default(),
             resolved: RefCell::default(),
+            not_links: RefCell::default(),
             worktrees: RefCell::default(),
             checkouts: RefCell::default(),
         }
@@ -128,7 +133,8 @@ impl<'e> Roots<'e> {
         if let Some(known) = self.prefixes.borrow().get(&i) {
             return Ok(known.clone());
         }
-        let prefix = norm_dir_prefix(self.env, &self.dirs[i])?;
+        let expanded = expanduser_in(self.env, Path::new(&self.dirs[i]))?;
+        let prefix = prefix_of_resolved(&expanded, self.root(i))?;
         self.prefixes.borrow_mut().insert(i, prefix.clone());
         Ok(prefix)
     }
@@ -137,7 +143,10 @@ impl<'e> Roots<'e> {
         if let Some(known) = self.resolved.borrow().get(&i) {
             return Ok(known.clone());
         }
-        let root = resolve_path(&expanduser_in(self.env, Path::new(&self.dirs[i]))?)?;
+        let root = resolve_among(
+            &expanduser_in(self.env, Path::new(&self.dirs[i]))?,
+            &mut self.not_links.borrow_mut(),
+        )?;
         self.resolved.borrow_mut().insert(i, root.clone());
         Ok(root)
     }
@@ -271,45 +280,80 @@ impl<'e> Roots<'e> {
             return Ok(Vec::new());
         }
         let mut files = Vec::new();
-        let mut dirs = vec![path.to_owned()];
-        while let Some(dir) = dirs.pop() {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                // `rglob` passes over a directory it cannot list; `iterdir` does not.
-                Err(_) if recursive => continue,
-                Err(e) => return raise(&e, &dir),
-            };
-            for entry in entries.flatten() {
-                let (at, kind) = (entry.path(), entry.file_type());
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if recursive && excluded_part(&name) {
-                    continue;
+        if !recursive {
+            for entry in std::fs::read_dir(path)
+                .map_err(|e| CoreError::os(&e, path))?
+                .flatten()
+            {
+                let (at, name) = (entry.path(), entry.file_name());
+                if is_active(&FileName::of(&name.to_string_lossy()).suffix, options) {
+                    self.take(at, path, &mut files)?;
                 }
-                // A linked directory is not walked into.
-                if recursive && kind.is_ok_and(|k| k.is_dir()) {
-                    dirs.push(at);
-                    continue;
-                }
-                if !is_active(&FileName::of(&name).suffix, options) {
-                    continue;
-                }
-                if recursive {
-                    match std::fs::metadata(&at) {
-                        Ok(found) if found.is_file() => {}
-                        Ok(_) => continue,
-                        Err(e) if means_absent(&e) => continue,
-                        Err(e) => return raise(&e, &at),
-                    }
-                }
-                unicode(&at)?;
-                if !self.excludes(&at, &resolve_path(&at)?, Some(path))? {
-                    files.push(at);
-                }
+            }
+            files.sort();
+            return Ok(files);
+        }
+        // The order of `rglob`, which decides what is named when an entry cannot be checked.
+        let mut walked = vec![self.children(path, false, path, options, &mut files)?];
+        while let Some(dirs) = walked.pop() {
+            for (dir, excluded) in dirs {
+                walked.push(self.children(&dir, excluded, path, options, &mut files)?);
             }
         }
         files.sort();
         Ok(files)
+    }
+
+    fn take(&self, at: PathBuf, walk_root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+        unicode(&at)?;
+        if !self.excludes(&at, &resolve_path(&at)?, Some(walk_root))? {
+            files.push(at);
+        }
+        Ok(())
+    }
+
+    /// One directory of a recursive walk: its files that are wanted go to `files`, and its own
+    /// directories are returned, each with whether everything under it is excluded.
+    ///
+    /// Python asks of every entry whether it is a file, the excluded ones included, and an entry
+    /// that cannot be checked ends the walk. The kind of an entry is known from the listing, so
+    /// only two can be such: a link, and the first entry of a directory that may be listed and
+    /// not searched.
+    fn children(
+        &self,
+        dir: &Path,
+        excluded: bool,
+        walk_root: &Path,
+        options: &ChunkOptions,
+        files: &mut Vec<PathBuf>,
+    ) -> Result<Vec<(PathBuf, bool)>> {
+        let mut dirs = Vec::new();
+        // `rglob` passes over a directory it cannot list.
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(dirs);
+        };
+        for (i, entry) in entries.flatten().enumerate() {
+            let (at, kind) = (entry.path(), entry.file_type());
+            let is_link = kind.as_ref().map_or(true, |k| k.is_symlink());
+            let mut is_file = kind.as_ref().is_ok_and(|k| k.is_file());
+            if i == 0 || is_link {
+                is_file = match std::fs::metadata(&at) {
+                    Ok(found) => found.is_file(),
+                    Err(e) if means_absent(&e) => false,
+                    Err(e) => return Err(CoreError::os(&e, &at)),
+                };
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let excluded = excluded || excluded_part(&name);
+            // A linked directory is not walked into.
+            if kind.is_ok_and(|k| k.is_dir()) {
+                dirs.push((at, excluded));
+            } else if is_file && !excluded && is_active(&FileName::of(&name).suffix, options) {
+                self.take(at, walk_root, files)?;
+            }
+        }
+        Ok(dirs)
     }
 }
 

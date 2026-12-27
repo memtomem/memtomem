@@ -1,10 +1,11 @@
 //! `indexing/differ.py`: which stored ids the new chunks keep.
 
 use crate::chunking::Draft;
-use mm_store::write::{IndexState, StoredState};
-use std::collections::{HashMap, HashSet};
+use mm_store::write::{IndexState, StoredState, WriteError, WriteResult};
+use mm_store::{StoreError, uuid_str};
+use std::collections::HashMap;
 
-type Match<'a> = dyn Fn(&StoredState, &Draft) -> bool + 'a;
+type Match<'a> = dyn Fn(&StoredState, &Draft) -> WriteResult<bool> + 'a;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Outcome {
@@ -22,13 +23,19 @@ pub struct Diff {
     pub deleted: Vec<String>,
 }
 
-fn metadata_differs(old: &StoredState, new: &Draft) -> bool {
-    let set = |tags: &[String]| tags.iter().cloned().collect::<HashSet<_>>();
-    set(&old.tags) != set(&new.tags)
-        || (old.valid_from_unix, old.valid_to_unix) != (new.valid_from_unix, new.valid_to_unix)
+fn metadata_differs(old: &StoredState, new: &Draft) -> WriteResult<bool> {
+    old.tags.check_set().map_err(StoreError::from)?;
+    Ok(!old.tags.same_set(&new.tags.clone().into())
+        || (old.valid_from_unix, old.valid_to_unix) != (new.valid_from_unix, new.valid_to_unix))
 }
 
-pub fn compute(stored: &IndexState, new: &[Draft]) -> Diff {
+/// `UUID(id)`.
+fn uuid(id: &str) -> WriteResult<String> {
+    let text = "badly formed hexadecimal UUID string";
+    uuid_str(id).ok_or_else(|| WriteError::Raised("ValueError", text.into()))
+}
+
+pub fn compute(stored: &IndexState, new: &[Draft]) -> WriteResult<Diff> {
     let mut by_hash: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, s) in stored.iter().enumerate() {
         by_hash.entry(&s.content_hash).or_default().push(i);
@@ -37,11 +44,13 @@ pub fn compute(stored: &IndexState, new: &[Draft]) -> Diff {
     let mut taken: Vec<Option<usize>> = vec![None; new.len()];
     // The closest matches first, over the whole file: an earlier renamed copy must not take the
     // id a later unchanged one should keep.
-    let same_headings = |s: &StoredState, c: &Draft| s.heading_hierarchy == c.heading_hierarchy;
+    let same_headings = |s: &StoredState, c: &Draft| s.heading_hierarchy.are(&c.heading_hierarchy);
     let exact = |s: &StoredState, c: &Draft| {
-        same_headings(s, c) && !metadata_differs(s, c) && s.retrieval_context == c.retrieval_context
+        Ok(same_headings(s, c)
+            && !metadata_differs(s, c)?
+            && s.retrieval_context == c.retrieval_context)
     };
-    let passes: [&Match; 3] = [&exact, &same_headings, &|_, _| true];
+    let passes: [&Match; 3] = [&exact, &|s, c| Ok(same_headings(s, c)), &|_, _| Ok(true)];
     for fits in passes {
         for (i, c) in new.iter().enumerate() {
             if taken[i].is_some() {
@@ -50,13 +59,12 @@ pub fn compute(stored: &IndexState, new: &[Draft]) -> Diff {
             let candidates = by_hash
                 .get(c.content_hash.as_str())
                 .map_or(&[][..], Vec::as_slice);
-            let found = candidates
-                .iter()
-                .copied()
-                .find(|&s| !used[s] && fits(&stored[s], c));
-            if let Some(s) = found {
-                used[s] = true;
-                taken[i] = Some(s);
+            for &s in candidates {
+                if !used[s] && fits(&stored[s], c)? {
+                    used[s] = true;
+                    taken[i] = Some(s);
+                    break;
+                }
             }
         }
     }
@@ -65,24 +73,24 @@ pub fn compute(stored: &IndexState, new: &[Draft]) -> Diff {
         .zip(new)
         .map(|(taken, c)| {
             let Some(old) = taken.map(|s| &stored[s]) else {
-                return (None, Outcome::Upsert);
+                return Ok((None, Outcome::Upsert));
             };
             let outcome = if !same_headings(old, c) || old.retrieval_context != c.retrieval_context
             {
                 Outcome::Upsert
-            } else if metadata_differs(old, c) {
+            } else if metadata_differs(old, c)? {
                 Outcome::MetadataOnly
             } else {
                 Outcome::Unchanged
             };
-            (Some(old.id.clone()), outcome)
+            Ok((Some(uuid(&old.id)?), outcome))
         })
-        .collect();
+        .collect::<WriteResult<_>>()?;
     let deleted = stored
         .iter()
         .zip(&used)
         .filter(|(_, used)| !**used)
-        .map(|(s, _)| s.id.clone())
-        .collect();
-    Diff { chunks, deleted }
+        .map(|(s, _)| uuid(&s.id))
+        .collect::<WriteResult<_>>()?;
+    Ok(Diff { chunks, deleted })
 }

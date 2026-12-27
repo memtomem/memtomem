@@ -9,7 +9,7 @@ use mm_core::config::profiles::E5_TOKENIZER;
 use mm_core::config::{self, Config, embedding_policy_fingerprint, override_path};
 use mm_core::embed::{Embedder, EmbeddingIdentity};
 use mm_core::error::CoreError;
-use mm_core::model::SearchResult;
+use mm_core::model::{Chunk, SearchResult};
 use mm_core::paths::{Env, stat_if_present};
 use mm_embed::catalog::{self, ModelFiles};
 use mm_embed::config::{EmbeddingSettings, RerankSettings, ResidentOptions};
@@ -52,9 +52,9 @@ impl From<StoreError> for OpenError {
 pub struct Engine {
     pub env: Env,
     pub config: Config,
-    pub store: Store,
+    pub store: Arc<Store>,
     pipeline_config: PipelineConfig,
-    embedder: Option<QueryEmbedder>,
+    embedder: Option<Arc<QueryEmbedder>>,
     reranker: Option<ModelReranker>,
     refusal: Refusal,
 }
@@ -82,13 +82,20 @@ impl Engine {
         let policy = embedding_policy_fingerprint(&env, &config.embedding)?;
         let embedder = embedder(&config, &policy, &refusal)?;
         let reranker = reranker(&config, &refusal)?;
-        let store = Store::open(&store_config(&config, policy))?;
+        let mut store = Store::open(&store_config(&config, policy))?;
+        mm_index::backfill_entities(&store, config.indexing.extract_entities);
+        if embedder.is_some()
+            && let Some(messenger) = messenger(&config)
+            && !store.is_small()?
+        {
+            store = store.with_messenger(messenger);
+        }
         Ok(Self {
             pipeline_config: pipeline_config(&config),
             env,
             config,
-            store,
-            embedder,
+            store: Arc::new(store),
+            embedder: embedder.map(Arc::new),
             reranker,
             refusal,
         })
@@ -98,9 +105,54 @@ impl Engine {
         SearchPipeline {
             store: &self.store,
             config: &self.pipeline_config,
-            embedder: self.embedder.as_ref().map(|e| e as &dyn Embedder),
+            embedder: self.embedder.as_deref().map(|e| e as &dyn Embedder),
             reranker: self.reranker.as_ref().map(|r| r as &dyn Reranker),
         }
+    }
+
+    pub fn reranks(&self) -> bool {
+        self.reranker.is_some()
+    }
+
+    /// The same open store and models under other settings, with or without a reranker. One that
+    /// was not there is loaded first. `Err` is why only the Python program can go on.
+    pub fn with_config(&self, config: Config, rerank: bool) -> Result<Self, String> {
+        let reranker = match &self.reranker {
+            Some(model) if rerank => Some(model.clone()),
+            None if rerank => {
+                let made = reranker(&config, &self.refusal).map_err(|error| match error {
+                    OpenError::NeedsPython(why) => why,
+                    _ => "the reranker cannot be made".to_owned(),
+                })?;
+                if let Some(made) = &made
+                    && mm_core::py::lower(&config.rerank.provider) == "fastembed"
+                {
+                    made.load().map_err(|error| error.to_string())?;
+                }
+                made
+            }
+            _ => None,
+        };
+        Ok(Self {
+            env: self.env.clone(),
+            pipeline_config: pipeline_config(&config),
+            config,
+            store: self.store.clone(),
+            embedder: self.embedder.clone(),
+            reranker,
+            refusal: self.refusal.clone(),
+        })
+    }
+
+    /// Loads the models now when `warmup.enabled` asks for it.
+    pub fn warm_up(&self, log: impl Fn(&str) + Send + 'static) {
+        let embedder = self.embedder.clone().map(|e| e as Arc<dyn Embedder>);
+        let reranker = self.reranker.as_ref().map(|r| {
+            let model = r.clone();
+            let load = move || model.load().map_err(|error| error.to_string());
+            Box::new(load) as mm_watch::Loader
+        });
+        mm_watch::warm_up(&self.config, embedder, reranker, log);
     }
 
     /// Why a model said during the last search that only the Python program can run it. The
@@ -108,6 +160,13 @@ impl Engine {
     pub fn refused(&self) -> Option<String> {
         self.refusal.take()
     }
+}
+
+/// The configured store alone, without the models.
+pub fn open_store(env: &Env, config: &Config) -> Result<Store, StoreError> {
+    let policy = embedding_policy_fingerprint(env, &config.embedding);
+    let policy = policy.map_err(|error| StoreError::Config(error.to_string()))?;
+    Store::open(&store_config(config, policy))
 }
 
 /// `validate_budget_configuration` for the tokenizer this program knows by its digest. A search
@@ -124,7 +183,7 @@ fn chunk_budget_is_known(config: &Config) -> bool {
             && fits)
 }
 
-fn store_config(config: &Config, policy: String) -> StoreConfig {
+pub fn store_config(config: &Config, policy: String) -> StoreConfig {
     let embedding = &config.embedding;
     StoreConfig {
         sqlite_path: config.storage.sqlite_path.clone(),
@@ -165,6 +224,41 @@ fn resident() -> Option<ResidentOptions> {
         options.idle_exit = Duration::from_secs(seconds);
     }
     Some(options)
+}
+
+/// Runs the process that keeps a model loaded. It also makes the large reads of the stores that
+/// are searched with that model.
+pub fn serve_resident() -> std::io::Result<()> {
+    let desk = mm_store::Desk::default();
+    mm_embed::resident::serve_stdin(Box::new(move |question| desk.answer(question)))
+}
+
+/// Has the model of the configuration loaded by the time of the first search, if it is a local one.
+pub fn prepare(env: &Env) {
+    let Ok(config) = configuration(env, &mut Vec::new()) else {
+        return;
+    };
+    let settings = embedding_settings(&config);
+    if !settings.is_onnx() || !config.search.enable_dense {
+        return;
+    }
+    // Whatever fails here fails again, with a reader for the reason, in the first search.
+    if let Some(options) = resident()
+        && let Ok(model) =
+            mm_embed::resident::ResidentEmbedder::new(settings, options, no_progress())
+    {
+        let _ = model.prepare();
+    }
+}
+
+/// Reaches the process that has the model of `config`, when that is a local one.
+fn messenger(config: &Config) -> Option<mm_store::Messenger> {
+    let settings = embedding_settings(config);
+    if !cfg!(unix) || !settings.is_onnx() {
+        return None;
+    }
+    let client = mm_embed::resident::Client::embedding(&settings, resident()?).ok()?;
+    Some(Box::new(move |question| client.other(question)))
 }
 
 fn no_progress() -> Box<mm_embed::Progress> {
@@ -210,6 +304,25 @@ struct QueryEmbedder {
     refusal: Refusal,
 }
 
+fn embedding_settings(config: &Config) -> EmbeddingSettings {
+    let c = &config.embedding;
+    EmbeddingSettings {
+        provider: c.provider.clone(),
+        model: c.model.clone(),
+        dimension: unsigned(c.dimension),
+        onnx_variant: c.onnx_variant.clone(),
+        onnx_artifact_path: c.onnx_artifact_path.clone(),
+        base_url: c.base_url.clone(),
+        api_key: c.api_key.clone(),
+        batch_size: unsigned(c.batch_size),
+        onnx_batch_size: unsigned(c.onnx_batch_size),
+        max_concurrent_batches: unsigned(c.max_concurrent_batches),
+        max_sequence_tokens: unsigned(c.max_sequence_tokens),
+        onnx_cpu_mem_arena: c.onnx_cpu_mem_arena,
+        threads: unsigned(c.threads),
+    }
+}
+
 fn embedder(
     config: &Config,
     policy: &str,
@@ -225,21 +338,7 @@ fn embedder(
             "this build has no runtime for local models".into(),
         ));
     }
-    let settings = EmbeddingSettings {
-        provider: c.provider.clone(),
-        model: c.model.clone(),
-        dimension: unsigned(c.dimension),
-        onnx_variant: c.onnx_variant.clone(),
-        onnx_artifact_path: c.onnx_artifact_path.clone(),
-        base_url: c.base_url.clone(),
-        api_key: c.api_key.clone(),
-        batch_size: unsigned(c.batch_size),
-        onnx_batch_size: unsigned(c.onnx_batch_size),
-        max_concurrent_batches: unsigned(c.max_concurrent_batches),
-        max_sequence_tokens: unsigned(c.max_sequence_tokens),
-        onnx_cpu_mem_arena: c.onnx_cpu_mem_arena,
-        threads: unsigned(c.threads),
-    };
+    let settings = embedding_settings(config);
     let identity = EmbeddingIdentity {
         provider: c.provider.clone(),
         model: c.model.clone(),
@@ -295,6 +394,7 @@ impl Embedder for QueryEmbedder {
     }
 }
 
+#[derive(Clone)]
 struct ModelReranker {
     model: Arc<dyn mm_core::embed::Reranker>,
     refusal: Refusal,
@@ -321,6 +421,30 @@ fn reranker(config: &Config, refusal: &Refusal) -> Result<Option<ModelReranker>,
             refusal: refusal.clone(),
         })),
         Err(error) => Err(OpenError::NeedsPython(error.message)),
+    }
+}
+
+impl ModelReranker {
+    /// Scores one text, which loads the model.
+    fn load(&self) -> anyhow::Result<()> {
+        let one = SearchResult {
+            chunk: Chunk {
+                content: "warmup".into(),
+                ..Chunk::default()
+            },
+            score: 0.0,
+            rank: 1,
+            source: "fused",
+            context: None,
+            via_session_summary: false,
+        };
+        let scored = self.model.rerank("warmup", &[one], 1)?;
+        // A model that is not there leaves the results as they were.
+        anyhow::ensure!(
+            scored.iter().all(|result| result.source == "reranked"),
+            "the reranker model could not be loaded"
+        );
+        Ok(())
     }
 }
 

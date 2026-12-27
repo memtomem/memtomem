@@ -8,14 +8,16 @@ use super::roots::{
 };
 use super::written::{self, Attribution, NotOpened, Placed, Written};
 use super::{Engine, EngineError, RunOptions, root_paths};
-use crate::chunking::{ChunkError, Draft, chunk_content, is_markdown, is_registered};
+use crate::chunking::{ChunkError, Draft, chunk_content, is_markdown, is_registered, refusal};
 use crate::privacy::{enforce_write_guard, exemption};
 use crate::text::{FileName, char_prefix, indexer_text, nfc_forms, sha256_hex};
 use crate::{dates, entities};
-use mm_core::error::{Class, CoreError};
+use mm_core::error::{Class, CoreError, os_class_of};
+use mm_core::labels::Labels;
 use mm_core::model::{Chunk, ChunkMetadata};
-use mm_core::paths::norm_path;
+use mm_core::paths::{means_absent, norm_path};
 use mm_core::project_context::{classify_scope, resolve_project_memory_dirs};
+use mm_core::pyjson::{Val, dumps};
 use mm_store::write::{ChunkWrite, EntityRow, HoldReason, WriteError, Writer, utc_stamp};
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -50,6 +52,16 @@ pub struct FileOutcome {
     /// The path no longer leads to the written file, whose chunks are hidden instead.
     pub relinked: bool,
     pub appended: (Vec<String>, Attribution),
+    /// `write_contexts`: [`chunk_context`] of every chunk above that was written.
+    pub contexts: Vec<(String, String)>,
+}
+
+/// `session_provenance.chunk_context`: the body's hash bound to its full heading path.
+pub fn chunk_context(content_hash: &str, hierarchy: &Labels) -> String {
+    let hierarchy = Val::List(hierarchy.values().unwrap_or_default());
+    let parts = Val::List(vec![Val::Str(content_hash.to_owned()), hierarchy]);
+    let text = dumps(&parts, None, true);
+    crate::text::sha256_hex(text.as_bytes())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +96,15 @@ fn failed(class: &'static str, message: impl Into<String>) -> FileError {
     }
 }
 
+/// `Path.is_dir()`, which raises where it is not told.
+fn is_dir(path: &Path) -> Pass<bool> {
+    match std::fs::metadata(path) {
+        Ok(found) => Ok(found.is_dir()),
+        Err(e) if means_absent(&e) => Ok(false),
+        Err(e) => Err(CoreError::os(&e, path).into()),
+    }
+}
+
 fn retry(class: &'static str, message: impl Into<String>) -> FileError {
     FileError::Failed {
         class,
@@ -101,6 +122,8 @@ const RETRYABLE: &str = "RetryableError";
 impl From<WriteError> for FileError {
     fn from(e: WriteError) -> Self {
         let class = match e {
+            WriteError::NeedsPython(why) => return FileError::Unsupported(why),
+            WriteError::Raised(class, _) => class,
             WriteError::StampChanged(_) => "EmbeddingPolicyChangedError",
             _ => "StorageError",
         };
@@ -116,7 +139,7 @@ impl From<CoreError> for FileError {
                 Class::ProjectDirUnavailable => retry("ProjectDirUnavailable", message),
                 Class::ProjectContextUnresolved => failed("ProjectContextUnresolved", message),
                 Class::Config => failed("ConfigError", message),
-                Class::Os => failed("OSError", message),
+                Class::Os => failed(os_class_of(&message), message),
                 Class::Runtime => failed("RuntimeError", message),
                 Class::Value => failed("ValueError", message),
             },
@@ -128,7 +151,7 @@ impl From<LockError> for FileError {
     fn from(e: LockError) -> Self {
         match e {
             LockError::Timeout(message) => retry(TIMEOUT, message),
-            LockError::Io(message) => failed("OSError", message),
+            LockError::Io(message) => failed(os_class_of(&message), message),
         }
     }
 }
@@ -289,7 +312,34 @@ struct Job<'j> {
     /// Entered without the lock beside the source: only its absence may be acted on.
     missing_only: bool,
     /// The caller wrote the file, holds its locks, and names it.
+    /// `ingress_guarded`: the pass belongs to a memory tool's own write, which gets no receipt.
+    guarded: bool,
     written: Option<&'j Written>,
+}
+
+impl<'j> Job<'j> {
+    fn new(
+        path: &'j Path,
+        roots: &'j Roots<'j>,
+        request: &'j Request,
+        run: &'j RunOptions,
+    ) -> Pass<Self> {
+        unicode(path)?;
+        let parent = path.parent().unwrap_or(path);
+        let leaf = resolve_path(parent)?.join(path.file_name().unwrap_or_default());
+        Ok(Self {
+            path,
+            hold_key: norm_path(path)?,
+            leaf_key: key_of(&leaf),
+            roots,
+            request,
+            run,
+            walk_root: None,
+            missing_only: false,
+            guarded: false,
+            written: None,
+        })
+    }
 }
 
 impl Engine<'_> {
@@ -329,7 +379,7 @@ impl Engine<'_> {
     }
 
     /// `can_create_source_sidecar`: the directory is one memtomem writes in.
-    fn may_create_sidecar(&self, dir: &Path) -> Result<bool, FileError> {
+    pub(super) fn may_create_sidecar(&self, dir: &Path) -> Result<bool, FileError> {
         let o = &self.options;
         if protected_by(self.env, dir, &o.read_only_memory_dirs)? {
             return Ok(false);
@@ -353,25 +403,13 @@ impl Engine<'_> {
         run: &RunOptions,
         walk_root: Option<&Path>,
     ) -> Pass<FileOutcome> {
-        unicode(path)?;
         let source = resolve_path(path)?;
-        let parent = path.parent().unwrap_or(path);
-        let leaf = resolve_path(parent)?.join(path.file_name().unwrap_or_default());
-        let mut job = Job {
-            path,
-            hold_key: norm_path(path)?,
-            leaf_key: key_of(&leaf),
-            roots,
-            request,
-            run,
-            walk_root,
-            missing_only: false,
-            written: None,
-        };
+        let mut job = Job::new(path, roots, request, run)?;
+        job.walk_root = walk_root;
         let deadline = Instant::now() + locks::BUDGET;
         let _runtime = locks::detached(&source, deadline)?;
         let dir = source.parent().unwrap_or(&source).to_owned();
-        if !dir.is_dir() {
+        if !is_dir(&dir)? {
             job.missing_only = true;
             return self.released(&job);
         }
@@ -382,7 +420,7 @@ impl Engine<'_> {
             locks::existing_sidecar(&lock_path, deadline)?
         };
         if matches!(beside, Sidecar::NoDirectory) {
-            if dir.is_dir() {
+            if is_dir(&dir)? {
                 return Err(retry(
                     TIMEOUT,
                     format!(
@@ -394,6 +432,19 @@ impl Engine<'_> {
             }
             job.missing_only = true;
         }
+        self.released(&job)
+    }
+
+    /// `_index_file_locked`: [`Self::index_one`] for a caller that holds the file's locks.
+    pub(super) fn index_held(
+        &self,
+        path: &Path,
+        roots: &Roots,
+        request: &Request,
+        run: &RunOptions,
+    ) -> Pass<FileOutcome> {
+        let mut job = Job::new(path, roots, request, run)?;
+        job.guarded = true;
         self.released(&job)
     }
 
@@ -416,6 +467,7 @@ impl Engine<'_> {
             run,
             walk_root: None,
             missing_only: false,
+            guarded: true,
             written: Some(w),
         };
         match self.released(&job) {
@@ -602,8 +654,16 @@ impl Engine<'_> {
         let key = key_of(decided);
         let shown = unicode(decided)?;
         let decided_name = FileName::of(shown);
-        let registered = resolve_project_memory_dirs(self.env, &self.options.project_memory_dirs)?;
-        let (scope, project_root) = classify_scope(self.env, shown, Some(&registered), true)?;
+        // The registered directories, a looping one of which is an error, are looked at only for a
+        // path that has the shape of a project's.
+        let (scope, project_root) = match classify_scope(self.env, shown, None, true)? {
+            user @ ("user", _) => user,
+            _ => {
+                let dirs = &self.options.project_memory_dirs;
+                let registered = resolve_project_memory_dirs(self.env, dirs)?;
+                classify_scope(self.env, shown, Some(&registered), true)?
+            }
+        };
 
         // The security boundary: nothing below runs on content the gate refuses.
         let declared = exemption::declares(&decided_name.suffix_lower(), content)
@@ -670,7 +730,7 @@ impl Engine<'_> {
         let request = job.request;
         let plain = !request.force
             && !force_unsafe
-            && job.written.is_none()
+            && !job.guarded
             && request.explicit.is_none()
             && request.new_source.is_none()
             && !held_scope;
@@ -732,7 +792,7 @@ impl Engine<'_> {
         }
 
         let state = self.store.with_writer(|w| w.index_state(&key))?;
-        let mut diff = differ::compute(&state, &drafts);
+        let mut diff = differ::compute(&state, &drafts)?;
         let unchanged_ids: Vec<String> = diff
             .chunks
             .iter()
@@ -773,7 +833,9 @@ impl Engine<'_> {
         let namespace = target
             .clone()
             .unwrap_or_else(|| super::namespace::UNTAGGED.to_string());
-        let now = utc_stamp(dates::now_micros());
+        let now = dates::now_micros();
+        let mut made: Vec<u64> = drafts.iter().map(|draft| draft.made.0).collect();
+        made.sort_unstable();
         let mut writes = Vec::with_capacity(drafts.len());
         for (draft, (id, _)) in drafts.iter().zip(&diff.chunks) {
             let id = match id {
@@ -781,7 +843,9 @@ impl Engine<'_> {
                 None => new_id()?,
             };
             let root = project_root.as_deref();
-            writes.push(chunk_row(draft, id, &key, &namespace, scope, root, &now));
+            let place = made.partition_point(|other| *other < draft.made.0) as i64;
+            let made_at = now + place;
+            writes.push(chunk_row(draft, id, &key, &namespace, scope, root, made_at));
         }
 
         // Entity ids follow this order: the changed chunks, and then those `force` adds.
@@ -911,9 +975,22 @@ impl Engine<'_> {
             }
             _ => Default::default(),
         };
-        let new_chunk_ids = (0..writes.len())
+        let new_chunk_ids: Vec<String> = (0..writes.len())
             .filter(|&i| fresh[i] && stored.contains(&writes[i].id))
             .map(|i| writes[i].id.clone())
+            .collect();
+        let contexts = (0..writes.len())
+            .filter(|&i| {
+                let id = &writes[i].id;
+                (fresh[i] && stored.contains(id)) || appended.0.contains(id)
+            })
+            .map(|i| {
+                let (hash, meta) = (&writes[i].content_hash, &writes[i].metadata);
+                (
+                    writes[i].id.clone(),
+                    chunk_context(hash, &meta.heading_hierarchy),
+                )
+            })
             .collect();
         Ok(FileOutcome {
             total: writes.len(),
@@ -929,6 +1006,7 @@ impl Engine<'_> {
             },
             namespace_written: !stored.is_empty(),
             appended,
+            contexts,
             applied_namespace: (!stored.is_empty()).then_some(target),
             ..base
         })
@@ -941,15 +1019,7 @@ impl Engine<'_> {
         rows.iter()
             .map(|r| {
                 let found = entities::extract(&r.chunk.content).map_err(FileError::Unsupported)?;
-                let found = found
-                    .into_iter()
-                    .map(|e| EntityRow {
-                        entity_type: e.entity_type.to_string(),
-                        value: e.value,
-                        confidence: e.confidence,
-                        position: e.position as i64,
-                    })
-                    .collect();
+                let found = found.into_iter().map(crate::backfill::row).collect();
                 Ok((r.chunk.id.as_str(), found))
             })
             .collect()
@@ -996,35 +1066,62 @@ impl Engine<'_> {
         roots: &Roots,
         walk_root: Option<&Path>,
     ) -> Option<String> {
-        match self.try_chunks(path, roots, walk_root) {
+        let excluded = |decided: &Path| roots.excludes(path, decided, walk_root);
+        match self.try_chunks(path, excluded) {
             Err(FileError::Unsupported(reason)) => Some(reason),
             // The pass meets any other failure again and reports it.
             _ => None,
         }
     }
 
-    fn try_chunks(&self, path: &Path, roots: &Roots, walk_root: Option<&Path>) -> Pass<()> {
+    /// Whether the content of a file, excluded or not, is of a kind that only Python indexes.
+    pub(super) fn content_needs_python(&self, path: &Path) -> bool {
+        match self.unknown_content(path, |_| Ok(false)) {
+            Ok(Some((_, content, _))) => {
+                let file = FileName::of(&path.to_string_lossy());
+                refusal(&file, &content, &self.options.chunks, self.budget.as_ref()).is_some()
+            }
+            Ok(None) => false,
+            Err(e) => matches!(e, FileError::Unsupported(_)),
+        }
+    }
+
+    /// The resolution, text and content hash of a file this program has to chunk and never has.
+    fn unknown_content(
+        &self,
+        path: &Path,
+        excluded: impl FnOnce(&Path) -> Result<bool, CoreError>,
+    ) -> Pass<Option<(PathBuf, String, String)>> {
         let Ok(Read_::Bytes(data)) = read_source(path, None) else {
-            return Ok(());
+            return Ok(None);
         };
         let decided = resolve_path(path)?;
         let name = FileName::of(unicode(&decided)?);
-        if roots.excludes(path, &decided, walk_root)?
-            || !is_registered(&name.suffix, &self.options.chunks)
-        {
-            return Ok(());
+        if excluded(&decided)? || !is_registered(&name.suffix, &self.options.chunks) {
+            return Ok(None);
         }
         let content = indexer_text(&data);
         if char_prefix(&content, 8192).contains('\0') {
-            return Ok(());
+            return Ok(None);
         }
         let hash = sha256_hex(content.as_bytes());
         let receipt = self.store.with_writer(|w| w.receipt(&key_of(&decided)))?;
         if receipt.is_some_and(|(of, policy)| of == hash && policy.starts_with(NATIVE_POLICY)) {
-            return Ok(());
+            return Ok(None);
         }
         exemption::declares(&name.suffix_lower(), &content)
             .map_err(|e| FileError::from(ChunkError::from(e)))?;
+        Ok(Some((decided, content, hash)))
+    }
+
+    fn try_chunks(
+        &self,
+        path: &Path,
+        excluded: impl FnOnce(&Path) -> Result<bool, CoreError>,
+    ) -> Pass<()> {
+        let Some((decided, content, hash)) = self.unknown_content(path, excluded)? else {
+            return Ok(());
+        };
         let drafts = self.chunks(path, &decided, &content)?;
         if self.options.extract_entities {
             for draft in &drafts {
@@ -1105,7 +1202,7 @@ fn chunk_row(
     namespace: &str,
     scope: &str,
     project_root: Option<&str>,
-    now: &str,
+    made_at: i64,
 ) -> Chunk {
     Chunk {
         id,
@@ -1113,12 +1210,12 @@ fn chunk_row(
         content_hash: d.content_hash.clone(),
         metadata: ChunkMetadata {
             source_file: key.to_string(),
-            heading_hierarchy: d.heading_hierarchy.clone(),
+            heading_hierarchy: d.heading_hierarchy.clone().into(),
             chunk_type: d.chunk_type.to_string(),
             start_line: d.start_line,
             end_line: d.end_line,
             language: d.language.clone(),
-            tags: d.tags.clone(),
+            tags: d.tags.clone().into(),
             namespace: namespace.to_string(),
             overlap_before: d.overlap_before,
             overlap_after: d.overlap_after,
@@ -1135,10 +1232,9 @@ fn chunk_row(
             source_read_only: d.source_read_only,
         },
         // Dated by the entry's `> created:` line where it has one.
-        created_at: d
-            .entry_created_at
-            .map_or_else(|| now.to_string(), utc_stamp),
-        updated_at: now.to_string(),
+        created_at: utc_stamp(d.entry_created_at.unwrap_or(made_at)),
+        updated_at: utc_stamp(made_at),
+        warnings: Vec::new(),
     }
 }
 

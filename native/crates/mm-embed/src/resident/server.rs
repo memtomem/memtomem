@@ -90,8 +90,12 @@ impl Lanes {
     }
 }
 
+/// Answers [`Request::Other`].
+pub type Other = Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
 struct State {
     served: Served,
+    other: Other,
     download: Download,
     model: String,
     started: Instant,
@@ -103,7 +107,7 @@ struct State {
 }
 
 impl State {
-    fn new(launch: &Launch) -> Self {
+    fn new(launch: &Launch, other: Other) -> Self {
         let download = Download::default();
         let seen = download.clone();
         let progress: Box<Progress> = Box::new(move |name, have, total| {
@@ -123,6 +127,7 @@ impl State {
         };
         Self {
             served: served.unwrap_or_else(Served::Broken),
+            other,
             download,
             model,
             started: Instant::now(),
@@ -206,6 +211,15 @@ impl State {
                 self.stop.store(true, Ordering::SeqCst);
                 return wire::answer(&mut stream, &Reply::Vectors(Vec::new()));
             }
+            Request::Prepare => {
+                // Nobody waits for the answer, and a failure is met again by the first question.
+                let text = "ready".to_owned();
+                drop(lanes.submit(Request::Probe { text }));
+                return wire::answer(&mut stream, &Reply::Vectors(Vec::new()));
+            }
+            Request::Other(body) => {
+                return wire::answer(&mut stream, &Reply::Other((self.other)(&body)));
+            }
             _ => {}
         }
         self.requests.fetch_add(1, Ordering::SeqCst);
@@ -277,8 +291,8 @@ fn dispatch(state: &Arc<State>, lanes: &Arc<Lanes>, stream: sys::Stream) {
 }
 
 /// Runs the process a [`super::Client`] started: reads its [`Launch`] from stdin, serves until it
-/// has been idle long enough, and exits.
-pub fn serve_stdin() -> io::Result<()> {
+/// has been idle long enough, and exits. `other` answers what [`super::Client::other`] asks.
+pub fn serve_stdin(other: Other) -> io::Result<()> {
     let launch: Launch = serde_json::from_reader(io::stdin().lock())?;
     sys::secure_dir(&launch.runtime_dir)?;
     let files = Files::new(&launch.runtime_dir, &launch.spec);
@@ -286,7 +300,7 @@ pub fn serve_stdin() -> io::Result<()> {
         return Ok(());
     };
     let mut listener = sys::Listener::bind(&files.dir, &files.key)?;
-    let state = Arc::new(State::new(&launch));
+    let state = Arc::new(State::new(&launch, other));
     let lanes = Arc::new(Lanes::start(&state)?);
     let idle = Duration::from_secs(launch.idle_seconds);
     while !state.stop.load(Ordering::SeqCst) && state.idle_for() < idle && listener.is_reachable() {

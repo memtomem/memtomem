@@ -1,20 +1,32 @@
 //! `mem_add`.
 
-use super::{Context, format, mismatch_block};
+use super::{Context, format, mismatch_block, writable_namespace};
 use crate::args::Args;
 use crate::backend::{AddOutcome, AddRequest, Added, Answer, Attribution};
+use crate::state::Written;
 use crate::text::head;
 use mm_core::py;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_CONTENT_LENGTH: usize = 100_000;
 const MAX_KEY_LENGTH: usize = 256;
-const REPLAYED: &str =
+pub const REPLAYED: &str =
     "\n\n[idempotent replay] Result returned from ledger; no new write was performed.";
 
+/// `_validate_idempotency_key`.
+pub fn check_key(key: &str) -> Option<String> {
+    if py::strip(key).is_empty() {
+        return Some("Error: idempotency_key must be non-empty.".into());
+    }
+    let count = format::over(key, MAX_KEY_LENGTH)?;
+    Some(format!(
+        "Error: idempotency_key too long (max {MAX_KEY_LENGTH} chars, got {count})."
+    ))
+}
+
 pub fn add(args: &Args, cx: &Context) -> Answer<String> {
-    let namespace = cx
-        .backend
-        .writable_namespace(args.optional("namespace").as_deref())?;
+    let namespace = writable_namespace(args)?;
+    let namespace = namespace.or_else(|| cx.ambient.write_namespace());
     let request = AddRequest {
         content: args.string("content"),
         title: args.optional("title"),
@@ -28,15 +40,8 @@ pub fn add(args: &Args, cx: &Context) -> Answer<String> {
         idempotency_key: args.optional("idempotency_key"),
         allow_namespace_mix: args.flag("allow_namespace_mix"),
     };
-    if let Some(key) = &request.idempotency_key {
-        if py::strip(key).is_empty() {
-            return Ok("Error: idempotency_key must be non-empty.".into());
-        }
-        if let Some(count) = format::over(key, MAX_KEY_LENGTH) {
-            return Ok(format!(
-                "Error: idempotency_key too long (max {MAX_KEY_LENGTH} chars, got {count})."
-            ));
-        }
+    if let Some(refusal) = request.idempotency_key.as_deref().and_then(check_key) {
+        return Ok(refusal);
     }
     if py::strip(&request.content).is_empty() {
         return Ok("Error: content cannot be empty.".into());
@@ -51,11 +56,30 @@ pub fn add(args: &Args, cx: &Context) -> Answer<String> {
     {
         return Ok(mismatch_block(&mismatch));
     }
-    let done = match cx.backend.add(&request, cx.cancel)? {
+    let appended = AtomicBool::new(false);
+    let done = cx.backend.add(&request, cx.cancel, &appended);
+    let landed = matches!(done, Ok(AddOutcome::Added(_)));
+    if let (false, true, Some(session)) = (
+        landed,
+        appended.load(Ordering::SeqCst),
+        cx.ambient.session_id(),
+    ) {
+        cx.state.mark_incomplete(cx.backend.store()?, session);
+    }
+    let done = match done? {
         AddOutcome::Refused(text) => return Ok(text),
         AddOutcome::Replayed(stored) => return Ok(stored + REPLAYED),
         AddOutcome::Added(done) => done,
     };
+    if cx.ambient.session.is_some() {
+        let written = Written {
+            kind: "add",
+            chunk_ids: &done.recorded_ids,
+            contexts: &done.contexts,
+            imprecise: done.imprecise,
+        };
+        cx.state.record(cx.backend.store()?, cx.ambient, &written);
+    }
     let mut out = base_reply(&done);
     if !done.similar.is_empty() {
         out += "\n\n⚠ Similar memories found:";

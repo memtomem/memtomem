@@ -27,7 +27,10 @@ fn expiry() -> String {
 }
 
 impl Store {
-    fn on_writer<T>(&self, f: impl FnOnce(&Connection) -> WriteResult<T>) -> WriteResult<T> {
+    pub(crate) fn on_writer<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> WriteResult<T>,
+    ) -> WriteResult<T> {
         let mut out = None;
         self.write(|db| {
             out = Some(f(db));
@@ -37,7 +40,10 @@ impl Store {
         out.unwrap_or_else(|| Err(WriteError::Storage("the store is closed".into())))
     }
 
-    fn ledger_write<T>(&self, f: impl FnOnce(&Connection) -> WriteResult<T>) -> WriteResult<T> {
+    pub(crate) fn committed<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> WriteResult<T>,
+    ) -> WriteResult<T> {
         self.on_writer(|db| {
             db.execute_batch("BEGIN IMMEDIATE")?;
             let current = match crate::schema::version(db).map_err(WriteError::from) {
@@ -92,7 +98,7 @@ impl Store {
 
     /// `idempotency_claim`: the insert is the atomic test-and-set between processes.
     pub fn ledger_claim(&self, tool: &str, key: &str) -> WriteResult<Claim> {
-        self.ledger_write(|db| {
+        self.committed(|db| {
             db.execute(
                 "DELETE FROM idempotency_ledger WHERE expires_at < ?",
                 [now()],
@@ -118,7 +124,7 @@ impl Store {
 
     /// `idempotency_complete`.
     pub fn ledger_complete(&self, tool: &str, key: &str, result: &str) -> WriteResult<()> {
-        self.ledger_write(|db| {
+        self.committed(|db| {
             db.execute(
                 "UPDATE idempotency_ledger SET result = ?, expires_at = ? \
                  WHERE tool = ? AND key = ?",
@@ -130,7 +136,7 @@ impl Store {
 
     /// `idempotency_release`: drops a claim whose write never happened.
     pub fn ledger_release(&self, tool: &str, key: &str) -> WriteResult<()> {
-        self.ledger_write(|db| {
+        self.committed(|db| {
             db.execute(
                 "DELETE FROM idempotency_ledger WHERE tool = ? AND key = ? AND result IS NULL",
                 params![tool, key],

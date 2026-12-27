@@ -1,7 +1,7 @@
 //! The locked part of an add: judge the file, claim the key, append, index, record.
 
 use super::entry::{Entry, day_file_name};
-use super::file::{self, AppendError, Judged, LockFailure, ReadError};
+use super::file::{self, AppendError, Judged, LockFailure, ReadError, Restored};
 use super::tier::Tiers;
 use super::{Added, Adder, Failed, Halt};
 use crate::chunking::bounded::TokenBudget;
@@ -10,7 +10,7 @@ use crate::chunking::{ChunkError, ChunkOptions, chunk_content, is_registered};
 use crate::cli::args::is_agent_id;
 use crate::engine::namespace::{Request, day_file_declaration, stored_spelling};
 use crate::engine::roots::unicode;
-use crate::engine::{EngineOptions, RunOptions, RunStats, Written};
+use crate::engine::{Attribution, EngineOptions, RunOptions, RunStats, Written};
 use crate::entities;
 use crate::privacy::{self, Decision, enforce_write_guard, exemption};
 use crate::text::{FileName, char_prefix, indexer_text};
@@ -21,8 +21,6 @@ use mm_store::write::{HoldReason, WriteError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-pub const LEDGER_TOOL: &str = "mem_add";
-
 /// `NS_RETARGET_ATTEMPTS`.
 const ATTEMPTS: usize = 3;
 
@@ -30,20 +28,31 @@ const ATTEMPTS: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
     Mcp,
+    /// `mem_batch_add`: several entries in one append.
+    Batch,
     Cli,
 }
 
 impl Surface {
-    fn op(self) -> &'static str {
+    /// The tool that owns this write's keys in the ledger.
+    pub fn ledger(self) -> &'static str {
+        match self {
+            Self::Batch => "mem_batch_add",
+            Self::Mcp | Self::Cli => "mem_add",
+        }
+    }
+
+    pub fn op(self) -> &'static str {
         match self {
             Self::Mcp => "mem_add",
+            Self::Batch => "mem_batch_add",
             Self::Cli => "mm add",
         }
     }
 
     fn allow_mix(self) -> &'static str {
         match self {
-            Self::Mcp => "allow_namespace_mix=true",
+            Self::Mcp | Self::Batch => "allow_namespace_mix=true",
             Self::Cli => "--allow-namespace-mix",
         }
     }
@@ -59,7 +68,10 @@ pub enum Target {
 /// A write that passed the gates on its arguments.
 pub struct Job<'a> {
     pub surface: Surface,
-    pub entry: Entry<'a>,
+    /// Empty for a batch of which every entry is empty: it is indexed, and nothing appended.
+    pub entries: &'a [Entry<'a>],
+    /// How many entries a batch was given.
+    pub given: usize,
     pub scope: &'a str,
     pub target: Target,
     pub namespace: Option<&'a str>,
@@ -89,7 +101,7 @@ pub fn guard(
         return Err(Halt::refuse(refusal));
     }
     let name = match surface {
-        Surface::Mcp => "mem_add",
+        Surface::Mcp | Surface::Batch => surface.op(),
         Surface::Cli => "cli_mm_add",
     };
     let text = entry.guard_text();
@@ -99,11 +111,11 @@ pub fn guard(
     let refusal = match (verdict.decision, surface) {
         (Decision::Pass | Decision::Exempted, _) => return Ok(false),
         (Decision::Bypassed, _) => return Ok(true),
-        (Decision::Blocked, Surface::Mcp) => format!(
+        (Decision::Blocked, Surface::Mcp | Surface::Batch) => format!(
             "content matches {hits} privacy pattern(s); write rejected. Retry with \
              force_unsafe=True to bypass (audit-logged)."
         ),
-        (Decision::BlockedProjectShared, Surface::Mcp) => format!(
+        (Decision::BlockedProjectShared, Surface::Mcp | Surface::Batch) => format!(
             "content matches {hits} privacy pattern(s) and force_unsafe=True is not permitted on \
              scope='project_shared' (git history is forever). Retry with scope='project_local' \
              or scope='user' to bypass; manually edit the canonical file if a project_shared \
@@ -124,7 +136,7 @@ pub fn guard(
 }
 
 /// `shlex.quote`, with the bytes of unprintable characters spelled out (`_hint_quote`).
-fn shell_quote(text: &str) -> String {
+pub(super) fn shell_quote(text: &str) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
     if !text.is_empty() && text.chars().all(safe) {
         return text.to_owned();
@@ -150,25 +162,46 @@ fn shell_quote(text: &str) -> String {
 }
 
 /// `PrivacyRejection` as `mutation_detail` words it, without the `Error: ` prefix.
-struct Rejected<'a> {
-    path: &'a Path,
-    hits: usize,
-    shared: bool,
+pub(super) struct Rejected<'a> {
+    pub path: &'a Path,
+    pub hits: usize,
+    pub shared: bool,
     /// Whether the chunks the file already had are hidden.
-    held: bool,
+    pub held: bool,
+}
+
+/// `MutationOutcome`: what became of the refused write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fate {
+    NotWritten,
+    Appended,
+    /// A rewrite, and what putting the old content back did.
+    Undone(Restored),
 }
 
 impl Rejected<'_> {
-    fn text(&self, surface: Surface, appended: bool) -> String {
-        let op = surface.op();
+    pub fn text(&self, surface: Surface, op: &str, fate: Fate) -> String {
         let name = file_name(self.path);
-        let (subject, result) = if appended {
-            (
-                format!("the result holds content in {name}"),
-                "the entry was appended to the file but NOT indexed",
-            )
-        } else {
-            (format!("{name} holds content"), "nothing was written")
+        let subject = match fate {
+            Fate::NotWritten => format!("{name} holds content"),
+            Fate::Appended => format!("the result holds content in {name}"),
+            Fate::Undone(_) => format!("the result would hold content in {name}"),
+        };
+        let result = match fate {
+            Fate::NotWritten => "nothing was written",
+            Fate::Appended => "the entry was appended to the file but NOT indexed",
+            Fate::Undone(Restored::Yes) => "the change was rolled back",
+            Fate::Undone(Restored::Unverified) => {
+                "the pre-image was restored, but file identity was unavailable so which file was \
+                 restored could not be verified"
+            }
+            Fate::Undone(Restored::Failed) => {
+                "the rollback failed, so the file may still hold the change"
+            }
+            Fate::Undone(Restored::Removed | Restored::Replaced) => {
+                "another process removed or replaced the file while the change ran, so nothing \
+                 was written back over it"
+            }
         };
         let held = if self.held {
             "Its indexed chunks are held until the file indexes cleanly."
@@ -178,7 +211,7 @@ impl Rejected<'_> {
         let path = self.path.to_string_lossy();
         let quoted = shell_quote(&path);
         let (reindex, force) = match surface {
-            Surface::Mcp => {
+            Surface::Mcp | Surface::Batch => {
                 let mut arg = String::new();
                 py::push_json_str(&mut arg, &path, true);
                 (
@@ -204,7 +237,7 @@ impl Rejected<'_> {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
         .to_string_lossy()
@@ -223,7 +256,7 @@ const EXCLUDED_SINCE: &str = "The new entry is on disk, but indexing started ski
     entry was not indexed. If an exclude pattern or a nested worktree matched, remove the pattern \
     or register the worktree as its own memory directory, then re-index the file; a file a \
     built-in rule skips stays unindexed.";
-const RELINKED_SINCE: &str = "The entry was written, but the file was replaced at its path (by a \
+const RELINKED_SINCE: &str = "was written, but the file was replaced at its path (by a \
     symbolic link or another file) before it was re-indexed, so what the path holds now was not \
     indexed in its place and the file's chunks are held (hidden from search). Put a regular file \
     back at the path and re-index it to lift the hold.";
@@ -255,6 +288,31 @@ fn open_fence_notice(judged: &Judged) -> Option<String> {
     ))
 }
 
+/// `MutationPreflight`.
+pub(super) struct Standing<'t> {
+    /// The path leads elsewhere now, so a write would reach a file nobody judged.
+    pub relinked: bool,
+    /// The stored key of the file that was read.
+    pub key: String,
+    pub rejected: Option<Rejected<'t>>,
+    /// Nothing in the file is flagged, so a forced write covers only its own text.
+    pub clean: bool,
+}
+
+pub(super) fn relinked_since(name: &str) -> String {
+    format!(
+        "{name} now resolves to a different location than when it was read; nothing was written. \
+         Try again."
+    )
+}
+
+pub(super) fn valve_refusal(name: &str) -> String {
+    format!(
+        "force_unsafe covers only a file that holds nothing flagged or masked, and {name} does; \
+         nothing was written. Write the forced content to a file of its own."
+    )
+}
+
 enum Attempt {
     Done(Box<Done>),
     /// The namespace changed while the lock was awaited: the entry belongs in this file.
@@ -267,7 +325,7 @@ impl Adder<'_> {
         if let Some(pinned) = job.namespace {
             return Ok(Some(pinned.to_owned()));
         }
-        if job.surface == Surface::Mcp {
+        if job.surface != Surface::Cli {
             return Ok(None);
         }
         let state = expanduser_in(self.env, Path::new("~/.memtomem/.current_session"))?;
@@ -319,7 +377,11 @@ impl Adder<'_> {
                 return Err(Halt::refuse(READ_ONLY));
             }
             let attempt = file::lock(&target, |held| {
-                self.settled(job.key, self.locked(job, tiers, &target, held, log))
+                self.settled(
+                    job.surface,
+                    job.key,
+                    self.locked(job, tiers, &target, held, log),
+                )
             });
             match attempt {
                 Ok(attempt) => match attempt? {
@@ -331,7 +393,7 @@ impl Adder<'_> {
                 Err(LockFailure::Timeout) => {
                     let target = target.display();
                     return Err(Halt::end(match job.surface {
-                        Surface::Mcp => format!(
+                        Surface::Mcp | Surface::Batch => format!(
                             "{target} is locked by another process (migration in flight?); retry."
                         ),
                         Surface::Cli => format!(
@@ -346,12 +408,17 @@ impl Adder<'_> {
     }
 
     /// `_refusal_unless_key_held`: a refusal must not hide that the key is in use elsewhere.
-    pub(super) fn settled<T>(&self, key: Option<&str>, ended: Result<T, Halt>) -> Result<T, Halt> {
+    pub(super) fn settled<T>(
+        &self,
+        surface: Surface,
+        key: Option<&str>,
+        ended: Result<T, Halt>,
+    ) -> Result<T, Halt> {
         let Err(Halt::Refuse { text, effect }) = ended else {
             return ended;
         };
         let refusal = format!("Error: {text}");
-        let claim = match key.map(|key| self.store.ledger_peek(LEDGER_TOOL, key)) {
+        let claim = match key.map(|key| self.store.ledger_peek(surface.ledger(), key)) {
             None => None,
             Some(Ok(claim)) => claim,
             Some(Err(e)) => return Err(e.into()),
@@ -368,7 +435,7 @@ impl Adder<'_> {
         })
     }
 
-    fn read_only(&self, target: &Path) -> Result<bool, Halt> {
+    pub(super) fn read_only(&self, target: &Path) -> Result<bool, Halt> {
         self.engine
             .is_read_only_source(target)
             .map_err(|e| Halt::NeedsPython(e.to_string()))
@@ -404,12 +471,17 @@ impl Adder<'_> {
         let judged = self.preflight(job, tiers, target, log)?;
         let existing = judged.data.len() as u64;
         // The CLI meets the size at the append, in the same words.
-        if let Some(refusal) = file::size_refusal(existing, 0) {
+        if !job.entries.is_empty()
+            && let Some(refusal) = file::size_refusal(existing, 0)
+        {
             return Err(Halt::refuse(refusal));
         }
 
-        let unique = (self.sources.unique)().map_err(Halt::NeedsPython)?;
-        let block = job.entry.block((self.sources.now_us)(), &unique);
+        let mut block = String::new();
+        for entry in job.entries {
+            let unique = (self.sources.unique)().map_err(Halt::NeedsPython)?;
+            block += &entry.block((self.sources.now_us)(), &unique);
+        }
         let mut after = judged.data.clone();
         after.extend(file::on_disk(&block));
         let expected = indexer_text(&after);
@@ -419,17 +491,24 @@ impl Adder<'_> {
         }
 
         if let Some(key) = job.key {
-            match self.store.ledger_claim(LEDGER_TOOL, key)? {
+            match self.store.ledger_claim(job.surface.ledger(), key)? {
                 Claim::Won => {}
                 Claim::Completed(stored) => return Err(Halt::Replayed(stored)),
                 Claim::Pending => return Err(Halt::Refused(in_progress(key))),
             }
         }
         fault("claimed");
-        let identity = match file::append(target, &block, &judged) {
-            Ok(identity) => identity,
-            Err(e) => return Err(self.not_appended(job, target, &judged, e, log)),
+        let identity = if job.entries.is_empty() {
+            judged.identity
+        } else {
+            match file::append(target, &block, &judged) {
+                Ok(identity) => identity,
+                Err(e) => return Err(self.not_appended(job, target, &judged, e, log)),
+            }
         };
+        if let Some(appended) = self.appended {
+            appended.store(true, Ordering::SeqCst);
+        }
         fault("appended");
 
         let start = indexer_text(&judged.data).chars().count();
@@ -463,6 +542,7 @@ impl Adder<'_> {
 
         let mut added = Added {
             target: target.to_string_lossy().into_owned(),
+            batch: (job.surface == Surface::Batch).then_some((job.given, job.entries.len())),
             namespace: self.shown_namespace(target, ns, &stats),
             indexed_chunks: stats.indexed_chunks,
             indexed: stats.current_files > 0,
@@ -471,17 +551,29 @@ impl Adder<'_> {
             notices: Vec::new(),
             similar: Vec::new(),
             new_chunk_ids: stats.new_chunk_ids,
+            contexts: stats.write_contexts,
+            imprecise: stats.appended_attribution == Attribution::Merged
+                || stats.deleted_chunks > 0
+                || !stats.errors.is_empty()
+                || !job.entries.is_empty()
+                    && (stats.excluded_files > 0 || stats.relinked_files > 0),
+        };
+        let what = match job.surface {
+            Surface::Batch => "batch",
+            Surface::Mcp | Surface::Cli => "entry",
         };
         let excluded = (stats.excluded_files > 0).then(|| EXCLUDED_SINCE.to_owned());
-        let relinked = (stats.relinked_files > 0).then(|| RELINKED_SINCE.to_owned());
+        let relinked = (stats.relinked_files > 0).then(|| format!("The {what} {RELINKED_SINCE}"));
         added.notices = excluded.into_iter().chain(relinked).collect();
-        if added.notices.is_empty() {
+        if job.entries.is_empty() {
+            added.notices.clear();
+        } else if added.notices.is_empty() {
             added.notices.extend(open_fence_notice(&judged));
         }
         if let Some(key) = job.key
-            && let Err(e) = self
-                .store
-                .ledger_complete(LEDGER_TOOL, key, &added.base_reply())
+            && let Err(e) =
+                self.store
+                    .ledger_complete(job.surface.ledger(), key, &added.base_reply())
         {
             // The claim stays, so a retry is told to wait instead of appending again.
             log.push(format!(
@@ -560,14 +652,20 @@ impl Adder<'_> {
         )))
     }
 
-    fn hold(&self, key: &str, reason: HoldReason, log: &mut Vec<String>) -> bool {
+    /// Hides a source's chunks. Answers whether that changed anything, `None` if it failed.
+    pub(super) fn hold(
+        &self,
+        key: &str,
+        reason: HoldReason,
+        log: &mut Vec<String>,
+    ) -> Option<bool> {
         let held = self
             .store
             .transaction(|w| -> Result<bool, WriteError> { w.hold(key, &reason) });
         if let Err(e) = &held {
             log.push(format!("Could not hold the chunks of a source: {e}"));
         }
-        held.is_ok()
+        held.ok()
     }
 
     /// `preflight_refusal`: reads the file as it stands and judges it as the index would.
@@ -592,49 +690,63 @@ impl Adder<'_> {
             }
             Err(ReadError::Other(e)) => return Err(Halt::NeedsPython(e.to_string())),
         };
+        let seen = self.judge(tiers, target, &judged, log)?;
+        if let Some(rejected) = seen.rejected {
+            return refuse(rejected.text(job.surface, op, Fate::NotWritten));
+        }
+        if seen.relinked {
+            self.hold(&seen.key, HoldReason::Relinked, log);
+            return refuse(format!("{op} refused: {}", relinked_since(&name)));
+        }
+        if job.bypassed && !seen.clean {
+            return refuse(format!("{op} refused: {}", valve_refusal(&name)));
+        }
+        Ok(judged)
+    }
+
+    /// `preflight_mutation` and `refuse_mutation`: whether the file as it stands may be indexed.
+    /// A file that may not be is hidden.
+    pub(super) fn judge<'t>(
+        &self,
+        tiers: &Tiers,
+        target: &'t Path,
+        judged: &Judged,
+        log: &mut Vec<String>,
+    ) -> Result<Standing<'t>, Halt> {
         let source = unicode(&judged.source_path)?;
         let key = fold_path_form(source).into_owned();
         let relinked = !resolve(target)
             .is_ok_and(|now| now.to_str().is_some_and(|now| fold_path_form(now) == key));
+        let mut standing = Standing {
+            relinked,
+            key,
+            rejected: None,
+            clean: true,
+        };
         let suffix = FileName::of(source);
-        let options = self.engine_options();
-        let mut valve_ok = true;
-        if !judged.data.is_empty() && is_registered(&suffix.suffix, &options.chunks) {
-            let text = indexer_text(&judged.data);
-            let (scope, _) = tiers.classify(&judged.source_path)?;
-            let declared = exemption::declares(&suffix.suffix_lower(), &text)
-                .map_err(|_| Halt::NeedsPython("frontmatter only Python reads".into()))?;
-            let shown = target.to_string_lossy();
-            let verdict =
-                enforce_write_guard(&text, "index", false, scope, declared, &[("path", &shown)]);
-            if verdict.decision.refuses() {
-                log.extend(verdict.audit);
-                let held = self.hold(&key, HoldReason::RedactionBlocked, log);
-                let rejected = Rejected {
-                    path: target,
-                    hits: verdict.hits.len(),
-                    shared: scope == "project_shared",
-                    held,
-                };
-                return refuse(rejected.text(job.surface, false));
-            }
-            valve_ok = !job.bypassed || privacy::scan(&text).is_empty();
+        if judged.data.is_empty() || !is_registered(&suffix.suffix, &self.engine_options().chunks) {
+            return Ok(standing);
         }
-        if relinked {
-            self.hold(&key, HoldReason::Relinked, log);
-            return refuse(format!(
-                "{op} refused: {name} now resolves to a different location than when it was read; \
-                 nothing was written. Try again."
-            ));
+        let text = indexer_text(&judged.data);
+        let (scope, _) = tiers.classify(&judged.source_path)?;
+        let declared = exemption::declares(&suffix.suffix_lower(), &text)
+            .map_err(|_| Halt::NeedsPython("frontmatter only Python reads".into()))?;
+        let shown = target.to_string_lossy();
+        let context = [("path", &*shown)];
+        let verdict = enforce_write_guard(&text, "index", false, scope, declared, &context);
+        if verdict.decision.refuses() {
+            log.extend(verdict.audit);
+            standing.rejected = Some(Rejected {
+                path: target,
+                hits: verdict.hits.len(),
+                shared: scope == "project_shared",
+                held: self
+                    .hold(&standing.key, HoldReason::RedactionBlocked, log)
+                    .is_some(),
+            });
         }
-        if !valve_ok {
-            return refuse(format!(
-                "{op} refused: force_unsafe covers only a file that holds nothing flagged or \
-                 masked, and {name} does; nothing was written. Write the forced content to a \
-                 file of its own."
-            ));
-        }
-        Ok(judged)
+        standing.clean = privacy::scan(&text).is_empty();
+        Ok(standing)
     }
 
     fn engine_options(&self) -> EngineOptions {
@@ -642,7 +754,7 @@ impl Adder<'_> {
     }
 
     /// Asked before the append: afterwards it is too late to leave the file to Python.
-    fn check_indexable(&self, target: &Path, text: &str) -> Result<(), Halt> {
+    pub(super) fn check_indexable(&self, target: &Path, text: &str) -> Result<(), Halt> {
         let options = self.engine_options();
         let chunks: &ChunkOptions = &options.chunks;
         let name = FileName::of(unicode(target)?);
@@ -684,7 +796,7 @@ impl Adder<'_> {
         log: &mut Vec<String>,
     ) -> Halt {
         if let Some(key) = job.key
-            && let Err(e) = self.store.ledger_release(LEDGER_TOOL, key)
+            && let Err(e) = self.store.ledger_release(job.surface.ledger(), key)
         {
             log.push(format!("idempotency claim release failed for mem_add: {e}"));
         }
@@ -738,7 +850,11 @@ impl Adder<'_> {
                 shared: stats.blocked_project_shared > 0,
                 held: !failure.retryable,
             };
-            return Err(Halt::end(rejected.text(job.surface, true)));
+            return Err(Halt::end(rejected.text(
+                job.surface,
+                job.surface.op(),
+                Fate::Appended,
+            )));
         }
         if class == "TimeoutError" {
             return raise(
@@ -785,7 +901,7 @@ fn unindexed(job: &Job, target: &Path, why: &str) -> String {
 
 /// Tests end or pause the process at a named step, to show what a crash or another program's
 /// change there leaves behind. Not in a release build.
-fn fault(step: &str) {
+pub(super) fn fault(step: &str) {
     if !cfg!(debug_assertions) {
         return;
     }

@@ -238,7 +238,7 @@ fn acquire(
 }
 
 /// `detached_source_lock_key`: two spellings of one file must meet, so the text is folded.
-fn detached_name(source: &str) -> String {
+pub fn detached_name(source: &str) -> String {
     format!(
         "{}.lock",
         sha256_hex(py::casefold(&py::nfc(source)).as_bytes())
@@ -253,7 +253,8 @@ pub fn detached(source: &Path, deadline: Instant) -> Result<Lock, LockError> {
 }
 
 fn open_regular(path: &Path) -> Result<File, LockError> {
-    let file = platform::open(path, true).map_err(|e| io_error("could not open", path, &e))?;
+    let file = platform::open(path, true)
+        .map_err(|e| LockError::Io(mm_core::error::os_error_text(&e, path)))?;
     match file.metadata() {
         Ok(found) if found.is_file() => Ok(file),
         _ => Err(LockError::Io(format!(
@@ -298,20 +299,24 @@ pub fn sidecar(path: &Path, deadline: Instant) -> Result<Sidecar, LockError> {
             "lock file is a symbolic link: {}",
             path.display()
         ))),
-        Err(e) => Err(io_error("could not open", path, &e)),
+        Err(e) => Err(LockError::Io(mm_core::error::os_error_text(&e, path))),
     }
 }
 
 /// `async_existing_memory_file_lock`: takes the lock file if there is one.
 pub fn existing_sidecar(path: &Path, deadline: Instant) -> Result<Sidecar, LockError> {
     let budget = deadline.saturating_duration_since(Instant::now());
-    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-        return Ok(Sidecar::Absent);
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() => {}
+        Err(e) if !means_absent(&e) => {
+            return Err(LockError::Io(mm_core::error::os_error_text(&e, path)));
+        }
+        _ => return Ok(Sidecar::Absent),
     }
     match platform::open(path, false) {
         Ok(file) => acquire(file, path, budget, deadline).map(Sidecar::Held),
         Err(e) if means_absent(&e) || platform::is_link_error(&e) => Ok(Sidecar::Absent),
-        Err(e) => Err(io_error("could not open", path, &e)),
+        Err(e) => Err(LockError::Io(mm_core::error::os_error_text(&e, path))),
     }
 }
 

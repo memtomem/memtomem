@@ -47,16 +47,30 @@ fn is_private_dir(path: &Path) -> bool {
 /// `validate_runtime_dir` for an existing directory: nobody else may own it or enter it.
 pub fn check_private(path: &Path, found: &Metadata) -> io::Result<()> {
     let mode = found.permissions().mode() & 0o7777;
+    let quoted = super::quoted(path);
     let problem = if found.uid() != euid() {
-        format!("is owned by uid {} (expected {})", found.uid(), euid())
+        format!(
+            "is owned by uid {} (expected {}). Ask an administrator to remove it, then \
+             retry:\nrm -rf -- {quoted}",
+            found.uid(),
+            euid()
+        )
     } else if mode & 0o077 != 0 {
-        format!("has unsafe permissions 0o{mode:o} (expected 0o700)")
+        format!(
+            "has unsafe permissions 0o{mode:o} (expected 0o700, group/world bits: 0o{:o}). \
+             Remove it and retry: rm -rf -- {quoted}",
+            mode & 0o077
+        )
     } else if mode & 0o700 != 0o700 {
-        format!("has mode 0o{mode:o}; it requires owner read/write/execute (expected 0o700)")
+        format!(
+            "has mode 0o{mode:o}; the runtime dir requires owner read/write/execute (expected \
+             0o700). Remove it and retry: rm -rf -- {quoted}"
+        )
     } else {
         return Ok(());
     };
-    let text = format!("runtime dir {} {problem}", path.display());
+    let target = crate::py::scrub_text(&path.to_string_lossy()).into_owned();
+    let text = format!("runtime dir {target} {problem}");
     Err(io::Error::new(io::ErrorKind::PermissionDenied, text))
 }
 
@@ -117,6 +131,24 @@ pub fn file_identity(file: &File) -> io::Result<(u64, u128)> {
 
 fn metadata_identity(found: &Metadata) -> (u64, u128) {
     (found.dev(), u128::from(found.ino()))
+}
+
+pub fn link_count(path: &Path) -> io::Result<u64> {
+    Ok(path.metadata()?.nlink())
+}
+
+/// `None` when that cannot be told.
+pub fn is_running(pid: u32) -> Option<bool> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: signal 0 is not delivered; the call checks the process only.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Some(true);
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => Some(false),
+        Some(libc::EPERM) => Some(true),
+        _ => None,
+    }
 }
 
 pub fn is_redirect(found: &Metadata, _path: &Path) -> bool {

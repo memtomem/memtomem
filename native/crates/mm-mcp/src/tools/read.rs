@@ -137,10 +137,10 @@ pub fn read(args: &Args, cx: &Context) -> Answer<String> {
         format!("- Lines: {}-{}", meta.start_line, meta.end_line),
     ];
     if !meta.heading_hierarchy.is_empty() {
-        parts.push(format!("- Heading: {}", hierarchy(meta)));
+        parts.push(format!("- Heading: {}", hierarchy(meta)?));
     }
     if !meta.tags.is_empty() {
-        parts.push(format!("- Tags: {}", meta.tags.join(", ")));
+        parts.push(format!("- Tags: {}", meta.tags.join(", ")?));
     }
     if !meta.namespace.is_empty() {
         parts.push(format!("- Namespace: {}", meta.namespace));
@@ -232,10 +232,10 @@ pub fn resource(uri: &str, cx: &Context) -> Result<String, ResourceError> {
             }
         }
     };
-    let pairs = |items: Vec<(String, i64)>, key: &str| {
-        let rows = items.into_iter().map(|(name, count)| {
-            Json::dict([(key, Json::Str(name)), ("chunks", Json::Int(count))])
-        });
+    let pairs = |items: Vec<(Json, i64)>, key: &str| {
+        let rows = items
+            .into_iter()
+            .map(|(name, count)| Json::dict([(key, name), ("chunks", Json::Int(count))]));
         Json::List(rows.collect()).dumps_indented()
     };
     match uri {
@@ -250,12 +250,16 @@ pub fn resource(uri: &str, cx: &Context) -> Result<String, ResourceError> {
         "memtomem://namespaces" => {
             let found = (cx.open)().and_then(|()| cx.backend.namespaces());
             return found
-                .map(|n| pairs(n, "namespace"))
+                .map(|names| names.into_iter().map(|(name, n)| (Json::Str(name), n)))
+                .map(|names| pairs(names.collect(), "namespace"))
                 .map_err(failed(NOT_READ));
         }
         "memtomem://tags" => {
             let found = (cx.open)().and_then(|()| cx.backend.tags());
-            return found.map(|t| pairs(t, "tag")).map_err(failed(NOT_READ));
+            return found
+                .map(|tags| tags.into_iter().map(|(tag, n)| (Json::from(tag), n)))
+                .map(|tags| pairs(tags.collect(), "tag"))
+                .map_err(failed(NOT_READ));
         }
         "memtomem://stats" => {
             let found = (cx.open)().and_then(|()| cx.backend.totals());
@@ -308,7 +312,7 @@ pub fn resource(uri: &str, cx: &Context) -> Result<String, ResourceError> {
         .read_chunk(&canonical)
         .map_err(failed(NOT_CREATED))?
     {
-        Some(chunk) => Ok(format::chunk_resource(&chunk)),
+        Some(chunk) => format::chunk_resource(&chunk).map_err(failed(NOT_CREATED)),
         None => Ok(Json::dict([("error", Json::Str(format!("Chunk {id} not found")))]).dumps(true)),
     }
 }

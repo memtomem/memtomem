@@ -16,7 +16,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let outcome = match words[..] {
-        ["serve"] => resident::serve_stdin().map_err(Into::into),
+        ["serve"] => resident::serve_stdin(Box::new(|_| Vec::new())).map_err(Into::into),
         ["embed", settings, role, input, output] => embed(settings, false, role, input, output),
         ["resident", settings, role, input, output] => embed(settings, true, role, input, output),
         ["score", model, input, output] => score(model, false, input, output),

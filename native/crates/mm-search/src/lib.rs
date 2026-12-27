@@ -19,6 +19,8 @@ pub use config::{EmbedderInfo, PipelineConfig};
 pub use error::{Deadline, SearchError, SearchResultOf};
 pub use fusion::reciprocal_rank_fusion;
 pub use observe::PendingWrites;
-pub use pipeline::{NamesArg, PublicError, SearchOutcome, SearchPipeline, SearchRequest};
+pub use pipeline::{
+    NamesArg, PublicError, SearchOutcome, SearchPipeline, SearchRequest, neighbors,
+};
 pub use rerank::{RerankError, Reranker};
 pub use service::{ServiceOutcome, ServiceRequest, hidden_namespace_hint, run_search};

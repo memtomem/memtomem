@@ -2,7 +2,7 @@
 //! per output line. Cases: `chunk`, `yaml`, `toml`, `json`, `regex`, `iso`, `tokens`, `text`.
 
 use mm_index::chunking::bounded::TokenBudget;
-use mm_index::chunking::{ChunkError, ChunkOptions, Draft, chunk_content, frontmatter};
+use mm_index::chunking::{ChunkError, ChunkOptions, Draft, chunk_content, frontmatter, refusal};
 use mm_index::text::pyval::{ParseError, PyVal, dumps_indent2, py_str};
 use mm_index::text::{self, FileName, json, pyre, toml, yaml};
 use serde_json::{Value, json};
@@ -78,13 +78,18 @@ fn answer(case: &Value, budgets: &mut HashMap<String, TokenBudget>) -> Value {
                 };
             }
             let file = FileName::of(case["name"].as_str().unwrap_or(""));
-            match chunk_content(
-                &file,
-                &content,
-                &o,
-                budgets.get(&key),
-                config["read_only_memory_dirs"].is_array(),
-            ) {
+            let read_only = config["read_only_memory_dirs"].is_array();
+            let made = chunk_content(&file, &content, &o, budgets.get(&key), read_only);
+            // The check of a hook has to refuse what the chunker refuses, and nothing else.
+            let refused = match &made {
+                Err(ChunkError::Unsupported(why)) => Some(why.clone()),
+                _ => None,
+            };
+            let foreseen = refusal(&file, &content, &o, budgets.get(&key));
+            if foreseen != refused {
+                return json!({ "failed": format!("refusal() says {foreseen:?}, not {refused:?}") });
+            }
+            match made {
                 Ok(chunks) => {
                     json!({ "chunks": chunks.iter().map(chunk_json).collect::<Vec<_>>() })
                 }
