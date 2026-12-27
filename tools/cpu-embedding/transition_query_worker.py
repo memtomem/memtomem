@@ -69,7 +69,7 @@ async def run(args):
     data["storage"]["sqlite_path"] = str(output / "query.db")
     data["llm"]["enabled"] = False
     config = Mem2MemConfig(**data)
-    queries = json.loads((root / "queries.json").read_text())["queries"]
+    queries = json.loads((root / "queries.json").read_text(encoding="utf-8"))["queries"]
     comp = await create_components(config, load_ambient_config=False, entity_backfill=False)
     timings = {"dense": [], "hybrid_cold": [], "hybrid_cached": []}
     observations = []

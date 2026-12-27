@@ -276,7 +276,13 @@ class HybridDatabase:
             else:
                 count = max(100, offset + limit)
                 lexical, dense = [], []
-                fts = tokenize_for_fts(query, for_query=True, use_or=True, tokenizer="unicode61")
+                fts = tokenize_for_fts(
+                    query,
+                    for_query=True,
+                    use_or=True,
+                    tokenizer="unicode61",
+                    split_han_kana=False,  # ``item_fts`` holds each text as written
+                )
                 if (
                     mode in {"bm25", "hybrid"}
                     and (mode != "hybrid" or weights[0] > 0)

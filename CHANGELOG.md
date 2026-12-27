@@ -44,6 +44,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   affects a URL that worked, such as `https://gateway.example/u/@me`: write the `@` as `%40`. It
   applies to `embedding.base_url` and `llm.base_url`, in the path, the query and the fragment.
 
+- **Japanese and Chinese notes need one rebuild of the keyword index.** Keyword search now finds
+  words inside Japanese and Chinese text (see Fixed), but only in chunks indexed from this release
+  on. Upgrade every process that opens the store, then rebuild its keyword index as
+  [the configuration guide](docs/guides/configuration.md#japanese-and-chinese-text-in-the-keyword-index)
+  describes. Until then, chunks indexed earlier match a query only as typed, and one that matches
+  part of a query can give way to a newly indexed chunk that matches all of it. Stores set to
+  `kiwipiepy`, and stores with only Korean or English notes, need nothing.
+
 ### Added
 
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
@@ -97,7 +105,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   (768 dimensions). The default stays `multilingual-e5-small`. An existing index has to be
   reset, which deletes its vectors, and then force re-indexed.
 
+- **`memtomem-embed-small`, memtomem's own small multilingual embedding model, can be selected
+  on ONNX.** It is about 48 MB with 384 dimensions and is not published for download yet: set
+  `embedding.model=memtomem-embed-small` and point `embedding.onnx_artifact_path` at a local
+  directory with its `model.onnx` and `tokenizer.json`, which are checked against pinned
+  checksums. The default stays `multilingual-e5-small`. An existing index has to be reset, which
+  deletes its vectors, and then force re-indexed.
+
 ### Changed
+
+- **A question finds the notes that each hold part of its answer when keyword search runs alone.**
+  Keyword search returned only the chunks that held every word of a query when there was one, so a
+  chunk with all the words by chance hid the others. When no semantic search runs beside it, a
+  query that ends in a question mark or holds an English word such as `what`, `did` or `my` now
+  matches any of its words. On 172 questions from public conversations that need several pieces
+  of evidence, the first 10 results held 60.0% of the evidence instead of 56.7%. Keyword queries,
+  queries that quote a phrase and hybrid searches match as before.
 
 - **A git worktree outside its main checkout shares the main checkout's project memory
   (#3948).** A linked worktree placed beside a repository, as tools that run one agent per
@@ -180,6 +203,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm embedding-reset` reads the settings the way indexing does.** A `config.d` fragment that
+  fits only the selected model's chunk budget was dropped, so a reset could delete the vectors
+  under settings that indexing then refused, or write folders into `config.json` that the
+  fragment had turned off. `--mode apply-current` now also stops, with nothing deleted, when
+  the chunk settings do not fit the model.
+
+- **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
+  `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
+  --help` and the guides advised `mm context sync` without `--include`. Run as printed, it pushed
+  none of the artifacts, and where `.memtomem/context.md` has sections it could replace the
+  `CLAUDE.md`, `AGENTS.md` and other instruction files it found. They now print, for example,
+  `mm context sync --include=agents --scope user`. `mm context migrate … --to project_local` no
+  longer advises a sync, because that tier has no runtime fan-out.
+
+- **Advice about an embedding mismatch agrees with what the reset refuses (#4458).** While a
+  config file cannot be used, the indexing errors, `mem_status`, `mem_watchdog` and the banner in
+  `mm web` name that file instead of `mm embedding-reset --mode apply-current`. The refused reset
+  now says not to repeat it when the repaired file restores the stored settings; following the old
+  text deleted valid vectors. The banner in `mm web` judges the configuration as it is after a
+  reload, says when a restart is needed, and no longer opens the confirmation for a reset that
+  would be refused. `mem_watchdog` offers `revert_to_stored` only when the store records which
+  model it was built with, and says that the reset deletes all vectors.
+
 - **`mm memory doctor --fix --apply` no longer removes a live pointer line when the index holds a
   Unicode line separator (#4469).** After a U+2028, U+2029, U+0085, vertical tab, form feed or
   U+001C to U+001E, the command counted one line more than the Markdown parser does. The number of
@@ -187,12 +233,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
   LF, CRLF or CR, as the parser counts it.
 
+- **Keyword search finds words inside Japanese and Chinese text.** `unicode61` reads a run of
+  Japanese or Chinese characters as one word, so a query found it only from its first character:
+  with keyword search alone, 577 of 600 Japanese and 587 of 600 Chinese questions from two public
+  reading sets returned nothing. Such runs are now indexed as overlapping pairs of characters, and
+  queries match those pairs. The paragraph that answers the question was among the first 10 results
+  for 4% of the Japanese and 2% of the Chinese questions before, and for over 98% of both now. Results
+  for the Korean and English sets measured with it did not change. The keyword index of such text
+  is about 2.3 times larger. `MemtomemHybridStore` and stores set to `kiwipiepy` match as before.
+
 - **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
   JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
   `Infinity` when a save of any setting kept it. Such a save now leaves the file as it is and names the
   setting, or the section of an unknown key, also when the file already holds `Infinity` or `NaN`; the
   file still loads. Correct the setting with `mm config set`, or remove it with `mm config unset` or in
   the file. A new edit of `decay.half_life_days` to `inf` or `nan` is refused; a saved one still loads.
+
+- **`mem_search_feedback` and `mem_expand` use one project for the whole call (#4539).** Both read
+  the caller's project twice. When it changed in between, `mem_search_feedback` reported a valid
+  run as not found, and `mem_expand` left out neighbours the caller may read. `mem_agent_share`
+  now also screens the source and attributes the copy with one value; the copy and its link were
+  not affected. The similar-memory warning after a write still looks the project up on its own.
 
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
@@ -619,7 +680,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   error and the write refusal itself. The Web UI banner says the same and hides its Reset button,
   and `GET /api/embedding-status` reports `changed_while_open`. The same holds when a mismatch that
   was there at startup is followed by another change. A mismatch that is still the one found at
-  startup keeps its advice. The reset itself is not refused from such a process (#4465).
+  startup keeps its advice. A reset from such a process is refused and changes nothing (#4465): the
+  store is checked under the write lock, also when no write was refused before.
 
 - **A configured path with an unknown `~user` is reported with its setting (#4421).** `mm init` and the
   config loader said only "Could not determine home directory." when they checked such a path. For
