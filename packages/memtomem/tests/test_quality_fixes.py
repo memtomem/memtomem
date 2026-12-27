@@ -555,9 +555,9 @@ class TestFormatterTruncation:
             rank = 1
             context = None
 
-        for result in (
-            _format_compact_result(FakeResult()),
-            _format_verbose_result(FakeResult()).removesuffix("\n```"),
+        for result, fence in (
+            (_format_compact_result(FakeResult()), ""),
+            (_format_verbose_result(FakeResult()), "\n```"),
         ):
-            assert result.endswith("x...\n[34 more characters: mem_read chunk_id=test-id]")
+            assert result.endswith(f"x...{fence}\n[34 more characters: mem_read chunk_id=test-id]")
             assert "y" not in result

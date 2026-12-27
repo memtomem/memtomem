@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
-from typing import Literal, get_args
+from typing import TYPE_CHECKING, Literal, get_args
+
+if TYPE_CHECKING:
+    from memtomem.models import Chunk
 
 OutputFormat = Literal["compact", "verbose", "structured"]
 """Format spec shared by ``mem_search`` and ``mem_agent_search``.
@@ -20,6 +25,9 @@ equivalent for ``"verbose"``.
 # get_args (drift prevention; see feedback_literal_drives_frozenset.md).
 _VALID_OUTPUT_FORMATS: frozenset[str] = frozenset(get_args(OutputFormat))
 
+
+#: Whether mem_read would resolve this chunk for the caller.
+ChunkCheck = Callable[["Chunk"], bool]
 
 # About one chunk at the default ``max_chunk_tokens``, so most results come back whole.
 _BODY_CHARS = 2000
@@ -42,36 +50,53 @@ def _short_path(path) -> str:
     return PurePosixPath(_display_path(path)).name
 
 
-def _body(chunk) -> str:
-    """The matched text, cut only when it is long, and then with the way to the rest.
+def _body(chunk, can_read: ChunkCheck | None) -> tuple[str, str]:
+    """The matched text, and a line saying how to get the rest when it had to be cut.
 
     A decision's reason often comes after its first few hundred characters. The compact
-    format shows no UUID, so a cut without one could not be read further.
+    format shows no UUID, so a cut without one could not be read further. ``can_read``
+    says whether mem_read would resolve the chunk: a search that names a tier can return
+    another project's chunk, and ids do not resolve across projects (ADR-0036).
     """
     text = chunk.content
     if len(text) <= _BODY_CHARS:
-        return text
-    left = len(text) - _BODY_CHARS
-    return f"{text[:_BODY_CHARS]}...\n[{left} more characters: mem_read chunk_id={chunk.id}]"
+        return text, ""
+    left = f"{len(text) - _BODY_CHARS} more characters"
+    if can_read is None or can_read(chunk):
+        note = f"[{left}: mem_read chunk_id={chunk.id}]"
+    else:
+        note = f'[{left}: repeat this search with output_format="structured"]'
+    return text[:_BODY_CHARS] + "...", note
 
 
-def _format_results(results: list, *, verbose: bool = False) -> str:
+def _fenced(text: str) -> str:
+    """``text`` in a code block that no fence inside it, whole or cut open, can end."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _format_results(
+    results: list, *, verbose: bool = False, can_read: ChunkCheck | None = None
+) -> str:
     """Format search results."""
     parts: list[str] = []
     for r in results:
-        parts.append(_format_single_result(r, verbose=verbose))
+        parts.append(_format_single_result(r, verbose=verbose, can_read=can_read))
     return f"Found {len(results)} results:\n\n" + "\n\n".join(parts)
 
 
-def _format_single_result(r, *, verbose: bool = False) -> str:
+def _format_single_result(r, *, verbose: bool = False, can_read: ChunkCheck | None = None) -> str:
     """Format a single SearchResult."""
     if verbose:
-        return _format_verbose_result(r)
-    return _format_compact_result(r)
+        return _format_verbose_result(r, can_read)
+    return _format_compact_result(r, can_read)
 
 
-def _format_compact_result(r) -> str:
-    """Compact format: minimal tokens, no UUID, short path, score 2dp."""
+def _format_compact_result(r, can_read: ChunkCheck | None = None) -> str:
+    """Compact format: minimal tokens, short path, score 2dp; a UUID only where text was cut."""
+    body, rest = _body(r.chunk, can_read)
+    shown = f"{body}\n{rest}" if rest else body
     meta = r.chunk.metadata
     hierarchy = " > ".join(meta.heading_hierarchy) if meta.heading_hierarchy else ""
     ns_badge = f" [{meta.namespace}]" if meta.namespace != "default" else ""
@@ -88,17 +113,19 @@ def _format_compact_result(r) -> str:
         if ctx.window_before:
             for wc in ctx.window_before:
                 parts.append(f"...{wc.content[-200:]}")
-        parts.append(_body(r.chunk))
+        parts.append(shown)
         if ctx.window_after:
             for wc in ctx.window_after:
                 parts.append(f"{wc.content[:200]}...")
         return "\n".join(parts)
 
-    return header + "\n" + _body(r.chunk)
+    return header + "\n" + shown
 
 
-def _format_verbose_result(r) -> str:
+def _format_verbose_result(r, can_read: ChunkCheck | None = None) -> str:
     """Verbose format: full UUID, full path, score 4dp, code blocks."""
+    body, rest = _body(r.chunk, can_read)
+    shown = f"{_fenced(body)}\n{rest}" if rest else _fenced(body)
     meta = r.chunk.metadata
     hierarchy = " > ".join(meta.heading_hierarchy) if meta.heading_hierarchy else ""
     ns_badge = f" [{meta.namespace}]" if meta.namespace != "default" else ""
@@ -118,14 +145,14 @@ def _format_verbose_result(r) -> str:
             for wc in ctx.window_before:
                 parts.append(f"...{wc.content[-200:]}")
         parts.append("--- matched ---")
-        parts.append(f"```\n{_body(r.chunk)}\n```")
+        parts.append(shown)
         if ctx.window_after:
             parts.append("--- context after ---")
             for wc in ctx.window_after:
                 parts.append(f"{wc.content[:200]}...")
         return "\n".join(parts)
 
-    return header + f"\n```\n{_body(r.chunk)}\n```"
+    return header + "\n" + shown
 
 
 def _source_fields(meta) -> dict:
@@ -156,7 +183,7 @@ def _format_structured_results(
 
     Returns a JSON string with all result fields untruncated.
     Unlike compact/verbose, namespace is always included (even "default")
-    and content is not clipped to 500 chars.
+    and content is never cut.
 
     When ``hints`` is non-empty, the output also includes a ``hints`` array
     so machine consumers can surface the same trust-UX notices (archive

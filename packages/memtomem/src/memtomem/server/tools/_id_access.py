@@ -9,6 +9,7 @@ binds it to an ``app``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
@@ -82,6 +83,21 @@ def caller_boundary(app) -> Path | None:
     from memtomem.server.tools.search import _resolve_project_context_root
 
     return _resolve_project_context_root(app)
+
+
+def read_check(app) -> Callable[[Chunk], bool]:
+    """Whether an id-taking tool would resolve a chunk that a search returned.
+
+    The boundary is resolved on first use: most searches cut no result and never ask.
+    """
+    root: list[Path | None] = []
+
+    def check(chunk: Chunk) -> bool:
+        if not root:
+            root.append(caller_boundary(app))
+        return in_boundary(chunk, root[0])
+
+    return check
 
 
 def in_boundary(chunk: Chunk, project_context_root: Path | None) -> bool:

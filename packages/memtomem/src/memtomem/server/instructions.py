@@ -46,7 +46,7 @@ decisions, rejected approaches and rules the code does not show.
 
 Default usage:
 - mem_add to record a note, mem_search to find one.
-- agent_id and namespace= are only for multiple agents.
+- Notes go to "default"; agent_id, namespace= are optional.
 
 Sessions decide where writes land. Starting one with an agent_id opts into
 an isolated "agent-runtime:<id>" write scope that a default mem_search does
