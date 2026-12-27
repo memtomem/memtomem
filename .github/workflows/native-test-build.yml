@@ -97,7 +97,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-14, target: aarch64-apple-darwin }
+          - { runner: macos-15, target: aarch64-apple-darwin }
           - { runner: windows-2022, target: x86_64-pc-windows-msvc }
           - { runner: windows-2025, target: x86_64-pc-windows-msvc }
           - { runner: windows-11-arm, target: x86_64-pc-windows-msvc }
@@ -117,10 +117,10 @@ jobs:
           Expand-Archive (Get-Item mm-*.zip) out
           $mm = (Get-ChildItem out -Recurse -Filter mm.exe | Select-Object -First 1).FullName
           & $mm --version; if ($LASTEXITCODE) { throw "--version: $LASTEXITCODE" }
-          $h = Join-Path $env:RUNNER_TEMP 'home'; $env:USERPROFILE = $h; $env:HOME = $h
+          $h = $env:USERPROFILE  # a new machine each time, so its own home is used
           New-Item -ItemType Directory "$h\notes", "$h\.memtomem" | Out-Null
           Set-Content "$h\notes\a.md" "# Deploy`n`nThe canary window is forty minutes."
           Set-Content "$h\.memtomem\config.json" '{"indexing": {"auto_discover": false, "memory_dirs": ["~/notes"]}, "embedding": {"provider": "none", "model": "", "dimension": 0}}'
           & $mm index "$h\notes"; if ($LASTEXITCODE) { throw "index: $LASTEXITCODE" }
           $found = & $mm search 'canary window' --format json; if ($LASTEXITCODE) { throw "search: $LASTEXITCODE" }
-          $found; if (-not ($found -match 'forty minutes')) { throw 'the note was not found' }
+          $found; if (-not ("$found" -match 'forty minutes')) { throw 'the note was not found' }
