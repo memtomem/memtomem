@@ -21,8 +21,8 @@ from memtomem.server.helpers import _announce_dim_mismatch_once
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._id_access import (
     caller_boundary,
+    in_boundary,
     not_found,
-    read_check,
     resolve_chunk,
 )
 from memtomem.services.search_service import run_search
@@ -342,7 +342,11 @@ async def mem_agent_search(
             reranker=stats.reranker_model,
             query_run_id=stats.query_run_id,
         )
-    output = _format_results(results, verbose=output_format == "verbose", can_read=read_check(app))
+    output = _format_results(
+        results,
+        verbose=output_format == "verbose",
+        can_read=lambda chunk: in_boundary(chunk, project_context_root),
+    )
     for hint in hints:
         output += f"\n\n({hint})"
     return output

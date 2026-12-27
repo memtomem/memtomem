@@ -39,8 +39,8 @@ from memtomem.server.helpers import _announce_dim_mismatch_once
 from memtomem.server.tool_registry import register
 from memtomem.server.tools._id_access import (
     caller_boundary,
+    in_boundary,
     not_found,
-    read_check,
     resolve_chunk,
 )
 from memtomem.services.search_service import (
@@ -270,7 +270,11 @@ async def mem_search(
         )
     else:
         is_verbose = effective_format == "verbose"
-        output = _format_results(results, verbose=is_verbose, can_read=read_check(app))
+        output = _format_results(
+            results,
+            verbose=is_verbose,
+            can_read=lambda chunk: in_boundary(chunk, project_context_root),
+        )
 
         if stats.bm25_error and not is_verbose:
             output += "\n\n(Note: keyword index unavailable — results from semantic search only)"

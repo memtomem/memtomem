@@ -293,7 +293,8 @@ mem_search(query="deploy pipeline", as_of="2025-Q3")    # historical query
 > of each match. A longer one ends with the number of characters left and the
 > `mem_read` call that returns all of it. For a match from another project,
 > whose id `mem_read` does not resolve, it names `output_format="structured"`
-> instead, which never cuts. Ten long matches come to about 21,000 characters;
+> instead, which never cuts. Ten long matches in the compact format come to about
+> 21,000 characters, more with `context_window`;
 > pass a smaller `top_k` if your client, or a proxy such as memtomem-stm,
 > compresses or cuts large responses.
 

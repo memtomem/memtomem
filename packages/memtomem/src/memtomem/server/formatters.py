@@ -143,13 +143,13 @@ def _format_verbose_result(r, can_read: ChunkCheck | None = None) -> str:
         if ctx.window_before:
             parts.append("--- context before ---")
             for wc in ctx.window_before:
-                parts.append(f"...{wc.content[-200:]}")
+                parts.append(_fenced(f"...{wc.content[-200:]}"))
         parts.append("--- matched ---")
         parts.append(shown)
         if ctx.window_after:
             parts.append("--- context after ---")
             for wc in ctx.window_after:
-                parts.append(f"{wc.content[:200]}...")
+                parts.append(_fenced(f"{wc.content[:200]}..."))
         return "\n".join(parts)
 
     return header + "\n" + shown

@@ -77,6 +77,29 @@ async def test_a_cut_match_of_another_project_names_a_way_that_works(app, output
     assert whole["results"][0]["content"] == LONG
 
 
+@pytest.mark.parametrize("tool", ["mem_search", "mem_agent_search"])
+async def test_a_cut_match_of_the_callers_own_project_can_be_read(app, tool, tmp_path, monkeypatch):
+    """The project tier alone must not send the reader the other way, and the root is found once."""
+    ctx = StubCtx(app)
+    calls = []
+
+    def root(_app, **_scope):
+        calls.append(1)
+        return tmp_path
+
+    monkeypatch.setattr("memtomem.server.tools.search._resolve_project_context_root", root)
+    namespace = f"{AGENT_NAMESPACE_PREFIX}alpha" if tool == "mem_agent_search" else "default"
+    chunk = make_chunk(LONG, namespace=namespace)
+    here = {"scope": "project_shared", "project_root": tmp_path}
+    await app.storage.upsert_chunks([replace(chunk, metadata=replace(chunk.metadata, **here))])
+    if tool == "mem_agent_search":
+        out = await mem_agent_search(query="lengthy probe", agent_id="alpha", ctx=ctx)
+    else:
+        out = await mem_search(query="lengthy probe", ctx=ctx)
+    assert len(calls) == 1
+    assert "THE END" in await mem_read(chunk_id=READ_HINT.search(out)[1], ctx=ctx)
+
+
 @pytest.mark.parametrize("verbose", [False, True])
 @pytest.mark.parametrize("window", [None, "n" * 210])
 def test_the_cut_is_at_2000_and_neighbours_stay_at_200(verbose, window):
@@ -89,7 +112,7 @@ def test_the_cut_is_at_2000_and_neighbours_stay_at_200(verbose, window):
     assert [len(run) for run in re.findall("n{100,}", out)] == ([200, 200] if window else [])
 
 
-@pytest.mark.parametrize("window", [None, "near"])
+@pytest.mark.parametrize("window", [None, "near", "a\n```python\ncode"])
 @pytest.mark.parametrize(
     "content",
     [
@@ -102,17 +125,21 @@ def test_the_cut_is_at_2000_and_neighbours_stay_at_200(verbose, window):
 )
 def test_a_fence_in_a_match_does_not_swallow_the_next_result(content, window):
     out = _format_results([_result(content, window=window), _result("second", 2)], verbose=True)
-    fence, outside = "", []
+    fence, outside, inside = "", [], []
     for line in out.splitlines():
         ticks = re.match("`*", line)[0]
         if fence:
             # CommonMark: only a bare run at least as long as the opening one closes the block.
             if line == ticks and len(ticks) >= len(fence):
                 fence = ""
+            else:
+                inside.append(line)
         elif len(ticks) >= 3:
             fence = ticks
         else:
             outside.append(line)
     assert fence == ""
     assert any(line.startswith("**[2]**") for line in outside)
-    assert ("more characters" in out) == any("more characters" in line for line in outside)
+    assert set(content[:2000].splitlines()) <= {line.removesuffix("...") for line in inside}
+    hints = [line for line in outside if "more characters" in line]
+    assert len(hints) == (len(content) > 2000)
