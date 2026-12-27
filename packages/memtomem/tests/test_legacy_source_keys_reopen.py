@@ -1201,7 +1201,7 @@ async def test_live_lookup_sees_another_writer_without_rescanning_each_file(conf
 
 
 @pytest.mark.asyncio
-async def test_live_reindex_rolls_back_legacy_move_and_release_on_write_error(
+async def test_live_reindex_rolls_back_legacy_rebuild_and_release_on_write_error(
     config, monkeypatch
 ) -> None:
     comp = await _open(config)
@@ -1383,5 +1383,146 @@ async def test_policy_parent_without_chunks_in_a_third_unicode_form(config) -> N
             await comp.index_engine.index_file(path)
         assert _keys(comp, key, legacy, parent) == {legacy}
         assert not await _found(comp, "hiddenheron")
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["BA", "AB", "BC"])
+@pytest.mark.parametrize("force", [False, True])
+async def test_split_repeated_body_rebuilds_at_final_lines(config, order, force) -> None:
+    comp = await _open(config)
+    try:
+        comp.index_engine._config.min_chunk_tokens = 0
+        path = _note(config, "café.md", "placeholder")
+        other = path.with_name("second.md")
+
+        def sections(names: str) -> str:
+            return "\n".join(f"## {name}\n\nsame body here\n" for name in names)
+
+        path.write_text(sections("A"), encoding="utf-8")
+        other.write_text(sections("B"), encoding="utf-8")
+        key = await _indexed(comp, path)
+        staged = await _indexed(comp, other)
+        legacy = _nfd(key)
+        _move_key(comp, staged, legacy)
+        a, b = _chunk_id(comp, key), _chunk_id(comp, legacy)
+        db = _db(comp)
+        assert [r[0] for r in db.execute("SELECT start_line FROM chunks")] == [1, 1]
+        db.execute("UPDATE chunks SET access_count=7, use_count=3 WHERE id=?", (b,))
+        db.execute(
+            "INSERT INTO access_log(chunk_id,action,created_at) VALUES (?, 'read', 'now')", (b,)
+        )
+        db.execute(
+            "INSERT INTO chunk_links(source_id,target_id,namespace_target,created_at) VALUES (?,?,'default','now')",
+            (a, b),
+        )
+        db.execute(
+            "INSERT INTO chunk_relations(source_id,target_id,created_at) VALUES (?,?,'now')", (b, a)
+        )
+        db.execute(
+            "INSERT INTO canonical_entities(id,canonical_name,entity_type,created_at) "
+            "VALUES ('entity','heron','bird','now')"
+        )
+        db.execute(
+            "INSERT INTO memory_assertions(id,subject_entity_id,predicate,object_value,"
+            "source_chunk_id,recorded_at,extractor_version) "
+            "VALUES ('fact','entity','has','wings',?,'now','1')",
+            (b,),
+        )
+        db.commit()
+        path.write_text(sections(order), encoding="utf-8")
+        stats = await comp.index_engine.index_file(path, force=force)
+        assert not stats.errors, stats
+        assert stats.indexed_chunks == 2
+        assert _keys(comp, key, legacy) == {key}
+        rows = db.execute("SELECT id,start_line FROM chunks ORDER BY start_line").fetchall()
+        assert [tuple(r) for r in rows] == [
+            (b if name == "B" else a, 1 + 4 * i) for i, name in enumerate(order)
+        ]
+        assert tuple(
+            db.execute("SELECT access_count,use_count FROM chunks WHERE id=?", (b,)).fetchone()
+        ) == (7, 3)
+        assert db.execute("SELECT chunk_id FROM access_log").fetchone()[0] == b
+        assert tuple(db.execute("SELECT source_id,target_id FROM chunk_links").fetchone()) == (a, b)
+        assert tuple(db.execute("SELECT source_id,target_id FROM chunk_relations").fetchone()) == (
+            b,
+            a,
+        )
+        assert (
+            db.execute("SELECT source_chunk_id FROM memory_assertions WHERE id='fact'").fetchone()[
+                0
+            ]
+            == b
+        )
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert len(await comp.storage.bm25_search("body")) == 2
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [False, True])
+async def test_rebuild_refuses_to_orphan_a_link(config, empty) -> None:
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "oldheron")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        _move_key(comp, key, legacy)
+        other = await _indexed(comp, _note(config, "other.md", "otherheron"))
+        original = _chunk_id(comp, legacy)
+        db = _db(comp)
+        db.execute(
+            "INSERT INTO chunk_links(source_id,target_id,namespace_target,created_at) VALUES (?,?,'default','now')",
+            (original, _chunk_id(comp, other)),
+        )
+        db.commit()
+        path.write_text("" if empty else "## Other\n\nnewheron\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="linked chunk identities"):
+            await comp.index_engine.index_file(path)
+        assert _chunk_id(comp, legacy) == original
+        assert db.execute("SELECT source_id FROM chunk_links").fetchone()[0] == original
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_incomplete_rebuild_restores_legacy_rows_and_links(config, monkeypatch) -> None:
+    from memtomem.errors import RetryableError
+
+    comp = await _open(config)
+    try:
+        path = _note(config, "café.md", "oldheron")
+        key = await _indexed(comp, path)
+        legacy = _nfd(key)
+        _move_key(comp, key, legacy)
+        _hold(comp, legacy, RELINKED_HOLD)
+        other = await _indexed(comp, _note(config, "other.md", "otherheron"))
+        original = _chunk_id(comp, legacy)
+        db = _db(comp)
+        db.execute(
+            "INSERT INTO chunk_links(source_id,target_id,namespace_target,created_at) VALUES (?,?,'default','now')",
+            (original, _chunk_id(comp, other)),
+        )
+        db.commit()
+        upsert = comp.storage.upsert_chunks
+
+        async def incomplete(*args, **kwargs):
+            assert not _keys(comp, key, legacy)
+            await upsert(*args, **kwargs)
+            return 0
+
+        with monkeypatch.context() as patch:
+            patch.setattr(comp.storage, "upsert_chunks", incomplete)
+            with pytest.raises(RetryableError, match="Incomplete Unicode"):
+                await comp.index_engine.index_file(path)
+        assert _keys(comp, key, legacy) == {legacy}
+        assert _reason(comp, legacy) == RELINKED_HOLD
+        assert db.execute("SELECT source_id FROM chunk_links").fetchone()[0] == original
+        assert not (await comp.index_engine.index_file(path)).errors
+        assert _chunk_id(comp, key) == original
+        assert db.execute("SELECT source_id FROM chunk_links").fetchone()[0] == original
+        assert _reason(comp, legacy) is None
     finally:
         await close_components(comp)

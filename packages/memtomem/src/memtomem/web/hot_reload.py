@@ -36,12 +36,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memtomem.config import (
+    _config_d_path,
     _override_path,
 )
 from memtomem.config_signature import (
@@ -105,6 +109,58 @@ class ReloadError:
     #: released. Defaulted so an error recorded without one still behaves as
     #: it did before — mtime decides.
     at_signature: Signature | None = None
+    #: The file this attempt was not allowed to read. Restoring its permissions
+    #: moves neither axis above, so :func:`reload_if_stale` tries it directly.
+    unreadable_path: Path | None = None
+
+
+def _reload_error_message(exc: Exception) -> str:
+    """*exc* for the Web UI, which must not show a directory of the config files.
+
+    The log line next to each use keeps the full path.
+    """
+    override = _override_path()
+    if isinstance(exc, OSError) and exc.filename is not None:
+        name = Path(os.fsdecode(exc.filename)).name
+        text = f"{name} could not be read: {exc.strerror or type(exc).__name__}"
+    elif isinstance(exc, json.JSONDecodeError):
+        # Only the override file is parsed strictly here.
+        text = f"{override.name} is not valid JSON: {exc}"
+    else:
+        text = str(exc).replace(str(override), override.name)
+        fragments = _config_d_path()
+        text = text.replace(f"{fragments}{os.sep}", f"{fragments.name}/")
+    return f"{type(exc).__name__}: {text}"
+
+
+def _unreadable_path(exc: Exception) -> Path | None:
+    denied = exc if isinstance(exc, PermissionError) else exc.__cause__
+    if isinstance(denied, PermissionError) and denied.filename is not None:
+        return Path(os.fsdecode(denied.filename))
+    return None
+
+
+def _reload_error(
+    exc: Exception, *, at_mtime_ns: int, at_signature: Signature | None
+) -> ReloadError:
+    return ReloadError(
+        message=_reload_error_message(exc),
+        at_mtime_ns=at_mtime_ns,
+        timestamp=time.time(),
+        at_signature=at_signature,
+        unreadable_path=_unreadable_path(exc),
+    )
+
+
+def _access_restored(err: ReloadError) -> bool:
+    """Whether the file *err* could not read can be opened now."""
+    if err.unreadable_path is None:
+        return False
+    try:
+        with err.unreadable_path.open("rb"):
+            return True
+    except OSError:
+        return False
 
 
 def get_reload_error(app: FastAPI) -> ReloadError | None:
@@ -131,6 +187,7 @@ def reload_error_is_stale(err: ReloadError) -> bool:
 
 def _set_reload_error(app: FastAPI, err: ReloadError | None) -> None:
     app.state.last_reload_error = err
+    _bump_reload_generation(app)
 
 
 def _get_last_signature(app: FastAPI) -> Signature | None:
@@ -139,6 +196,16 @@ def _get_last_signature(app: FastAPI) -> Signature | None:
 
 def _set_last_signature(app: FastAPI, sig: Signature) -> None:
     app.state.config_signature = sig
+    _bump_reload_generation(app)
+
+
+def _get_reload_generation(app: FastAPI) -> int:
+    gen = getattr(app.state, "config_reload_generation", 0)
+    return gen if isinstance(gen, int) else 0
+
+
+def _bump_reload_generation(app: FastAPI) -> None:
+    app.state.config_reload_generation = _get_reload_generation(app) + 1
 
 
 def commit_writer_signature(app: FastAPI) -> None:
@@ -160,23 +227,18 @@ def commit_writer_signature(app: FastAPI) -> None:
 def _refresh_load_diagnostics(app: FastAPI) -> None:
     """Re-derive which sections the files on disk currently reject.
 
-    A save can repair the very section a load rejected: the write is
-    delta-only, so a section whose values all match the lower layers is
-    simply dropped from the file. The live config still carries the record
-    from the load that rejected it, and the signature just banked is exactly
-    what stops a reload from replacing it — so without this the warning
-    outlives the file that caused it and keeps telling the user to fix
-    something that is already valid (#2385).
+    The signature just banked stops a reload from replacing the record on the
+    live config, so without this it could outlive a rejection in ``config.d``,
+    or miss a new one. Only a fresh read knows which are current (#2385).
 
-    Re-derived rather than cleared. A rejected section can also *survive* a
-    save: ``save_config_overrides`` merges into the existing file and only
-    owns the ``MUTABLE_FIELDS`` allowlist, and a ``config.d`` fragment is
-    never touched by a save at all. Only a fresh read knows which.
+    A rejected ``config.json`` section, a rejected ``embedding`` section and a
+    file unusable as a whole stay listed until a reload replaces the config.
+    Until then the running process is without their values, whatever this read
+    finds: a save relies on the record to keep the file's section (#4363), and
+    the embedding reset relies on it to refuse (#4325).
 
-    A rejected ``embedding`` section, or a file unusable as a whole, is the
-    exception and stays listed until a reload replaces the config. Its values take effect only then or at a
-    restart, so the running process is still without them whatever this read
-    finds, and the embedding reset relies on the record to refuse (#4325).
+    That includes a section repaired from outside during the save: it stays
+    listed, and unused, until the files change again or the server restarts.
 
     Deliberately not the reload path: nothing here replaces ``app.state
     .config`` or touches the runtime. A failure leaves the previous records
@@ -190,8 +252,11 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
     try:
         # Tolerant and non-migrating: this is a read for reporting only, and
         # it must not raise on the same file the write just validated, nor
-        # rewrite it.
-        fresh = _build_fresh_config_impl(migrate=False, strict_overrides=False)
+        # rewrite it. Without the final profile check, which would hide the
+        # rejections when the remaining settings do not fit together.
+        fresh = _build_fresh_config_impl(
+            migrate=False, strict_overrides=False, validate_profile=False
+        )
     except Exception:
         logger.debug(
             "Could not re-read %s to refresh config load diagnostics after a write",
@@ -200,14 +265,18 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
         )
         return
     blocks_reset = (None, "embedding")
-    kept = [entry for entry in diagnostics if entry.section in blocks_reset]
-    # By file, not by equality: the same file can fail in another way now.
-    listed = {entry.path for entry in kept}
-    diagnostics[:] = kept + [
+    kept = [
         entry
-        for entry in fresh.load_diagnostics
-        if entry.section not in blocks_reset or entry.path not in listed
+        for entry in diagnostics
+        if entry.section in blocks_reset or entry.layer == "config.json"
     ]
+
+    # By file, not by equality: the same file can fail in another way now.
+    def _key(entry: Any) -> tuple[str, str | None]:
+        return entry.path, None if entry.section in blocks_reset else entry.section
+
+    listed = {_key(entry) for entry in kept}
+    diagnostics[:] = kept + [entry for entry in fresh.load_diagnostics if _key(entry) not in listed]
 
 
 def initialize_reload_state(app: FastAPI) -> None:
@@ -251,12 +320,7 @@ def record_save_failure(app: FastAPI) -> None:
         )
         _set_reload_error(
             app,
-            ReloadError(
-                message=f"{type(exc).__name__}: {exc}",
-                at_mtime_ns=attempted_mtime_ns,
-                timestamp=time.time(),
-                at_signature=attempted_sig,
-            ),
+            _reload_error(exc, at_mtime_ns=attempted_mtime_ns, at_signature=attempted_sig),
         )
 
 
@@ -293,16 +357,32 @@ async def reload_if_stale(
     """
     sig = current_signature()
     last = _get_last_signature(app)
+    entry_gen = _get_reload_generation(app)
+    entry_err = get_reload_error(app)
     if last == sig:
         # Signature matches; if the disk no longer looks like what a prior
         # error was recorded against, clear it — the user fixed the override
         # file (mtime moved), fixed a ``config.d`` fragment (composite
         # signature moved), or the file vanished (mtime == -1). If neither
         # axis moved, the error is still live — leave it.
-        err = get_reload_error(app)
-        if err is not None and reload_error_is_stale(err):
-            _set_reload_error(app, None)
-        return False
+        if entry_err is None:
+            return False
+        if not _access_restored(entry_err):
+            if reload_error_is_stale(entry_err):
+                _set_reload_error(app, None)
+            return False
+        # The file can be read again, and the failed attempt never saw what it
+        # holds. Load it rather than only clear the error: a save from the old
+        # config would write over it. ``_check_reload_block`` keeps refusing
+        # writes until this succeeds.
+
+    def _is_superseded() -> bool:
+        # Compare the generation alongside the signature: a permission-restored
+        # recovery runs and clears the error without moving
+        # ``config_signature``, and a runtime-only PATCH after it leaves the
+        # signature unchanged too (#4448). The error itself is not compared: a
+        # superseded attempt can raise one, and that is no newer state.
+        return _get_last_signature(app) != last or _get_reload_generation(app) != entry_gen
 
     # What the error below is bound to. Seeded here so a failure inside the
     # rebuild still describes the disk it read.
@@ -336,20 +416,26 @@ async def reload_if_stale(
         # the one standing describes a newer layer set than ours, and ours
         # would be released as stale on the next read — opening the write gate
         # on a configuration that never validated, which is precisely what
-        # ``_check_reload_block`` exists to prevent. Raising a banner where
-        # there is none stays unconditional, so the #273 contract below (a
-        # superseded failure still surfaces) is untouched.
-        superseded = _get_last_signature(app) != last
-        if get_reload_error(app) is None or not superseded:
-            _set_reload_error(
-                app,
-                ReloadError(
-                    message=f"{type(exc).__name__}: {exc}",
-                    at_mtime_ns=attempted_mtime_ns,
-                    timestamp=time.time(),
-                    at_signature=attempted_sig,
-                ),
-            )
+        # ``_check_reload_block`` exists to prevent.
+        superseded = _is_superseded()
+        candidate_err = _reload_error(
+            exc, at_mtime_ns=attempted_mtime_ns, at_signature=attempted_sig
+        )
+        # Drop a superseded permission-recovery failure (or any failure whose
+        # disk state another reload already loaded cleanly) so it neither
+        # replaces a newer banner nor strands the UI with a non-stale 409.
+        # Where no error is standing and disk already moved past what this
+        # attempt read, the failure still surfaces (#273). It leaves the
+        # generation alone: a reload of the newer file that is still running
+        # would drop its own result, and a save would then write over that file.
+        if not superseded:
+            _set_reload_error(app, candidate_err)
+        elif (
+            entry_err is None
+            and get_reload_error(app) is None
+            and reload_error_is_stale(candidate_err)
+        ):
+            app.state.last_reload_error = candidate_err
         # Update the signature we've seen so we don't re-try on every hit;
         # we only retry once disk mtime changes again. Mirror of the
         # success-path CAS (#269 / issue #273): if a writer's
@@ -361,13 +447,12 @@ async def reload_if_stale(
             _set_last_signature(app, sig)
         return False
 
-    # Compare-and-swap: while we were in _build_fresh_config (file I/O, can
-    # take milliseconds), a writer inside _config_lock may have already
-    # committed a fresh reload + signature bump via commit_writer_signature.
-    # That view is at least as fresh as ours; discard our rebuild so we
-    # don't revert the writer's signature and force a spurious next-GET
-    # reload. Race eliminated per issue #268.
-    if _get_last_signature(app) != last:
+    # Compare-and-swap: while we were in _build_fresh_config or offloaded
+    # validation, another reload or writer may have already resolved or
+    # updated reload state (including permission recovery + runtime-only PATCH
+    # that leaves the file signature unchanged). Discard our rebuild so we
+    # never clobber that fresher state (#268, #4448).
+    if _is_superseded():
         return False
 
     old_cfg = getattr(app.state, "config", None)

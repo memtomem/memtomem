@@ -631,6 +631,37 @@ class TestRerankerStep:
             "license of its own."
         ) in shown
 
+    def test_wizard_english_choice_suggests_the_larger_pool_without_setting_it(self) -> None:
+        """Option [1] says which queries skip the model and how to widen the
+        pool. It records only the model: a pool in state would overwrite one the
+        user chose, or exceed a lower ``max_pool`` on a re-run."""
+        import click
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import _step_reranker
+
+        state: dict = {}
+
+        @click.command()
+        def harness() -> None:
+            _step_reranker(state)
+
+        result = CliRunner().invoke(harness, input="y\n1\n")
+
+        assert result.exit_code == 0, result.output
+        assert state == {
+            "rerank_enabled": True,
+            "rerank_model": "Xenova/ms-marco-MiniLM-L-6-v2",
+        }
+        shown = " ".join(result.output.split())
+        assert "Queries in Korean or another non-Latin script skip this model." in shown
+        # On a line of its own, so the line can be pasted into a shell.
+        assert any(
+            line.endswith("config set rerank.min_pool 50") for line in result.output.splitlines()
+        )
+        assert "rerank.max_pool must be at least 50" in shown
+        assert "Model downloads on first use" in shown
+
     def test_rerank_disabled_preserves_existing_rerank_fields(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3970,8 +4001,9 @@ class TestProjectInstallE2E:
     ) -> None:
         """A config the loader refuses, whatever it raises, leaves the extras check on
         the wizard's selections, and the run still fails at the remote-endpoint check
-        after it, as before: the loader's own refusal (``ConfigError``) and an error
-        that is not one of the loader's own (``RecursionError``). Both come from the
+        after it, as before: the loader's own refusal (``ConfigError``, reported as a
+        ``ClickException``) and an error that is not one of the loader's own
+        (``RecursionError``). Both come from the
         loader stub: a refusal already in the file stops the run before it writes
         (#4328), and how deep a JSON nesting must
         be to raise it depends on the interpreter, measured as 100 000 levels on
@@ -3983,15 +4015,16 @@ class TestProjectInstallE2E:
         from memtomem.errors import ConfigError
 
         set_home(monkeypatch, tmp_path)
-        expected: type[Exception] = ConfigError if refusal == "config-error" else RecursionError
+        raised: type[Exception] = ConfigError if refusal == "config-error" else RecursionError
+        expected = click.ClickException if refusal == "config-error" else RecursionError
 
         def refused(**_: object) -> None:
-            raise expected("refused by the loader")
+            raise raised("refused by the loader")
 
         monkeypatch.setattr(config_signature, "build_fresh_config", refused)
         state = self._present_env_state(tmp_path, monkeypatch, "tool", have_web=False)
 
-        with pytest.raises(expected):
+        with pytest.raises(expected, match="refused by the loader"):
             init_cmd._write_config_and_summary(state, tmp_path)
 
         lines = unstyle(capsys.readouterr().out).splitlines()
@@ -4944,6 +4977,7 @@ class TestPreservedSummary:
         assert "Preserved from existing config" in out
         assert "[!] mmr.enabled = true" in out
         assert "built-in default: false" in out
+        assert "mmr.enabled=false" not in out  # removing a key may not restore the default
 
     def test_preserved_default_not_shown(
         self,
@@ -5039,6 +5073,117 @@ class TestPreservedSummary:
         assert data["embedding"]["provider"] == "none"
 
 
+# One non-default value for each key in ``_FRESH_PRESERVE_KEYS``.
+_FRESH_PRESERVE_CASES: list[tuple[str, object]] = [
+    # Credentials
+    ("embedding.api_key", "sk-test-xxx"),
+    ("rerank.api_key", "voyage-xxx"),
+    ("llm.api_key", "anthropic-xxx"),
+    ("webhook.secret", "hmac-secret"),
+    ("session_trace.langfuse_public_key", "pk-lf-xxx"),
+    ("session_trace.langfuse_secret_key", "sk-lf-xxx"),
+    # Endpoints
+    ("embedding.base_url", "https://my-openai-proxy/v1"),
+    ("llm.base_url", "http://my-llm:8080"),
+    ("webhook.url", "https://ops.example.com/hook"),
+    ("webhook.proxy", "http://proxy.example.com:3128"),
+    ("session_trace.langfuse_host", "https://langfuse.example.com"),
+    # Egress policy
+    ("webhook.allow_private_hosts", True),
+    # Write-protection & masking boundaries
+    ("indexing.read_only_memory_dirs", ["~/vault"]),
+    ("indexing.index_masking_manifest_path", "~/masking-manifest.json"),
+    # User-curated lists / rules
+    ("indexing.exclude_patterns", ["*.tmp", "node_modules/"]),
+    ("indexing.project_memory_dirs", ["~/work/repo/.memtomem/memories"]),
+    ("indexing.retain_missing_dirs", ["~/.claude/plans"]),
+    ("indexing.supported_extensions", [".rst", ".org"]),
+    (
+        "namespace.rules",
+        [{"path_glob": "work/**", "namespace": "work"}],
+    ),
+    ("search.system_namespace_prefixes", ["__system__:"]),
+    ("webhook.events", ["add"]),
+]
+
+
+def _canonical_secret_keys() -> list[str]:
+    from memtomem.cli.init_cmd import _flatten_config
+    from memtomem.config import Mem2MemConfig
+    from memtomem.secret_masking import is_secret_key
+
+    defaults = _flatten_config(Mem2MemConfig.without_environment().model_dump(mode="json"))
+    keys = {key for key in defaults if is_secret_key(key.rsplit(".", 1)[-1])}
+    assert {"embedding.api_key", "webhook.secret", "session_trace.langfuse_secret_key"} <= keys
+    return sorted(keys)
+
+
+class TestSummaryMasksSecrets:
+    """The ``mm init`` summary never shows a stored credential (#4372)."""
+
+    @pytest.mark.parametrize("fresh", [False, True])
+    def test_canonical_secrets_are_kept_but_not_shown(
+        self,
+        fresh: bool,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        keys = _canonical_secret_keys()
+        seed: dict = {}
+        for i, key in enumerate(keys):
+            section, field = key.split(".")
+            seed.setdefault(section, {})[field] = f"SENTINEL-{i}"
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir()
+        config_path.write_text(json.dumps(seed), encoding="utf-8")
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path, fresh=fresh)
+
+        captured = capsys.readouterr()
+        assert "SENTINEL" not in captured.out + captured.err
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        for section, fields in seed.items():
+            assert fields.items() <= saved[section].items()
+        if not fresh:  # --fresh prints only what it removed
+            lines = unstyle(captured.out).splitlines()
+            for key in keys:
+                assert f"    [!] {key} = ***   (built-in default: )" in lines
+
+    def test_secrets_in_custom_settings_are_not_shown(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Under a secret key, and inside a list, where the flat key is ordinary."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        set_home(monkeypatch, tmp_path)
+        config_path = tmp_path / ".memtomem" / "config.json"
+        config_path.parent.mkdir()
+        custom = {
+            "secret": {"value": "SENTINEL-1"},
+            "hosts": [{"name": "a", "api_key": "SENTINEL-2"}],
+        }
+        config_path.write_text(json.dumps({"custom": custom}), encoding="utf-8")
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "SENTINEL" not in out
+        assert "[!] custom.secret.value = ***" in out
+        assert '[!] custom.hosts = [{"name": "a", "api_key": "***"}]' in out
+        assert json.loads(config_path.read_text(encoding="utf-8"))["custom"] == custom
+
+
 class TestFreshFlag:
     """``mm init --fresh`` drops wizard-untouched canonical leftovers
     instead of merely flagging them in the Preserved block.
@@ -5059,7 +5204,7 @@ class TestFreshFlag:
         """Seed ``mmr.enabled=true`` (non-default, wizard-untouched) and run
         ``--fresh``: the key disappears, the section is pruned, a backup is
         written, and the Reset block names the change in
-        ``before → after (default)`` form."""
+        ``value (built-in default: default)`` form."""
         from click import unstyle
 
         from memtomem.cli.init_cmd import _write_config_and_summary
@@ -5087,42 +5232,50 @@ class TestFreshFlag:
         assert len(backups) == 1, f"expected one backup, got {backups}"
 
         out = unstyle(capsys.readouterr().out)
-        assert "Reset to default" in out
-        assert "[-] mmr.enabled: true → false (default)" in out
+        assert "Removed from config.json" in out
+        assert "[-] mmr.enabled = true   (built-in default: false)" in out
         assert f"Backup saved to: {backups[0]}" in out
         assert "restart it to pick up the new config" in out
 
-    @pytest.mark.parametrize(
-        "key,value",
-        [
-            # Credentials
-            ("embedding.api_key", "sk-test-xxx"),
-            ("rerank.api_key", "voyage-xxx"),
-            ("llm.api_key", "anthropic-xxx"),
-            ("webhook.secret", "hmac-secret"),
-            # Endpoints
-            ("embedding.base_url", "https://my-openai-proxy/v1"),
-            ("llm.base_url", "http://my-llm:8080"),
-            ("webhook.url", "https://ops.example.com/hook"),
-            ("webhook.proxy", "http://proxy.example.com:3128"),
-            # Egress policy
-            ("webhook.allow_private_hosts", True),
-            # Write-protection & masking boundaries
-            ("indexing.read_only_memory_dirs", ["~/vault"]),
-            ("indexing.index_masking_manifest_path", "~/masking-manifest.json"),
-            # User-curated lists / rules
-            ("indexing.exclude_patterns", ["*.tmp", "node_modules/"]),
-            ("indexing.project_memory_dirs", ["~/work/repo/.memtomem/memories"]),
-            ("indexing.retain_missing_dirs", ["~/.claude/plans"]),
-            ("indexing.supported_extensions", [".rst", ".org"]),
-            (
-                "namespace.rules",
-                [{"path_glob": "work/**", "namespace": "work"}],
-            ),
-            ("search.system_namespace_prefixes", ["__system__:"]),
-            ("webhook.events", ["add"]),
-        ],
-    )
+    def test_every_preserved_key_has_a_case(self) -> None:
+        from memtomem.cli.init_cmd import _FRESH_PRESERVE_KEYS
+
+        assert {key for key, _ in _FRESH_PRESERVE_CASES} == _FRESH_PRESERVE_KEYS
+
+    def test_every_canonical_secret_is_preserved(self) -> None:
+        from memtomem.cli.init_cmd import _FRESH_PRESERVE_KEYS
+
+        assert set(_canonical_secret_keys()) <= _FRESH_PRESERVE_KEYS
+
+    def test_removed_value_is_not_reported_as_the_default(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``config.d`` can set a removed key, so the default is not its new value."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+        from memtomem.config_signature import build_fresh_config
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        (config_dir / "config.d").mkdir(parents=True)
+        (config_dir / "config.json").write_text(
+            json.dumps({"mmr": {"lambda_param": 0.9}}), encoding="utf-8"
+        )
+        (config_dir / "config.d" / "a.json").write_text(
+            json.dumps({"mmr": {"lambda_param": 0.3}}), encoding="utf-8"
+        )
+
+        _write_config_and_summary(_make_init_state(tmp_path), tmp_path, fresh=True)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "    [-] mmr.lambda_param = 0.9   (built-in default: 0.7)" in out.splitlines()
+        assert build_fresh_config(migrate=False).mmr.lambda_param == 0.3
+
+    @pytest.mark.parametrize("key,value", _FRESH_PRESERVE_CASES)
     def test_fresh_preserves_user_data_keys(
         self,
         key: str,
@@ -5131,9 +5284,7 @@ class TestFreshFlag:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Each key in ``_FRESH_PRESERVE_KEYS`` must survive ``--fresh`` even
-        when it's non-default and wizard-untouched. This is the structural
-        guard tying the parametrize list to the preserve-list constant —
-        adding a new key to one without the other will fail this test."""
+        when it's non-default and wizard-untouched."""
         from memtomem.cli.init_cmd import _write_config_and_summary
 
         set_home(monkeypatch, tmp_path)
@@ -5278,7 +5429,7 @@ class TestFreshFlag:
 
         out = unstyle(capsys.readouterr().out)
         assert "no wizard-untouched leftovers to reset" in out
-        assert "Reset to default" not in out
+        assert "Removed from config.json" not in out
 
     def test_fresh_with_non_interactive(
         self,
@@ -5317,7 +5468,7 @@ class TestFreshFlag:
         assert result.exit_code == 0, result.output
 
         out = unstyle(result.output)
-        assert "Reset to default" in out
+        assert "Removed from config.json" in out
         assert "Setup complete!" in out  # Phase 1 summary still emitted
 
         data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -5436,6 +5587,204 @@ class TestFreshFlag:
             if p.name.startswith(".config.") and p.name.endswith(".tmp")
         ]
         assert not orphans, f"orphan tmp file(s) after failed atomic write: {orphans}"
+
+    def test_fresh_ignores_valid_env_when_comparing_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Valid ``MEMTOMEM_*`` env vars must not redefine schema defaults in ``--fresh`` (#4356)."""
+        from memtomem.cli.init_cmd import _compute_fresh_drops, _write_config_and_summary
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_MMR__ENABLED", "true")
+        monkeypatch.setenv("MEMTOMEM_SEARCH__RRF_K", "120")
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        existing = {"mmr": {"enabled": True}, "search": {"rrf_k": 120}}
+        config_path.write_text(json.dumps(existing), encoding="utf-8")
+
+        drops = dict(
+            (k, (cur, default)) for k, cur, default in _compute_fresh_drops(existing, set())
+        )
+        assert drops == {
+            "mmr.enabled": (True, False),
+            "search.rrf_k": (120, 60),
+        }
+
+        state = _make_init_state(tmp_path)
+        _write_config_and_summary(state, tmp_path, fresh=True)
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        assert "mmr" not in data
+        assert "rrf_k" not in data.get("search", {})
+
+    def test_preserved_block_ignores_valid_env_when_comparing_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``_emit_preserved_block`` must compare against schema defaults, not env (#4356)."""
+        from click import unstyle
+
+        from memtomem.cli.init_cmd import _write_config_and_summary
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_MMR__ENABLED", "true")
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        config_path.write_text(json.dumps({"mmr": {"enabled": True}}), encoding="utf-8")
+
+        state = _make_init_state(tmp_path)
+        _write_config_and_summary(state, tmp_path, fresh=False)
+
+        out = unstyle(capsys.readouterr().out)
+        assert "mmr.enabled = true" in out
+        assert "(built-in default: false)" in out
+
+    @pytest.mark.parametrize(
+        ("env_name", "env_value", "expected_name"),
+        [
+            ("MEMTOMEM_EMBEDDING__DIMENSION", "-1", "MEMTOMEM_EMBEDDING__DIMENSION"),
+            ("MEMTOMEM_EMBEDDING__TYPO", "bad", "MEMTOMEM_EMBEDDING__TYPO"),
+            ("MEMTOMEM_EMBEDDING", '{"dimension": -1}', "MEMTOMEM_EMBEDDING"),
+            ("MEMTOMEM_INDEXING__MEMORY_DIRS", "~/notes", "MEMTOMEM_INDEXING__MEMORY_DIRS"),
+            ("MEMTOMEM_EMBEDDING", "notjson", "MEMTOMEM_EMBEDDING"),
+            pytest.param(
+                "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS",
+                '["~mm-no-such-user-4356/notes"]',
+                "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="Windows can expand an unknown ~user"
+                ),
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("fresh", [True, False])
+    def test_invalid_env_var_reports_clean_error_naming_variable(
+        self,
+        fresh: bool,
+        env_name: str,
+        env_value: str,
+        expected_name: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Invalid ``MEMTOMEM_*`` env vars fail cleanly with the variable name (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv(env_name, env_value)
+
+        set_home(monkeypatch, tmp_path)
+        config_dir = tmp_path / ".memtomem"
+        config_dir.mkdir()
+        config_path = config_dir / "config.json"
+        original = json.dumps({"mmr": {"enabled": True}})
+        config_path.write_text(original, encoding="utf-8")
+        mem_dir = tmp_path / "mem"
+
+        result = CliRunner().invoke(
+            init,
+            [
+                *(["--fresh"] if fresh else []),
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(mem_dir),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)  # else Python prints a traceback
+        assert expected_name in result.output
+        assert config_path.read_text(encoding="utf-8") == original
+        assert list(config_dir.glob("config.json.bak-*")) == []
+        assert not mem_dir.exists()
+
+    def test_fresh_multiple_invalid_env_vars_names_each(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Multiple invalid ``MEMTOMEM_*`` env vars each appear in the error (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__DIMENSION", "-1")
+        monkeypatch.setenv("MEMTOMEM_SEARCH__DEFAULT_TOP_K", "0")
+
+        set_home(monkeypatch, tmp_path)
+        result = CliRunner().invoke(
+            init,
+            [
+                "--fresh",
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit)  # else Python prints a traceback
+        assert "MEMTOMEM_EMBEDDING__DIMENSION" in result.output
+        assert "MEMTOMEM_SEARCH__DEFAULT_TOP_K" in result.output
+
+    def test_fresh_invalid_env_var_escapes_control_chars(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Control characters from env error formatting are scrubbed (#4356)."""
+        from click.testing import CliRunner
+
+        from memtomem.cli.init_cmd import init
+
+        for var in [k for k in os.environ if k.upper().startswith("MEMTOMEM_")]:
+            monkeypatch.delenv(var, raising=False)
+        # The message repeats an unknown field name, so the characters reach it.
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING", json.dumps({"bad\x07\nFORGED": 1}))
+
+        set_home(monkeypatch, tmp_path)
+        result = CliRunner().invoke(
+            init,
+            [
+                "--fresh",
+                "--non-interactive",
+                "--preset",
+                "minimal",
+                "--mcp",
+                "skip",
+                "--memory-dir",
+                str(tmp_path / "mem"),
+            ],
+        )
+
+        assert result.exit_code == 1, result.output
+        assert "embedding.bad\\x07\\x0aFORGED" in result.output
+        assert "\x07" not in result.output
+        assert not any(line.startswith("FORGED") for line in result.output.splitlines())
 
     def test_fresh_keeps_read_only_protection_and_refuses_overlapping_dir(
         self,
@@ -14314,12 +14663,49 @@ class TestRetainedModelSettingsValidation:
 
         assert isinstance(result.exception, SystemExit)
         assert result.exit_code == 1
-        assert "Input should be a valid list (read_only_memory_dirs)" in result.output
+        assert "read_only_memory_dirs: Input should be a valid list" in result.output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
 
-    def test_unknown_home_in_a_path_is_refused_without_a_traceback(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("setting", "section"),
+        [
+            (
+                "indexing.chunk_tokenizer_path ~no-such-user/tokenizer.json",
+                {
+                    "hard_max_chunk_tokens": 384,
+                    "chunk_model_tokens": 1024,
+                    "chunk_tokenizer_path": "~no-such-user/tokenizer.json",
+                },
+            ),
+            (
+                "indexing.read_only_memory_dirs entry ~no-such-user/vault",
+                {"read_only_memory_dirs": ["/vault", "~no-such-user/vault"]},
+            ),
+            (
+                "indexing.project_memory_dirs entry ~no-such-user/notes",
+                {
+                    "read_only_memory_dirs": ["/vault"],
+                    "project_memory_dirs": ["~no-such-user/notes"],
+                },
+            ),
+            (
+                "embedding.onnx_artifact_path ~no-such-user/bge-int8",
+                {
+                    "provider": "onnx",
+                    "model": "bge-m3",
+                    "dimension": 1024,
+                    "onnx_variant": "int8-arm64",
+                    "onnx_artifact_path": "~no-such-user/bge-int8",
+                },
+            ),
+        ],
+        ids=["tokenizer", "read-only", "project", "artifact"],
+    )
+    def test_unknown_home_in_a_path_is_refused_naming_the_setting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, section: dict
     ) -> None:
+        """The bare "Could not determine home directory." names no setting (#4421)."""
+
         def no_home(self: Path) -> Path:
             if str(self).startswith("~no-such-user"):
                 raise RuntimeError("Could not determine home directory.")
@@ -14327,16 +14713,15 @@ class TestRetainedModelSettingsValidation:
 
         real = Path.expanduser
         monkeypatch.setattr(Path, "expanduser", no_home)
-        budget = {**self._e5_budget(), "chunk_model_tokens": 1024}
-        budget["chunk_tokenizer_path"] = "~no-such-user/tokenizer.json"
-        prior = {"indexing": budget}
+        prior = {setting.partition(".")[0]: section}
         home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
 
         result = self._init(monkeypatch, home, "bge-m3")
 
         assert isinstance(result.exception, SystemExit)
         assert result.exit_code == 1
-        assert "Could not determine home directory." in result.output
+        output = result.output.replace("\\", "/")  # a ``Path`` on Windows
+        assert f"{setting}: Could not determine home directory." in output
         assert json.loads(config_path.read_text(encoding="utf-8")) == prior
 
     def test_kept_values_are_printed_escaped(
@@ -14538,6 +14923,364 @@ class TestRetainedModelSettingsValidation:
         assert result.exit_code == 0, result.output
         saved = json.loads(config_path.read_text(encoding="utf-8"))
         assert saved["embedding"]["max_sequence_tokens"] == 1024
+
+    # Each hides or bypasses a different part of the check; {other} is a writable
+    # directory away from the protected one.
+    _HIDING_ENV = [
+        ("MEMTOMEM_EMBEDDING__PROVIDER", "none"),
+        ("MEMTOMEM_EMBEDDING__MODEL", "bge-m3"),
+        ("MEMTOMEM_EMBEDDING__DIMENSION", "384"),
+        ("MEMTOMEM_INDEXING__MEMORY_DIRS", '["{other}"]'),
+        ("memtomem_indexing__memory_dirs", '["{other}"]'),
+        ("MEMTOMEM_INDEXING", '{"memory_dirs": ["{other}"]}'),
+        ("MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS", "[]"),
+    ]
+    _HIDING_IDS = [
+        "provider",
+        "model",
+        "dimension",
+        "memory-dirs",
+        "memory-dirs-lowercase",
+        "indexing-json",
+        "read-only-dirs",
+    ]
+
+    @staticmethod
+    def _add_fragments(config_path: Path, *sections: dict) -> None:
+        directory = config_path.parent / "config.d"
+        directory.mkdir()
+        for number, indexing in enumerate(sections):
+            (directory / f"{number}.json").write_text(
+                json.dumps({"indexing": indexing}), encoding="utf-8"
+            )
+
+    @staticmethod
+    def _set_env(monkeypatch: pytest.MonkeyPatch, home: Path, key: str, value: str) -> None:
+        monkeypatch.setenv(key, value.replace("{other}", (home / "other").as_posix()))
+
+    @staticmethod
+    def _assert_refused(result: Result, home: Path, before: bytes, *messages: str) -> None:
+        config_path = home / ".memtomem" / "config.json"
+        assert isinstance(result.exception, SystemExit), repr(result.exception)
+        assert result.exit_code == 1
+        for message in messages:
+            assert message in result.output
+        assert config_path.read_bytes() == before
+        assert list(config_path.parent.glob("config.json.bak-*")) == []
+        assert not (home / "memories").exists()
+
+    @pytest.mark.parametrize("extra", [(), ("--fresh",)], ids=["rerun", "fresh"])
+    @pytest.mark.parametrize(("key", "value"), _HIDING_ENV, ids=_HIDING_IDS)
+    def test_environment_does_not_hide_a_read_only_overlap(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        key: str,
+        value: str,
+        extra: tuple[str, ...],
+    ) -> None:
+        """(#4371) The file would fail to load once the variable is gone, or already does."""
+        prior = {
+            # Dropped by --fresh, so a run that got past the check would back up.
+            "mmr": {"enabled": True},
+            "indexing": {
+                "memory_dirs": [str(tmp_path / "old")],
+                "read_only_memory_dirs": [str(tmp_path / "home" / "memories")],
+            },
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        self._set_env(monkeypatch, home, key, value)
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small", *extra)
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+
+    @pytest.mark.parametrize(("key", "value"), _HIDING_ENV, ids=_HIDING_IDS)
+    def test_disjoint_roots_are_saved_whatever_the_environment_sets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+    ) -> None:
+        protected = [str(tmp_path / "vault")]
+        prior = {"indexing": {"read_only_memory_dirs": protected}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        self._set_env(monkeypatch, home, key, value)
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["indexing"]["read_only_memory_dirs"] == protected
+        assert saved["indexing"]["memory_dirs"] == ["~/memories"]
+
+    def test_environment_does_not_hide_a_project_root_overlap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        shared = [str(tmp_path / "shared")]
+        prior = {"indexing": {"project_memory_dirs": shared, "read_only_memory_dirs": shared}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        monkeypatch.setenv("MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS", "[]")
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+
+    @pytest.mark.parametrize("layer", ["config.d", "env"])
+    def test_memory_dir_inside_a_root_protected_elsewhere_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer: str
+    ) -> None:
+        """The protection is in effect even while a variable replaces ``memory_dirs``."""
+        home, config_path = self._setup_home(monkeypatch, tmp_path, {})
+        before = config_path.read_bytes()
+        # The chosen ``home/memories`` is a strict descendant.
+        protected = {"read_only_memory_dirs": [home.as_posix()]}
+        value: dict = {"memory_dirs": [(tmp_path / "other").as_posix()]}
+        if layer == "config.d":
+            self._add_fragments(config_path, protected)
+        else:
+            value |= protected
+        monkeypatch.setenv("MEMTOMEM_INDEXING", json.dumps(value))
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+
+    @pytest.mark.parametrize(
+        ("provider", "embedding"),
+        [("none", {}), ("onnx", {}), ("onnx", {"max_sequence_tokens": 1024})],
+        ids=["none", "onnx", "onnx-embedding-rejected-too"],
+    )
+    def test_indexing_a_load_would_ignore_is_refused_with_env_identity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, embedding: dict
+    ) -> None:
+        """(#4371) The server would drop the section, and the chosen directory with it.
+
+        An embedding section that is rejected too is not judged, and does not
+        keep the indexing one from being judged.
+        """
+        prior = {
+            "embedding": {**self._E5, **embedding},
+            "indexing": {"min_chunk_tokens": 256, "max_chunk_tokens": 128},
+        }
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", provider)
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(
+            result, home, before, "min_chunk_tokens (256) must be <= max_chunk_tokens (128)"
+        )
+
+    def test_model_profile_is_not_judged_with_env_identity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The section loads; only the model the variables choose rejects its value."""
+        prior = {"indexing": {"chunk_input_prefix": "bad"}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        for key, value in self._E5.items():
+            monkeypatch.setenv(f"MEMTOMEM_EMBEDDING__{key.upper()}", str(value))
+
+        result = self._init(monkeypatch, home, "bge-m3")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["indexing"]["chunk_input_prefix"] == "bad"
+
+    @pytest.mark.parametrize("dropped_by", ["range", "overlap"])
+    def test_project_root_of_a_rejected_fragment_is_not_counted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dropped_by: str
+    ) -> None:
+        """The file loads with the variable and without it, so it is saved.
+
+        ``range``: the fragment is ignored either way. ``overlap``: it is ignored
+        without the variable, and allowed while the variable clears the protection.
+        """
+        vault = [str(tmp_path / "vault")]
+        prior = {"indexing": {"read_only_memory_dirs": vault}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        if dropped_by == "range":
+            bad_range = {"min_chunk_tokens": 256, "max_chunk_tokens": 128}
+            self._add_fragments(config_path, {"project_memory_dirs": vault, **bad_range})
+            self._set_env(monkeypatch, home, "MEMTOMEM_INDEXING__MEMORY_DIRS", '["{other}"]')
+        else:
+            self._add_fragments(
+                config_path, {"read_only_memory_dirs": vault}, {"project_memory_dirs": vault}
+            )
+            monkeypatch.setenv("MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS", "[]")
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["indexing"]["read_only_memory_dirs"] == vault
+
+    # Each clears the read-only list; the section variable also sets another field.
+    _CLEARING_ENV = [
+        ("MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS", "[]"),
+        ("memtomem_indexing__read_only_memory_dirs", "[]"),
+        ("MEMTOMEM_INDEXING", '{"read_only_memory_dirs": [], "max_chunk_tokens": 512}'),
+        ("MEMTOMEM_INDEXING", '{"READ_ONLY_MEMORY_DIRS": []}'),
+    ]
+    _CLEARING_IDS = ["field", "field-lowercase", "section", "section-uppercase-key"]
+
+    @pytest.mark.parametrize(("key", "value"), _CLEARING_ENV, ids=_CLEARING_IDS)
+    def test_variable_does_not_hide_a_read_only_root_in_config_d(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, value: str
+    ) -> None:
+        """(#4430) Without the variable the saved section would be ignored."""
+        home, config_path = self._setup_home(monkeypatch, tmp_path, {})
+        before = config_path.read_bytes()
+        # Not the home directory: that holds the default root, and the fragment
+        # would be refused for it before the chosen directory is looked at.
+        chosen = (home / "memories").as_posix()
+        self._add_fragments(config_path, {"read_only_memory_dirs": [chosen]})
+        monkeypatch.setenv(key, value)
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+        # Windows upper-cases the names of variables.
+        assert f"index roots set by {key})".upper() in result.output.upper()
+
+    def test_variable_does_not_hide_a_project_root_in_config_d(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(#4430) Without the variable the file would fail to load."""
+        vault = [str(tmp_path / "vault")]
+        prior = {"indexing": {"read_only_memory_dirs": vault}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        self._add_fragments(config_path, {"project_memory_dirs": vault})
+        monkeypatch.setenv("MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS", "[]")
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+        assert "index roots set by MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS)" in result.output
+
+    def test_variable_does_not_hide_a_writable_root_in_config_d(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(#4430) The fragments conflict with each other once ``memory_dirs`` is theirs again."""
+        vault = [str(tmp_path / "vault")]
+        home, config_path = self._setup_home(monkeypatch, tmp_path, {})
+        before = config_path.read_bytes()
+        self._add_fragments(config_path, {"memory_dirs": vault}, {"read_only_memory_dirs": vault})
+        self._set_env(monkeypatch, home, "MEMTOMEM_INDEXING__MEMORY_DIRS", '["{other}"]')
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(result, home, before, "overlaps the writable index root")
+        assert "index roots set by MEMTOMEM_INDEXING__MEMORY_DIRS)" in result.output
+
+    def test_only_variables_that_set_a_root_list_are_set_aside(self) -> None:
+        """Of two spellings of the section variable the later is the one read."""
+        from memtomem.cli.init_cmd import _ROOT_LIST_FIELDS
+        from memtomem.config import environment_without_indexing_fields
+
+        environ = {
+            "PATH": "/bin",
+            "memtomem_indexing": '{"memory_dirs": ["/shadowed"]}',
+            "MEMTOMEM_INDEXING": '{"max_chunk_tokens": 512}',
+            "MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS": "[]",
+            "MEMTOMEM_INDEXING__MAX_CHUNK_TOKENS": "256",
+        }
+        bare, names = environment_without_indexing_fields(environ, _ROOT_LIST_FIELDS)
+        assert names == ["MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS"]
+        assert bare == {
+            "PATH": "/bin",
+            "memtomem_indexing": "{}",
+            "MEMTOMEM_INDEXING": '{"max_chunk_tokens": 512}',
+            "MEMTOMEM_INDEXING__MAX_CHUNK_TOKENS": "256",
+        }
+
+        environ["MEMTOMEM_INDEXING"] = '{"Read_Only_Memory_Dirs": [], "max_chunk_tokens": 512}'
+        bare, names = environment_without_indexing_fields(environ, _ROOT_LIST_FIELDS)
+        assert names == ["MEMTOMEM_INDEXING__PROJECT_MEMORY_DIRS", "MEMTOMEM_INDEXING"]
+        assert bare["MEMTOMEM_INDEXING"] == '{"max_chunk_tokens": 512}'
+        assert environment_without_indexing_fields(
+            {"MEMTOMEM_INDEXING": "[1]"}, _ROOT_LIST_FIELDS
+        ) == ({"MEMTOMEM_INDEXING": "[1]"}, [])
+
+    def test_section_variable_is_judged_with_its_other_fields_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A documented limit: refused, though the candidate loads with the variable and without.
+
+        The variable's ``target_chunk_tokens`` is what lets the fragment through
+        once the project roots are the fragment's again.
+        """
+        from memtomem import config_signature
+        from memtomem.cli.init_cmd import _validate_runtime_embedding_and_budget
+
+        build = config_signature._build_config
+        loads: list[dict] = []
+
+        def recording(*args: object, **kwargs: object) -> object:
+            if "_fragment_snapshots" in kwargs:
+                loads.append(kwargs)
+            return build(*args, **kwargs)
+
+        monkeypatch.setattr(config_signature, "_build_config", recording)
+        vault = [str(tmp_path / "vault")]
+        prior = {"indexing": {"read_only_memory_dirs": vault}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        before = config_path.read_bytes()
+        maximum = 256  # below the model's own target, above the variable's
+        self._add_fragments(
+            config_path, {"project_memory_dirs": vault, "max_chunk_tokens": maximum}
+        )
+        payload = {"project_memory_dirs": [], "target_chunk_tokens": 128}
+        monkeypatch.setenv("MEMTOMEM_INDEXING", json.dumps(payload))
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        self._assert_refused(
+            result,
+            home,
+            before,
+            "overlaps the writable index root",
+            "index roots set by MEMTOMEM_INDEXING)",
+        )
+        first, second = loads
+        assert first["_environ"] is None and second["_environ"] is not None
+
+        # The candidate init judged, in the two environments a server can start in.
+        used = build(**first)
+        _validate_runtime_embedding_and_budget(used)
+        assert used.embedding.model == "multilingual-e5-small"
+        assert used.indexing.memory_dirs == [home / "memories"]
+        assert list(used.load_diagnostics) == []
+        assert used.indexing.project_memory_dirs == []
+        assert used.indexing.max_chunk_tokens == maximum
+
+        monkeypatch.delenv("MEMTOMEM_INDEXING")
+        dropped = build(**first)
+        _validate_runtime_embedding_and_budget(dropped)
+        assert dropped.embedding.model == "multilingual-e5-small"
+        assert dropped.indexing.memory_dirs == [home / "memories"]
+        # Without the variable's target the fragment is not used, roots included.
+        assert [(entry.layer, entry.section) for entry in dropped.load_diagnostics] == [
+            ("config.d", "indexing")
+        ]
+        assert dropped.indexing.project_memory_dirs == []
+        assert dropped.indexing.max_chunk_tokens != maximum
+
+    def test_section_variable_keeps_its_other_fields_for_the_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the root lists are judged without the variable: its range still repairs the file."""
+        prior = {"indexing": {"min_chunk_tokens": 256, "max_chunk_tokens": 128}}
+        home, config_path = self._setup_home(monkeypatch, tmp_path, prior)
+        payload = {"read_only_memory_dirs": [], "max_chunk_tokens": 512}
+        monkeypatch.setenv("MEMTOMEM_INDEXING", json.dumps(payload))
+
+        result = self._init(monkeypatch, home, "multilingual-e5-small")
+
+        assert result.exit_code == 0, result.output
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["indexing"]["max_chunk_tokens"] == 128
 
     @pytest.mark.parametrize("kind", ["tokenizer", "artifact"])
     def test_relative_path_is_left_to_the_server(

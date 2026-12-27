@@ -9,7 +9,7 @@ import stat as stat_module
 from collections.abc import Callable, Collection, Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from memtomem.chunking.code_languages import NEVER_INDEX_EXTENSIONS
 from memtomem.config import (
@@ -19,7 +19,12 @@ from memtomem.config import (
 )
 from memtomem.storage.sqlite_helpers import WINERROR_CANT_RESOLVE_FILENAME
 from memtomem.storage.sqlite_helpers import norm_dir_prefix as _norm_dir_prefix
-from memtomem.storage.sqlite_helpers import resolve_path
+from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
+    fold_path_form,
+    resolve_path,
+    root_relative_path,
+)
 
 if TYPE_CHECKING:
     from memtomem.storage.base import StorageBackend
@@ -39,6 +44,43 @@ _GIT_MARKER_LIMIT = 4096
 # ``r--`` directory) propagates to return 0.
 _IGNORED_STAT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
 _IGNORED_STAT_WINERRORS = frozenset({21, 123, WINERROR_CANT_RESOLVE_FILENAME})
+
+
+def stat_error_means_absent(exc: OSError) -> bool:
+    """Whether a failed ``stat`` says the entry is not there.
+
+    ``False`` means the entry could not be checked (``EACCES`` is the usual
+    case), which is not an absence: Python 3.12 and 3.13 raise it out of
+    ``Path.is_file()`` and ``Path.exists()``, and 3.14 answers ``False`` (#4438).
+    """
+    return (
+        exc.errno in _IGNORED_STAT_ERRNOS
+        or getattr(exc, "winerror", None) in _IGNORED_STAT_WINERRORS
+    )
+
+
+StatKind = Literal["file", "dir", "other", "absent", "unchecked"]
+
+
+def stat_kind(path: str | os.PathLike[str]) -> tuple[StatKind, str | None]:
+    """What *path* is, following links, and the error class when that is unknown.
+
+    ``absent`` is exactly what ``Path.exists()``, ``is_file()`` and ``is_dir()``
+    answer ``False`` for on Python 3.12 and 3.13: a missing entry, a dangling
+    link, a loop, a path the OS cannot encode. ``unchecked`` is everything they
+    raise on there, and it is evidence of nothing (#4438).
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except ValueError:
+        return "absent", None
+    except OSError as exc:
+        if stat_error_means_absent(exc):
+            return "absent", None
+        return "unchecked", type(exc).__name__
+    if stat_module.S_ISREG(mode):
+        return "file", None
+    return ("dir" if stat_module.S_ISDIR(mode) else "other"), None
 
 
 def _read_git_marker(path: Path) -> str | None:
@@ -70,6 +112,17 @@ def _read_git_marker(path: Path) -> str | None:
     a 40 MB file at a plausible name cost 40 MB of resident memory on every
     discovery walk, status count and audit (measured).
     """
+    raw = _read_git_marker_bytes(path)
+    return None if raw is None else raw.decode("utf-8", errors="replace")
+
+
+def _read_git_marker_bytes(path: Path) -> bytes | None:
+    """:func:`_read_git_marker` before decoding, for a caller that needs the path it names.
+
+    Decoding with replacement is fine for telling a worktree from a submodule,
+    and wrong for a path that is then compared with another: a name that is not
+    UTF-8 would come back as a different name.
+    """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
         descriptor = os.open(path, flags)
@@ -85,7 +138,7 @@ def _read_git_marker(path: Path) -> str | None:
         os.close(descriptor)
     if len(raw) > _GIT_MARKER_LIMIT:
         return None
-    return raw.decode("utf-8", errors="replace")
+    return raw
 
 
 def _gitdir_target(directory: Path) -> Path | None:
@@ -162,7 +215,9 @@ def _is_linked_worktree(directory: Path) -> bool:
     if not pointed.is_absolute():
         pointed = admin / pointed
     try:
-        return pointed.resolve() == (directory / ".git").resolve()
+        # Git recorded one case spelling; the walk may use another (#2499).
+        marker = str((directory / ".git").resolve())
+        return root_relative_path(str(pointed.resolve()), marker) == ""
     except (OSError, ValueError, RuntimeError):
         # ``RuntimeError``: a symlink loop on the way to the target (3.12).
         # ``ValueError``: an embedded NUL the filesystem never sees.
@@ -215,10 +270,255 @@ def _is_main_checkout(directory: Path) -> bool:
         return False
 
 
+_GITFILE_PREFIX = b"gitdir: "
+
+
+def _marker_path(raw: bytes | None, base: Path, *, prefix: bytes = b"") -> Path | None:
+    """The one path a git metadata file names, byte for byte.
+
+    The file is ``prefix``, the path, and a line ending, which is what git
+    writes. Anything else is ``None`` instead of a best guess: a second line,
+    an empty path, a NUL, bytes the platform cannot decode. Only the line ending
+    is trimmed, so a name that ends in a space stays that name, and the bytes go
+    through ``os.fsdecode``, so on POSIX a name that is not UTF-8 stays that
+    name too. A relative path is relative to ``base``.
+    """
+    if raw is None:
+        return None
+    body = raw.rstrip(b"\r\n")
+    if prefix:
+        if not body.startswith(prefix):
+            return None
+        body = body[len(prefix) :]
+    if not body or b"\n" in body or b"\r" in body or b"\0" in body:
+        return None
+    try:
+        named = Path(os.fsdecode(body))
+    except UnicodeDecodeError:
+        # Windows decodes strictly: bytes that are no path there name nothing.
+        return None
+    return named if named.is_absolute() else base / named
+
+
+def _is_own_directory(path: Path) -> bool | None:
+    """Whether ``path`` is a directory in its own right: not a symlink, not a junction.
+
+    ``None`` when it cannot be examined. Absent answers False.
+    """
+    try:
+        status = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        return None
+    return stat_module.S_ISDIR(status.st_mode) and not os.path.isjunction(path)
+
+
+class WorktreeListUnreadable(Exception):
+    """A registered repository's record of its worktrees is there and could not be read."""
+
+
+class WorktreeOwnerAmbiguous(WorktreeListUnreadable):
+    """Two registered roots are confirmed for the deepest worktree holding the path.
+
+    A subclass, because the caller is in the same position: the path may
+    belong to a project, and which one is not known.
+    """
+
+
+def _is_no_marker(path: Path) -> bool:
+    """Whether ``path``, which :func:`_read_git_marker_bytes` gave nothing for, holds no marker.
+
+    True for what is certainly not one: nothing there, a directory, a file over
+    the size limit. False for a regular file of a readable size that still
+    could not be read, and for anything that cannot be examined. The read
+    itself already happened on one descriptor; this second look only sorts a
+    failure into "not a worktree" or "cannot tell", and a change between the
+    two moves an answer between those and nowhere else.
+    """
+    try:
+        status = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        # ``ValueError``: an embedded NUL, which no file's name has.
+        return True
+    except OSError:
+        return False
+    return not stat_module.S_ISREG(status.st_mode) or status.st_size > _GIT_MARKER_LIMIT
+
+
+def _worktree_names_admin(top: Path, admin: Path) -> bool | None:
+    """Whether ``top/.git`` is a git file naming the administration directory ``admin``.
+
+    Compared as files, not as spellings, so a relative path, a symlinked parent
+    or another letter case of the same directory still agree. ``None`` when it
+    cannot be told: the file is there and unreadable, or the comparison failed
+    for a reason other than a missing directory.
+    """
+    marker = top / ".git"
+    raw = _read_git_marker_bytes(marker)
+    if raw is None:
+        return False if _is_no_marker(marker) else None
+    forward = _marker_path(raw, top, prefix=_GITFILE_PREFIX)
+    if forward is None:
+        return False
+    try:
+        return os.path.samefile(forward, admin)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError:
+        return None
+
+
+def linked_worktree_main_root(
+    path: Path, main_roots: Iterable[Path], *, strict: bool = False
+) -> Path | None:
+    """The root in ``main_roots`` whose repository has a linked worktree holding ``path``.
+
+    For project memory, not for indexing: it decides which registered project
+    a directory outside all of them belongs to, so the question is asked from
+    the side that is already trusted. Each root in ``main_roots`` is a
+    registered project. If it is its repository's main checkout
+    (``<root>/.git`` is a directory), git keeps that repository's linked
+    worktrees in ``<root>/.git/worktrees/<name>/gitdir``, one file per
+    worktree, naming the worktree's own ``.git`` file. ``path`` belongs to the
+    root when it is at or below such a worktree's top and the worktree's
+    ``.git`` file names that same administration directory.
+
+    Nothing in ``path``'s own directory can claim a project: a ``.git`` file
+    there counts only where the registered repository already lists the
+    directory. The second half removes a stale listing — a worktree deleted
+    without ``git worktree prune`` whose path now holds something else. That
+    makes the rule the one git applies: a directory git itself treats as this
+    repository's worktree is this project's. It is not a stronger rule than
+    that. A directory put at a listed path, with a ``.git`` file naming the
+    listed administration directory, is the worktree as far as git and this
+    function can tell.
+
+    A root that is not a main checkout lists nothing: a project registered
+    above its repository or in a subdirectory of it, a bare repository, a
+    checkout whose git directory is elsewhere. So does one whose ``.git``,
+    ``.git/worktrees`` or record directory is a symlink or a junction. Git
+    follows those; this does not, because two registered roots that reach one
+    administration directory would both be confirmed for the same worktree,
+    and which of them answered would depend on the order they are listed in.
+    Read from each root's own directories, a worktree has one owner as far as
+    links go. Any other way two roots reach one administration directory, a
+    bind mount for one, is caught by what it does: when two roots are confirmed
+    for the deepest worktree holding ``path``, neither answers. With ``strict``
+    that raises :class:`WorktreeOwnerAmbiguous`; without, the answer is
+    ``None``.
+
+    A list, a record or a worktree's ``.git`` file that is there and cannot be
+    read is a different case from one that is absent: ``path`` may or may not
+    be a worktree of that project. With ``strict`` that raises
+    :class:`WorktreeListUnreadable` when it could change the answer, because
+    the caller is about to read with a filter for which "no project" means
+    every project. It could when the worktree it belongs to cannot be placed
+    (the list, a record, or the directory a record names), and when it is the
+    ``.git`` file of a worktree deeper than the deepest one confirmed. A
+    confirmed worktree is the answer whatever could not be read above it, so
+    the order of ``main_roots`` never matters. Without ``strict`` the same
+    condition answers ``None``, not the shallower worktree that was confirmed:
+    a write is placed by this answer too, and must not land in a project the
+    directory may not belong to.
+
+    ``path`` must already be resolved. The deepest worktree top wins, as the
+    deepest registered root does for containment.
+    """
+    found = linked_worktree_owner(path, main_roots, strict=strict)
+    return None if found is None else found[0]
+
+
+def linked_worktree_owner(
+    path: Path, main_roots: Iterable[Path], *, strict: bool = False
+) -> tuple[Path, Path] | None:
+    """:func:`linked_worktree_main_root` with the top of the worktree it found.
+
+    ``(root, top)``. ``path`` can be below ``top``, and a separate repository
+    inside a worktree is: a caller that asks about a repository, not about a
+    directory, has to compare ``top`` with that repository's own root.
+    """
+    best: tuple[Path, Path] | None = None
+    best_depth = -1
+    # Something whose worktree cannot be placed, and the deepest worktree
+    # holding ``path`` whose ``.git`` file could not be read.
+    unplaced = False
+    unreadable_depth = -1
+    # A second root confirmed for the deepest worktree found so far.
+    contested = False
+    seen: set[Path] = set()
+    for root in main_roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        worktrees = root / ".git" / "worktrees"
+        own = _is_own_directory(root / ".git")
+        if own:
+            own = _is_own_directory(worktrees)
+        if own is None:
+            unplaced = True
+        if not own:
+            continue
+        try:
+            with os.scandir(worktrees) as entries:
+                names = sorted(
+                    entry.name
+                    for entry in entries
+                    if not entry.is_symlink() and not entry.is_junction()
+                )
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            unplaced = True
+            continue
+        for name in names:
+            admin = worktrees / name
+            backlink = admin / "gitdir"
+            raw = _read_git_marker_bytes(backlink)
+            if raw is None:
+                unplaced = unplaced or not _is_no_marker(backlink)
+                continue
+            marker = _marker_path(raw, admin)
+            if marker is None or marker.name != ".git":
+                continue
+            try:
+                # Strictly: a part of the way that cannot be examined would
+                # otherwise come back as its spelling and compare as "not here".
+                top = marker.parent.resolve(strict=True)
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                # No such directory, so nothing is in it.
+                continue
+            except (OSError, RuntimeError):
+                # ``RuntimeError``: a symlink loop on the way (3.12).
+                unplaced = True
+                continue
+            if not path.is_relative_to(top):
+                continue
+            depth = len(top.parts)
+            confirmed = _worktree_names_admin(top, admin)
+            if confirmed is None:
+                unreadable_depth = max(unreadable_depth, depth)
+            elif confirmed and depth > best_depth:
+                best = (root, top)
+                best_depth = depth
+                contested = False
+            elif confirmed and depth == best_depth and best is not None and root != best[0]:
+                contested = True
+    if unplaced or unreadable_depth > best_depth:
+        if strict:
+            raise WorktreeListUnreadable
+        return None
+    if contested:
+        if strict:
+            raise WorktreeOwnerAmbiguous
+        return None
+    return best
+
+
 #: Memo for one walk, purge or audit. Keys are ``(fact, directory)`` and hold
 #: only facts about a directory that do not depend on which bound asked, so one
 #: memo is safe across every bound :func:`_under_nested_worktree` uses.
-WorktreeMemo = dict[tuple[str, Path], bool]
+WorktreeMemo = dict[tuple[str, str], bool]
 
 
 def _memo_fact(
@@ -226,7 +526,7 @@ def _memo_fact(
 ) -> bool:
     if cache is None:
         return probe(directory)
-    key = (fact, directory)
+    key = (fact, str(directory))
     known = cache.get(key)
     if known is None:
         known = probe(directory)
@@ -263,18 +563,21 @@ class IndexRoots:
 
     def __init__(self, dirs: Iterable[str | Path]) -> None:
         self.dirs: tuple[str | Path, ...] = tuple(dirs)
-        self._prefixes: dict[str | Path, str] = {}
-        self._resolved: dict[str | Path, Path] = {}
-        self._managed_dirs: dict[Path, bool] = {}
+        # WindowsPath equality folds case even in a case-sensitive directory.
+        # Keep each spelling's answer independent until it has been checked.
+        self._prefixes: dict[str, str] = {}
+        self._resolved: dict[str, Path] = {}
+        self._managed_dirs: dict[str, bool] = {}
 
     def prefixes(self) -> list[str]:
         """``norm_dir_prefix`` of each root, in order."""
         out: list[str] = []
         for d in self.dirs:
-            known = self._prefixes.get(d)
+            key = str(d)
+            known = self._prefixes.get(key)
             if known is None:
                 known = norm_dir_prefix(d)
-                self._prefixes[d] = known
+                self._prefixes[key] = known
             out.append(known)
         return out
 
@@ -284,10 +587,11 @@ class IndexRoots:
         A root that is a symlink loop succeeds: 3.12's ``RuntimeError`` gives
         way to the path ``realpath`` stops at, as 3.13+ return (#2843).
         """
-        known = self._resolved.get(d)
+        key = str(d)
+        known = self._resolved.get(key)
         if known is None:
             known = resolve_path(Path(d).expanduser())
-            self._resolved[d] = known
+            self._resolved[key] = known
         return known
 
     def managed_dir(self, directory: Path, judge: Callable[[Path], bool]) -> bool:
@@ -299,10 +603,11 @@ class IndexRoots:
         for every file in them. Kept under the same rules as the two per-root
         answers: a ``judge`` that raises stores nothing.
         """
-        known = self._managed_dirs.get(directory)
+        key = str(directory)
+        known = self._managed_dirs.get(key)
         if known is None:
             known = judge(directory)
-            self._managed_dirs[directory] = known
+            self._managed_dirs[key] = known
         return known
 
 
@@ -317,6 +622,7 @@ def resolve_owning_memory_dir(
     *,
     resolved: bool = False,
     root_prefixes: Sequence[str] | None = None,
+    memo: RootMatchCache | None = None,
 ) -> Path | None:
     """Return the configured ``memory_dir`` that contains ``source_path``.
 
@@ -347,13 +653,11 @@ def resolve_owning_memory_dir(
     target = (
         fold_path_form(str(source_path)) if resolved else norm_path(Path(source_path).expanduser())
     )
-    best: tuple[int, Path] | None = None
+    by_prefix: dict[str, str | Path] = {}
     for d, prefix in zip(dirs, prefixes, strict=True):
-        if target.startswith(prefix):
-            length = len(prefix)
-            if best is None or length > best[0]:
-                best = (length, Path(d).expanduser())
-    return best[1] if best else None
+        by_prefix.setdefault(prefix, d)
+    owner = _longest_owning_prefix(target, by_prefix, memo=memo)
+    return Path(by_prefix[owner]).expanduser() if owner is not None else None
 
 
 def _under_nested_worktree(
@@ -365,6 +669,7 @@ def _under_nested_worktree(
     walk_root: Path | None = None,
     root_prefixes: Sequence[str] | None = None,
     owning: Path | None = _OWNER_NOT_COMPUTED,
+    memo: RootMatchCache | None = None,
 ) -> bool:
     """True when a git worktree sits between ``file_path`` and its bound.
 
@@ -409,7 +714,7 @@ def _under_nested_worktree(
     """
     if owning is _OWNER_NOT_COMPUTED:
         owning = resolve_owning_memory_dir(
-            file_path, memory_dirs, root_prefixes=root_prefixes, resolved=resolved
+            file_path, memory_dirs, root_prefixes=root_prefixes, resolved=resolved, memo=memo
         )
     roots = memory_dirs if isinstance(memory_dirs, IndexRoots) else None
     try:
@@ -422,14 +727,16 @@ def _under_nested_worktree(
             )
         elif walk_root is not None:
             bound = Path(walk_root).expanduser().resolve()
-            if not target.is_relative_to(bound):
-                bound = None
         else:
             bound = None
         if bound is not None:
-            # ``ValueError`` when resolving symlinks moved the file out from
-            # under the root it was attributed to lexically.
-            rel = target.relative_to(bound)
+            suffix = root_relative_path(str(target), str(bound), memo=memo)
+            if suffix is None:
+                if owning is not None:
+                    return False
+                bound = None
+            else:
+                rel = Path(suffix)
     except (OSError, ValueError, RuntimeError):
         return False
 
@@ -466,53 +773,66 @@ def _dir_creation_time_iso(p: Path) -> str | None:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
-def _longest_owning_prefix(target: str, prefixes: Iterable[str]) -> str | None:
-    """Return the longest of ``prefixes`` that ``target`` starts with.
+def _longest_owning_prefix(
+    target: str, prefixes: Iterable[str], *, memo: RootMatchCache | None = None
+) -> str | None:
+    """Return the deepest directory containing ``target``, keeping the first spelling on ties.
 
     ``target`` is a :func:`norm_path` string, or a stored key in its
     :func:`fold_path_form` for the callers that judge indexed sources (#2878).
     ``prefixes`` are :func:`norm_dir_prefix` strings. Both are computed by the
     caller so a loop over many sources normalises each path once. This is the longest-prefix rule of
     :func:`resolve_owning_memory_dir`, which the Sources tree uses, applied to
-    strings that are already normalised. The status counts and the web remove
-    sweep use it so that each source belongs to exactly one root. (#2524)
+    strings that are already normalised. The status counts use it so that each
+    source belongs to exactly one root. (#2524)
     """
     best: str | None = None
+    best_depth = -1
     for prefix in prefixes:
-        if target.startswith(prefix) and (best is None or len(prefix) > len(best)):
-            best = prefix
+        depth = prefix.count(os.sep)
+        if depth > best_depth and root_relative_path(target, prefix, memo=memo):
+            best, best_depth = prefix, depth
     return best
 
 
-def swept_on_remove(target: str, removed_prefix: str, surviving_prefixes: Iterable[str]) -> bool:
+def _bucket_prefix(prefix: str, prefixes: Iterable[str], memo: RootMatchCache) -> str:
+    """Use the first configured spelling when a directory is listed more than once."""
+    return next((p for p in prefixes if root_relative_path(prefix, p, memo=memo) == ""), prefix)
+
+
+def swept_on_remove(
+    target: str,
+    removed_prefix: str,
+    surviving_prefixes: Iterable[str],
+    *,
+    memo: RootMatchCache | None = None,
+) -> bool:
     """True when removing the root at ``removed_prefix`` should delete ``target``.
 
-    A source is swept when it lies under the removed root and no index root
-    that survives the removal still contains it. A surviving root that
-    contains the source (a nested root, an ancestor, or the same path listed
-    in another tier) would index it again on its next walk or watcher event,
-    so deleting it would only make it disappear for a while (#2534). ``target``
-    is a stored key in its :func:`fold_path_form`, which the sweep deletes as
-    stored (#2878); the prefixes are :func:`norm_dir_prefix` forms, as in
-    :func:`_longest_owning_prefix`.
+    A stored key may have lost its original spelling when folded to NFC.
+    Only the literal form-folded prefix can authorize deletion (#2878).
+    A surviving root can also protect rows through a case alias, even when
+    directory identity is temporarily unavailable (#2534).
     """
-    return (
-        target.startswith(removed_prefix)
-        and _longest_owning_prefix(target, surviving_prefixes) is None
-    )
+    folded = fold_path_form(target)
+    if not folded.startswith(os.path.join(fold_path_form(removed_prefix), "")):
+        return False
+
+    for root in surviving_prefixes:
+        if folded.startswith(os.path.join(fold_path_form(root), "")):
+            return False
+        if root_relative_path(target, root, memo=memo, allow_unknown=True):
+            return False
+    return True
 
 
 def remove_sweeps_nothing(removed_prefix: str, surviving_prefixes: Iterable[str]) -> bool:
     """True when a surviving root contains the whole removed root.
 
-    That root is an ancestor of the removed one or the same path, so
-    :func:`swept_on_remove` is false for every source under it. Otherwise the
-    sweep deletes exactly the sources the removed root owns under the
-    longest-prefix rule, because a surviving root inside it already owns its
-    own sources. So the status count of what a remove would delete is either
-    0 or the root's exclusive ``chunk_count`` (#2534).
+    Otherwise the exclusive chunk count is an estimate: the sweep also
+    preserves rows attributed to the removed root through a case alias.
     """
-    return any(removed_prefix.startswith(p) for p in surviving_prefixes)
+    return any(root_relative_path(removed_prefix, p) is not None for p in surviving_prefixes)
 
 
 def _count_files_on_disk(
@@ -583,6 +903,8 @@ def _count_files_on_disk(
         else [norm_dir_prefix(r) for r in roots]
     )
     prefixes = list(roots_prefixes)
+    memo = RootMatchCache()
+    own_prefix = _bucket_prefix(own_prefix, prefixes, memo)
     if own_prefix not in prefixes:
         prefixes.append(own_prefix)
     try:
@@ -617,10 +939,7 @@ def _count_files_on_disk(
                     try:
                         st = os.stat(entry.path)
                     except OSError as exc:
-                        if (
-                            exc.errno in _IGNORED_STAT_ERRNOS
-                            or getattr(exc, "winerror", None) in _IGNORED_STAT_WINERRORS
-                        ):
+                        if stat_error_means_absent(exc):
                             continue
                         raise
                     if entry.is_dir(follow_symlinks=False):
@@ -637,10 +956,10 @@ def _count_files_on_disk(
                         if (via_junction or entry.is_symlink())
                         else fold_path_form(entry.path)
                     )
-                    if _longest_owning_prefix(key, prefixes) != own_prefix:
+                    if _longest_owning_prefix(key, prefixes, memo=memo) != own_prefix:
                         continue
                     if _under_nested_worktree(
-                        entry_path, roots, worktree_cache, root_prefixes=roots_prefixes
+                        entry_path, roots, worktree_cache, root_prefixes=roots_prefixes, memo=memo
                     ):
                         continue
                     count += 1
@@ -727,11 +1046,10 @@ async def memory_dir_stats(
 
     Without ``hidden_reasons`` all three are 0.
     """
-    from memtomem.storage.sqlite_helpers import fold_path_form
-
     rows = await storage.get_source_files_with_counts()
     dir_list = list(memory_dirs)
     prefixes = [norm_dir_prefix(d) for d in dir_list]
+    memo = RootMatchCache()
 
     file_counts: list[int]
     if supported_extensions:
@@ -762,9 +1080,8 @@ async def memory_dir_stats(
     for row in rows:
         # row = (Path, chunk_count, last_updated, namespaces, ...)
         source_path, count, last_updated = row[0], row[1], row[2]
-        # The stored key, not where it resolves now: the remove sweep deletes
-        # by the same key, so the dialog's count matches it (#2878).
-        owner = _longest_owning_prefix(fold_path_form(str(source_path)), prefixes)
+        # Use the stored key even if the path has since become a symlink (#2878).
+        owner = _longest_owning_prefix(fold_path_form(str(source_path)), prefixes, memo=memo)
         if owner is None:
             continue
         bucket = buckets[owner]
@@ -797,7 +1114,7 @@ async def memory_dir_stats(
             held_sources,
             local_chunks,
             local_sources,
-        ) = buckets[prefix]
+        ) = buckets[_bucket_prefix(prefix, prefixes, memo)]
 
         category = categorize_memory_dir(d)
         out.append(

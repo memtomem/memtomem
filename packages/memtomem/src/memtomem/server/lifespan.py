@@ -57,6 +57,12 @@ connection_client_cwd: contextvars.ContextVar[Path | None] = contextvars.Context
     "memtomem_connection_client_cwd", default=None
 )
 
+# Whether that client's installed packages differ from the daemon's.
+# Set and read in the same places.
+connection_dependencies_differ: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "memtomem_connection_dependencies_differ", default=False
+)
+
 
 def _runtime_state(server: object) -> _ServerRuntimeState:
     key = id(server)
@@ -162,6 +168,9 @@ async def _release_server_runtime(
 
 
 def _setup_logging() -> None:
+    from memtomem._http_urls import log_request_origins_only
+
+    log_request_origins_only()
     log_format = os.environ.get("MEMTOMEM_LOG_FORMAT", "text")
     log_level = os.environ.get("MEMTOMEM_LOG_LEVEL", "INFO").upper()
 
@@ -274,6 +283,7 @@ async def app_lifespan(_server: MCPServer[AppContext]) -> AsyncIterator[AppConte
     client_cwd = connection_client_cwd.get()
     if client_cwd is not None:
         ctx.client_cwd = client_cwd
+    ctx.dependencies_differ = connection_dependencies_differ.get()
 
     try:
         yield ctx

@@ -77,6 +77,27 @@ def test_preserved_remote_llm_is_listed(home: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("http://[fe80::1%이더넷]/v1", id="zone"),
+        pytest.param("https://h.example/" + "한" * 7400 + "/v1", id="over-long"),
+    ],
+)
+def test_preserved_llm_whose_url_cannot_be_read_is_listed(home: Path, url: str) -> None:
+    config_dir = home / ".memtomem"
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text(
+        json.dumps({"llm": {"enabled": True, "provider": "openai", "base_url": url}}),
+        encoding="utf-8",
+    )
+    result = _init(home, "--provider", "none")
+    assert _listed(result.stderr) == [
+        "- llm (openai) -> an unreadable URL: sends note text, queries and session "
+        "notes for the enabled LLM features"
+    ]
+
+
 def test_env_override_is_listed(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MEMTOMEM_RERANK__ENABLED", "true")
     monkeypatch.setenv("MEMTOMEM_RERANK__PROVIDER", "cohere")

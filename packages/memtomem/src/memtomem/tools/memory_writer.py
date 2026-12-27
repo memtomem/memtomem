@@ -1635,6 +1635,15 @@ def replace_lines(
     return _rewrite_in_place(file_path, expected_identity, edit)
 
 
+def without_lines(lines: list[str], start_line: int, end_line: int, trailing_newline: bool) -> str:
+    """Splice a validated range identically for the dedup preview and the write."""
+    new_lines = lines[: start_line - 1] + lines[end_line:]
+    result = "\n".join(new_lines)
+    if trailing_newline and new_lines:
+        result += "\n"
+    return result
+
+
 def remove_lines(
     file_path: Path,
     start_line: int,
@@ -1658,14 +1667,10 @@ def remove_lines(
     """
 
     def edit(text: str) -> str:
-        trailing_newline = text.endswith("\n")
         lines = text.splitlines()
         require_lf_line_breaks(text)
         _validate_source_span(lines, start_line, end_line, expected_source_span_hash)
-        new_lines = lines[: start_line - 1] + lines[end_line:]
-        result = "\n".join(new_lines)
-        if trailing_newline and new_lines:
-            result += "\n"
+        result = without_lines(lines, start_line, end_line, text.endswith("\n"))
         _edit_open_fence(file_path, text, result, len(lines) - end_line)
         return result
 

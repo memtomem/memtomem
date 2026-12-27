@@ -246,34 +246,27 @@ def test_btn_danger_contrast_meets_aa(page, mm_web_url: str, theme: str, hover: 
     )
 
 
-def test_btn_ghost_btn_danger_stays_transparent(page, mm_web_url: str) -> None:
-    """The ``.btn-ghost.btn-danger`` combo (e.g. context-gateway header
-    danger chip) must keep its transparent background. The F-L5-1 fix
-    scopes both rules with ``:not(.btn-ghost)`` so this combo is
-    untouched; this pin guards the scoping."""
+def test_btn_ghost_btn_danger_keeps_the_secondary_fill(page, mm_web_url: str) -> None:
+    """The ``.btn-ghost.btn-danger`` combo must look like any other secondary
+    button, not like a solid danger button. The F-L5-1 fix scopes both of its
+    rules with ``:not(.btn-ghost)``; this pin guards the scoping."""
     install_default_stubs(page)
     page.goto(mm_web_url)
 
     for theme in ("dark", "light"):
         _set_theme(page, theme)
-        bg = page.evaluate(
-            """() => {
+        combo, ghost, solid = page.evaluate(
+            """() => ['btn-ghost btn-danger', 'btn-ghost', 'btn-danger'].map(cls => {
                 const probe = document.createElement('button');
-                probe.className = 'btn-ghost btn-danger';
-                probe.style.position = 'absolute';
-                probe.style.left = '-9999px';
+                probe.className = cls;
                 document.body.appendChild(probe);
                 const bg = getComputedStyle(probe).backgroundColor;
                 probe.remove();
                 return bg;
-            }"""
+            })"""
         )
-        # rgba(0, 0, 0, 0) is the canonical transparent computed value.
-        assert "0, 0, 0, 0" in bg.replace(" ", ", ").replace(",,", ","), (
-            f"btn-ghost.btn-danger background must stay transparent in "
-            f"{theme} theme; got {bg!r}. F-L5-1 protects this with "
-            f":not(.btn-ghost) — re-check the scoping if this fails."
-        )
+        assert combo == ghost, f"{theme}: {combo!r} is not the .btn-ghost fill {ghost!r}"
+        assert combo != solid, f"{theme}: the combo took the solid danger fill"
 
 
 def test_confirm_button_fits_in_414x844_viewport(page, mm_web_url: str) -> None:

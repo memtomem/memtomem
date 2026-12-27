@@ -4,7 +4,15 @@
 
 [공식 웹사이트](https://memtomem.com/ko/ltm/) · [English](https://memtomem.com/ltm/) · [작업 인계 체험](https://memtomem.com/ko/ltm/#handoff) · [기술 문서](https://memtomem.com/ko/ltm/overview/) · [Python SDK 문서](https://memtomem.com/ko/developers/memtomem/)
 
-> memtomem은 AI 코딩 에이전트를 위한 장기 기억 도구입니다. 메모는 내 컴퓨터에 Markdown 파일로 저장됩니다. 키워드로 검색할 수 있고, 임베딩을 켜면 의미가 비슷한 메모도 찾을 수 있습니다. 기본 설정에서는 훅 없이 작동하며, 사용자나 에이전트가 memtomem을 호출할 때만 기억이 바뀝니다.
+> 한 코딩 에이전트에서 멈춘 작업을 다른 에이전트에서 이어 갈 수 있습니다. memtomem은 한 일, 결정, 다음 할 일을 내 컴퓨터에 Markdown 파일로 저장합니다. 이어받는 에이전트는 이 기록을 현재 Git 저장소와 대조한 뒤 작업을 계속합니다.
+
+<p align="center">
+  <img src="docs/assets/handoff-demo-ko.gif" width="720" alt="Claude Code가 재시도 함수를 최대 3번으로 제한하고 jitter는 나중으로 미룬 뒤 /memtomem:handoff save를 실행합니다. Codex CLI가 작업을 이어받아 Git 상태를 대조하고 테스트 5개를 다시 실행한 다음 커밋할지 묻습니다.">
+</p>
+
+<p align="center"><sub><code>claude -p</code>와 <code>codex exec</code>의 실제 출력입니다. 시간은 편집했습니다.</sub></p>
+
+저장한 메모는 키워드로 검색할 수 있고, 임베딩을 켜면 의미가 비슷한 메모도 찾을 수 있습니다. 기본 설정에서는 훅 없이 작동하며, 사용자나 에이전트가 memtomem을 호출할 때만 기억이 바뀝니다.
 
 **[브라우저에서 웹 UI 체험하기](https://memtomem.github.io/memtomem/)** — 설치 없이 예시 메모를 검색해 보세요. 입력한 내용은 브라우저 안에만 남습니다.
 
@@ -24,7 +32,7 @@ OpenCode, Kimi Code, Antigravity, Cursor의 설치 방법은 영어 README의 [C
 플러그인의 세 가지 기능을 사용하면 세션이나 코딩 에이전트를 바꿔도 프로젝트 작업을 이어 갈 수 있습니다.
 
 <p align="center">
-  <img src="docs/assets/session-loop.svg" width="480" alt="Claude Code의 첫 세션이 /memtomem:handoff save로 프로젝트의 .memtomem/memories.local Markdown 파일에 체크포인트 기록 하나를 씁니다. Codex CLI의 두 번째 세션은 $memtomem-brief로 handoff ID와 업데이트를 확인하고 $memtomem-handoff resume으로 체크포인트를 불러옵니다. 작업과 커밋 뒤 Claude Code로 돌아와 /memtomem:harvest가 결정·수정·선호를 같은 파일에 다시 기록합니다.">
+  <img src="docs/assets/session-loop.svg" width="480" alt="Claude Code의 첫 세션이 /memtomem:handoff save로 프로젝트의 .memtomem/memories.local Markdown 파일에 체크포인트 기록 하나를 씁니다. Codex CLI의 두 번째 세션은 $memtomem:memtomem-brief로 handoff ID와 업데이트를 확인하고 $memtomem:memtomem-handoff resume으로 체크포인트를 불러옵니다. 작업과 커밋 뒤 Claude Code로 돌아와 /memtomem:harvest가 결정·수정·선호를 같은 파일에 다시 기록합니다.">
 </p>
 
 - `handoff save`는 프로젝트의 `.memtomem/memories.local`에 Markdown 기록 하나를 씁니다.

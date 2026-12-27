@@ -6,6 +6,7 @@ import copy
 import json
 import logging
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,11 +15,12 @@ import pytest
 from click.testing import CliRunner
 
 from memtomem import config as cfg_mod
-from memtomem._runtime_paths import scrub_text
-from memtomem.cli import cli
-from memtomem.config import Mem2MemConfig
-from memtomem.errors import ConfigFragmentError
+from memtomem._runtime_paths import _hint_quote, scrub_text
+from memtomem.cli import _index_progress, cli, config_cmd, init_cmd
+from memtomem.config import EmbeddingConfig, Mem2MemConfig, StorageConfig
+from memtomem.errors import ConfigError, ConfigFragmentError
 from memtomem.server.tools import status_config
+from memtomem.storage.sqlite_backend import SqliteBackend
 
 from helpers import set_home
 
@@ -218,3 +220,266 @@ def test_fragment_log_virtual_path_on_all_platforms(config_home, monkeypatch, ca
         == f"Config fragment {scrub_text(str(path))} is not a JSON object (ignored)"
     )
     assert record.config_fragment_path == str(path)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"indexing": {"max_chunk_tokens": HOSTILE}},
+        {HOSTILE: {"key": "value"}},
+    ],
+    ids=["rejected-value", "unknown-section"],
+)
+def test_override_log_escapes_text_from_the_file(config_home, caplog, document):
+    path = config_home / "config.json"
+    path.write_text(json.dumps(document))
+    before = path.read_bytes()
+    with caplog.at_level(logging.WARNING, logger="memtomem.config"):
+        cfg_mod.load_config_overrides(Mem2MemConfig(), migrate=False)
+    messages = [r.getMessage() for r in caplog.records if r.name == "memtomem.config"]
+    assert any("FORGED" in message for message in messages)
+    assert all(message.isprintable() for message in messages)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["reset-block", "preserved-block"])
+def test_init_blocks_escape_values_from_the_file(config_home, fresh):
+    path = config_home / "config.json"
+    path.write_text(json.dumps({"indexing": {"chunk_input_prefix": HOSTILE}}))
+    args = ["init", "--non-interactive", "--preset", "minimal", "--mcp", "skip"]
+    result = CliRunner().invoke(cli, [*args, "--fresh"] if fresh else args, color=True)
+    assert result.exit_code == 0, repr(result.output)
+    lines = click.unstyle(result.output).splitlines()
+    marker = "[-]" if fresh else "[!]"
+    shown = [line for line in lines if f"{marker} indexing.chunk_input_prefix" in line]
+    assert len(shown) == 1
+    assert ESCAPED in shown[0]
+    assert HOSTILE not in result.output
+    assert not any(line.startswith("FORGED") for line in lines)
+
+
+_INIT_ARGS = ["init", "--non-interactive", "--preset", "minimal", "--mcp", "skip"]
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "plain"])
+def test_init_never_prints_a_credential_from_the_file(config_home, fresh):
+    secrets = {
+        "llm": {"api_key": "canary-llm"},
+        "webhook": {"secret": "canary-webhook"},
+        "session_trace": {"langfuse_secret_key": "canary-langfuse"},
+    }
+    path = config_home / "config.json"
+    path.write_text(json.dumps(secrets))
+    result = CliRunner().invoke(cli, [*_INIT_ARGS, "--fresh"] if fresh else _INIT_ARGS)
+    assert result.exit_code == 0, repr(result.output)
+    assert "canary" not in result.output
+    if not fresh:
+        for key in ("llm.api_key", "webhook.secret", "session_trace.langfuse_secret_key"):
+            assert f"[!] {key} = ***   (built-in default: )" in result.output
+    saved = json.loads(path.read_text())
+    for section, values in secrets.items():
+        for key, value in values.items():
+            assert saved[section][key] == value
+
+
+def test_init_reset_block_masks_a_credential(capsys):
+    init_cmd._emit_reset_block([("section.other_secret_key", "canary-1", "canary-2")], None)
+    out = capsys.readouterr().out
+    assert "[-] section.other_secret_key = ***   (built-in default: ***)" in out
+    assert "canary" not in out
+
+
+def test_init_shows_list_values_readably_and_escaped():
+    assert init_cmd._fmt_config_value(["~/메모"]) == '["~/메모"]'
+    value = [HOSTILE + "\x7f\u2028\u202e\U000e0001", {"k\x7f": "메모"}]
+    shown = init_cmd._fmt_config_value(value)
+    assert shown.isprintable()
+    assert "FORGED" in shown
+    assert json.loads(shown) == value
+
+
+def test_init_remote_endpoint_list_escapes_the_provider(config_home):
+    path = config_home / "config.json"
+    path.write_text(json.dumps({"llm": {"enabled": True, "provider": HOSTILE}}))
+    result = CliRunner().invoke(cli, _INIT_ARGS, color=True)
+    assert result.exit_code == 0, repr(result.output)
+    # The classifier lower-cases the provider id.
+    assert f"- llm ({scrub_text(HOSTILE.lower())}) -> " in click.unstyle(result.output)
+    assert HOSTILE.lower() not in result.output
+
+
+def test_init_skipped_reset_notice_escapes_the_detail(capsys):
+    init_cmd._warn_embedding_reset_skipped(
+        {"provider": "onnx", "model": "m", "dimension": 384},
+        init_cmd._EmbeddingResetTarget(reason="reason", detail=f"in effect: {HOSTILE}"),
+    )
+    out = capsys.readouterr().out
+    assert f"    Detail:       in effect: {ESCAPED}\n" in out
+    assert HOSTILE not in out
+
+
+async def test_init_embedding_mismatch_escapes_both_identities(tmp_path, monkeypatch, capsys):
+    stored = {
+        "provider": HOSTILE,
+        "model": "old",
+        "dimension": 3,
+        "policy_fingerprint": None,
+        "max_sequence_tokens": None,
+    }
+    storage = SimpleNamespace(
+        initialize=AsyncMock(),
+        close=AsyncMock(),
+        embedding_mismatch={"stored": stored},
+        stored_embedding_info=stored,
+    )
+    monkeypatch.setattr(
+        "memtomem.storage.sqlite_backend.SqliteBackend", lambda *args, **kwargs: storage
+    )
+    monkeypatch.setattr(
+        "memtomem.embedding.identity.embedding_reset_counts", AsyncMock(return_value=(None, None))
+    )
+    embedding = EmbeddingConfig(provider="ollama", model=HOSTILE, dimension=4)
+    monkeypatch.setattr(
+        init_cmd,
+        "_embedding_reset_target",
+        lambda state: init_cmd._EmbeddingResetTarget(embedding=embedding),
+    )
+    await init_cmd._check_embedding_mismatch(
+        {"db_path": str(tmp_path / "db"), "profile": None}, interactive=False
+    )
+    out = click.unstyle(capsys.readouterr().out)
+    assert f"    DB stored:  {ESCAPED}/old (3d)\n" in out
+    assert f"    New config: ollama/{ESCAPED} (4d)\n" in out
+    assert HOSTILE not in out
+
+
+def test_init_rules_banner_escapes_the_glob(capsys):
+    rule = {"path_glob": HOSTILE, "namespace": "legacy"}
+    init_cmd._emit_rules_banner([("c", rule)], [("c", rule)], [("c", rule)], [("c", rule)])
+    lines = capsys.readouterr().out.splitlines()
+    assert sum(ESCAPED in line for line in lines) == 4
+    assert not any(line.startswith("FORGED") for line in lines)
+
+
+@pytest.mark.parametrize("env", ["MEMTOMEM_FASTEMBED_CACHE", "FASTEMBED_CACHE_PATH"])
+def test_init_download_hint_escapes_the_cache_directory(monkeypatch, env):
+    monkeypatch.delenv("MEMTOMEM_FASTEMBED_CACHE", raising=False)
+    monkeypatch.delenv("FASTEMBED_CACHE_PATH", raising=False)
+    monkeypatch.setenv(env, HOSTILE)
+    assert init_cmd._fastembed_cache_hint() == f"{ESCAPED}, from ${env}"
+
+
+def test_init_index_command_quotes_only_when_needed():
+    arg = init_cmd._index_path_arg
+    for plain in ("~/memories", "/srv/notes-1/a_b.d", "/srv/메모"):
+        assert arg(plain) == plain
+    # ``~`` would not expand inside the quotes.
+    assert arg("~/my notes") == _hint_quote(Path("~/my notes").expanduser())
+    assert arg("/srv/my notes") == _hint_quote(Path("/srv/my notes"))
+    assert arg("/srv/a;b") == _hint_quote(Path("/srv/a;b"))
+    assert arg("-notes") == "-- -notes"
+    assert arg(f"/srv/{HOSTILE}").isprintable()
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+def test_init_seed_failure_escapes_the_error_and_quotes_the_path(
+    tmp_path, monkeypatch, capsys, retryable
+):
+    from memtomem.errors import NamespaceResolutionError
+
+    async def fail(*args, **kwargs):
+        raise (NamespaceResolutionError if retryable else RuntimeError)(HOSTILE)
+
+    monkeypatch.setattr(init_cmd, "_run_index_with_progress", fail)
+    notes = tmp_path / "my notes"
+    assert init_cmd._seed_with_progress([notes]) is False
+    out = capsys.readouterr().out
+    assert ESCAPED in out
+    assert HOSTILE not in out
+    assert f"mm index {_hint_quote(notes)}" in out
+
+
+def test_index_reports_escape_paths_and_errors(capsys):
+    _index_progress.print_blocked_summary(
+        blocked=1, blocked_paths=[HOSTILE], blocked_project_shared=0, bypass_hint="hint"
+    )
+    _index_progress.print_exempted_summary(exempted=1, exempted_paths=[HOSTILE])
+    _index_progress.print_index_errors(
+        [HOSTILE, f"later {HOSTILE}"], retryable_errors=[HOSTILE], retry_hint="hint"
+    )
+    out = capsys.readouterr().out
+    assert out.count(ESCAPED) == 4
+    assert HOSTILE not in out
+    # Matching a retryable error still uses the original text.
+    assert f"ERROR (retryable): {ESCAPED}" in out
+
+
+def test_init_reset_check_failure_escapes_the_error(tmp_path, monkeypatch, capsys):
+    async def fail(*args, **kwargs):
+        raise OSError(HOSTILE)
+
+    monkeypatch.setattr(init_cmd, "_check_embedding_mismatch", fail)
+    db = tmp_path / "memtomem.db"
+    db.touch()
+    init_cmd._maybe_offer_embedding_reset({"db_path": str(db)}, interactive=False)
+    out = capsys.readouterr().out
+    assert f"(OSError: {ESCAPED})" in out
+    assert HOSTILE not in out
+
+
+def test_keyword_index_rebuild_failure_escapes_the_error(monkeypatch, capsys):
+    storage = SimpleNamespace(
+        set_fts_tokenizer=lambda name: None,
+        initialize=AsyncMock(side_effect=OSError(HOSTILE)),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr("memtomem.storage.factory.create_storage", lambda *a, **k: storage)
+    with pytest.raises(SystemExit):
+        config_cmd._rebuild_fts(Mem2MemConfig(), requested="unicode61", effective="unicode61")
+    out = capsys.readouterr().out
+    assert f"rebuild failed: {ESCAPED}" in out
+    assert HOSTILE not in out
+
+
+def test_init_reports_a_refused_config_without_raw_text(config_home, monkeypatch):
+    def refuse(**kwargs):
+        raise ConfigError(f"Invalid config section in {HOSTILE}")
+
+    monkeypatch.setattr("memtomem.config_signature.build_fresh_config", refuse)
+    with pytest.raises(click.ClickException) as exc:
+        init_cmd._emit_remote_inference_summary(config_home / "config.json", to_stderr=False)
+    assert exc.value.message == f"Invalid config section in {ESCAPED}"
+
+
+async def test_stored_model_warning_escapes_the_database_text(tmp_path, caplog):
+    config = StorageConfig(sqlite_path=tmp_path / "memtomem.db")
+    first = SqliteBackend(config, dimension=8, embedding_provider="ollama", embedding_model=HOSTILE)
+    await first.initialize()
+    await first.close()
+    second = SqliteBackend(config, dimension=8, embedding_provider="ollama", embedding_model="new")
+    with caplog.at_level(logging.WARNING):
+        await second.initialize()
+    try:
+        messages = [r.getMessage() for r in caplog.records if "Stored embedding model" in r.msg]
+        assert messages and all(f"ollama/{ESCAPED} " in m and m.isprintable() for m in messages)
+        # Only the message is escaped: the mismatch keeps the stored name.
+        assert second.embedding_mismatch["stored"]["model"] == HOSTILE
+    finally:
+        await second.close()
+
+
+def test_init_summary_escapes_the_home_directory(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Windows filenames cannot contain newline or ESC")
+    for name in list(os.environ):
+        if name.upper().startswith("MEMTOMEM_"):
+            monkeypatch.delenv(name, raising=False)
+    home = tmp_path / HOSTILE
+    home.mkdir()
+    set_home(monkeypatch, home)
+    result = CliRunner().invoke(cli, _INIT_ARGS, color=True)
+    assert result.exit_code == 0, repr(result.output)
+    config_path = scrub_text(str(home / ".memtomem" / "config.json"))
+    assert f"  Config: {config_path}" in result.output
+    assert f"  Config:     {config_path}" in result.output
+    assert HOSTILE not in result.output

@@ -181,7 +181,7 @@ Claude Desktop sends the conversation to Anthropic. This includes any search res
 
 memtomem stores and indexes notes locally. By default, it sends no note text to external providers. ONNX and a local Ollama server keep indexing and search on your machine.
 
-If you enable OpenAI embeddings, OpenAI receives every note you index. A cloud LLM receives text for the features you use. The Cohere reranker receives every search candidate, including notes omitted from the results. See [What leaves your machine](../configuration.md#what-leaves-your-machine).
+If you enable OpenAI embeddings, OpenAI receives every note you index. A cloud LLM receives text for the features you use. The Cohere reranker receives every candidate of each search it reranks, including notes omitted from the results. See [What leaves your machine](../configuration.md#what-leaves-your-machine).
 
 **Q: Does it work on Windows?**
 Yes. On Windows, make sure you can run `memtomem-server` and use `%APPDATA%\Claude\claude_desktop_config.json` as the configuration file.

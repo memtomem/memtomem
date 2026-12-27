@@ -1879,6 +1879,23 @@ class TestStatusRemoteInference:
         start = lines.index("Remote inference endpoints")
         assert lines[start + 2] == "  none configured"
 
+    def test_a_password_that_ends_the_host_early_is_not_shown(self) -> None:
+        data, text = self._report(
+            Mem2MemConfig(
+                embedding={
+                    "provider": "openai",
+                    "model": "text-embedding-3-small",
+                    "base_url": "https://usermark:1234/ss@host.example/v1",
+                }
+            )
+        )
+        assert [e["host"] for e in data["inference"]["remote_endpoints"]] == ["an unreadable URL"]
+        assert (
+            "  - embedding (openai) -> an unreadable URL: sends note text and search queries"
+            in text.splitlines()
+        )
+        assert "usermark" not in text
+
     def test_malformed_punycode_base_url_does_not_break_the_report(self) -> None:
         data, text = self._report(
             Mem2MemConfig(
@@ -1894,3 +1911,32 @@ class TestStatusRemoteInference:
             "  - embedding (openai) -> xn--a.example: sends note text and search queries"
             in text.splitlines()
         )
+
+    def test_a_base_url_that_cannot_be_read_does_not_break_the_report(self) -> None:
+        data, text = self._report(
+            Mem2MemConfig(
+                embedding={
+                    "provider": "openai",
+                    "model": "text-embedding-3-small",
+                    "base_url": "http://[fe80::1%이더넷]/v1",
+                },
+                llm={
+                    "enabled": True,
+                    "provider": "openai",
+                    "base_url": "https://h.example/" + "한" * 7400 + "/v1",
+                },
+            )
+        )
+        assert [
+            (e["component"], e["provider"], e["host"])
+            for e in data["inference"]["remote_endpoints"]
+        ] == [
+            ("embedding", "openai", "an unreadable URL"),
+            ("llm", "openai", "an unreadable URL"),
+        ]
+        lines = text.splitlines()
+        assert (
+            "  - embedding (openai) -> an unreadable URL: sends note text and search queries"
+            in lines
+        )
+        assert "LLM:       openai" in lines

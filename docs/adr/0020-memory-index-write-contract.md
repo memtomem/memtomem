@@ -5,8 +5,10 @@ strict-grammar + all-links-dead, per-line skip replaces the blanket refusal;
 §5 gains two apply-time clauses; span-based entry removal rejected — #1757.
 Amended 2026-07-16: an unreadable index is a per-file `error`, never `clean` —
 #1769; §1 gains a fourth unreadable shape — a wikilink-shaped label the raw
-source cannot attribute is contested, never demoted on a guess — #1774)
-**Date:** 2026-06-01 (amended 2026-07-15, 2026-07-16)
+source cannot attribute is contested, never demoted on a guess — #1774.
+Amended 2026-12-24: the index is read as a regular file, without waiting, up to
+a limit; anything else at its path is an `error` too — #4434)
+**Date:** 2026-06-01 (amended 2026-07-15, 2026-07-16, 2026-12-24)
 **Context:** `mm memory doctor` (shipped in #1170, documented in #1171,
 `docs/guides/reference/organization-maintenance.md` §5) is **read-only by design**: it reports the
 3-way drift between disk, the agent index/TOC file (`MEMORY.md` for a
@@ -127,31 +129,34 @@ target on it is gone, so no correct version of the TOC keeps the line.
 
 Every byte the file keeps must survive unchanged: surviving pointer entries
 (including the trailing hook prose memtomem does not parse), prose, comments,
-blank lines, headings, ordering, indentation, each surviving line's exact
-end-of-line terminator (LF vs CRLF), and the file's trailing-newline state.
+blank lines, headings, ordering, indentation, and each surviving line's exact
+end-of-line terminator (LF vs CRLF).
 There is **no reflow, no whitespace normalization, no re-sorting, and no
 budget trimming**. A `--fix` run on a file with zero `missing_target` links is
 a byte-for-byte identity.
 
-**Mechanism — splice, do not reconstruct.** `parse_memory_index` runs on
-`text.splitlines()`, which *strips* line terminators, so `IndexEntry.raw` and
-`ParsedIndex.other_lines` cannot by themselves preserve CRLF-vs-LF or the EOF
+**Mechanism — splice, do not reconstruct.** `parse_memory_index` takes its
+lines from `_index_lines(text)`, which *strips* line terminators, so
+`IndexEntry.raw` and `ParsedIndex.other_lines` cannot by themselves preserve CRLF-vs-LF or the EOF
 newline state. The contract therefore **forbids rebuilding the file from those
 fields**. `--fix` uses the parser only to identify the *line numbers* of the
 lines eligible under §1 (strict grammar satisfied, every link on the line
 `missing_target`), then removes exactly those lines from the **original
-text** — re-split with `splitlines(keepends=True)` (same 1-based indexing as
-the parser's terminator-stripped split), drop the identified indices, re-join —
-so every surviving line keeps its original terminator and the EOF state is
-untouched.
+text** — re-split with `_index_lines(text, keepends=True)` (same 1-based
+indexing as the parser's terminator-stripped split), drop the identified
+indices, re-join — so every surviving line keeps its original terminator, and the file
+ends as its last surviving line did.
 
-The apply-time read **must be newline-preserving**: `Path.read_bytes().decode("utf-8")`
-or `open(..., newline="")`, **not** `Path.read_text()`, which applies Python's
-universal-newline translation and normalizes CRLF→LF *before* `splitlines`
-could preserve it. (The Tier 1 report path reads with
-`Path.read_text(encoding="utf-8")` — fine for analysis, but a Tier 2 writer
-copying that pattern would silently rewrite a CRLF file to LF despite this
-contract.) The Tier 2 implementation must ship a round-trip test proving
+*Amended 2026-12-26 (#4469).* A line ends at `\r\n`, `\r` or `\n` only, which is
+what the Markdown parser counts. The split was `str.splitlines()`, which also
+ends a line at U+2028, U+2029, U+0085 and five control characters; after one of
+those, `--fix --apply` removed a live pointer line and kept the dead one.
+
+The apply-time read **must be newline-preserving**: the file's bytes decoded as
+UTF-8, **not** `Path.read_text()`, which applies Python's
+universal-newline translation and normalizes CRLF→LF *before* the split
+could preserve it. (The report and both `--fix` reads share one reader since
+the 2026-12-24 amendment to §5.) The Tier 2 implementation must ship a round-trip test proving
 byte-for-byte identity on a no-`missing_target` fixture across LF and CRLF,
 with and without a trailing newline.
 
@@ -301,6 +306,17 @@ contract) are **unchanged**: no flag, no write, no behavior change.
   ("clean" states the index holds no dead pointers, not merely that this run
   lost track of one) is applied at the file-read boundary: a file the run never
   opened supports no claim.
+- **Amended 2026-12-24 (#4434).** The report and both `--fix` reads open the
+  index without waiting and accept regular files only, up to 256 KiB. Before,
+  the report waited on a named pipe at `MEMORY.md` for as long as it had no
+  writer, and `--fix` left such a path out and could claim `clean`. Now `--fix`
+  leaves a directory out only when nothing is at the index's path (a dangling
+  link counts as nothing, and so does a directory that is itself a symlink
+  loop); a pipe, a directory, a looping link or a file over
+  the limit gets the per-file `error` above, unless a read-only root refuses the
+  directory first. The limit is there for the
+  analysis and not for the read: `--fix` compares each dead line with every
+  entry. A file within the 200-line and 200-character caps is always under it.
 
 ## Considered & rejected
 

@@ -68,7 +68,7 @@ records are summaries, not synchronized chats or task locks.
 Ask Codex:
 
 ```text
-Use $memtomem-status to inspect my memory index.
+Use $memtomem:memtomem-status to inspect my memory index.
 ```
 
 For MCP-only registration or advanced timeout and parallel-call settings, see

@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from memtomem.server.tools._id_access import resolve_chunk
+from memtomem.server.tools._id_access import _UNRESOLVED, _UnresolvedBoundary, resolve_chunk
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from uuid import UUID
 
     from memtomem.models import IndexingStats
@@ -25,6 +26,7 @@ async def own_appended_chunk_id(
     appended: list[str],
     *,
     allow_merged: bool,
+    boundary: Path | None | _UnresolvedBoundary = _UNRESOLVED,
 ) -> UUID | None:
     """The id of the one chunk this call's entry became, or ``None`` when unsure.
 
@@ -52,7 +54,10 @@ async def own_appended_chunk_id(
         allow_merged and stats.appended_attribution == "merged"
     ):
         return None
-    chunk = await resolve_chunk(app, stats.appended_chunk_ids[0])
+    if isinstance(boundary, _UnresolvedBoundary):
+        chunk = await resolve_chunk(app, stats.appended_chunk_ids[0])
+    else:
+        chunk = await resolve_chunk(app, stats.appended_chunk_ids[0], boundary=boundary)
     if chunk is None:
         return None
     # The re-index reads the file with universal newlines; project what it read.

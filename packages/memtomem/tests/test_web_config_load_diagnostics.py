@@ -213,31 +213,30 @@ class TestLoadWarningsOnTheRunningConfig:
 
         assert data["config_load_warnings"] == []
 
-    async def test_a_save_that_repairs_the_file_clears_the_warning(
+    async def test_an_unrelated_save_keeps_the_section_and_its_warning(
         self, home: Path, app, client: AsyncClient
     ) -> None:
-        """A successful write can fix the very section a load rejected.
-
-        The write is delta-only, so a section matching the lower layers is
-        dropped from the file entirely. The writer then banks the new
-        signature, which is exactly what stops a reload from replacing the
-        record — so the warning outlived the file that caused it and kept
-        telling the user to fix something already valid.
+        """A save does not repair a section by dropping it (#4363), so the
+        warning stays until the file is fixed.
         """
         from memtomem.config_signature import build_fresh_config
 
-        _write_config(home, {"rerank": {"enabled": False, "min_pool": 100, "max_pool": 10}})
+        rejected = {"enabled": False, "min_pool": 100, "max_pool": 10}
+        path = _write_config(home, {"rerank": rejected})
         app.state.config = build_fresh_config(migrate=False, strict_overrides=False)
         app.state.config_signature = _hot_reload.current_signature()
         assert (await client.get("/api/config")).json()["config_load_warnings"]
 
         resp = await client.patch("/api/config?persist=true", json={"search": {"default_top_k": 7}})
         assert resp.status_code == 200, resp.text
-        # The rejected section is gone from disk, so a fresh reader sees none.
-        assert build_fresh_config(migrate=False, strict_overrides=False).load_diagnostics == ()
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["rerank"] == rejected
+        # On the next read too, not just the first.
+        for _ in range(2):
+            (warning,) = (await client.get("/api/config")).json()["config_load_warnings"]
+            assert warning["section"] == "rerank"
 
-        assert (await client.get("/api/config")).json()["config_load_warnings"] == []
-        # And it stays cleared on the next read, not just the first.
+        _write_config(home, {**saved, "rerank": {**rejected, "max_pool": 200}})
         assert (await client.get("/api/config")).json()["config_load_warnings"] == []
 
     async def test_a_save_does_not_clear_a_rejection_it_did_not_repair(
@@ -292,7 +291,7 @@ class TestRollbackWhenDiskIsInvalid:
         app.state.config = _hot_reload._build_fresh_config()
         app.state.config_signature = _hot_reload.current_signature()
 
-        def _boom(_cfg):
+        def _boom(_cfg, **_kwargs):
             raise TimeoutError("lock held by another process")
 
         monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", _boom)
@@ -317,7 +316,7 @@ class TestRollbackWhenDiskIsInvalid:
         app.state.config = _hot_reload._build_fresh_config()
         app.state.config_signature = _hot_reload.current_signature()
 
-        def _boom(_cfg):
+        def _boom(_cfg, **_kwargs):
             raise TimeoutError("lock held by another process")
 
         monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", _boom)
@@ -506,6 +505,8 @@ class TestResetRefusesARejectedEmbeddingSection:
         saved = json.loads((home / ".memtomem" / "config.json").read_text(encoding="utf-8"))
         assert saved["search"]["default_top_k"] == 7
         assert denied
+        # Otherwise the read below reloads, and the entry is a new one.
+        assert app.state.config_signature == _hot_reload.current_signature()
 
         (warning,) = (await client.get("/api/config")).json()["config_load_warnings"]
         assert warning["section"] == "embedding"

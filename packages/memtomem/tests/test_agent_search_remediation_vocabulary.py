@@ -450,11 +450,11 @@ _FAILURES: dict[str, tuple[str, str]] = {
 def test_a_translated_failure_attributes_the_flags_it_names(monkeypatch, failure: str) -> None:
     """The error translator's advice is the other place remediation comes from.
 
-    Its hints name other commands on purpose — ``mm embedding-reset --mode
-    apply-current`` is the right thing to tell somebody whose embeddings
-    disagree — so this is as much a check that the guard does *not* fire on
-    correct cross-command advice as that it fires on a leak. An earlier version
-    of the flag rule would have reported ``--mode`` here.
+    Its hints name other commands on purpose — ``mm embedding-reset`` is the
+    right thing to tell somebody whose embeddings disagree — so this is as
+    much a check that the guard does *not* fire on correct cross-command
+    advice as that it fires on a leak. An earlier version of the flag rule
+    would have reported ``--mode`` here.
     """
     import memtomem.errors as errors
 

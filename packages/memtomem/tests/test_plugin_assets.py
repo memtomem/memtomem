@@ -1119,10 +1119,15 @@ def test_bound_render_is_the_project_render_plus_one_bind_step(workflow_id: str)
         "Continue only when the result's first line is `Bound project root: <root>` or "
         "`Project root already bound: <root>` and `<root>` is the live Git root",
         "except that on Windows `/` and `\\` count as one separator and letter case is ignored",
+        "A different `<root>` is accepted only when the second line is `Linked worktree: <path>` "
+        "and `<path>` is the live Git root by the same comparison",
         # The one way the comparison can accept the wrong directory, named rather than hidden.
         "a folder with Windows per-directory case sensitivity is the one place where that can "
         "match a different directory; it is not supported",
-        "Any other difference is not a match, even for the same directory under another spelling",
+        "the server has checked that `<root>` is its main checkout, which can also be a parent "
+        "directory of it",
+        "Without that line, any other difference is not a match, even for the same directory "
+        "under another spelling",
         "neither is a parent directory of the repository, which the server returns when only a "
         "parent's tier is registered: stop and report both paths",
         "Any other result: stop and report it unchanged",
@@ -1705,6 +1710,49 @@ def _handoff_deliveries() -> dict[str, str]:
     return _workflow_deliveries("handoff")
 
 
+@pytest.mark.parametrize("workflow_id", ["brief", "handoff", "harvest"])
+def test_project_workflows_take_the_project_from_the_server_in_every_delivery(
+    workflow_id: str,
+) -> None:
+    """In a linked worktree the directory's own name is not the project's (#3948)."""
+    for host, text in _workflow_deliveries(workflow_id).items():
+        flat = " ".join(text.split())
+        ordered = (
+            "once, with one argument: `project_dir` set to the live Git root",
+            "The result starts with `Error: project_dir`, or with another `Error` that does not say "
+            "the argument is unknown: stop and report it unchanged",
+            "No such section, or the tool does not know the argument",
+            # Before the catch-all, or the command is never given.
+            "`project_root` is `none`: this repository has no registered project",
+            "to be run in the repository's main checkout, never in a linked worktree",
+            # Git prints ``C:/repo`` on Windows and the server ``C:\\repo``.
+            "`project_dir` is the live Git root (the identical path, except that on Windows `/` "
+            "and `\\` count as one separator and letter case is ignored), `relation` is `root` or "
+            "`linked_worktree`, and `server_project` is `same`: continue",
+            "Anything else: stop and report the section unchanged",
+            # A worktree with only a shared tier is its own project: its root, not the main one.
+            "cd <project-root> && mm mem init --scope project_local",
+            "Derive `project-slug` from the project root's directory name, not the live Git root's",
+        )
+        at = [flat.find(clause) for clause in ordered]
+        assert -1 not in at and at == sorted(at), (host, at)
+        assert "from the Git-root directory name" not in flat, host
+
+
+def test_handoff_resume_asks_before_acting_on_another_checkouts_record() -> None:
+    for host, text in _handoff_deliveries().items():
+        flat = " ".join(text.split())
+        gate = flat.index("First compare the record's `project_root` with the live Git root")
+        assert gate < flat.index("6. Compare with the remote"), host
+        for clause in (
+            "skip the rest of this step and steps 6 and 7",
+            "Then ask whether to continue here, or in that checkout, before any next action; in a "
+            "non-interactive run, end there",
+            "When they match, re-read `git rev-parse HEAD`",
+        ):
+            assert clause in flat[gate:], (host, clause)
+
+
 def test_harvest_reports_a_refused_write_in_every_delivery() -> None:
     """Every host's `harvest` reports a refused `mem_add` as the refusal (#3444)."""
     for label, text in _workflow_deliveries("harvest").items():
@@ -1858,7 +1906,7 @@ def test_brief_workflow_pins_read_only_project_local_contract() -> None:
     required = (
         "git rev-parse --show-toplevel",
         "git status --porcelain=v1 --branch",
-        "Call `mem_status` once without arguments",
+        "Call `mem_status` once, with one argument: `project_dir` set to the live Git root",
         ".memtomem/memories.local",
         "mm mem init --scope project_local",
         'scope="project_local"',
@@ -2099,7 +2147,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "Generate one canonical lowercase UUID (`8-4-4-4-12` hexadecimal, hyphens only) as `update_id`",
         "git rev-parse HEAD",
         "git status --porcelain=v1 --branch",
-        "Call `mem_status` once without arguments",
+        "Call `mem_status` once, with one argument: `project_dir` set to the live Git root",
         ".memtomem/memories.local",
         "mm mem init --scope project_local",
         'scope="project_local"',
@@ -2131,7 +2179,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
         "The count and the inventory are two separate reads",
         # A check reply is used only when it is for this root and its counts reconcile.
         "Accept its result only when the first line is `project_root: <root>` with `<root>` the "
-        "live Git root",
+        "project root",
         "where `<R>` and `<M>` are decimal integers that add up to the slice's size",
         # A zero count with a SHA list after it contradicts itself; it must not read as a
         # covered slice.
@@ -2279,7 +2327,7 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
     _, check, backfill, save, record, report = positions
     check_section = _flat(body[check:backfill])
     assert (
-        "the first line is `project_root: <root>` for the live Git root and the whole reply "
+        "the first line is `project_root: <root>` for the project root and the whole reply "
         "matches the check format in **Backfill walk** step 3" in check_section
     )
     assert "Use that step's path comparison and treat `<check-shas>` as the slice" in check_section
@@ -2297,12 +2345,12 @@ def test_harvest_workflow_pins_bounded_window_and_idempotency_contract() -> None
     record_text = _flat(record_section)
     for marker in (
         "In every mode that records, accept only a three-line reply",
-        "The first line must be `project_root: <root>` with `<root>` matching the live Git root "
+        "The first line must be `project_root: <root>` with `<root>` matching the project root "
         "under the path rule in **Backfill walk** step 3",
         "The next two lines must be `recorded: <C>` and `already_recorded: <A>`",
         "nonnegative decimal integers whose sum equals the number of SHAs sent to this recording call",
         "If any check fails or no result came back, report `coverage: unconfirmed` "
-        "and name the live Git root",
+        "and name the project root",
         "The saved items stand",
     ):
         assert marker in record_text, marker
@@ -3480,7 +3528,7 @@ _HOST_SURFACES: dict[str, tuple[str, str, str]] = {
     "plugins/memtomem/skills/{codex_name}/SKILL.md": (
         "Codex CLI plugin",
         "Codex plugin",
-        "${codex_name}",
+        "$memtomem:{codex_name}",
     ),
     "packages/opencode-memtomem/src/generated.ts": (
         "OpenCode plugin",
@@ -3753,12 +3801,14 @@ def _fences(section: str, lang: str) -> list[str]:
 def _invocations(text: str) -> set[str]:
     """The workflow invocations a passage names, as host prefix + id + optional operation.
 
-    `/memtomem:handoff save codex-cli` and `$memtomem-handoff resume <id>` become
-    `/memtomem:handoff save` and `$memtomem-handoff resume`: the host lives in the prefix,
+    `/memtomem:handoff save codex-cli` and `$memtomem:memtomem-handoff resume <id>` become
+    `/memtomem:handoff save` and `$memtomem:memtomem-handoff resume`: the host lives in the prefix,
     the workflow in the id, the operation in the suffix, and arguments are dropped.
     """
     found: set[str] = set()
-    for match in re.finditer(r"(/memtomem:|\$memtomem-)([a-z]+)(?:\s+(save|resume)\b)?", text):
+    for match in re.finditer(
+        r"(/memtomem:|\$memtomem:memtomem-)([a-z]+)(?:\s+(save|resume)\b)?", text
+    ):
         prefix, workflow, operation = match.groups()
         found.add(f"{prefix}{workflow}" + (f" {operation}" if operation else ""))
     return found
@@ -3820,6 +3870,23 @@ def test_session_loop_diagram_and_transcript_name_the_same_invocations() -> None
         assert told, f"{readme.name}: the transcript names no invocation"
         assert drawn == told, (readme.name, drawn, told)
         assert _invocations(images[0][1]) == told, f"{readme.name}: alt text tells another story"
+
+
+def test_codex_default_prompts_call_the_plugin_namespaced_skill() -> None:
+    """Codex names a plugin's skill `<plugin>:<skill>`, and only that name loads it.
+
+    `$memtomem-handoff` matches nothing when the skill comes from the plugin, and the
+    skill is explicit-only, so Codex does not list it to the model either.
+    """
+    codex_root = _ROOT / "plugins/memtomem"
+    plugin = json.loads((codex_root / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    manifests = sorted(codex_root.glob("skills/*/agents/openai.yaml"))
+    assert manifests
+    for manifest in manifests:
+        skill = manifest.parent.parent.name
+        text = manifest.read_text(encoding="utf-8")
+        assert f"${plugin['name']}:{skill} " in text, manifest
+        assert f"${skill}" not in text, manifest
 
 
 def test_status_skills_report_user_tier_write_destination() -> None:

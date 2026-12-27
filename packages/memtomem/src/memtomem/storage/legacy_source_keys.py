@@ -57,6 +57,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import json
 import logging
 import os
 import queue
@@ -401,19 +402,18 @@ def _moves_that_keep_hidden(
     )
 
 
-def _move_chunks(db: sqlite3.Connection, old: str, new: str) -> int:
+def _move(db: sqlite3.Connection, old: str, new: str) -> None:
+    """Re-key everything stored under ``old`` to ``new``, which holds nothing."""
+    changed = 0
     # FTS first, while the rows still carry ``old``.
     db.execute(
         "UPDATE chunks_fts SET source_file=? "
         "WHERE rowid IN (SELECT rowid FROM chunks WHERE source_file=?)",
         (sqlite_helpers.fts_source_text(new), old),
     )
-    return db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (new, old)).rowcount
-
-
-def _move(db: sqlite3.Connection, old: str, new: str) -> None:
-    """Re-key everything stored under ``old`` to ``new``, which holds nothing."""
-    changed = _move_chunks(db, old, new)
+    changed += db.execute(
+        "UPDATE chunks SET source_file=? WHERE source_file=?", (new, old)
+    ).rowcount
     for table in _KEYED_TABLES:
         changed += db.execute(
             f"UPDATE {table} SET source_file=? WHERE source_file=?",  # nosec B608
@@ -678,15 +678,75 @@ def validate_source_aliases(
         raise ValueError("Cannot reconcile legacy source keys linked to a policy summary")
 
 
-def reconcile_source_aliases(
+def clear_rebuilt_source_state(
     db: sqlite3.Connection, source: str, snapshot: dict[str, StoredSpelling]
 ) -> None:
-    """Move survivors only after the diff has removed duplicate content (#691)."""
+    """Invalidate old receipts and retire legacy holds within the rebuild transaction."""
     for key in snapshot:
         db.execute("DELETE FROM source_index_receipts WHERE source_file=?", (key,))
         for prefix in _CACHE_PREFIXES:
             db.execute("DELETE FROM _memtomem_meta WHERE key=?", (prefix + key,))
         if key != source:
-            _move_chunks(db, key, source)
             if not SourceHoldOps._clear_source_visibility(db, key):
                 SourceHoldOps._bump_source_visibility(db, key)
+
+
+def preserve_rebuilt_chunks(db: sqlite3.Connection, ids: list[str]) -> Callable[[], None]:
+    """Save state for matched IDs before their DELETE cascades, under the writer lock.
+
+    Stale IDs have already been deleted normally. The caller reinserts the
+    matched IDs with their final positions before calling restore. FTS, vectors
+    and extracted entities follow the ordinary indexing path.
+    """
+    args = (json.dumps(ids),)
+    personal = db.execute(
+        "SELECT created_at,access_count,use_count,last_accessed_at,importance_score,id "
+        "FROM chunks WHERE id IN (SELECT value FROM json_each(?))",
+        args,
+    ).fetchall()
+    history = db.execute(
+        "SELECT id,chunk_id,action,query_hash,created_at FROM access_log "
+        "WHERE chunk_id IN (SELECT value FROM json_each(?))",
+        args,
+    ).fetchall()
+    relations = db.execute(
+        "SELECT source_id,target_id,relation_type,created_at FROM chunk_relations "
+        "WHERE source_id IN (SELECT value FROM json_each(?1)) "
+        "OR target_id IN (SELECT value FROM json_each(?1))",
+        args,
+    ).fetchall()
+    links = db.execute(
+        "SELECT source_id,target_id,link_type,namespace_target,created_at FROM chunk_links "
+        "WHERE source_id IN (SELECT value FROM json_each(?1)) "
+        "OR target_id IN (SELECT value FROM json_each(?1))",
+        args,
+    ).fetchall()
+    assertions = db.execute(
+        "SELECT source_chunk_id,id FROM memory_assertions "
+        "WHERE source_chunk_id IN (SELECT value FROM json_each(?))",
+        args,
+    ).fetchall()
+
+    def restore() -> None:
+        db.executemany(
+            "UPDATE chunks SET created_at=?,access_count=?,use_count=?,last_accessed_at=?,"
+            "importance_score=? WHERE id=?",
+            personal,
+        )
+        db.executemany(
+            "INSERT INTO access_log(id,chunk_id,action,query_hash,created_at) VALUES (?,?,?,?,?)",
+            history,
+        )
+        db.executemany(
+            "INSERT INTO chunk_relations(source_id,target_id,relation_type,created_at) VALUES (?,?,?,?)",
+            relations,
+        )
+        # A deleted target cascades. A deleted source leaves a NULL endpoint.
+        db.executemany(
+            "INSERT INTO chunk_links(source_id,target_id,link_type,namespace_target,created_at) "
+            "VALUES (?,?,?,?,?) ON CONFLICT(target_id,link_type) DO UPDATE SET source_id=excluded.source_id",
+            links,
+        )
+        db.executemany("UPDATE memory_assertions SET source_chunk_id=? WHERE id=?", assertions)
+
+    return restore

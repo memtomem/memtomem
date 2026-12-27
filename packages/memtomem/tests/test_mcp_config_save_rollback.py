@@ -111,7 +111,7 @@ async def test_failed_save_restores_pre_edit_runtime(
     assert config.indexing.chunk_model_tokens == 512
     assert config.indexing.max_chunk_tokens == 384
     assert config_path.read_bytes() == disk_before
-    save.assert_called_once_with(config, mcp_saved_fields())
+    save.assert_called_once_with(config, mcp_saved_fields(), changed={"search.default_top_k"})
     for loader in [*loaders, fresh]:
         loader.assert_not_called()
     app.search_pipeline.invalidate_cache.assert_not_called()
@@ -143,7 +143,7 @@ async def test_failed_save_preserves_list_identity_and_skips_fanout(
 
     await status_config.mem_config(key, value, persist=True)
 
-    save.assert_called_once_with(config, mcp_saved_fields())
+    save.assert_called_once_with(config, mcp_saved_fields(), changed={key})
     assert app.config is config
     assert config.model_dump() == before
     assert config.search.rrf_weights is weights
@@ -216,7 +216,7 @@ async def test_success_preserves_persistence_and_fanout(
     assert app.search_pipeline.config is config.search
     assert app.embedder.config is config.embedding
     if persist:
-        save.assert_called_once_with(config, mcp_saved_fields())
+        save.assert_called_once_with(config, mcp_saved_fields(), changed={key})
         assert "(persisted to config.json)" in response
         assert (
             json.loads(config_path.read_text(encoding="utf-8"))[section_name][field_name] == actual

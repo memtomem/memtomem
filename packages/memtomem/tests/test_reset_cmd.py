@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import multiprocessing as mp
 import os
@@ -50,7 +51,9 @@ from .test_uninstall_cmd import (
     _child_hold_shared_barrier,
     _child_try_exclusive_barrier,
     _hold_pid_lock,
+    _make_junction,
     _seed_sentinel,
+    _windows_only,
 )
 
 
@@ -127,6 +130,32 @@ def _init_and_index(home: Path, runner: CliRunner) -> Path:
     return home / ".memtomem" / "memtomem.db"
 
 
+def _probe_like(monkeypatch, answer: str) -> None:
+    """Make ``Path`` probes treat a denied path as one Python line does.
+
+    ``raise`` is the answer up to 3.13, ``say-no`` the one from 3.14, so a test
+    can cover both whichever version runs it.
+    """
+    import stat
+
+    if answer == "say-no":
+        monkeypatch.setattr(Path, "is_file", lambda self, **_: os.path.isfile(self))
+        monkeypatch.setattr(Path, "is_symlink", lambda self: os.path.islink(self))
+        monkeypatch.setattr(Path, "exists", lambda self, **_: os.path.exists(self))
+        return
+
+    def mode_of(path: Path) -> int | None:
+        try:
+            return os.stat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    monkeypatch.setattr(Path, "exists", lambda self, **_: mode_of(self) is not None)
+    monkeypatch.setattr(
+        Path, "is_file", lambda self, **_: (m := mode_of(self)) is not None and stat.S_ISREG(m)
+    )
+
+
 def _count(db_path: Path, table: str) -> int:
     conn = sqlite3.connect(db_path)
     try:
@@ -200,6 +229,338 @@ class TestResetGates:
 
 
 # ---------------------------------------------------------------- --json acks
+
+
+_NO_STORE_NAMED = {
+    "invalid-json": '{"storage": {"sqlite_path": "',
+    "not-an-object": "[1]",
+    "storage-not-an-object": '{"storage": 5}',
+    "storage-rejected": '{"storage": {"sqlite_path": [5]}}',
+}
+
+
+def test_a_junction_is_followed_like_a_link(tmp_path, monkeypatch):
+    """Off Windows there is no junction to make, so its two answers are given by hand."""
+    from memtomem import config as config_module
+
+    entry = tmp_path / "config.d"
+    entry.mkdir()
+    assert config_module._unseen_entry_reason(entry) is None
+    assert config_module._unseen_entry_reason(tmp_path / "absent") is None
+
+    monkeypatch.setattr(Path, "is_junction", lambda self: True)
+    monkeypatch.setattr(config_module, "stat_if_present", lambda path: None)
+    assert config_module._unseen_entry_reason(entry) == "a link to a file that is missing"
+
+
+class TestResetUnknownStore:
+    """The default store is not deleted for a config that names another one badly."""
+
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    @pytest.mark.parametrize("content", _NO_STORE_NAMED.values(), ids=list(_NO_STORE_NAMED))
+    def test_refuses_when_the_configured_store_is_not_known(
+        self, home, monkeypatch, content, layer
+    ):
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        assert before >= 1
+        state = db_path.parent
+        path = state / "config.json" if layer == "config.json" else state / "config.d" / "10.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+        result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+
+        assert result.exit_code == 1, result.output
+        answer = json.loads(result.stdout)
+        assert answer["ok"] is False
+        assert "nothing was deleted" in answer["reason"]
+        assert path.name in answer["reason"]
+        assert _count(db_path, "chunks") == before
+
+    @pytest.mark.requires_symlinks
+    @pytest.mark.parametrize("name", ["config.json", "config.d/10.json", "config.d"])
+    def test_a_link_to_a_missing_file_is_not_a_missing_file(self, home, monkeypatch, name):
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        path = db_path.parent / name
+        path.parent.mkdir(exist_ok=True)
+        path.unlink(missing_ok=True)
+        path.symlink_to(home / "unmounted")
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code != 0, result.output
+        assert f" {name}: a link to a file that is missing" in result.output
+        assert _count(db_path, "chunks") == before
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        reason="needs POSIX permissions that apply to this user",
+    )
+    @pytest.mark.requires_symlinks
+    @pytest.mark.parametrize("probes", ["raise", "say-no"])
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    def test_a_file_that_may_not_be_read_is_not_a_missing_file(
+        self, home, monkeypatch, layer, probes
+    ):
+        """Up to Python 3.13 the probes raise for these; from 3.14 they answer ``False``."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        state = db_path.parent
+        named = json.dumps({"storage": {"sqlite_path": str(home / "other.db")}})
+        if layer == "config.json":
+            closed = home / "closed"
+            closed.mkdir()
+            (closed / "real.json").write_text(named, encoding="utf-8")
+            (state / "config.json").unlink()
+            (state / "config.json").symlink_to(closed / "real.json")
+            mode = 0
+        else:
+            closed = state / "config.d"
+            closed.mkdir()
+            (closed / "10.json").write_text(named, encoding="utf-8")
+            mode = 0o400  # the names can be listed, the files cannot be reached
+        _probe_like(monkeypatch, probes)
+        closed.chmod(mode)
+        try:
+            result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+        finally:
+            closed.chmod(0o700)
+
+        assert result.exit_code == 1, result.output
+        answer = json.loads(result.stdout)
+        assert answer["ok"] is False
+        assert "may not be read" in answer["reason"]
+        assert _count(db_path, "chunks") == before
+
+    @pytest.mark.requires_symlinks
+    def test_a_name_the_loader_does_not_read_is_not_looked_at(self, home, monkeypatch):
+        """``.json`` has no suffix, so it is no fragment, whatever it links to."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        (db_path.parent / "config.d").mkdir()
+        (db_path.parent / "config.d" / ".json").symlink_to(home / "unmounted")
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert _count(db_path, "chunks") == 0
+
+    @pytest.mark.requires_symlinks
+    def test_a_link_that_cannot_be_checked_is_not_a_missing_file(self, home, monkeypatch):
+        """Python 3.14's ``exists()`` says ``False`` for any error, an I/O error here.
+
+        The error is injected: no link target makes every platform fail with something
+        other than absence. ``lstat`` stays real, so the entry is still seen as a link.
+        """
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        config_path = db_path.parent / "config.json"
+        config_path.unlink()
+        config_path.symlink_to(home / "unmounted")
+        real_stat = os.stat
+
+        def _io_error(path, *args, follow_symlinks=True, **kwargs):
+            if follow_symlinks and path in (config_path, str(config_path)):
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            return real_stat(path, *args, follow_symlinks=follow_symlinks, **kwargs)
+
+        monkeypatch.setattr(os, "stat", _io_error)
+        _probe_like(monkeypatch, "say-no")
+
+        result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+
+        assert result.exit_code == 1, result.output
+        assert "config.json: could not be checked: " in json.loads(result.stdout)["reason"]
+        assert _count(db_path, "chunks") == before
+
+    @_windows_only
+    def test_a_junction_to_a_missing_directory_is_not_a_missing_one(self, home, monkeypatch):
+        """``lstat`` calls a dangling junction a directory, and ``is_dir()`` says ``False``."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+        victim = home / "victim"
+        victim.mkdir()
+        _make_junction(db_path.parent / "config.d", victim)
+        victim.rmdir()
+
+        result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+
+        assert result.exit_code == 1, result.output
+        reason = json.loads(result.stdout)["reason"]
+        assert "config.d: a link to a file that is missing" in reason
+        assert _count(db_path, "chunks") == before
+
+    def test_the_refusal_escapes_the_path_it_names(self, home, monkeypatch):
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        before = _count(db_path, "chunks")
+
+        def _denied(_cfg, **_kwargs):
+            raise PermissionError(13, "Permission denied", "/x/\x1b[2Jconfig.d")
+
+        monkeypatch.setattr("memtomem.config.load_config_d", _denied)
+
+        result = runner.invoke(cli, ["reset", "--yes", "--json"])
+
+        assert result.exit_code == 1, result.output
+        reason = json.loads(result.stdout)["reason"]
+        assert "\x1b" not in reason
+        assert "/x/\\x1b[2Jconfig.d" in reason
+        assert _count(db_path, "chunks") == before
+
+    def test_a_variable_the_settings_dropped_does_not_name_the_store(self, home, monkeypatch):
+        """``MEMTOMEM_STORAGE=null`` leaves the default path in effect."""
+        import shutil
+
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        default = _init_and_index(home, runner)
+        before = _count(default, "chunks")
+        other = home / "other.db"
+        shutil.copy(default, other)
+        monkeypatch.setenv("MEMTOMEM_STORAGE", "null")
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other))
+
+        result = runner.invoke(cli, ["reset", "--yes", "--force", "--json"])
+
+        assert result.exit_code == 1, result.output
+        reason = json.loads(result.stdout)["reason"]
+        assert "MEMTOMEM_STORAGE__SQLITE_PATH is set, but the database path in effect" in reason
+        assert _count(default, "chunks") == before
+        assert _count(other, "chunks") == before
+
+    @pytest.mark.parametrize("layer", ["config.json", "config.d"])
+    def test_a_variable_that_names_the_default_store_names_it(self, home, monkeypatch, layer):
+        """A file that sets another storage key rebuilds the section; the path is still the variable's."""
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        default = _init_and_index(home, runner)
+        assert _count(default, "chunks") >= 1
+        state = default.parent
+        if layer == "config.json":
+            config = json.loads((state / "config.json").read_text(encoding="utf-8"))
+            config.setdefault("storage", {})["backend"] = "sqlite"
+            (state / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        else:
+            (state / "config.d").mkdir()
+            (state / "config.d" / "10.json").write_text(
+                '{"storage": {"collection_name": "memories2"}}', encoding="utf-8"
+            )
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", "~/.memtomem/memtomem.db")
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert _count(default, "chunks") == 0
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        reason="needs POSIX permissions that apply to this user",
+    )
+    def test_a_config_d_that_may_not_be_listed_refuses_in_words(self, home, monkeypatch):
+        """With the store named by the environment: the rest of the config is not known."""
+        import shutil
+
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        default = _init_and_index(home, runner)
+        before = _count(default, "chunks")
+        other = home / "other.db"
+        shutil.copy(default, other)
+        closed = default.parent / "config.d"
+        closed.mkdir()
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other))
+        closed.chmod(0)
+        try:
+            result = runner.invoke(cli, ["reset", "--yes", "--json"])
+        finally:
+            closed.chmod(0o700)
+
+        assert result.exit_code == 1, result.output
+        reason = json.loads(result.stdout)["reason"]
+        assert "Part of the config may not be read." in reason
+        assert "Path is not accessible" in reason
+        assert _count(default, "chunks") == before
+        assert _count(other, "chunks") == before
+
+    _DENIED = pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,
+        reason="needs POSIX permissions that apply to this user",
+    )
+
+    @pytest.mark.parametrize(
+        "unusable",
+        [
+            "invalid",
+            "names-another",
+            pytest.param("unreadable", marks=_DENIED),
+            pytest.param("unreadable-fragment", marks=_DENIED),
+        ],
+    )
+    def test_a_path_from_the_environment_is_known(self, home, monkeypatch, unusable):
+        """And it is the one deleted: the default store next to it is kept."""
+        import shutil
+
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        default = _init_and_index(home, runner)
+        before = _count(default, "chunks")
+        other = home / "other.db"
+        shutil.copy(default, other)
+        assert _count(other, "chunks") == before >= 1
+        config_path = default.parent / "config.json"
+        fragment = default.parent / "config.d" / "10.json"
+        if unusable == "invalid":
+            config_path.write_text("{", encoding="utf-8")
+        elif unusable == "names-another":
+            named = {"storage": {"sqlite_path": str(home / "third.db")}}
+            config_path.write_text(json.dumps(named), encoding="utf-8")
+        elif unusable == "unreadable":
+            config_path.chmod(0)
+        else:
+            fragment.parent.mkdir()
+            fragment.write_text("{}", encoding="utf-8")
+            fragment.chmod(0)
+        monkeypatch.setenv("MEMTOMEM_STORAGE__SQLITE_PATH", str(other))
+
+        try:
+            result = runner.invoke(cli, ["reset", "--yes"])
+        finally:
+            config_path.chmod(0o600)
+            if fragment.exists():
+                fragment.chmod(0o600)
+
+        assert result.exit_code == 0, result.output
+        assert _count(other, "chunks") == 0
+        assert _count(default, "chunks") == before
+
+    def test_another_rejected_section_does_not_refuse(self, home, monkeypatch):
+        _patch_liveness(monkeypatch)
+        runner = CliRunner()
+        db_path = _init_and_index(home, runner)
+        config_path = db_path.parent / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["webhook"] = 5
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        result = runner.invoke(cli, ["reset", "--yes"])
+
+        assert result.exit_code == 0, result.output
+        assert _count(db_path, "chunks") == 0
 
 
 class TestResetJson:

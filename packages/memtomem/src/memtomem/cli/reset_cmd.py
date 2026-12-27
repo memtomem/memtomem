@@ -417,17 +417,55 @@ def _backup_db(db_path: Path) -> Path:
 async def _run(
     yes: bool, *, backup: bool = False, force: bool = False, as_json: bool = False
 ) -> None:
+    from memtomem._file_access import inaccessible_path_message
+    from memtomem._runtime_paths import scrub_text
     from memtomem._store_identity import is_file_uri_target
-    from memtomem.config import Mem2MemConfig, load_config_d, load_config_overrides
+    from memtomem.config import (
+        Mem2MemConfig,
+        dropped_store_variable,
+        load_config_d,
+        load_config_overrides,
+        unknown_store_reasons,
+    )
     from memtomem.storage.sqlite_backend import FILE_URI_STORE_REFUSAL, SqliteBackend
 
     cfg = Mem2MemConfig()
-    load_config_d(cfg)
-    # migrate=False: reset only needs the db path here — the auto-discover
-    # migration would rewrite config.json (and create its lock sidecar) on a
-    # read-only lookup, per feedback_doctor_no_migration_loader. The backend
-    # construction below still applies the same storage config.
-    load_config_overrides(cfg, migrate=False)
+    # Before the files are applied; see ``dropped_store_variable``.
+    owner = dropped_store_variable(cfg)
+    if owner is not None:
+        _refuse(
+            f"Reset refused; nothing was deleted. {owner} is set, but the database path in "
+            "effect does not come from it, so the database to reset is not known.",
+            "Check that variable and MEMTOMEM_STORAGE, then retry.",
+            as_json=as_json,
+        )
+    try:
+        load_config_d(cfg)
+        # migrate=False: reset only needs the db path here — the auto-discover
+        # migration would rewrite config.json (and create its lock sidecar) on a
+        # read-only lookup, per feedback_doctor_no_migration_loader. The backend
+        # construction below still applies the same storage config.
+        load_config_overrides(cfg, migrate=False)
+    except PermissionError as exc:
+        # A probe or a directory listing that was denied. Up to Python 3.13 the
+        # probes raise; from 3.14 they answer "not there", and the entry is
+        # found by ``unknown_store_reasons`` below.
+        _refuse(
+            "Reset refused; nothing was deleted. Part of the config may not be read.",
+            "Restore access to that path, then retry.",
+            cause=scrub_text(inaccessible_path_message(exc.filename)),
+            as_json=as_json,
+        )
+    unknown = unknown_store_reasons(cfg)
+    if unknown:
+        # ``--yes`` and ``--force`` do not override it: which store to delete
+        # is not known, and the default one may hold another set of memories.
+        _refuse(
+            "Reset refused; nothing was deleted. Part of the config could not be used, so the "
+            f"database it names is not known: {'; '.join(unknown)}.",
+            "Fix each file named here, then retry.",
+            as_json=as_json,
+        )
     db_path = Path(cfg.storage.sqlite_path).expanduser()
     if is_file_uri_target(db_path):
         # The backend refuses it too, but only after the probes below have

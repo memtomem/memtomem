@@ -274,7 +274,7 @@ codex
 In the new thread, ask:
 
 ```text
-Use the $memtomem-status skill to check the current memory store.
+Use the $memtomem:memtomem-status skill to check the current memory store.
 ```
 
 Check which server answered the call before trusting the result:
@@ -313,8 +313,8 @@ In every project, keep explanations short and quote code identifiers exactly as 
 ### Save and search in Codex CLI
 
 ```text
-Use the $memtomem-remember skill to save this personal preference: In every project, keep explanations short and quote code identifiers exactly as written.
-Use the $memtomem-search skill to find "code identifiers exactly" and show the source.
+Use the $memtomem:memtomem-remember skill to save this personal preference: In every project, keep explanations short and quote code identifiers exactly as written.
+Use the $memtomem:memtomem-search skill to find "code identifiers exactly" and show the source.
 ```
 
 It worked when the result shows the sentence you just saved together with its
@@ -338,7 +338,7 @@ Claude Code:
 Codex CLI:
 
 ```text
-Use the $memtomem-search skill to find "code identifiers exactly" and show the source.
+Use the $memtomem:memtomem-search skill to find "code identifiers exactly" and show the source.
 ```
 
 When the new conversation returns the same sentence and source path, your first
@@ -360,7 +360,7 @@ Claude Code:
 Codex CLI:
 
 ```text
-Use the $memtomem-setup skill to index /path/to/project/docs and confirm a search works.
+Use the $memtomem:memtomem-setup skill to index /path/to/project/docs and confirm a search works.
 ```
 
 `setup` and `index` are **one-shot indexing**. They do not register the
@@ -395,7 +395,7 @@ On the same computer and user account, both tools see the same memtomem store
 when they use the default user memory.
 
 1. Check the database path in Claude Code's `/memtomem:status`.
-2. Check the database path in Codex's `$memtomem-status`.
+2. Check the database path in Codex's `$memtomem:memtomem-status`.
 3. If the paths match, search in one tool for the personal preference you saved in the other.
 
 For project memories, both tools must use the same database path, project
@@ -434,10 +434,10 @@ guide](integrations/codex.md).
 
 | Situation | Claude Code | Codex CLI | What runs |
 |---|---|---|---|
-| Diagnose search status | `/memtomem:status` | `$memtomem-status` | `mem_status` |
-| Find a past decision | `/memtomem:search auth module replacement decision` | Use `$memtomem-search` to find the auth decision. | `mem_search` |
-| Review recent memories | `/memtomem:recall last 7 days` | Use `$memtomem-recall` to show memories from the last 7 days. | `mem_recall` |
-| Save a settled point | `/memtomem:remember Retries are capped at 3.` | Use `$memtomem-remember` to save the retry cap. | `mem_add` |
+| Diagnose search status | `/memtomem:status` | `$memtomem:memtomem-status` | `mem_status` |
+| Find a past decision | `/memtomem:search auth module replacement decision` | Use `$memtomem:memtomem-search` to find the auth decision. | `mem_search` |
+| Review recent memories | `/memtomem:recall last 7 days` | Use `$memtomem:memtomem-recall` to show memories from the last 7 days. | `mem_recall` |
+| Save a settled point | `/memtomem:remember Retries are capped at 3.` | Use `$memtomem:memtomem-remember` to save the retry cap. | `mem_add` |
 
 ## Remember safely
 
@@ -463,7 +463,7 @@ guide](integrations/codex.md).
 | The plugin is not found | Check the marketplace list and rerun the install command. |
 | Workflows or skills do not appear | In Claude Code, reload or start a new session; in Codex, start a new thread. |
 | The store is reported as not initialized | If `config.d/` fragments or `MEMTOMEM_*` variables configure your store, do not initialize: `mm status` stops when `config.json` does not exist. Run the [shared setup](#2-shared-setup-initialize-your-user-memory-store-once)'s `mm config show` preview and confirm the database path and user-tier write destination (`User sources`) with the plugin's status check. On a new store, rerun `mm init ... --mcp skip` and `mm status` from the shared setup. |
-| You cannot save a project memory | Run `mm mem init --scope project_local` at the real Git root and reopen the tool. |
+| You cannot save a project memory | Run `mm mem init --scope project_local` at the main checkout's Git root, not in a linked worktree, and reopen the tool. |
 | Search returns 0 results | Check the chunk count in status and search again with words that appear in the saved sentence. |
 | Claude Code and Codex return different results | Compare the database paths; for project memories, also compare the project root and scope. |
 

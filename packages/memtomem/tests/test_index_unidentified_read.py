@@ -577,6 +577,22 @@ def test_the_bound_read_compares_its_descriptor_with_the_stat(
     assert opens == [key]
 
 
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "by-path"])
+def test_both_branches_of_the_read_keep_a_smaller_limit(tmp_path, monkeypatch, bound):
+    path = tmp_path / "f"
+    path.write_bytes(b"x" * 11)
+    key = Path(os.path.realpath(path))
+    how: dict = {}
+    if bound:
+        # No inode in the expected stat is what selects the bound open.
+        monkeypatch.setattr(engine_mod.os.path, "samestat", lambda first, second: True)
+        how = {"expected": SimpleNamespace(st_dev=7, st_ino=0), "bound_to": key}
+
+    with pytest.raises(engine_mod._SourceTooLarge):
+        engine_mod._read_source_bytes(key, limit=10, **how)
+    assert engine_mod._read_source_bytes(key, limit=11, **how) == b"x" * 11
+
+
 # ---- the primitive --------------------------------------------------------------------
 
 

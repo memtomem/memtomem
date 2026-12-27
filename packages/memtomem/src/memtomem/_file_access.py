@@ -19,5 +19,18 @@ def stat_if_present(path: Path) -> os.stat_result | None:
         raise
 
 
+def expand_setting_path(setting: str, value: Path | str) -> Path:
+    """``value`` with ``~`` expanded, or a ``RuntimeError`` that names *setting*.
+
+    ``Path.expanduser`` says only "Could not determine home directory." for an
+    unknown ``~user``, so the reader cannot tell which setting to correct
+    (#4421). The type stays ``RuntimeError``, which callers already handle.
+    """
+    try:
+        return Path(value).expanduser()
+    except RuntimeError as exc:
+        raise RuntimeError(f"{setting} {value}: {exc}") from exc
+
+
 def inaccessible_path_message(path: Path | str | None) -> str:
     return f"Path is not accessible: {path}" if path is not None else "Path is not accessible"

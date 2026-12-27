@@ -886,7 +886,7 @@ const _CONFIG_GUIDES = {
       steps: [
         'Provider and API Key are not editable here: set rerank.provider (and rerank.api_key for cohere) in ~/.memtomem/config.json or the MEMTOMEM_RERANK__* variables; fastembed (local) is the default',
         'Check "Enabled" and click Save — applies to the next search',
-        'With provider cohere, every search sends the query and candidate text to Cohere',
+        'With provider cohere, every reranked search sends the query and candidate text to Cohere',
       ],
     },
   },

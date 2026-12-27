@@ -11,7 +11,6 @@ from memtomem.server.tools import meta
 from memtomem.server.tools.meta import (
     _ALIASES,
     _CATEGORY_SEE_ALSO,
-    _RETIRED_CATEGORIES,
     _help,
     _normalize,
     mem_do,
@@ -33,6 +32,7 @@ class TestToolRegistry:
             "crud",
             "namespace",
             "tags",
+            "verification",
             "sessions",
             "scratch",
             "relations",
@@ -547,6 +547,7 @@ class TestActionResolution:
             ("dedup", " Did you mean: dedup_merge, dedup_remove, dedup_scan?"),
             ("watcdog", " Did you mean: watchdog?"),
             ("forget", ""),
+            ("advanced", ""),
         ],
     )
     async def test_unknown_action_says_why(self, given, hint):
@@ -625,7 +626,7 @@ class TestActionResolution:
         assert (await mem_do("help", params={"category": padded})).startswith("## tags (")
 
     def test_every_category_name_fits_the_limit(self):
-        names = {info.category for info in ACTIONS.values()} | set(_RETIRED_CATEGORIES)
+        names = {info.category for info in ACTIONS.values()}
         assert max(len(n) for n in names) <= meta._MAX_NAME_LEN
 
 
@@ -866,67 +867,19 @@ class TestToolBodyTypeErrorIsBounded:
         )
 
 
-class TestRetiredCategories:
-    """``advanced`` and ``ingest`` were split up (#3839); help names where each
-    of their actions went instead of answering "Unknown category"."""
+class TestFormerCategoryNames:
+    """``advanced`` and ``ingest`` were categories until #3839 split them up. The
+    pointers to where their actions went are gone, so both names are unknown."""
 
-    @pytest.mark.parametrize("old", sorted(_RETIRED_CATEGORIES))
-    async def test_help_names_every_action_and_where_it_went(self, old):
+    @pytest.mark.parametrize("old", ["advanced", "ingest"])
+    async def test_help_lists_the_current_categories(self, old):
         text = await mem_do("help", params={"category": old})
-        assert text.startswith(f"'{old}' is no longer a category; its actions moved: ")
-        for dest, actions in _RETIRED_CATEGORIES[old].items():
-            call = f'mem_do(action="help", params={{"category": "{dest}"}})'
-            assert f"{', '.join(actions)} in {call}" in text
-        assert "<" not in text
-
-    @pytest.mark.parametrize("sent", [" Advanced ", "INGEST"])
-    async def test_a_retired_name_is_matched_like_an_action_name(self, sent):
-        text = await mem_do("help", params={"category": sent})
-        assert text == await mem_do("help", params={"category": _normalize(sent)})
-        assert text.startswith(f"'{_normalize(sent)}' is no longer a category")
-
-    @pytest.mark.parametrize(
-        ("old", "dest", "action"),
-        [
-            (old, dest, action)
-            for old, moved in _RETIRED_CATEGORIES.items()
-            for dest, actions in moved.items()
-            for action in actions
-        ],
-    )
-    def test_the_mapping_matches_the_registry(self, old, dest, action):
-        assert ACTIONS[action].category == dest
-
-    def test_the_mapping_is_the_planned_split(self):
-        """Written out here rather than derived from the mapping, so moving an
-        action to the wrong old name or destination fails."""
-        assert _RETIRED_CATEGORIES == {
-            "advanced": {
-                "admin": ["config", "embedding_reset", "reset", "version"],
-                "data": ["export", "import"],
-                "analytics": ["conflict_check"],
-                "maintenance": ["importance_scan"],
-            },
-            "ingest": {"importers": ["hermes_mirror_apply", "ingest"]},
-        }
-
-    def test_no_retired_category_is_live(self):
-        live = {info.category for info in ACTIONS.values()}
-        assert not live & set(_RETIRED_CATEGORIES)
-
-    async def test_an_unknown_action_named_after_one_is_told_where_it_went(self):
-        text = await mem_do("advanced")
-        assert text.startswith("Error: unknown action 'advanced'. 'advanced' is no longer")
-        assert (
-            'importance_scan in mem_do(action="help", params={"category": "maintenance"})' in text
-        )
+        assert text.startswith(f"Unknown category '{old}'. Available: ")
+        available = text.split("Available: ", 1)[1].split(", ")
+        assert available == sorted({info.category for info in ACTIONS.values()})
 
     async def test_ingest_is_still_an_action(self):
-        """``ingest`` names both the retired category and a live action: the
-        category help redirects, while the action keeps running and its help
-        shows the new category."""
-        category_help = await mem_do("help", params={"category": "ingest"})
-        assert 'in mem_do(action="help", params={"category": "importers"})' in category_help
+        """The name of a former category is also a live action's."""
         action_help = await mem_do("help", params={"action": "ingest"})
         assert action_help.splitlines()[0] == "## ingest (category: importers)"
         assert "  - source: str" in action_help

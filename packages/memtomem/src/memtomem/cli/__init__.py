@@ -111,6 +111,9 @@ def cli() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, io.UnsupportedOperation):
                 pass
+    from memtomem._http_urls import log_request_origins_only
+
+    log_request_origins_only()
 
 
 @cli.command()

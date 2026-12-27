@@ -30,6 +30,7 @@ from memtomem.embedding.identity import (
     require_complete_embedding_identity,
     same_embedding_model,
 )
+from memtomem.errors import EmbeddingDimensionMismatchError
 from memtomem.server.helpers import _check_embedding_mismatch
 from memtomem.storage.sqlite_backend import SqliteBackend
 
@@ -290,3 +291,40 @@ def test_reset_refusal_names_a_missing_provider(provider: str) -> None:
     refusal = embedding_reset_refusal(config, after_fix="retry")
     assert refusal is not None
     assert "Missing embedding.provider." in refusal
+
+
+@pytest.mark.parametrize("model", ["bge-m3", ""])
+@pytest.mark.parametrize("strict", [False, True])
+async def test_dimension_zero_advice_names_a_missing_model(tmp_path, caplog, model, strict) -> None:
+    """The reset is refused without a model, so neither text may recommend it (#4354)."""
+    db_path = tmp_path / "zero.db"
+    noop = SqliteBackend(
+        StorageConfig(sqlite_path=db_path),
+        dimension=0,
+        embedding_provider="none",
+        embedding_model="",
+    )
+    await noop.initialize()
+    await noop.close()
+
+    storage = SqliteBackend(
+        StorageConfig(sqlite_path=db_path),
+        dimension=8,
+        embedding_provider="onnx",
+        embedding_model=model,
+        strict_dim_check=strict,
+    )
+    try:
+        if strict:
+            with pytest.raises(EmbeddingDimensionMismatchError) as excinfo:
+                await storage.initialize()
+            text = str(excinfo.value)
+        else:
+            with caplog.at_level("WARNING", logger="memtomem.storage.sqlite_schema"):
+                await storage.initialize()
+            [text] = [m for m in caplog.messages if "recovery mode" in m]
+    finally:
+        await storage.close()
+
+    assert ("--mode apply-current" in text) is bool(model)
+    assert ("set embedding.model in your configuration" in text) is not bool(model)
