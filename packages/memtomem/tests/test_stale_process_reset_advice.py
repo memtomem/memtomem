@@ -662,9 +662,9 @@ FROM_OPEN = {
     ],
     "watchdog": (
         "Health watchdog is enabled but suppressed: the server started in degraded "
-        'embedding mode. Run mem_embedding_reset(mode="apply_current") or '
-        'mem_embedding_reset(mode="revert_to_stored") to recover — the watchdog starts '
-        "as part of that recovery."
+        'embedding mode. Run mem_embedding_reset(mode="revert_to_stored"), which keeps the '
+        'vectors, or mem_embedding_reset(mode="apply_current"), which deletes all vectors, '
+        "to recover — the watchdog starts as part of that recovery."
     ),
     "search": (
         "dense retrieval did not contribute to this query — the stored embeddings do not "
@@ -822,6 +822,7 @@ READERS: dict[str, tuple[str, str | None]] = {
     "web/routes/system_config.py::get_embedding_status": ("key", "changed_while_open"),
     # Hand the record to a function above or to one that reads the key.
     "server/helpers.py::_announce_dim_mismatch_once": ("hands", "_dim_mismatch_hint"),
+    "server/tools/conflict.py::mem_conflict_check": ("hands", "dense_degraded_hint"),
     "web/routes/chunks.py::similar_chunks": ("hands", "_similar_mismatch_detail"),
     # One-shot commands: they open the store themselves, so what they report was
     # there at open.

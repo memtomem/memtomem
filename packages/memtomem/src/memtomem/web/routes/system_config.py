@@ -27,6 +27,7 @@ from memtomem.config import (
     environment_without_indexing_fields,
     memory_dir_kind,
     persistence_suffix,
+    rejected_embedding_files,
     rejected_section_error,
     rejected_sections,
     UnusableConfigFileError,
@@ -48,10 +49,12 @@ from memtomem.search.reranker.factory import create_reranker, load_reranker
 from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
     fold_path_form,
     norm_path,
     resolve_path,
-    resolves_under_any_root,
+    resolved_spelling,
+    roots_overlap,
 )
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
@@ -1037,20 +1040,17 @@ def _refuse_if_env_sets_memory_dirs() -> None:
     )
 
 
-def _roots_overlap(one: Path, other: Path) -> bool:
-    return resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one])
-
-
 def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
     """Refuse a new writable root that overlaps a ``read_only_memory_dirs`` entry.
 
     ``IndexingConfig.check_read_only_roots_disjoint`` refuses the two lists
     together on the next load, which can keep memtomem from starting (#4451).
-    That check compares spellings. This one also knows an existing directory
-    under another case, since the caller creates the directory next.
+    Here it is asked before the caller creates the directory. Both checks know
+    an existing directory, or an existing parent of a missing one, under another
+    case.
     """
     for entry in protected:
-        if _roots_overlap(resolved, entry):
+        if roots_overlap(resolved, entry):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1096,7 +1096,7 @@ def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
         ) from exc
     for root in writable:
         for entry in hidden:
-            if _roots_overlap(root, entry):
+            if roots_overlap(root, entry):
                 raise HTTPException(
                     status_code=409,
                     detail=(
@@ -1329,8 +1329,9 @@ async def remove_memory_dir(
     Body: ``{path: str, delete_chunks?: bool}``. ``delete_chunks=False`` (the
     default) is the safe behaviour — only the registration is removed,
     indexed chunks stay searchable. ``delete_chunks=True`` additionally
-    drops the chunks of every source under the removed dir that no
-    still-configured index root contains. A nested root, an enclosing root,
+    drops chunks whose stored keys match the removed directory's literal
+    prefix after Unicode form folding, unless a configured root still
+    contains the source. A nested root, an enclosing root,
     or the same path listed in another tier keeps its sources, since it would
     index them again anyway (#2524, #2534). The dir's status
     ``delete_chunk_count``, which the confirm dialog shows, is a preview of
@@ -1354,7 +1355,9 @@ async def remove_memory_dir(
       before this request: another tab, the CLI, a ``config.json`` edit, or
       the watcher. The sweep applies the rule to the roots and rows present
       when it runs, so it can delete more or fewer chunks than the dialog
-      showed. More only when a nested root went away or files were indexed
+      showed. Rows counted through a case alias stay indexed, as do rows
+      with a possible surviving owner whose identity cannot be checked.
+      More only when a nested root went away or files were indexed
       under the dir, which leaves chunks under the dir that no remaining root
       would index. The route does not re-check the count, because any
       watcher write that changes the dir's chunks would fail it (#2537).
@@ -1452,22 +1455,18 @@ async def remove_memory_dir(
                 deleted_chunks = 0
                 sweep_refused = False
                 if delete_chunks:
-                    from memtomem.indexing.engine import norm_dir_prefix, swept_on_remove
+                    from memtomem.indexing.engine import swept_on_remove
 
-                    # The same form :func:`norm_dir_prefix` builds (Unicode form
-                    # folded where the filesystem folds it, a trailing
-                    # ``os.sep``; #647), made from the path checked above
-                    # instead of resolving it again after the await.
-                    # A second resolve would follow a symlink swapped in
-                    # meanwhile and sweep that directory (#2539).
-                    prefix = (
-                        resolved_norm if resolved_norm.endswith(os.sep) else resolved_norm + os.sep
-                    )
+                    # Use the address checked above. A second resolve could
+                    # follow a swapped symlink (#2539).
+                    removed = str(resolved)
                     # Every root still configured now that this one is gone. A
-                    # source any of them contains stays (#2524, #2534); the
-                    # status ``delete_chunk_count`` the dialog shows applies the
-                    # same rule.
-                    surviving = [norm_dir_prefix(p) for p in config.indexing.all_index_roots()]
+                    # source any of them contains stays (#2524, #2534).
+                    surviving = [
+                        resolved_spelling(Path(p).expanduser())
+                        for p in config.indexing.all_index_roots()
+                    ]
+                    memo = RootMatchCache()
                     # One transaction that waits for another task's (#3181).
                     # ``delete_by_source`` does not suspend, so the loop held the
                     # event loop for its whole length already; holding the writer
@@ -1483,8 +1482,7 @@ async def remove_memory_dir(
                                 # Judged and deleted by the stored key: resolving
                                 # it would follow a path that has since become a
                                 # link to another source's rows (#2835, #2878).
-                                key = fold_path_form(str(source_path))
-                                if swept_on_remove(key, prefix, surviving):
+                                if swept_on_remove(str(source_path), removed, surviving, memo=memo):
                                     swept += await storage.delete_by_source(
                                         source_path, as_stored=True
                                     )
@@ -1752,7 +1750,9 @@ async def memory_dirs_status(
 
 
 @router.get("/embedding-status", response_model=EmbeddingStatusResponse)
-async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusResponse:
+async def get_embedding_status(
+    request: Request, storage=Depends(get_storage)
+) -> EmbeddingStatusResponse:
     # ``stored_embedding_info`` reads the writer synchronously; wait for
     # another task's transaction first, with no ``await`` before the read (#3182).
     await wait_for_writer(storage, detail=WRITER_BUSY_READ_DETAIL)
@@ -1793,6 +1793,13 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
 
     # Only the reset dialog needs the raw count, including orphan vectors.
     vector_count = await embedding_vector_count(storage)
+    # Read both after the last ``await``: a reset may have cleared the record
+    # meanwhile, and a reload may have replaced the config.
+    mismatch = getattr(storage, "embedding_mismatch", None)
+    if mismatch is None:
+        # The stamp read above may be the one that reset replaced.
+        return EmbeddingStatusResponse(has_mismatch=False, coverage=coverage_out)
+    config = request.app.state.config
     return EmbeddingStatusResponse(
         has_mismatch=True,
         dimension_mismatch=mismatch["dimension_mismatch"],
@@ -1806,8 +1813,13 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
             }
         ),
         configured=EmbeddingConfigInfo(**mismatch["configured"]),
-        missing_setting=missing_identity_setting(
-            mismatch["configured"].get("provider"), mismatch["configured"].get("model")
+        # What the reset route judges now, not what the store was opened with:
+        # a hot reload replaces the config and leaves both the record and the
+        # embedder alone (#4458).
+        rejected_config=rejected_embedding_files(config),
+        missing_setting=missing_identity_setting(config.embedding.provider, config.embedding.model),
+        restart_required=_config_left_live_embedder(
+            config, getattr(request.app.state, "live_embedding_identity", None)
         ),
         changed_while_open=bool(mismatch.get("changed_while_open")),
         coverage=coverage_out,
@@ -1929,6 +1941,18 @@ async def get_model_readiness(
     )
 
 
+def _config_left_live_embedder(config, live: EmbeddingIdentity | None) -> bool:
+    """Whether the reset route would refuse because the config was reloaded."""
+    if live is None:
+        return False
+    try:
+        return not EmbeddingIdentity.from_config(config.embedding).same_vectors_as(live)
+    except (OSError, RuntimeError, ValueError):
+        # The artifact's manifest or its path cannot be read (``RuntimeError``:
+        # a symlink loop on Python 3.12). The status still has to answer.
+        return False
+
+
 def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: EmbeddingIdentity) -> str:
     if configured.same_model_as(live):
         difference = (
@@ -1940,8 +1964,8 @@ def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: Embedding
             f"The configuration now selects {configured}, but this server still embeds with {live}."
         )
     return (
-        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`;"
-        " if it then reports an embedding mismatch, run the reset there."
+        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`,"
+        " then compare the configuration with the stored settings."
     )
 
 

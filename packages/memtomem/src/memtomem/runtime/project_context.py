@@ -96,12 +96,24 @@ def is_linked_worktree_top(directory: Path, root: Path) -> bool:
     cannot be read far enough to tell.
     """
     from memtomem.errors import ProjectWorktreesUnreadable
-    from memtomem.indexing.dir_stats import WorktreeListUnreadable, linked_worktree_owner
+    from memtomem.indexing.dir_stats import (
+        WorktreeListUnreadable,
+        _same_directory,
+        linked_worktree_owner,
+    )
 
     try:
-        return linked_worktree_owner(directory, [root], strict=True) == (root, directory)
+        found = linked_worktree_owner(directory, [root], strict=True)
     except WorktreeListUnreadable:
         raise ProjectWorktreesUnreadable() from None
+    if found is None or found[0] != root:
+        return False
+    if found[1] == directory:
+        return True
+    same = _same_directory(found[1], directory)
+    if same is None:
+        raise ProjectWorktreesUnreadable()
+    return same
 
 
 def project_of_directory(project_memory_dirs, directory: Path) -> DirectoryProject:
@@ -181,7 +193,10 @@ def _resolve_project_context_from_dirs(
     worktree beside the main checkout shares its project memory (#3948). The
     order keeps every answer containment gives, a worktree with a tier of its
     own included, and a path under a worktree is judged by its spelling the
-    way a path under a registered root is. ``link_worktrees=False`` asks for
+    way a path under a registered root is. Another registered root that holds the
+    path under a different letter case or Unicode form is missed by containment
+    and still comes first: the answer is then ``None``, not the main checkout
+    (#4490). ``link_worktrees=False`` asks for
     containment alone; ``mm memory verify`` judges git's main worktree that way.
 
     A registered repository whose worktree list is there and cannot be read
@@ -245,6 +260,7 @@ def _resolve_project_context_from_dirs(
         from memtomem.indexing.dir_stats import (
             WorktreeListUnreadable,
             WorktreeOwnerAmbiguous,
+            _path_at_or_below,
             linked_worktree_main_root,
         )
 
@@ -256,6 +272,16 @@ def _resolve_project_context_from_dirs(
             raise ProjectWorktreesUnreadable(ambiguous=True) from None
         except WorktreeListUnreadable:
             raise ProjectWorktreesUnreadable() from None
+        if best_root is not None:
+            # Containment compares spellings. A root it missed for its letter case
+            # comes before the worktree list, so the list's answer does not hold.
+            around = [_path_at_or_below(cwd, root) for root in project_roots if root != best_root]
+            if None in around and True not in around:
+                if names_project_tier or strict_worktrees:
+                    raise ProjectWorktreesUnreadable()
+                return None
+            if True in around:
+                return None
     return best_root
 
 
