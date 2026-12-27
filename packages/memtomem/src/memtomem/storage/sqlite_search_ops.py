@@ -234,9 +234,17 @@ class SearchOpsMixin:
         source_filter: str | None = None,
         *,
         probe_namespace: bool = False,
+        any_word: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """``deadline`` bounds only the wait for a read connection (``_lease_read_db``).
+
+        ``any_word`` skips the all-words pass over content in a ``unicode61``
+        store. The pipeline asks for it when the query is a question
+        (``fts_tokenizer.is_question``) and no dense search runs: one chunk that
+        holds all of its words by chance would be returned alone, without the
+        others that each hold part of the answer. With a dense leg the extra
+        rows cost more than they add.
 
         ``probe_namespace`` first asks whether the namespace *namespace_filter*
         names holds any row this caller can see, and returns ``[]`` without
@@ -327,19 +335,32 @@ class SearchOpsMixin:
             # the query once per expression, which for a morphological backend
             # is the expensive half of the call.
             tokenizer = self._fts_tokenizer
-            and_body = _fts.tokenize_for_fts(query, for_query=True, tokenizer=tokenizer)
-            or_body = _fts.tokenize_for_fts(query, for_query=True, use_or=True, tokenizer=tokenizer)
-            bodies = [and_body] if or_body == and_body else [and_body, or_body]
+
+            def _ladder(**kwargs: bool) -> list[str]:
+                forms = (
+                    _fts.tokenize_for_fts(
+                        query, for_query=True, use_or=use_or, tokenizer=tokenizer, **kwargs
+                    )
+                    for use_or in (False, True)
+                )
+                return list(dict.fromkeys(forms))
+
+            bodies = path_bodies = _ladder()
+            if tokenizer == "unicode61":
+                # File names are stored as written, so the path column gets the
+                # query as typed: a pair of ``設定方法`` would return ``方法.md``.
+                if self._bm25_path_fallback and _fts.holds_han_kana(query):
+                    path_bodies = _ladder(split_han_kana=False)
+                if any_word:
+                    bodies = bodies[-1:]
             # A backend built with ``bm25_path_fallback=False`` never reaches
             # the path column. Its rows' file names are the owner's
             # bookkeeping, not names a user types, but one can still spell a
             # word (langchain-memtomem's key ``V`` encodes to ``sky``), and the
             # fallback would return that row for it (#3205).
-            columns = (
-                (_FTS_CONTENT_COLUMN, _FTS_SOURCE_COLUMN)
-                if self._bm25_path_fallback
-                else (_FTS_CONTENT_COLUMN,)
-            )
+            phases = [(_FTS_CONTENT_COLUMN, bodies)]
+            if self._bm25_path_fallback:
+                phases.append((_FTS_SOURCE_COLUMN, path_bodies))
 
             def _query(conn: sqlite3.Connection) -> list:
                 if probe_frag:
@@ -378,8 +399,8 @@ class SearchOpsMixin:
                        ORDER BY fts.rank, {tie_break}, c.id
                        LIMIT ?"""
                 rows: list = []
-                for column in columns:
-                    for body in bodies:
+                for column, column_bodies in phases:
+                    for body in column_bodies:
                         rows = conn.execute(
                             sql,
                             [_restrict_to_column(column, body)]

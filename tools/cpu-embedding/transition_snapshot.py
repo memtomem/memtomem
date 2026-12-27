@@ -134,7 +134,8 @@ def capture(database, config, output, before_python=None):
                 ensure_ascii=False,
                 indent=2,
             )
-            + "\n"
+            + "\n",
+            encoding="utf-8",
         )
     manifest = {
         "status": "CAPTURED_NOT_ACCEPTED",
