@@ -27,6 +27,7 @@ from memtomem.config import (
     environment_without_indexing_fields,
     memory_dir_kind,
     persistence_suffix,
+    rejected_embedding_files,
     rejected_section_error,
     rejected_sections,
     UnusableConfigFileError,
@@ -43,19 +44,22 @@ from memtomem.embedding.identity import (
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
-from memtomem.errors import ConfigError, RetryableError, TransactionOwnedError
+from memtomem.errors import (
+    ConfigError,
+    EmbeddingPolicyChangedError,
+    RetryableError,
+    TransactionOwnedError,
+)
 from memtomem.search.reranker.factory import create_reranker, load_reranker
 from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import (
     RootMatchCache,
     fold_path_form,
-    norm_dir_prefix,
     norm_path,
     resolve_path,
     resolved_spelling,
-    resolves_under_any_root,
-    root_relative_path,
+    roots_overlap,
 )
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
@@ -1041,19 +1045,6 @@ def _refuse_if_env_sets_memory_dirs() -> None:
     )
 
 
-def _roots_overlap(one: Path, other: Path) -> bool:
-    """Whether either directory contains the other, or both are the same one.
-
-    A directory that does not exist yet has no identity to compare, so the
-    comparison of ``check_read_only_roots_disjoint`` is asked too. It still
-    knows an existing parent under another case (#2499).
-    """
-    if resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one]):
-        return True
-    a, b = norm_dir_prefix(one), norm_dir_prefix(other)
-    return root_relative_path(a, b) is not None or root_relative_path(b, a) is not None
-
-
 def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
     """Refuse a new writable root that overlaps a ``read_only_memory_dirs`` entry.
 
@@ -1064,7 +1055,7 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
     case.
     """
     for entry in protected:
-        if _roots_overlap(resolved, entry):
+        if roots_overlap(resolved, entry):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1110,7 +1101,7 @@ def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
         ) from exc
     for root in writable:
         for entry in hidden:
-            if _roots_overlap(root, entry):
+            if roots_overlap(root, entry):
                 raise HTTPException(
                     status_code=409,
                     detail=(
@@ -1771,7 +1762,9 @@ async def memory_dirs_status(
 
 
 @router.get("/embedding-status", response_model=EmbeddingStatusResponse)
-async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusResponse:
+async def get_embedding_status(
+    request: Request, storage=Depends(get_storage)
+) -> EmbeddingStatusResponse:
     # ``stored_embedding_info`` reads the writer synchronously; wait for
     # another task's transaction first, with no ``await`` before the read (#3182).
     await wait_for_writer(storage, detail=WRITER_BUSY_READ_DETAIL)
@@ -1812,6 +1805,13 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
 
     # Only the reset dialog needs the raw count, including orphan vectors.
     vector_count = await embedding_vector_count(storage)
+    # Read both after the last ``await``: a reset may have cleared the record
+    # meanwhile, and a reload may have replaced the config.
+    mismatch = getattr(storage, "embedding_mismatch", None)
+    if mismatch is None:
+        # The stamp read above may be the one that reset replaced.
+        return EmbeddingStatusResponse(has_mismatch=False, coverage=coverage_out)
+    config = request.app.state.config
     return EmbeddingStatusResponse(
         has_mismatch=True,
         dimension_mismatch=mismatch["dimension_mismatch"],
@@ -1825,8 +1825,13 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
             }
         ),
         configured=EmbeddingConfigInfo(**mismatch["configured"]),
-        missing_setting=missing_identity_setting(
-            mismatch["configured"].get("provider"), mismatch["configured"].get("model")
+        # What the reset route judges now, not what the store was opened with:
+        # a hot reload replaces the config and leaves both the record and the
+        # embedder alone (#4458).
+        rejected_config=rejected_embedding_files(config),
+        missing_setting=missing_identity_setting(config.embedding.provider, config.embedding.model),
+        restart_required=_config_left_live_embedder(
+            config, getattr(request.app.state, "live_embedding_identity", None)
         ),
         changed_while_open=bool(mismatch.get("changed_while_open")),
         coverage=coverage_out,
@@ -1948,6 +1953,18 @@ async def get_model_readiness(
     )
 
 
+def _config_left_live_embedder(config, live: EmbeddingIdentity | None) -> bool:
+    """Whether the reset route would refuse because the config was reloaded."""
+    if live is None:
+        return False
+    try:
+        return not EmbeddingIdentity.from_config(config.embedding).same_vectors_as(live)
+    except (OSError, RuntimeError, ValueError):
+        # The artifact's manifest or its path cannot be read (``RuntimeError``:
+        # a symlink loop on Python 3.12). The status still has to answer.
+        return False
+
+
 def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: EmbeddingIdentity) -> str:
     if configured.same_model_as(live):
         difference = (
@@ -1959,8 +1976,8 @@ def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: Embedding
             f"The configuration now selects {configured}, but this server still embeds with {live}."
         )
     return (
-        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`;"
-        " if it then reports an embedding mismatch, run the reset there."
+        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`,"
+        " then compare the configuration with the stored settings."
     )
 
 
@@ -2005,13 +2022,16 @@ async def reset_embedding(
         raise HTTPException(
             status_code=409, detail=_live_embedder_differs_detail(identity, live_identity)
         )
-    await storage.reset_embedding_meta(
-        dimension=identity.dimension,
-        provider=identity.provider,
-        model=identity.model,
-        policy_fingerprint=identity.policy_fingerprint,
-        max_sequence_tokens=config.embedding.max_sequence_tokens,
-    )
+    try:
+        await storage.reset_embedding_meta(
+            dimension=identity.dimension,
+            provider=identity.provider,
+            model=identity.model,
+            policy_fingerprint=identity.policy_fingerprint,
+            max_sequence_tokens=config.embedding.max_sequence_tokens,
+        )
+    except EmbeddingPolicyChangedError as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message or str(exc)) from exc
     # The check above ignores spelling (the provider's case); searches compare
     # the stamp verbatim, so the live embedder takes the spelling just stamped.
     # The vectors are already gone here, so a missing embedder must not fail the reset.

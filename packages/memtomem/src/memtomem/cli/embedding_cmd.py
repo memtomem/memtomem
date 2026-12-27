@@ -57,7 +57,7 @@ def embedding_reset(mode: str, assume_yes: bool) -> None:
     # remove.
     if assume_yes and mode != "apply-current":
         raise click.UsageError("--yes requires --mode apply-current.")
-    from memtomem.errors import ConfigError
+    from memtomem.errors import ConfigError, EmbeddingPolicyChangedError
 
     try:
         asyncio.run(_run(mode, assume_yes=assume_yes))
@@ -67,6 +67,8 @@ def embedding_reset(mode: str, assume_yes: bool) -> None:
         from memtomem.cli._errors import raise_cli_error
 
         raise_cli_error(exc)
+    except EmbeddingPolicyChangedError as exc:
+        raise click.ClickException(exc.public_message or str(exc)) from exc
 
 
 async def _run(mode: str, *, assume_yes: bool = False) -> None:
