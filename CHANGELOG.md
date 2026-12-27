@@ -44,6 +44,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   affects a URL that worked, such as `https://gateway.example/u/@me`: write the `@` as `%40`. It
   applies to `embedding.base_url` and `llm.base_url`, in the path, the query and the fragment.
 
+- **Japanese and Chinese notes need one rebuild of the keyword index.** Keyword search now finds
+  words inside Japanese and Chinese text (see Fixed), but only in chunks indexed from this release
+  on. Upgrade every process that opens the store, then rebuild its keyword index as
+  [the configuration guide](docs/guides/configuration.md#japanese-and-chinese-text-in-the-keyword-index)
+  describes. Until then, chunks indexed earlier match a query only as typed, and one that matches
+  part of a query can give way to a newly indexed chunk that matches all of it. Stores set to
+  `kiwipiepy`, and stores with only Korean or English notes, need nothing.
+
 ### Added
 
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
@@ -98,6 +106,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   reset, which deletes its vectors, and then force re-indexed.
 
 ### Changed
+
+- **A question finds the notes that each hold part of its answer when keyword search runs alone.**
+  Keyword search returned only the chunks that held every word of a query when there was one, so a
+  chunk with all the words by chance hid the others. When no semantic search runs beside it, a
+  query that ends in a question mark or holds an English word such as `what`, `did` or `my` now
+  matches any of its words. On 172 questions from public conversations that need several pieces
+  of evidence, the first 10 results held 60.0% of the evidence instead of 56.7%. Keyword queries,
+  queries that quote a phrase and hybrid searches match as before.
 
 - **A git worktree outside its main checkout shares the main checkout's project memory
   (#3948).** A linked worktree placed beside a repository, as tools that run one agent per
@@ -203,6 +219,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   a dead pointer then named an earlier line, so that line was removed and the dead one stayed. The
   `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
   LF, CRLF or CR, as the parser counts it.
+
+- **Keyword search finds words inside Japanese and Chinese text.** `unicode61` reads a run of
+  Japanese or Chinese characters as one word, so a query found it only from its first character:
+  with keyword search alone, 577 of 600 Japanese and 587 of 600 Chinese questions from two public
+  reading sets returned nothing. Such runs are now indexed as overlapping pairs of characters, and
+  queries match those pairs. The paragraph that answers the question was among the first 10 results
+  for 4% of the Japanese and 2% of the Chinese questions before, and for over 98% of both now. Results
+  for the Korean and English sets measured with it did not change. The keyword index of such text
+  is about 2.3 times larger. `MemtomemHybridStore` and stores set to `kiwipiepy` match as before.
 
 - **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
   JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became

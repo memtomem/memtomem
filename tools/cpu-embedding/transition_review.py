@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import sqlite3
 
+from memtomem.storage.fts_tokenizer import holds_han_kana, tokenize_for_fts
+
 
 def language(text):
     ko, en = bool(re.search("[가-힣]", text)), bool(re.search("[A-Za-z]", text))
@@ -51,6 +53,12 @@ def prepare(root):
             for text in selected:
                 terms = list(dict.fromkeys(re.findall(r"[\w]+", text)))[:24]
                 match = " OR ".join('"' + term + '"' for term in terms)
+                if holds_han_kana(text):
+                    # Rows hold Han and kana as character pairs, older ones as written.
+                    pairs = tokenize_for_fts(
+                        " ".join(terms), for_query=True, use_or=True, tokenizer="unicode61"
+                    )
+                    match += f" OR {{content}} : ({pairs})"
                 rows = (
                     db.execute(
                         "SELECT c.id,c.source_file,c.start_line,c.end_line FROM chunks_fts JOIN chunks c ON c.rowid=chunks_fts.rowid WHERE chunks_fts MATCH ? ORDER BY rank LIMIT 50",
@@ -97,7 +105,8 @@ def prepare(root):
             ensure_ascii=False,
             indent=2,
         )
-        + "\n"
+        + "\n",
+        encoding="utf-8",
     )
     lines = [
         "# 중요 질의 20건 검토 초안",
@@ -123,7 +132,7 @@ def prepare(root):
         if not query["candidates"]:
             lines.append("- 후보 없음: 자동으로 ‘정답 없음’ 처리하지 않습니다.")
         lines.extend(["", "검토: ", ""])
-    (root / "critical-query-review.md").write_text("\n".join(lines))
+    (root / "critical-query-review.md").write_text("\n".join(lines), encoding="utf-8")
     print(
         json.dumps(
             {
