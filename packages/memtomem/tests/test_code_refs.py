@@ -232,6 +232,179 @@ class TestVerdicts:
         assert check(repo, "src/client.py::attempt").status == "changed"
 
 
+class TestPythonSymbolTokenAndDocstringCheck:
+    """Phase 4 (ADR-0049 D2): Python ``::symbol`` ignores comments and AST docstrings
+    symmetrically while preserving NAME tokens and non-docstring strings."""
+
+    def test_deleted_symbol_kept_only_in_comment_or_docstring_is_symbol_gone(self, tmp_path):
+        r = Repo(tmp_path / "pyrepo")
+        r.write(
+            "src/service.py",
+            '"""Service helpers."""\n\n\ndef retry_call() -> int:\n    return 1\n',
+        )
+        r.commit(day(0))
+
+        # Left only in a # comment.
+        r.write(
+            "src/service.py",
+            "# retry_call was removed in v2\ndef invoke_call() -> int:\n    return 2\n",
+        )
+        r.commit(day(2))
+        assert check(r, "src/service.py::retry_call").status == "symbol_gone"
+
+        # Left only in module/class/function docstrings (including after non-ASCII on same line).
+        r.write(
+            "src/service.py",
+            '"""Removed retry_call."""\n'
+            'class 한글서비스: "legacy retry_call docstring"\n'
+            'def invoke_call() -> int:\n    "replaces " "retry_call"\n    return 2\n',
+        )
+        r.commit(day(3))
+        assert check(r, "src/service.py::retry_call").status == "symbol_gone"
+
+        # Form-feed (\f) on an earlier line must not shift AST docstring line lookup.
+        r.write(
+            "src/service.py",
+            "\f\n"
+            "def invoke_call() -> int:\n"
+            '    """한국어 설명 retry_call 제거됨."""\n'
+            "    return 2\n",
+        )
+        r.commit(day(4))
+        assert check(r, "src/service.py::retry_call").status == "symbol_gone"
+
+    @pytest.mark.parametrize(
+        "live_source",
+        [
+            '__all__ = ["retry_call"]\n',
+            'DISPATCH = {"retry_call": object()}\n',
+            'def wrap(x: "retry_call") -> None:\n    pass\n',
+            'MSG = f"dispatching retry_call handler"\n',
+            'def run(retry_call):\n    return f"{retry_call}"\n',
+        ],
+    )
+    def test_non_docstring_string_and_fstring_word_boundaries_stay_live(
+        self, tmp_path, live_source
+    ):
+        r = Repo(tmp_path / "pyrepo")
+        r.write("src/service.py", "def retry_call() -> int:\n    return 1\n")
+        r.commit(day(0))
+        r.write("src/service.py", live_source)
+        r.commit(day(2))
+        assert check(r, "src/service.py::retry_call").status == "changed"
+
+    def test_string_prefix_letter_does_not_mask_removed_single_letter_symbol(self, tmp_path):
+        r = Repo(tmp_path / "pyrepo")
+        r.write("src/service.py", "def b() -> bytes:\n    return b'ok'\n")
+        r.commit(day(0))
+        r.write("src/service.py", "DATA = b'payload'\nPATTERN = r'raw'\n")
+        r.commit(day(2))
+        assert check(r, "src/service.py::b").status == "symbol_gone"
+
+    def test_symbol_only_ever_in_baseline_comment_or_docstring_is_never_mentioned(self, tmp_path):
+        r = Repo(tmp_path / "pyrepo")
+        r.write(
+            "src/service.py",
+            '"""Planned future_hook support."""\n# TODO: implement future_hook\nx = 1\n',
+        )
+        r.commit(day(0))
+        r.write("src/service.py", "x = 2\n")
+        r.commit(day(2))
+        got = check(r, "src/service.py::future_hook")
+        assert got.status == "unverifiable"
+        assert "never mentioned future_hook" in got.detail
+
+    def test_syntax_error_falls_back_symmetrically_without_false_symbol_gone(self, tmp_path):
+        # 1. Live worktree has transient syntax error while mentioning symbol in comment.
+        r = Repo(tmp_path / "pyrepo")
+        r.write("src/service.py", "def retry_call():\n    return 1\n")
+        r.commit(day(0))
+        r.write("src/service.py", "# retry_call\ndef broken(\n")
+        assert check(r, "src/service.py::retry_call").status == "changed"
+
+        # 2. Baseline had syntax error + comment-only mention; live repairs syntax
+        # and keeps the same comment -> symmetric fallback avoids false symbol_gone.
+        r2 = Repo(tmp_path / "pyrepo2")
+        r2.write("src/service.py", "not valid python\n# ghost_sym\n")
+        r2.commit(day(0))
+        r2.write("src/service.py", "x = 1\n# ghost_sym\n")
+        r2.commit(day(2))
+        assert check(r2, "src/service.py::ghost_sym").status == "changed"
+
+        # 3. Valid baseline had comment-only mention; dirty worktree has syntax
+        # error and removed the mention -> symmetric regex fallback sees baseline
+        # text mention and current absence, yielding symbol_gone.
+        r3 = Repo(tmp_path / "pyrepo3")
+        r3.write("src/service.py", "# retry_call\nx = 1\n")
+        r3.commit(day(0))
+        r3.write("src/service.py", "def broken(\n")
+        assert check(r3, "src/service.py::retry_call").status == "symbol_gone"
+
+    def test_non_python_file_keeps_word_boundary_fallback(self, tmp_path):
+        r = Repo(tmp_path / "tsrepo")
+        r.write("src/client.ts", "export function retryCall(): void {}\n")
+        r.commit(day(0))
+        r.write("src/client.ts", "// retryCall kept in comment\nexport const x = 1;\n")
+        r.commit(day(2))
+        assert check(r, "src/client.ts::retryCall").status == "changed"
+
+    def test_tstring_middle_token_type_keeps_symbol_live(self, monkeypatch):
+        import tokenize
+
+        fake_tstring_middle = 9999
+        monkeypatch.setattr(
+            code_refs,
+            "_INTERPOLATED_STRING_MIDDLES",
+            code_refs._INTERPOLATED_STRING_MIDDLES | {fake_tstring_middle},
+        )
+        real_gen = tokenize.generate_tokens
+
+        def fake_gen(readline):
+            for tok in real_gen(readline):
+                if tok.type == tokenize.COMMENT and "TSTR:" in tok.string:
+                    yield tokenize.TokenInfo(
+                        fake_tstring_middle,
+                        tok.string.split("TSTR:", 1)[1],
+                        tok.start,
+                        tok.end,
+                        tok.line,
+                    )
+                else:
+                    yield tok
+
+        monkeypatch.setattr(tokenize, "generate_tokens", fake_gen)
+        assert (
+            code_refs._try_python_mentions(
+                b"x = 1  # TSTR: template retry_call text\n", "retry_call"
+            )
+            is True
+        )
+
+    def test_python_symbol_parse_cached_per_blob_across_citations(self, tmp_path, monkeypatch):
+        r = Repo(tmp_path / "cacherepo")
+        defs = "".join(f"def sym_{i}() -> int:\n    return {i}\n" for i in range(6))
+        r.write("src/big.py", defs)
+        r.commit(day(0))
+        r.write("src/big.py", "def sym_0() -> int:\n    return 0\n")
+        r.commit(day(2))
+
+        calls = 0
+        real_build = code_refs._build_python_symbol_index
+
+        def counting_build(data: bytes):
+            nonlocal calls
+            calls += 1
+            return real_build(data)
+
+        monkeypatch.setattr(code_refs, "_build_python_symbol_index", counting_build)
+        cited = " ".join(f"src/big.py::sym_{i}" for i in range(6))
+        (res,) = CodeVerifier(r.root).check([MemoryText(cited, day(1))])
+        assert res is not None
+        assert [c.status for c in res.citations] == ["changed"] + ["symbol_gone"] * 5
+        # Only 2 distinct blobs (current worktree + baseline commit), never 12 parses.
+        assert calls == 2
+
+
 class TestNotStale:
     def test_another_repository(self, repo):
         assert check(repo, "their/module.py").status == "unverifiable"

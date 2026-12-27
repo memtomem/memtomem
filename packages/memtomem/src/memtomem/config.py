@@ -474,6 +474,12 @@ class IndexingConfig(ConfigModel):
     chunk_context_tokens: int = Field(default=512, ge=1)
     chunk_model_tokens: int = Field(default=8192, ge=1)
     enrich_chunk_context: bool = False
+    # Opt-in Markdown code-fence enrichment: disabled by default so upgrades
+    # incur zero re-embedding and keep minimal structured payloads unchanged.
+    # When enabled, Markdown sections containing fenced code blocks record
+    # ``" > ".join(heading_hierarchy)`` on line 1 of ``retrieval_context``
+    # followed by normalized fence languages and extracted symbol cues.
+    enrich_markdown_code_fences: bool = False
     min_chunk_tokens: int = 128
     # Soft goal for semantic packing: merge adjacent short siblings while
     # cur < target and combined <= max. Set to 0 to disable Pass 2 packing.
@@ -746,6 +752,7 @@ class IndexingConfig(ConfigModel):
 class DecayConfig(ConfigModel):
     enabled: bool = False
     half_life_days: float = 30.0
+    exempt_code_chunks: bool = False
 
     @field_validator("half_life_days")
     @classmethod
@@ -767,7 +774,7 @@ class MMRConfig(ConfigModel):
         return v
 
 
-def _validated_max_boost(v: float) -> float:
+def _validated_max_boost(v: float, field_name: str = "max_boost") -> float:
     """Shared guard for every boost stage's ``max_boost``.
 
     ``NaN`` slips past a bare ``v < 1.0`` (every comparison against NaN is
@@ -776,9 +783,9 @@ def _validated_max_boost(v: float) -> float:
     unserializable. Both are rejected before they can reach a ranking stage.
     """
     if not math.isfinite(v):
-        raise ValueError("max_boost must be a finite number")
+        raise ValueError(f"{field_name} must be a finite number")
     if v < 1.0:
-        raise ValueError("max_boost must be >= 1.0")
+        raise ValueError(f"{field_name} must be >= 1.0")
     return v
 
 
@@ -1060,11 +1067,15 @@ class EntityBoostConfig(ConfigModel):
     # so it filters classes of row (0.6 drops PascalCase technology guesses),
     # it does not rank.
     min_confidence: float = 0.0
+    # Opt-in code-symbol boost (Stage 7b): boosts code/fenced-code chunks whose
+    # defined or referenced identifiers match code symbols in the query.
+    symbol_boost_enabled: bool = False
+    symbol_max_boost: float = 1.35
 
-    @field_validator("max_boost")
+    @field_validator("max_boost", "symbol_max_boost")
     @classmethod
-    def must_be_at_least_one(cls, v: float) -> float:
-        return _validated_max_boost(v)
+    def must_be_at_least_one(cls, v: float, info: ValidationInfo) -> float:
+        return _validated_max_boost(v, info.field_name or "max_boost")
 
     @field_validator("query_entity_types")
     @classmethod

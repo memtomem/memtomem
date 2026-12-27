@@ -313,12 +313,55 @@ def bound_chunks(
                 if source_labels
                 else ()
             )
+            breadcrumb = " > ".join(chunk.metadata.heading_hierarchy)
+            frag_ctx = chunk.metadata.retrieval_context
+            if (
+                len(spans) > 1
+                and frag_ctx
+                and chunk.metadata.chunk_type == ChunkType.MARKDOWN_SECTION
+            ):
+                from memtomem.chunking.markdown import (
+                    build_markdown_fence_retrieval_context,
+                    is_markdown_fence_cue_line,
+                )
+
+                raw_lines = [ln.strip() for ln in frag_ctx.splitlines() if ln.strip()]
+                if any(is_markdown_fence_cue_line(ln) for ln in raw_lines):
+                    custom = [
+                        ln
+                        for ln in raw_lines
+                        if ln != breadcrumb and not is_markdown_fence_cue_line(ln)
+                    ]
+                    full_len = len(chunk.content)
+                    own_start = max(0, min(chunk.metadata.overlap_before, full_len))
+                    own_end = max(own_start, full_len - max(0, chunk.metadata.overlap_after))
+                    if chunk.metadata.overlap_before > 0:
+                        while own_start < own_end and chunk.content[own_start] in ("\r", "\n"):
+                            own_start += 1
+                    if chunk.metadata.overlap_after > 0:
+                        while own_end > own_start and chunk.content[own_end - 1] in ("\r", "\n"):
+                            own_end -= 1
+                    eff_start = max(start, own_start)
+                    eff_end = min(end, own_end)
+                    recomputed = (
+                        build_markdown_fence_retrieval_context(
+                            chunk.content[own_start:own_end],
+                            chunk.metadata.heading_hierarchy,
+                            slice_span=(eff_start - own_start, eff_end - own_start),
+                        )
+                        if eff_start < eff_end
+                        else ""
+                    )
+                    frag_ctx = "\n".join(filter(None, (recomputed, *custom)))
+            ctx_lines = (
+                [ln.strip() for ln in frag_ctx.splitlines() if ln.strip()] if frag_ctx else []
+            )
             description = "\n".join(
                 filter(
                     None,
                     (
-                        chunk.metadata.retrieval_context,
-                        " > ".join(chunk.metadata.heading_hierarchy),
+                        frag_ctx,
+                        breadcrumb if breadcrumb and breadcrumb not in ctx_lines else "",
                         *labels,
                     ),
                 )

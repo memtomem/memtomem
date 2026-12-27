@@ -627,3 +627,53 @@ def test_rerank_timeout_changes_the_profile_fingerprint():
     off_b = Mem2MemConfig()
     off_b.rerank.timeout_s = 5.0
     assert profile_fingerprint(off_a)[0] == profile_fingerprint(off_b)[0]
+
+
+class TestCodeRankingProfileKnobs:
+    def test_decay_exempt_code_chunks_fingerprint_gating(self):
+        # Inactive decay ignores exempt_code_chunks (dead param).
+        off_a = Mem2MemConfig()
+        off_b = Mem2MemConfig()
+        off_b.decay.exempt_code_chunks = True
+        assert profile_fingerprint(off_a)[0] == profile_fingerprint(off_b)[0]
+
+        # Active decay with default exempt_code_chunks=False omits the key for
+        # backward fingerprint stability; enabling exempt_code_chunks=True drifts.
+        on_default = Mem2MemConfig()
+        on_default.decay.enabled = True
+        fp_default, knobs_default = profile_fingerprint(on_default)
+        assert knobs_default["decay"] == {
+            "enabled": True,
+            "half_life_days": on_default.decay.half_life_days,
+        }
+
+        on_exempt = Mem2MemConfig()
+        on_exempt.decay.enabled = True
+        on_exempt.decay.exempt_code_chunks = True
+        fp_exempt, knobs_exempt = profile_fingerprint(on_exempt)
+        assert fp_exempt != fp_default
+        assert knobs_exempt["decay"]["exempt_code_chunks"] is True
+
+    def test_symbol_boost_fingerprint_gating(self):
+        # When symbol_boost_enabled is False, symbol_max_boost is dead.
+        off_a = Mem2MemConfig()
+        off_b = Mem2MemConfig()
+        off_b.entity_boost.symbol_max_boost = 1.9
+        assert profile_fingerprint(off_a)[0] == profile_fingerprint(off_b)[0]
+
+        # Enabling symbol_boost_enabled (even with entity_boost.enabled=False)
+        # activates Stage 7b symbol boosting and drifts the profile fingerprint.
+        sym_a = Mem2MemConfig()
+        sym_a.entity_boost.symbol_boost_enabled = True
+        fp_a, knobs_a = profile_fingerprint(sym_a)
+        assert fp_a != profile_fingerprint(off_a)[0]
+        assert knobs_a["entity_boost"] == {
+            "enabled": False,
+            "symbol_boost_enabled": True,
+            "symbol_max_boost": 1.35,
+        }
+
+        sym_b = Mem2MemConfig()
+        sym_b.entity_boost.symbol_boost_enabled = True
+        sym_b.entity_boost.symbol_max_boost = 1.7
+        assert profile_fingerprint(sym_b)[0] != fp_a

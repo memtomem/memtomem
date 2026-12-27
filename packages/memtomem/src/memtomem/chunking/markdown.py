@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 import bisect
 import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from memtomem._frontmatter import flat_yaml
 from memtomem.chunking.base import split_source_lines
 from memtomem.models import Chunk, ChunkMetadata, ChunkType
+
+if TYPE_CHECKING:
+    from memtomem.config import IndexingConfig
 
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
@@ -372,6 +377,260 @@ def _split_oversized_part(text: str, max_chars: int) -> list[_TextSpan]:
 
 MARKDOWN_EXTENSIONS = frozenset({".md", ".markdown"})
 
+_FENCE_LANG_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_+.#-]*$")
+_FENCE_DECL_SYMBOL_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
+    r"(?:def|class|function|interface|enum|type|struct|trait|fn|func|sub)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)",
+    re.MULTILINE,
+)
+_FENCE_CONST_SYMBOL_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=",
+    re.MULTILINE,
+)
+FENCE_SQL_SYMBOL_RE = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:UNIQUE\s+)?(?:VIRTUAL\s+)?"
+    r"(?:MATERIALIZED\s+)?"
+    r"(?:TABLE|VIEW|INDEX|FUNCTION|PROCEDURE|TRIGGER)\s+"
+    r"(?:CONCURRENTLY\s+)?"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"[A-Za-z_][A-Za-z0-9_]*\"|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)*"
+    r"(?:\"([A-Za-z_][A-Za-z0-9_]*)\"|([A-Za-z_][A-Za-z0-9_]*))",
+    re.IGNORECASE,
+)
+_SQL_RESERVED_NON_NAMES: frozenset[str] = frozenset({"concurrently", "exists", "if", "not"})
+_FENCE_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])")
+
+
+def extract_sql_declared_symbols(text: str) -> list[str]:
+    """Extract leaf table/view/index/function/trigger names from SQL ``CREATE`` statements."""
+    found: list[str] = []
+    for m in FENCE_SQL_SYMBOL_RE.finditer(text):
+        sym = m.group(1) or m.group(2) or ""
+        if sym and sym.lower() not in _SQL_RESERVED_NON_NAMES:
+            found.append(sym)
+    return found
+
+
+_FENCE_LANGUAGE_ALIASES: dict[str, str] = {
+    "c#": "csharp",
+    "c++": "cpp",
+    "cjs": "javascript",
+    "console": "bash",
+    "cs": "csharp",
+    "cts": "typescript",
+    "cxx": "cpp",
+    "golang": "go",
+    "js": "javascript",
+    "jsx": "javascript",
+    "kt": "kotlin",
+    "kts": "kotlin",
+    "md": "markdown",
+    "mjs": "javascript",
+    "mts": "typescript",
+    "postgres": "sql",
+    "postgresql": "sql",
+    "py": "python",
+    "py3": "python",
+    "pyi": "python",
+    "rb": "ruby",
+    "rs": "rust",
+    "sh": "bash",
+    "shell": "bash",
+    "sqlite": "sql",
+    "ts": "typescript",
+    "tsx": "typescript",
+    "yml": "yaml",
+    "zsh": "bash",
+}
+
+
+def _normalize_fence_language(info: str) -> str:
+    """Extract and normalize the leading language token from a fence info string."""
+    cleaned = info.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("{"):
+        cleaned = cleaned.lstrip("{").lstrip(".").strip()
+    token = re.split(r"[\s{}:,\"'`]+", cleaned, maxsplit=1)[0].strip().lower()
+    if not token or not _FENCE_LANG_TOKEN_RE.fullmatch(token):
+        return ""
+    if token in _FENCE_LANGUAGE_ALIASES:
+        return _FENCE_LANGUAGE_ALIASES[token]
+    from memtomem.chunking.code_languages import language_for_extension
+
+    return language_for_extension(f".{token}")
+
+
+def _is_compound_fence_identifier(ident: str) -> bool:
+    if len(ident) < 3 or not any(ch.isalpha() for ch in ident):
+        return False
+    if ident.startswith("__") and ident.endswith("__"):
+        return False
+    if "_" in ident and ident.strip("_"):
+        return True
+    from memtomem.storage.fts_tokenizer import extract_camel_subtokens
+
+    return bool(extract_camel_subtokens(ident))
+
+
+@dataclass(frozen=True)
+class _LocatedFence:
+    lang: str
+    opener_char_start: int
+    opener_char_end: int
+    inner_char_start: int
+    inner_char_end: int
+
+
+def _locate_fences(text: str) -> list[_LocatedFence]:
+    """Locate fenced code blocks with exact character offsets in *text*."""
+    if "```" not in text and "~~~" not in text:
+        return []
+    raw_lines = split_source_lines(text, keepends=True)
+    plain_lines = [ln.rstrip("\r\n") for ln in raw_lines]
+    spans = _fence_spans(plain_lines)
+    if not spans:
+        return []
+
+    line_offsets = [0]
+    for raw in raw_lines:
+        line_offsets.append(line_offsets[-1] + len(raw))
+
+    located: list[_LocatedFence] = []
+    total_lines = len(plain_lines)
+    for span in spans:
+        opener_match = _FENCE_OPEN_RE.match(plain_lines[span.start])
+        lang = _normalize_fence_language(opener_match.group(2)) if opener_match else ""
+        opener_char_start = line_offsets[span.start]
+        opener_char_end = line_offsets[min(span.start + 1, total_lines)]
+        inner_end_line = span.end if span.closed else span.end + 1
+        inner_char_start = line_offsets[min(span.start + 1, total_lines)]
+        inner_char_end = line_offsets[min(inner_end_line, total_lines)]
+        located.append(
+            _LocatedFence(
+                lang=lang,
+                opener_char_start=opener_char_start,
+                opener_char_end=opener_char_end,
+                inner_char_start=inner_char_start,
+                inner_char_end=inner_char_end,
+            )
+        )
+    return located
+
+
+def is_markdown_fence_cue_line(line: str) -> bool:
+    """True when *line* is a fence-enrichment cue line emitted by :func:`build_markdown_fence_retrieval_context`."""
+    stripped = line.strip()
+    return (
+        stripped.startswith("Code fences:")
+        or stripped.startswith("Symbols:")
+        or stripped.startswith("Identifiers:")
+    )
+
+
+def build_markdown_fence_retrieval_context(
+    text: str,
+    hierarchy: Sequence[str],
+    *,
+    max_symbols: int = 12,
+    slice_span: tuple[int, int] | None = None,
+) -> str:
+    """Build breadcrumb-preserving ``retrieval_context`` for Markdown code fences.
+
+    Returns ``""`` when *text* (or *slice_span* within *text*) covers no fenced
+    code block or yields neither a fence language tag nor code symbol cues.
+    Declared symbols inside fences are emitted under ``Symbols:`` (definition
+    provenance) while compound identifier references are emitted under
+    ``Identifiers:`` (reference provenance), so downstream symbol boosting
+    preserves full vs half weights. When *slice_span* ``(start, end)`` is
+    provided, fence spans are parsed once on the full *text* and intersected
+    with ``[start, end)`` so continuation fragments retain their enclosing fence
+    language and closing delimiters never masquerade as openers for trailing prose.
+    """
+    fences = _locate_fences(text)
+    if not fences:
+        return ""
+
+    win_start, win_end = slice_span if slice_span is not None else (0, len(text))
+    budget = max(0, max_symbols)
+    languages: list[str] = []
+    inner_slices: list[str] = []
+
+    for fence in fences:
+        ov_start = max(win_start, fence.inner_char_start)
+        ov_end = min(win_end, fence.inner_char_end)
+        inner_slice = text[ov_start:ov_end] if ov_start < ov_end else ""
+        has_empty_fence_opener = fence.inner_char_start == fence.inner_char_end and max(
+            win_start, fence.opener_char_start
+        ) < min(win_end, fence.opener_char_end)
+        if not inner_slice.strip() and not has_empty_fence_opener:
+            continue
+        if fence.lang and fence.lang not in languages:
+            languages.append(fence.lang)
+        if inner_slice:
+            inner_slices.append(inner_slice)
+
+    declared_symbols: list[str] = []
+    declared_set: set[str] = set()
+    if budget > 0:
+        for inner_slice in inner_slices:
+            for pattern in (_FENCE_DECL_SYMBOL_RE, _FENCE_CONST_SYMBOL_RE):
+                for m in pattern.finditer(inner_slice):
+                    sym = m.group(1)
+                    if sym not in declared_set:
+                        declared_set.add(sym)
+                        declared_symbols.append(sym)
+                        if len(declared_symbols) >= budget:
+                            break
+                if len(declared_symbols) >= budget:
+                    break
+            if len(declared_symbols) < budget:
+                for sym in extract_sql_declared_symbols(inner_slice):
+                    if sym not in declared_set:
+                        declared_set.add(sym)
+                        declared_symbols.append(sym)
+                        if len(declared_symbols) >= budget:
+                            break
+            if len(declared_symbols) >= budget:
+                break
+
+    rem_budget = max(0, budget - len(declared_symbols))
+    referenced_identifiers: list[str] = []
+    if rem_budget > 0:
+        referenced_set: set[str] = set()
+        for inner_slice in inner_slices:
+            for m in _FENCE_IDENT_RE.finditer(inner_slice):
+                ident = m.group(1)
+                if (
+                    ident not in declared_set
+                    and ident not in referenced_set
+                    and _is_compound_fence_identifier(ident)
+                ):
+                    referenced_set.add(ident)
+                    referenced_identifiers.append(ident)
+                    if len(referenced_identifiers) >= rem_budget:
+                        break
+            if len(referenced_identifiers) >= rem_budget:
+                break
+
+    kept_declared = declared_symbols
+    kept_identifiers = referenced_identifiers
+
+    parts: list[str] = []
+    if languages:
+        parts.append(f"Code fences: {', '.join(languages)}")
+    if kept_declared:
+        parts.append(f"Symbols: {', '.join(kept_declared)}")
+    if kept_identifiers:
+        parts.append(f"Identifiers: {', '.join(kept_identifiers)}")
+    if not parts:
+        return ""
+
+    cue_line = " | ".join(parts)
+    breadcrumb = " > ".join(h for h in hierarchy if h)
+    return f"{breadcrumb}\n{cue_line}" if breadcrumb else cue_line
+
 
 def resolve_wikilinks(text: str) -> str:
     """The text ``chunk_file`` splits: ``[[target|alias]]`` → alias, ``[[target]]`` → target.
@@ -460,19 +719,38 @@ def _frontmatter_line_set(text: str) -> frozenset[int]:
 
 
 class MarkdownChunker:
-    def __init__(self, indexing_config=None):
+    def __init__(
+        self,
+        indexing_config: IndexingConfig | None = None,
+        *,
+        config_provider: Callable[[], IndexingConfig] | None = None,
+    ) -> None:
         self._max_tokens = 512
         self._overlap_tokens = 0
         self._para_threshold = 800
+        self._enrich_code_fences = False
+        self._config_provider = config_provider
         if indexing_config is not None:
-            self._max_tokens = indexing_config.max_chunk_tokens
-            self._overlap_tokens = indexing_config.chunk_overlap_tokens
-            self._para_threshold = getattr(indexing_config, "paragraph_split_threshold", 800)
+            self._apply_config(indexing_config)
+
+    def _apply_config(self, indexing_config: Any) -> None:
+        self._max_tokens = indexing_config.max_chunk_tokens
+        self._overlap_tokens = indexing_config.chunk_overlap_tokens
+        self._para_threshold = getattr(indexing_config, "paragraph_split_threshold", 800)
+        self._enrich_code_fences = bool(
+            getattr(indexing_config, "enrich_markdown_code_fences", False)
+        )
+
+    def bind_config_provider(self, provider: Callable[[], IndexingConfig]) -> None:
+        """Bind a live ``IndexingConfig`` provider for runtime config updates."""
+        self._config_provider = provider
 
     def supported_extensions(self) -> frozenset[str]:
         return MARKDOWN_EXTENSIONS
 
     def chunk_file(self, file_path: Path, content: str) -> list[Chunk]:
+        if self._config_provider is not None:
+            self._apply_config(self._config_provider())
         if not content.strip():
             return []
 
@@ -564,6 +842,11 @@ class MarkdownChunker:
 
             if est_tokens <= self._max_tokens:
                 body_line = section["start_line"] + body_offset
+                retrieval_ctx = (
+                    build_markdown_fence_retrieval_context(text, hierarchy)
+                    if self._enrich_code_fences
+                    else ""
+                )
                 chunks.append(
                     Chunk(
                         content=text,
@@ -578,6 +861,7 @@ class MarkdownChunker:
                             tags=combined_tags,
                             parent_context=parent_ctx,
                             file_context=file_ctx,
+                            retrieval_context=retrieval_ctx,
                             valid_from_unix=valid_from_unix,
                             valid_to_unix=valid_to_unix,
                             entry_created_at=entry_created,
@@ -589,9 +873,22 @@ class MarkdownChunker:
                 # line counter so sub-chunk boundaries map back to file lines.
                 sub_chunks = self._split_section(text, section, body_offset=body_offset)
                 for sc in sub_chunks:
+                    sc_text = sc["text"]
+                    retrieval_ctx = (
+                        build_markdown_fence_retrieval_context(
+                            text,
+                            hierarchy,
+                            slice_span=(
+                                sc.get("span_start", 0),
+                                sc.get("span_end", len(text)),
+                            ),
+                        )
+                        if self._enrich_code_fences
+                        else ""
+                    )
                     chunks.append(
                         Chunk(
-                            content=sc["text"],
+                            content=sc_text,
                             line_map=sc["line_map"],
                             metadata=ChunkMetadata(
                                 source_file=file_path,
@@ -603,6 +900,7 @@ class MarkdownChunker:
                                 overlap_after=sc.get("overlap_after", 0),
                                 tags=combined_tags,
                                 parent_context=parent_ctx,
+                                retrieval_context=retrieval_ctx,
                                 valid_from_unix=valid_from_unix,
                                 valid_to_unix=valid_to_unix,
                                 file_context=file_ctx,
@@ -942,6 +1240,8 @@ class MarkdownChunker:
                 # Keep the first sub-chunk anchored to its heading for mem_edit.
                 "start_line": base_line if not result else source_start_line,
                 "end_line": source_end_line,
+                "span_start": trimmed_start,
+                "span_end": trimmed_end,
                 "line_map": chunk_map[skip : skip + stripped.count("\n") + 1],
                 "overlap_before": max(0, min(borrowed_chars, len(chunk_text.rstrip())) - left_trim),
                 # Only a prefix is borrowed here; no next-chunk text is appended.
@@ -996,7 +1296,13 @@ class MarkdownChunker:
             result
             if result
             else [
-                {"text": text, "start_line": section["start_line"], "end_line": section["end_line"]}
+                {
+                    "text": text,
+                    "start_line": section["start_line"],
+                    "end_line": section["end_line"],
+                    "span_start": 0,
+                    "span_end": len(text),
+                }
             ]
         )
 

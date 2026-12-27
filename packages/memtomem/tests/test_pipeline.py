@@ -2117,6 +2117,120 @@ class TestPipelineEntityBoost:
         _, kwargs = pipeline._storage.get_matching_entities.call_args
         assert kwargs["min_confidence"] == pytest.approx(0.6)
 
+    @pytest.mark.asyncio
+    async def test_symbol_boost_runs_without_entity_table_lookup(self):
+        from pathlib import Path
+
+        from memtomem.config import EntityBoostConfig
+        from memtomem.models import Chunk, ChunkMetadata, ChunkType, SearchResult
+
+        prose = SearchResult(
+            chunk=Chunk(
+                content="Note mentioning apply_score_decay in prose.",
+                metadata=ChunkMetadata(
+                    source_file=Path("/notes/todo.md"),
+                    chunk_type=ChunkType.MARKDOWN_SECTION,
+                ),
+            ),
+            score=0.50,
+            rank=1,
+            source="bm25",
+        )
+        code = SearchResult(
+            chunk=Chunk(
+                content="def apply_score_decay(results):\n    return results\n",
+                metadata=ChunkMetadata(
+                    source_file=Path("/repo/decay.py"),
+                    heading_hierarchy=("decay", "apply_score_decay"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                ),
+            ),
+            score=0.40,
+            rank=2,
+            source="bm25",
+        )
+        pipeline = self._make_pipeline(
+            [prose, code],
+            entity_boost_config=EntityBoostConfig(
+                enabled=False,
+                symbol_boost_enabled=True,
+                symbol_max_boost=1.5,
+            ),
+        )
+
+        results, _ = await pipeline.search("how does apply_score_decay work", top_k=5)
+
+        pipeline._storage.get_matching_entities.assert_not_called()
+        assert results[0].chunk.id == code.chunk.id
+        assert results[0].score == pytest.approx(0.40 * 1.5)
+        assert results[1].score == pytest.approx(0.50)
+
+    @pytest.mark.asyncio
+    async def test_decay_exempt_code_chunks_applies_on_keyword_and_filter_only_paths(self):
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+
+        from memtomem.config import DecayConfig, SearchConfig
+        from memtomem.models import Chunk, ChunkMetadata, ChunkType, SearchResult
+        from memtomem.search.pipeline import SearchPipeline
+
+        now = datetime.now(timezone.utc)
+        old = now - timedelta(days=120)
+        prose_chunk = Chunk(
+            content="Old prose note about retry_policy.",
+            metadata=ChunkMetadata(
+                source_file=Path("/notes/old.md"),
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+                tags=("ops",),
+            ),
+            created_at=old,
+            updated_at=old,
+        )
+        code_chunk = Chunk(
+            content="def retry_policy():\n    return 3\n",
+            metadata=ChunkMetadata(
+                source_file=Path("/repo/retry.py"),
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+                tags=("ops",),
+            ),
+            created_at=old,
+            updated_at=old,
+        )
+
+        storage = AsyncMock()
+        storage.bm25_search = AsyncMock(
+            return_value=[
+                SearchResult(chunk=prose_chunk, score=0.80, rank=1, source="bm25"),
+                SearchResult(chunk=code_chunk, score=0.40, rank=2, source="bm25"),
+            ]
+        )
+        storage.dense_search = AsyncMock(return_value=[])
+        storage.recall_chunks = AsyncMock(return_value=[prose_chunk, code_chunk])
+        storage.increment_access = AsyncMock()
+        storage.save_query_history = AsyncMock()
+        storage.get_access_counts = AsyncMock(return_value={})
+        storage.get_embeddings_for_chunks = AsyncMock(return_value={})
+        storage.get_importance_scores = AsyncMock(return_value={})
+        storage.count_chunks_by_ns_prefix = AsyncMock(return_value=0)
+
+        embedder = AsyncMock()
+        embedder.embed_query = AsyncMock(return_value=[0.1] * 8)
+
+        pipeline = SearchPipeline(
+            storage=storage,
+            embedder=embedder,
+            config=SearchConfig(enable_bm25=True, enable_dense=False),
+            decay_config=DecayConfig(enabled=True, half_life_days=30.0, exempt_code_chunks=True),
+        )
+
+        kw_results, _ = await pipeline.search("retry_policy", top_k=5)
+        assert [r.chunk.id for r in kw_results] == [code_chunk.id, prose_chunk.id]
+
+        filter_results, _ = await pipeline.search("", tag_filter="ops", top_k=5)
+        assert [r.chunk.id for r in filter_results] == [code_chunk.id, prose_chunk.id]
+        assert filter_results[0].score == pytest.approx(1.0)
+
 
 class TestMmrAfterBoosts:
     """MMR is the last ranking stage: no boost re-sorts its diversified order.

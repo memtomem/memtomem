@@ -116,7 +116,17 @@ def profile_fingerprint(config: Mem2MemConfig) -> tuple[str, dict[str, Any]]:
             "system_namespace_prefixes": list(search.system_namespace_prefixes),
             # cache_ttl deliberately excluded: caching never changes ranking.
         },
-        "decay": _stage(config.decay.enabled, {"half_life_days": config.decay.half_life_days}),
+        "decay": _stage(
+            config.decay.enabled,
+            {
+                "half_life_days": config.decay.half_life_days,
+                **(
+                    {"exempt_code_chunks": True}
+                    if getattr(config.decay, "exempt_code_chunks", False)
+                    else {}
+                ),
+            },
+        ),
         # MMR diversifies over dense vectors; the pipeline skips it entirely when
         # dense retrieval is off (search/pipeline.py), so lambda_param is dead
         # then — activity is `mmr.enabled AND enable_dense`.
@@ -129,14 +139,24 @@ def profile_fingerprint(config: Mem2MemConfig) -> tuple[str, dict[str, Any]]:
             config.importance.enabled,
             {"max_boost": config.importance.max_boost, "weights": list(config.importance.weights)},
         ),
-        "entity_boost": _stage(
-            config.entity_boost.enabled,
-            {
-                "max_boost": config.entity_boost.max_boost,
-                "query_entity_types": list(config.entity_boost.query_entity_types),
-                "min_confidence": config.entity_boost.min_confidence,
-            },
-        ),
+        "entity_boost": {
+            **_stage(
+                config.entity_boost.enabled,
+                {
+                    "max_boost": config.entity_boost.max_boost,
+                    "query_entity_types": list(config.entity_boost.query_entity_types),
+                    "min_confidence": config.entity_boost.min_confidence,
+                },
+            ),
+            **(
+                {
+                    "symbol_boost_enabled": True,
+                    "symbol_max_boost": config.entity_boost.symbol_max_boost,
+                }
+                if getattr(config.entity_boost, "symbol_boost_enabled", False)
+                else {}
+            ),
+        },
         "context_window": _stage(
             config.context_window.enabled, {"window_size": config.context_window.window_size}
         ),

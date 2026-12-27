@@ -584,7 +584,7 @@ extension are not read.
 |--------|---------|
 | `gone` | The file was deleted. The commit is shown when there is one. |
 | `moved` | The file was renamed. The current path is shown. |
-| `symbol gone` | The file is there but no longer mentions the name after `::`. |
+| `symbol gone` | The file is there but no longer mentions the name after `::` (in Python `.py`/`.pyi` files, `#` comments and docstrings do not count as mentioning the name, while `NAME` tokens and word-boundary matches in non-docstring strings, including f-strings, do). |
 | `changed` | The file was edited since the memory was written or, when lines are cited, those lines were. Re-read the memory; it may still be right. |
 | `ok` | Unchanged. If only other lines were edited, the new line numbers are shown. |
 | `not checkable` | Nothing to compare with: the path was never in this branch, was already gone when the memory was written, matches several files, is outside the worktree or inside a submodule, is a symbolic link, is left out by a sparse checkout, is converted by a Git attribute and differs from the committed copy, had its name used again after a rename or deletion, did not have the cited lines, was compared with a `git-head-<sha>` commit that is not in the repository, was moved or deleted only while resolving a merge, or the run reached its limit (60 seconds or 1000 citations). |

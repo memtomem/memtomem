@@ -17,8 +17,10 @@ are ``unverifiable``, never ``gone``.
 
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -26,6 +28,9 @@ import stat
 import subprocess  # nosec B404
 import threading
 import time
+import tokenize
+import warnings
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -327,6 +332,8 @@ class CodeVerifier:
         self._sources: dict[str, frozenset[str] | None] = {}
         #: The last file read. Only one, so that a run does not hold every file.
         self._last_copy: tuple[str, _Copy] | None = None
+        #: Bounded LRU of parsed Python symbol indexes (no raw blob bytes retained).
+        self._py_symbol_cache: OrderedDict[bytes, _PythonSymbolIndex | None] = OrderedDict()
 
     def main_worktree_dir(self) -> Path | None:
         """The counterpart of ``root`` in the main worktree, if this is a linked one."""
@@ -971,6 +978,19 @@ class CodeVerifier:
 
         return self._check_contents(citation, path, base)
 
+    def _python_mentions(self, data: bytes, symbol: str) -> bool | None:
+        """Cached Python token/AST symbol check scoped to this verifier run."""
+        digest = hashlib.sha1(data, usedforsecurity=False).digest()
+        if digest in self._py_symbol_cache:
+            self._py_symbol_cache.move_to_end(digest)
+            index = self._py_symbol_cache[digest]
+        else:
+            index = _build_python_symbol_index(data)
+            self._py_symbol_cache[digest] = index
+            if len(self._py_symbol_cache) > _MAX_PY_SYMBOL_CACHE:
+                self._py_symbol_cache.popitem(last=False)
+        return None if index is None else index.mentions(symbol)
+
     def _never_there(self, citation: Citation, path: str, base: _Baseline) -> str | None:
         """Why the baseline's ``path`` did not hold what is cited, or ``None`` if it did."""
         if citation.line is not None:
@@ -984,7 +1004,12 @@ class CodeVerifier:
             if before is None:
                 return "its baseline could not be read"
             name = _last_name(citation.symbol)
-            if not _mentions(os.fsencode(before), name):
+            before_bytes = os.fsencode(before)
+            py_verdict = (
+                self._python_mentions(before_bytes, name) if _is_python_path(path) else None
+            )
+            mentioned = _regex_mentions(before_bytes, name) if py_verdict is None else py_verdict
+            if not mentioned:
                 return f"{path} never mentioned {name}"
         return None
 
@@ -997,8 +1022,12 @@ class CodeVerifier:
             return "not tracked by Git, and it cannot be read as text"
         if citation.line is not None and not _within(citation, _count_lines(data)):
             return f"not tracked by Git; the file has {_count_lines(data)} lines"
-        if citation.symbol and not _mentions(data, _last_name(citation.symbol)):
-            return f"not tracked by Git; {path} does not mention {_last_name(citation.symbol)}"
+        if citation.symbol:
+            name = _last_name(citation.symbol)
+            py_verdict = self._python_mentions(data, name) if _is_python_path(path) else None
+            mentioned = _regex_mentions(data, name) if py_verdict is None else py_verdict
+            if not mentioned:
+                return f"not tracked by Git; {path} does not mention {name}"
         return None
 
     def _check_contents(
@@ -1094,7 +1123,13 @@ class CodeVerifier:
         copy = self._copy(path)
         if copy.data is None or b"\0" in copy.data:
             return unknown("the file cannot be read as text")
-        if _mentions(copy.data, name):
+        is_py = _is_python_path(path)
+        live_regex = _regex_mentions(copy.data, name)
+        live_py = self._python_mentions(copy.data, name) if is_py else None
+        if not is_py:
+            if live_regex:
+                return None
+        elif live_py is True or (live_py is None and live_regex):
             return None
         if copy.edited is None:
             return unknown(_NOT_COMPARED)
@@ -1103,7 +1138,22 @@ class CodeVerifier:
         before = self._git("cat-file", "blob", f"{base.commit}:{path}")
         if before is None:
             return unknown(f"{path} does not mention {name}; its baseline could not be read")
-        if not _mentions(os.fsencode(before), name):
+        before_bytes = os.fsencode(before)
+        if is_py:
+            base_py = self._python_mentions(before_bytes, name)
+            if live_py is not None and base_py is not None:
+                # Both blobs parsed cleanly as Python; live_py is False here.
+                mentioned_before = base_py
+            else:
+                # Either side failed Python parsing — compare BOTH blobs with
+                # the same word-boundary fallback so one-sided syntax breakage
+                # or repair never violates symmetry.
+                if live_regex:
+                    return None
+                mentioned_before = _regex_mentions(before_bytes, name)
+        else:
+            mentioned_before = _regex_mentions(before_bytes, name)
+        if not mentioned_before:
             return unknown(f"{path} never mentioned {name}")
         sources = self._copied_since(base.commit)
         if sources is None or path in sources:
@@ -1243,9 +1293,157 @@ def _blob_id(data: bytes, like: str) -> str:
     return hashlib.sha1(content, usedforsecurity=False).hexdigest()
 
 
-def _mentions(data: bytes, symbol: str) -> bool:
-    text = data.decode("utf-8", errors="replace")
+_PYTHON_SOURCE_SUFFIXES = (".py", ".pyi")
+_MAX_PY_SYMBOL_CACHE = 32
+_INTERPOLATED_STRING_MIDDLES: frozenset[int] = frozenset(
+    tok_type
+    for name in ("FSTRING_MIDDLE", "TSTRING_MIDDLE")
+    if (tok_type := getattr(tokenize, name, None)) is not None
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _PythonSymbolIndex:
+    """Compact per-blob index of Python ``NAME`` tokens and non-docstring string texts."""
+
+    names: frozenset[str]
+    string_texts: tuple[str, ...]
+
+    def mentions(self, symbol: str) -> bool:
+        if not symbol:
+            return False
+        if symbol in self.names:
+            return True
+        if not self.string_texts:
+            return False
+        pattern = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
+        return any(pattern.search(text) is not None for text in self.string_texts)
+
+
+def _is_python_path(path: str) -> bool:
+    return path.lower().endswith(_PYTHON_SOURCE_SUFFIXES)
+
+
+def _regex_mentions(data: bytes, symbol: str) -> bool:
+    text = data.decode("utf-8-sig", errors="replace")
     return re.search(rf"(?<!\w){re.escape(symbol)}(?!\w)", text) is not None
+
+
+def _utf8_col_to_char_col(line: str, byte_col: int) -> int:
+    """Convert an ``ast`` UTF-8 byte column on *line* to a ``tokenize`` char column."""
+    if byte_col <= 0 or line.isascii():
+        return byte_col
+    raw = line.encode("utf-8")
+    if byte_col >= len(raw):
+        return len(line)
+    return len(raw[:byte_col].decode("utf-8", errors="replace"))
+
+
+def _python_docstring_spans(
+    tree: ast.AST, lines: list[str]
+) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """Return ``(start_pos, end_pos)`` char-column spans of AST docstring literals."""
+    spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.body or not isinstance(node.body[0], ast.Expr):
+            continue
+        val = node.body[0].value
+        if (
+            isinstance(val, ast.Constant)
+            and isinstance(val.value, str)
+            and val.lineno is not None
+            and val.col_offset is not None
+            and val.end_lineno is not None
+            and val.end_col_offset is not None
+            and 1 <= val.lineno <= len(lines)
+            and 1 <= val.end_lineno <= len(lines)
+        ):
+            start_pos = (
+                val.lineno,
+                _utf8_col_to_char_col(lines[val.lineno - 1], val.col_offset),
+            )
+            end_pos = (
+                val.end_lineno,
+                _utf8_col_to_char_col(lines[val.end_lineno - 1], val.end_col_offset),
+            )
+            spans.append((start_pos, end_pos))
+    spans.sort()
+    return spans
+
+
+def _strip_python_string_quotes(raw_token: str) -> str:
+    """Strip string prefixes (``r``, ``b``, ``u``) and quotes from a ``STRING`` token."""
+    quote_positions = [idx for ch in ("'", '"') if (idx := raw_token.find(ch)) != -1]
+    if not quote_positions:
+        return raw_token
+    q_idx = min(quote_positions)
+    q_char = raw_token[q_idx]
+    quote = q_char * 3 if raw_token.startswith(q_char * 3, q_idx) else q_char
+    if len(raw_token) >= q_idx + 2 * len(quote) and raw_token.endswith(quote):
+        return raw_token[q_idx + len(quote) : len(raw_token) - len(quote)]
+    return raw_token[q_idx:]
+
+
+def _build_python_symbol_index(data: bytes) -> _PythonSymbolIndex | None:
+    """Parse and tokenize *data* once into a :class:`_PythonSymbolIndex`, or ``None`` on syntax error."""
+    text = data.decode("utf-8-sig", errors="replace")
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(normalized)
+            tokens = list(tokenize.generate_tokens(io.StringIO(normalized).readline))
+    except (
+        SyntaxError,
+        IndentationError,
+        tokenize.TokenError,
+        ValueError,
+        RecursionError,
+        MemoryError,
+    ):
+        return None
+
+    # Split on ``\n`` only (newlines were normalized above): ``str.splitlines``
+    # also breaks on ``\f``, ``\v`` and Unicode line separators that ``ast``
+    # keeps on the same line, which would shift docstring column lookups.
+    lines = normalized.split("\n")
+    doc_spans = _python_docstring_spans(tree, lines)
+
+    names: set[str] = set()
+    string_texts: list[str] = []
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:
+            continue
+        if tok.type == tokenize.NAME:
+            names.add(tok.string)
+            continue
+        if tok.type == tokenize.STRING:
+            if any(ds <= tok.start and tok.end <= de for ds, de in doc_spans):
+                continue
+            stripped = _strip_python_string_quotes(tok.string)
+            if stripped:
+                string_texts.append(stripped)
+            continue
+        if tok.type in _INTERPOLATED_STRING_MIDDLES and tok.string:
+            string_texts.append(tok.string)
+    return _PythonSymbolIndex(frozenset(names), tuple(string_texts))
+
+
+def _try_python_mentions(data: bytes, symbol: str) -> bool | None:
+    """Check whether *data* mentions *symbol* outside ``#`` comments and AST docstrings."""
+    index = _build_python_symbol_index(data)
+    return None if index is None else index.mentions(symbol)
+
+
+def _mentions(data: bytes, symbol: str, *, path: str = "") -> bool:
+    if path and _is_python_path(path):
+        py_verdict = _try_python_mentions(data, symbol)
+        if py_verdict is not None:
+            return py_verdict
+    return _regex_mentions(data, symbol)
 
 
 def _utc(when: datetime) -> datetime:

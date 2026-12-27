@@ -67,14 +67,14 @@ __all__ = [
     "profile_warnings",
 ]
 
-PROFILE_SCHEMA_VERSION = 3
+PROFILE_SCHEMA_VERSION = 4
 PROFILE_KIND = "retrieval_profile"
 
 # Versions this build can load. New documents are written at
 # ``PROFILE_SCHEMA_VERSION``; older ones keep their own canonical shape so an
 # existing profile's identity does not move when a new ranking stage adds a
 # section (see ``_SECTIONS_BY_VERSION``).
-SUPPORTED_PROFILE_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3)
+SUPPORTED_PROFILE_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2, 3, 4)
 
 # Sections eligible per schema version. A version only ever *gains* sections:
 # v2 added ``entity_boost`` with the Stage-7b entity-match boost. Canonicalizing
@@ -125,6 +125,23 @@ _SECTIONS_BY_VERSION: dict[int, frozenset[str]] = {
             "session_summary",
         }
     ),
+    # v4 adds no section — it adds ``decay.exempt_code_chunks`` and
+    # ``entity_boost.{symbol_boost_enabled,symbol_max_boost}`` (see
+    # ``_FIELD_OVERRIDES_BY_VERSION``).
+    4: frozenset(
+        {
+            "search",
+            "decay",
+            "mmr",
+            "access",
+            "importance",
+            "entity_boost",
+            "context_window",
+            "rerank",
+            "query_expansion",
+            "session_summary",
+        }
+    ),
 }
 
 # Each eligible section maps to the config section class used to resolve
@@ -158,11 +175,18 @@ _ELIGIBLE_FIELDS: dict[str, tuple[str, ...]] = {
         "enable_dense",
         "rrf_weights",
     ),
-    "decay": ("enabled", "half_life_days"),
+    "decay": ("enabled", "half_life_days", "exempt_code_chunks"),
     "mmr": ("enabled", "lambda_param"),
     "access": ("enabled", "max_boost"),
     "importance": ("enabled", "max_boost", "weights"),
-    "entity_boost": ("enabled", "max_boost", "query_entity_types", "min_confidence"),
+    "entity_boost": (
+        "enabled",
+        "max_boost",
+        "query_entity_types",
+        "min_confidence",
+        "symbol_boost_enabled",
+        "symbol_max_boost",
+    ),
     "context_window": ("enabled", "window_size"),
     "rerank": ("enabled", "provider", "model", "oversample", "min_pool", "max_pool", "timeout_s"),
     "query_expansion": ("enabled", "max_terms", "strategy"),
@@ -174,12 +198,25 @@ _ELIGIBLE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 # Per-version field-set overrides. ``_ELIGIBLE_FIELDS`` above is the CURRENT
-# (v3) shape; a version's canonical payload must never change after release
+# (v4) shape; a version's canonical payload must never change after release
 # (the same contract ``_SECTIONS_BY_VERSION`` keeps for sections), so an older
-# version pins the field tuple it shipped with. v3 added ``rerank.timeout_s``.
+# version pins the field tuple it shipped with. v3 added ``rerank.timeout_s``;
+# v4 added ``decay.exempt_code_chunks`` and
+# ``entity_boost.{symbol_boost_enabled,symbol_max_boost}``.
 _FIELD_OVERRIDES_BY_VERSION: dict[int, dict[str, tuple[str, ...]]] = {
-    1: {"rerank": ("enabled", "provider", "model", "oversample", "min_pool", "max_pool")},
-    2: {"rerank": ("enabled", "provider", "model", "oversample", "min_pool", "max_pool")},
+    1: {
+        "decay": ("enabled", "half_life_days"),
+        "rerank": ("enabled", "provider", "model", "oversample", "min_pool", "max_pool"),
+    },
+    2: {
+        "decay": ("enabled", "half_life_days"),
+        "entity_boost": ("enabled", "max_boost", "query_entity_types", "min_confidence"),
+        "rerank": ("enabled", "provider", "model", "oversample", "min_pool", "max_pool"),
+    },
+    3: {
+        "decay": ("enabled", "half_life_days"),
+        "entity_boost": ("enabled", "max_boost", "query_entity_types", "min_confidence"),
+    },
 }
 
 
@@ -313,8 +350,10 @@ class SearchKnobs(_Knobs):
 class DecayKnobs(_Knobs):
     enabled: bool | None = None
     half_life_days: float | None = None
+    # Requires schema_version >= 4 — enforced in the document validator.
+    exempt_code_chunks: bool | None = None
 
-    @field_validator("enabled", mode="before")
+    @field_validator("enabled", "exempt_code_chunks", mode="before")
     @classmethod
     def _bool(cls, v: Any, info: Any) -> Any:
         return _guard_bool(v, info.field_name)
@@ -382,13 +421,16 @@ class EntityBoostKnobs(_Knobs):
     max_boost: float | None = None
     query_entity_types: list[str] | None = None
     min_confidence: float | None = None
+    # Requires schema_version >= 4 — enforced in the document validator.
+    symbol_boost_enabled: bool | None = None
+    symbol_max_boost: float | None = None
 
-    @field_validator("enabled", mode="before")
+    @field_validator("enabled", "symbol_boost_enabled", mode="before")
     @classmethod
     def _bool(cls, v: Any, info: Any) -> Any:
         return _guard_bool(v, info.field_name)
 
-    @field_validator("max_boost", "min_confidence", mode="before")
+    @field_validator("max_boost", "min_confidence", "symbol_max_boost", mode="before")
     @classmethod
     def _float(cls, v: Any, info: Any) -> Any:
         return _guard_float(v, info.field_name)
@@ -575,9 +617,17 @@ class RetrievalProfileDoc(BaseModel):
                 and section in _SECTION_CLASSES
             )
             if newer:
+                required_sv = min(
+                    (
+                        v
+                        for v in SUPPORTED_PROFILE_SCHEMA_VERSIONS
+                        if set(newer) <= _SECTIONS_BY_VERSION[v]
+                    ),
+                    default=PROFILE_SCHEMA_VERSION,
+                )
                 raise ValueError(
                     f"knobs section(s) {', '.join(newer)} require schema_version "
-                    f"{PROFILE_SCHEMA_VERSION}, document declares {sv}"
+                    f"{required_sv}, document declares {sv}"
                 )
             # Same rule at field granularity: a field introduced in a later
             # version cannot appear in an older document — canonicalization
@@ -594,9 +644,18 @@ class RetrievalProfileDoc(BaseModel):
                     current = _ELIGIBLE_FIELDS.get(section, ())
                     too_new = sorted(set(fields) & (set(current) - set(eligible_here)))
                     if too_new:
+                        required_sv = min(
+                            (
+                                v
+                                for v in SUPPORTED_PROFILE_SCHEMA_VERSIONS
+                                if section in _SECTIONS_BY_VERSION[v]
+                                and set(too_new) <= set(_eligible_fields(v, section))
+                            ),
+                            default=PROFILE_SCHEMA_VERSION,
+                        )
                         raise ValueError(
                             f"knobs field(s) {', '.join(f'{section}.{f}' for f in too_new)} "
-                            f"require schema_version {PROFILE_SCHEMA_VERSION}, "
+                            f"require schema_version {required_sv}, "
                             f"document declares {sv}"
                         )
         if data.get("kind") != PROFILE_KIND:

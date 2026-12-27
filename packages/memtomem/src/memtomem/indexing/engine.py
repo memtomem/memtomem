@@ -5255,6 +5255,68 @@ def _merge_code_retrieval_context(
     return "\n".join(lines), tuple(symbols)
 
 
+def _merge_non_code_retrieval_context(
+    current: Chunk,
+    nxt: Chunk,
+    hierarchy: tuple[str, ...],
+    merged_content: str,
+) -> str:
+    """Merge ``retrieval_context`` across two non-code chunks while refreshing breadcrumbs.
+
+    Returns ``""`` when neither chunk carries ``retrieval_context`` (default).
+    When Markdown code-fence enrichment populated either side, recomputes fence
+    cues over *merged_content* under *hierarchy* so line 1 always reflects the
+    merged breadcrumb and both chunks' fence cues survive.
+    """
+    cur_ctx = current.metadata.retrieval_context
+    nxt_ctx = nxt.metadata.retrieval_context
+    if not cur_ctx and not nxt_ctx:
+        return ""
+
+    from memtomem.chunking.markdown import (
+        build_markdown_fence_retrieval_context,
+        is_markdown_fence_cue_line,
+    )
+
+    old_breadcrumbs = {
+        " > ".join(h)
+        for h in (current.metadata.heading_hierarchy, nxt.metadata.heading_hierarchy)
+        if h
+    }
+    had_fence_cue = False
+    custom_lines: list[str] = []
+    for raw_ctx in (cur_ctx, nxt_ctx):
+        if not raw_ctx:
+            continue
+        for raw_line in raw_ctx.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped in old_breadcrumbs:
+                continue
+            if is_markdown_fence_cue_line(stripped):
+                had_fence_cue = True
+            elif stripped not in custom_lines:
+                custom_lines.append(stripped)
+
+    fence_ctx = (
+        build_markdown_fence_retrieval_context(merged_content, hierarchy) if had_fence_cue else ""
+    )
+    if fence_ctx and not custom_lines:
+        return fence_ctx
+    if not fence_ctx and not custom_lines:
+        return ""
+
+    breadcrumb = " > ".join(hierarchy)
+    lines: list[str] = []
+    if fence_ctx:
+        lines.extend(fence_ctx.splitlines())
+    elif breadcrumb:
+        lines.append(breadcrumb)
+    for line in custom_lines:
+        if line not in lines:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def _merge_pair(
     current: Chunk,
     nxt: Chunk,
@@ -5303,10 +5365,12 @@ def _merge_pair(
         return merged_chunk
 
     content = _build_merged_content(current, nxt, hierarchy)
+    merged_non_code_ctx = _merge_non_code_retrieval_context(current, nxt, hierarchy, content)
     new_meta = dataclasses.replace(
         current.metadata,
         heading_hierarchy=hierarchy,
         end_line=nxt.metadata.end_line,
+        retrieval_context=merged_non_code_ctx,
         tags=tuple(set(current.metadata.tags) | set(nxt.metadata.tags)),
         # A merged chunk was written when its earliest entry was (ADR-0043 §5).
         entry_created_at=min(entry_times) if entry_times else None,

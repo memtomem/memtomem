@@ -1651,6 +1651,7 @@ class SearchPipeline:
                 fused,
                 half_life_days=self._decay_config.half_life_days,
                 now=datetime.fromtimestamp(effective_as_of, tz=UTC),
+                exempt_code_chunks=bool(getattr(self._decay_config, "exempt_code_chunks", False)),
             )
 
         if self._access_config.enabled and fused:
@@ -2484,6 +2485,9 @@ class SearchPipeline:
                     deepcopy(fused),
                     half_life_days=self._decay_config.half_life_days,
                     now=datetime.fromtimestamp(effective_as_of, tz=UTC),
+                    exempt_code_chunks=bool(
+                        getattr(self._decay_config, "exempt_code_chunks", False)
+                    ),
                 )
 
             # Stage 6: Access-frequency boost
@@ -2513,37 +2517,53 @@ class SearchPipeline:
                     max_boost=getattr(self._importance_config, "max_boost", 1.5),
                 )
 
-            # Stage 7b: Entity-match boost
-            if (
-                self._entity_boost_config
-                and getattr(self._entity_boost_config, "enabled", False)
-                and fused
-            ):
-                from memtomem.search.entity_boost import apply_entity_boost, extract_query_entities
-
-                entity_keys = extract_query_entities(
-                    query,
-                    getattr(
-                        self._entity_boost_config,
-                        "query_entity_types",
-                        ("technology", "person", "date"),
-                    ),
-                )
-                # No entities in the query → no signal. Skip before touching
-                # storage rather than issuing a query that can only match
-                # nothing.
-                if entity_keys:
-                    entity_matches = await self._storage.get_matching_entities(
-                        [str(r.chunk.id) for r in fused],
-                        entity_keys,
-                        min_confidence=getattr(self._entity_boost_config, "min_confidence", 0.0),
+            # Stage 7b: Entity-match and opt-in code-symbol boost
+            if self._entity_boost_config and fused:
+                if getattr(self._entity_boost_config, "enabled", False):
+                    from memtomem.search.entity_boost import (
+                        apply_entity_boost,
+                        extract_query_entities,
                     )
-                    if entity_matches:
-                        fused = apply_entity_boost(
+
+                    entity_keys = extract_query_entities(
+                        query,
+                        getattr(
+                            self._entity_boost_config,
+                            "query_entity_types",
+                            ("technology", "person", "date"),
+                        ),
+                    )
+                    # No entities in the query → no signal. Skip before touching
+                    # storage rather than issuing a query that can only match
+                    # nothing.
+                    if entity_keys:
+                        entity_matches = await self._storage.get_matching_entities(
+                            [str(r.chunk.id) for r in fused],
+                            entity_keys,
+                            min_confidence=getattr(
+                                self._entity_boost_config, "min_confidence", 0.0
+                            ),
+                        )
+                        if entity_matches:
+                            fused = apply_entity_boost(
+                                fused,
+                                entity_matches,
+                                len(entity_keys),
+                                max_boost=getattr(self._entity_boost_config, "max_boost", 1.5),
+                            )
+
+                if getattr(self._entity_boost_config, "symbol_boost_enabled", False):
+                    from memtomem.search.entity_boost import (
+                        apply_symbol_boost,
+                        extract_query_code_symbols,
+                    )
+
+                    query_symbols = extract_query_code_symbols(query)
+                    if query_symbols:
+                        fused = apply_symbol_boost(
                             fused,
-                            entity_matches,
-                            len(entity_keys),
-                            max_boost=getattr(self._entity_boost_config, "max_boost", 1.5),
+                            query_symbols,
+                            max_boost=getattr(self._entity_boost_config, "symbol_max_boost", 1.35),
                         )
 
             # Stage 7c: MMR diversity re-ranking. Last of the ranking stages:
