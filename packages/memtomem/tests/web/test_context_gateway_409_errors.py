@@ -28,6 +28,7 @@ a plain string. These specs pin:
 from __future__ import annotations
 
 import json
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -265,6 +266,12 @@ def _run_canonical_only_delete(page, mm_web_url: str, scope: dict, active_scope_
     )
     goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
+    # Until the project list arrives, the active project is unknown and Delete
+    # offers the cascade option. Its group is rendered only after that.
+    page.wait_for_selector(
+        f'#ctx-skills-list .ctx-scope-group[data-scope-id="{active_scope_id}"][open]',
+        timeout=5_000,
+    )
     page.evaluate("() => { loadCtxDetail('skills', 'demo-skill'); }")
 
     # Delete stays ENABLED — a canonical-only delete is allowed on a paused /
@@ -295,6 +302,9 @@ def _run_canonical_only_delete(page, mm_web_url: str, scope: dict, active_scope_
     delete_req = req_info.value
     assert "cascade=false" in delete_req.url, (
         f"an ineligible scope must delete canonical-only (cascade=false); got {delete_req.url!r}"
+    )
+    assert parse_qs(urlsplit(delete_req.url).query).get("scope_id") == [active_scope_id], (
+        f"the delete must target the active project; got {delete_req.url!r}"
     )
     page.wait_for_selector("#ctx-skills-detail", state="hidden", timeout=3_000)
 
