@@ -107,6 +107,7 @@ _CSRF_PROTECTED: frozenset[str] = frozenset(
         "context_versions.promote_artifact_label",
         "decay.expire_old_chunks",
         "dedup.merge_duplicates",
+        "dedup.remove_duplicate_from_file",
         "export.import_memories",
         "namespaces.delete_namespace",
         "namespaces.rename_namespace",
@@ -368,6 +369,10 @@ _REDACTION_EXEMPT: dict[str, str] = {
     "decay.expire_old_chunks": "control plane; operates on existing chunks",
     "dedup.merge_duplicates": "operates on existing chunks; redaction "
     "already applied at original write time",
+    "dedup.remove_duplicate_from_file": (
+        "accepts only chunk IDs and a confirmation flag. The shared delete path "
+        "checks the existing source with preflight_mutation before removing lines"
+    ),
     "scratch.set_scratch": "scratch is local-only ephemeral note storage "
     "outside the LTM trust boundary; redaction not applicable",
     "settings_sync.apply_settings_sync": "structured settings merge; no free-form prose",
