@@ -163,7 +163,9 @@ export MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH=/absolute/path/to/the/directory
   `embedding` section of `~/.memtomem/config.json`. The path with another `fp32` model is
   refused. `mm init` does not ask for it.
 - memtomem checks both files against the checksums in this version and refuses any others.
-  Without usable files, startup and an embedding reset stop and name this setting.
+  Without usable files, startup stops and names this setting.
+- Before a reset to this model deletes vectors, memtomem embeds a short text with it. If that
+  fails for any reason, the reset is refused and nothing is deleted.
 - The dimension must be `384` and `MAX_SEQUENCE_TOKENS` must be `512`; both are set when you
   leave them unset. Leave `ONNX_VARIANT` unset too: the weights are already quantized.
 - It needs `onnxruntime` 1.23 or later, which `memtomem[onnx]` does not guarantee. With an older one,

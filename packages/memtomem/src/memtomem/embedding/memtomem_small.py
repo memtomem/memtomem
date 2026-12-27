@@ -25,7 +25,7 @@ MEMTOMEM_SMALL_HUB_REVISION: str | None = None
 # SHA-256 of both files. They are part of the embedding policy, so new weights never
 # share an index with vectors of the old ones.
 MEMTOMEM_SMALL_SHA256 = {
-    "model.onnx": "2765f88ba438ca8f26af7c6be371306e2c132197fcac03039dd88f4bbaae8a5e",
+    "model.onnx": "c75fb6444a0bb12525c48e789bf90a3fe0d468ec05ff8b9ef727147b73a15bda",
     "tokenizer.json": "9fb762c62954d937fcdaf57b659ba188c7a8a55073b91792f42b82d2821e5cbe",  # gitleaks:allow
 }
 # The graph uses 8-bit ``MatMulNBits``. Measured on arm64: 1.21 and older cannot open
@@ -87,8 +87,7 @@ def loads_from_directory(model: str, artifact_path: str) -> bool:
 def check_local_files(embedding: EmbeddingConfig) -> None:
     """Raise ``ValueError`` when the directory *embedding* loads from is unusable.
 
-    Called before work that cannot be undone or would fail later: startup, a reset
-    that deletes vectors, ``mm init``. Never downloads, and does nothing for another
+    Called at startup and before ``mm init`` saves. Never downloads, and does nothing for another
     model. The checksums are cached by size and mtime, so a repeat costs two ``stat``.
     """
     if embedding.provider.lower() == "onnx" and loads_from_directory(
@@ -119,15 +118,18 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
             MEMTOMEM_SMALL_SHA256,
             resolve_fastembed_cache_dir(),
         )
-    root = expand_setting_path("embedding.onnx_artifact_path", artifact_path).resolve()
-    missing = [name for name in MEMTOMEM_SMALL_SHA256 if not (root / name).is_file()]
-    if missing:
-        raise ValueError(
-            f"embedding.onnx_artifact_path has no {' or '.join(missing)}; "
-            f"{MEMTOMEM_SMALL_MODEL} needs both model.onnx and tokenizer.json there."
-        )
     try:
+        root = expand_setting_path("embedding.onnx_artifact_path", artifact_path).resolve()
         verify_pinned_files(root, MEMTOMEM_SMALL_SHA256)
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"embedding.onnx_artifact_path has no {Path(exc.filename).name}; "
+            f"{MEMTOMEM_SMALL_MODEL} needs both model.onnx and tokenizer.json there."
+        ) from exc
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"embedding.onnx_artifact_path cannot be read ({type(exc).__name__})."
+        ) from exc
     except ValueError as exc:
         raise ValueError(
             f"the files in embedding.onnx_artifact_path are not the {MEMTOMEM_SMALL_MODEL} "

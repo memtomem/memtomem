@@ -2606,8 +2606,7 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
 
     An incomplete effective identity (for example ``openai`` or ``ollama``
     with an empty ``embedding.model``) is also refused before any vectors are
-    deleted or metadata is overwritten (#4335). So is ``memtomem-embed-small``
-    without its files: nothing could re-embed what the reset deletes.
+    deleted or metadata is overwritten (#4335).
     """
     rejected = rejected_embedding_sections(config)
     if rejected:
@@ -2624,17 +2623,6 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
             "Set it first. If that restores the stored settings, restart any running server and "
             f"do not reset. Otherwise {after_fix}."
         )
-    embedding = getattr(config, "embedding", None)
-    if embedding is not None:
-        from memtomem.embedding.memtomem_small import check_local_files
-
-        try:
-            check_local_files(embedding)
-        except (OSError, RuntimeError, ValueError) as exc:
-            return (
-                f"Embedding reset refused; no vectors were deleted. {scrub_text(str(exc))} "
-                f"Then {after_fix}."
-            )
     return None
 
 

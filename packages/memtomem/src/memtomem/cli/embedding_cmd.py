@@ -120,6 +120,7 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
 async def _run_initialized(
     storage: SqliteBackend, cfg: Mem2MemConfig, mode: str, *, assume_yes: bool
 ) -> None:
+    from memtomem.embedding.probe import require_reembedding
     from memtomem.config import (
         embedding_policy_fingerprint,
         incomplete_embedding_identity_reason,
@@ -206,6 +207,7 @@ async def _run_initialized(
             click.echo("Cancelled.")
             return
 
+        await require_reembedding(cfg)
         await storage.reset_embedding_meta(
             dimension=cfg.embedding.dimension,
             provider=cfg.embedding.provider,

@@ -1994,10 +1994,12 @@ async def reset_embedding(
     Refused with 409 when the config no longer describes the live embedder.
     """
     from memtomem.config import embedding_reset_refusal
+    from memtomem.embedding.probe import require_reembedding
     from memtomem.errors import ConfigError
 
-    # Recheck at POST time. Keep the count reads before the final writer wait.
+    # Recheck at POST time. Keep the awaits before the final writer wait.
     was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(storage))
+    await require_reembedding(config)
     # Wait out another task's transaction first (#3182); a timeout changed
     # nothing. ``reset_embedding_meta`` has no ``await`` before its idle check
     # (pinned by test_qa_audit_pins), so nothing takes the writer in between.

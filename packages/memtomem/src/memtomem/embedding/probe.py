@@ -11,12 +11,62 @@ stored one.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import TYPE_CHECKING
 
-from memtomem.errors import EmbeddingError
+from memtomem.errors import ConfigError, EmbeddingError, Mem2MemError
 
 if TYPE_CHECKING:
+    from memtomem.config import Mem2MemConfig
     from memtomem.embedding.base import EmbeddingProvider
+
+logger = logging.getLogger(__name__)
+
+
+async def require_reembedding(config: Mem2MemConfig) -> None:
+    """Raise ``ConfigError`` unless *config* can embed what a reset is about to delete.
+
+    Call it right before the deletion, after any prompt. It takes the steps a new
+    process takes (chunk profile, model files, runtime) and embeds one text, so no
+    cause has to be listed here. ``memtomem-embed-small`` only: it loads from a
+    directory the user keeps, and other models may need a download or a server.
+    """
+    from pydantic import ValidationError
+
+    from memtomem.chunking.bounded import validate_budget_configuration
+    from memtomem.config import validation_error_message
+    from memtomem.embedding.factory import create_embedder
+    from memtomem.embedding.memtomem_small import is_memtomem_small
+    from memtomem.embedding.profiles import apply_e5_defaults
+
+    if config.embedding.provider.lower() != "onnx" or not is_memtomem_small(config.embedding.model):
+        return
+    embedder: EmbeddingProvider | None = None
+    try:
+        candidate = config.model_copy(deep=True)
+        apply_e5_defaults(candidate)
+        await asyncio.to_thread(validate_budget_configuration, candidate)
+        embedder = create_embedder(candidate.embedding)
+        vector = await embed_document_probe(embedder, "memtomem")
+        if len(vector) != candidate.embedding.dimension:
+            raise ValueError(f"it returned {len(vector)} values, not embedding.dimension")
+    except Exception as exc:
+        logger.debug("The embedding probe before a reset failed", exc_info=True)
+        # Only texts written for callers: another error's can hold a local path.
+        if isinstance(exc, ValidationError):
+            cause = validation_error_message(exc, fields=True)
+        elif isinstance(exc, ValueError):
+            cause = str(exc)
+        elif not (isinstance(exc, Mem2MemError) and (cause := exc.public_message or "")):
+            cause = f"{type(exc.__cause__ or exc).__name__}. Check embedding.onnx_artifact_path."
+        raise ConfigError(
+            "Embedding reset refused; no vectors were deleted. The configured embedding.model "
+            f"{config.embedding.model} cannot embed: {cause}"
+        ) from exc
+    finally:
+        if embedder is not None:
+            await embedder.close()
 
 
 def _probe_capability(embedder: object):

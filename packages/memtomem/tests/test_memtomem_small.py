@@ -8,9 +8,11 @@ stand-in ORT session. The last tests run the real model and are opt-in through
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -296,7 +298,7 @@ class _Session:
     """Token states that also depend on the whole run, as the real model's do slightly."""
 
     def __init__(self, path: str, providers: Any = None, sess_options: Any = None) -> None:
-        assert Path(path).is_file()
+        Path(path).read_bytes()  # As ONNX Runtime does.
         self.options = sess_options
         self.providers = [p if isinstance(p, str) else p[0] for p in providers or []]
         self.feeds: list[dict[str, Any]] = []
@@ -509,71 +511,196 @@ async def test_startup_refuses_an_unusable_directory(session, tmp_path, how: str
     assert str(session) not in str(refused.value)
 
 
-@pytest.mark.parametrize("how", [*_BROKEN, "no directory"])
-def test_the_cli_reset_keeps_the_vectors(session, tmp_path, monkeypatch, how: str) -> None:
+# -- a reset that could not be followed by a re-index ------------------------
+
+
+@pytest.fixture
+def store(session: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """An index made with earlier weights, and a config file for the current ones."""
+    from .helpers import isolate_config_paths, set_home
+
+    asyncio.run(_index_one_note(session, tmp_path))
+    db = tmp_path / "store.db"
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute(
+            "UPDATE _memtomem_meta SET value='earlier weights' "
+            "WHERE key='embedding_policy_fingerprint'"
+        )
+    home = tmp_path / "home"
+    home.mkdir()
+    set_home(monkeypatch, home)
+    config_home = isolate_config_paths(monkeypatch, home / ".memtomem")
+
+    def configure(embedding: dict[str, Any] | None = None, **indexing: Any) -> None:
+        config = {
+            "storage": {"sqlite_path": str(db)},
+            "indexing": {"memory_dirs": [str(tmp_path / "notes")], **indexing},
+            "embedding": embedding
+            or {"provider": "onnx", "model": _NAME, "onnx_artifact_path": str(session)},
+        }
+        (config_home / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    configure()
+    return SimpleNamespace(db=db, model=session, configure=configure)
+
+
+def _contents(db: Path) -> tuple[Any, Any]:
+    """Every vector and every metadata row on disk."""
+    import sqlite_vec
+
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.enable_load_extension(True)
+        sqlite_vec.load(connection)
+        return (
+            connection.execute("SELECT * FROM chunks_vec").fetchall(),
+            connection.execute("SELECT * FROM _memtomem_meta ORDER BY key").fetchall(),
+        )
+
+
+def _reset(*extra: str) -> Any:
     from click.testing import CliRunner
 
     from memtomem.cli import cli
 
-    from .helpers import isolate_config_paths, set_home
+    profiles._verify_file.cache_clear()  # As a new process starts.
+    return CliRunner().invoke(cli, ["embedding-reset", "--mode", "apply-current", *extra])
 
-    asyncio.run(_index_one_note(session, tmp_path))
-    if how == "no directory":
-        path = ""
+
+def _make_unusable(store: Any, how: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if how in _BROKEN:
+        _break(store.model, how)
+    elif how == "no directory":
+        store.configure({"provider": "onnx", "model": _NAME})
+    elif how == "chunk prefix":
+        store.configure(chunk_input_prefix="query: ")
+    elif how == "unreadable":
+        (store.model / "model.onnx").chmod(0)
+    elif how == "old onnxruntime":
+        monkeypatch.setattr("onnxruntime.__version__", "1.22.1")
     else:
-        path = str(session)
-        _break(session, how)
-    home = tmp_path / "home"
-    home.mkdir()
-    set_home(monkeypatch, home)
-    config = {
-        "storage": {"sqlite_path": str(tmp_path / "store.db")},
-        "embedding": {"provider": "onnx", "model": _NAME, "onnx_artifact_path": path},
-    }
-    config_home = isolate_config_paths(monkeypatch, home / ".memtomem")
-    (config_home / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    result = CliRunner().invoke(cli, ["embedding-reset", "--mode", "apply-current", "--yes"])
+        monkeypatch.setattr(small.MemtomemSmall, "embed", lambda *_, **__: [np.zeros(3)])
+
+
+_CAUSES = dict.fromkeys(_BROKEN, "embedding.onnx_artifact_path") | {
+    "no directory": "embedding.onnx_artifact_path",
+    "chunk prefix": "chunk_input_prefix",
+    "unreadable": "embedding.onnx_artifact_path cannot be read (PermissionError)",
+    "old onnxruntime": "needs onnxruntime 1.23 or later",
+    "wrong size": "returned 3 values, not embedding.dimension",
+}
+
+
+@pytest.mark.parametrize("how", _CAUSES)
+def test_a_reset_deletes_nothing_it_could_not_rebuild(store, monkeypatch, how: str) -> None:
+    if how == "unreadable" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("needs a file mode that denies reading")
+    before = _contents(store.db)
+    assert before[0]
+    _make_unusable(store, how, monkeypatch)
+    result = _reset("--yes")
     assert result.exit_code == 1, result.output
-    assert "no vectors were deleted" in result.output
-    assert "embedding.onnx_artifact_path" in result.output
-    assert _vector_count(tmp_path) == 1
+    assert "no vectors were deleted" in result.output and _CAUSES[how] in result.output
+    assert str(store.model) not in result.output
+    assert _contents(store.db) == before
 
 
-def _vector_count(tmp_path: Path) -> int:
-    from memtomem.config import StorageConfig
-    from memtomem.storage.sqlite_backend import SqliteBackend
-
-    async def count() -> int:
-        storage = SqliteBackend(
-            StorageConfig(sqlite_path=tmp_path / "store.db"), dimension=384, strict_dim_check=False
-        )
-        await storage.initialize()
-        try:
-            return int((await storage.read_embedding_stamp_fresh())["vectors"])
-        finally:
-            await storage.close()
-
-    return asyncio.run(count())
+def test_a_working_model_still_resets(store) -> None:
+    result = _reset("--yes")
+    assert result.exit_code == 0, result.output
+    vectors, meta = _contents(store.db)
+    assert vectors == []
+    assert dict(meta)["embedding_policy_fingerprint"] == embedding_policy_fingerprint(_config())
 
 
-async def test_the_mcp_reset_keeps_the_vectors(session: Path, tmp_path: Path) -> None:
-    """The file can go away after the server started with it."""
+@pytest.mark.parametrize(
+    "embedding",
+    [
+        {"provider": "onnx", "model": "multilingual-e5-small"},
+        {"provider": "onnx", "model": "bge-m3", "dimension": 1024},
+        {"provider": "ollama", "model": _NAME, "dimension": 8},
+        {"provider": "none"},
+    ],
+    ids=["e5", "bge-m3", "ollama", "none"],
+)
+def test_other_models_reset_without_embedding(store, monkeypatch, embedding) -> None:
+    def unexpected(config: Any) -> Any:
+        raise AssertionError("an embedder was built")
+
+    monkeypatch.setattr("memtomem.embedding.factory.create_embedder", unexpected)
+    store.configure(embedding)
+    result = _reset("--yes")
+    assert result.exit_code == 0, result.output
+    assert "All vectors deleted" in result.output
+
+
+@pytest.mark.parametrize("command", ["embedding-reset", "init"])
+def test_files_removed_while_the_prompt_waits(store, monkeypatch, capsys, command: str) -> None:
+    import click
+
+    before = _contents(store.db)
+
+    def confirm(*_: Any, **__: Any) -> bool:
+        (store.model / "model.onnx").unlink()
+        return True
+
+    monkeypatch.setattr(click, "confirm", confirm)
+    output = _reset().output if command == "embedding-reset" else _offer_reset(store, capsys)
+    assert not (store.model / "model.onnx").exists()
+    assert "no vectors were deleted" in output and "has no model.onnx" in output
+    assert _contents(store.db) == before
+
+
+def _offer_reset(store: Any, capsys: pytest.CaptureFixture[str]) -> str:
+    """The step at which interactive ``mm init`` offers a reset, after it saved the config."""
+    from memtomem.cli.init_cmd import _maybe_offer_embedding_reset
+
+    state = {"provider": "onnx", "model": _NAME, "dimension": 384, "db_path": str(store.db)}
+    _maybe_offer_embedding_reset(state, interactive=True)
+    assert "_embedding_switch" not in state
+    return " ".join(capsys.readouterr().out.split())
+
+
+def test_init_checks_a_relative_directory_before_the_reset(store, monkeypatch, capsys) -> None:
+    """Saving leaves a relative path to the server; deleting vectors cannot."""
+    import click
+
+    (store.model / "model.onnx").unlink()
+    monkeypatch.chdir(store.model.parent)
+    store.configure({"provider": "onnx", "model": _NAME, "onnx_artifact_path": "model"})
+    monkeypatch.setattr(click, "confirm", lambda *_, **__: True)
+    before = _contents(store.db)
+    output = _offer_reset(store, capsys)
+    assert "no vectors were deleted" in output and "has no model.onnx" in output
+    assert _contents(store.db) == before
+
+
+@pytest.mark.parametrize("how", ["model.onnx missing", "unreadable", "old onnxruntime"])
+def test_the_mcp_reset_checks_again(store, monkeypatch, tmp_path: Path, how: str) -> None:
+    """The model can stop working after the server started with it."""
     from memtomem.runtime import close_components
     from memtomem.server.context import AppContext
     from memtomem.server.tools.status_config import mem_embedding_reset
 
     from .helpers import StubCtx
 
-    await _index_one_note(session, tmp_path)
-    components = await _open(_store_config(session, tmp_path))
-    try:
-        (session / "model.onnx").unlink()
-        ctx = StubCtx(AppContext.from_components(components))
-        out = await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
-        assert "no vectors were deleted" in out and "has no model.onnx" in out
-        assert (await components.storage.read_embedding_stamp_fresh())["vectors"] == 1
-    finally:
-        await close_components(components)
+    if how == "unreadable" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("needs a file mode that denies reading")
+
+    async def run() -> str:
+        components = await _open(_store_config(store.model, tmp_path))
+        try:
+            _make_unusable(store, how, monkeypatch)
+            ctx = StubCtx(AppContext.from_components(components))
+            return await mem_embedding_reset(mode="apply_current", ctx=ctx)  # type: ignore[arg-type]
+        finally:
+            await close_components(components)
+
+    before = _contents(store.db)
+    out = asyncio.run(run())
+    assert "no vectors were deleted" in out
+    assert ("onnxruntime 1.23" if how == "old onnxruntime" else "onnx_artifact_path") in out
+    assert str(tmp_path) not in out
+    assert _contents(store.db) == before
 
 
 # -- the real model ----------------------------------------------------------
