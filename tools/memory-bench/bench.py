@@ -38,7 +38,7 @@ BUILTIN_TOOLS = "Bash,Read,Edit,Write,ToolSearch,Skill"
 TIMEOUT_S = 3600  # a stuck run, not a slow machine; --run-budget is the real limit
 TEST_TIMEOUT_S = 1800
 # Raise this when a change can move a result: runs of different versions are never mixed.
-BENCH_VERSION = 3
+BENCH_VERSION = 4
 PASSED_ENV = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "TERM")
 PASSED_ENV += ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN")
 # Outside HOME, because the agent's sandbox denies all of HOME.
@@ -224,6 +224,8 @@ def agent_settings(setup: Setup, workspace: Path, scratch: Path, data: Path, ven
     # Real paths only: denying the /tmp symlink also blocks a file the shell tool itself writes,
     # and every command then reports exit code 1.
     deny = {home, str(data.resolve()), str(ROOT), shared_tmp, str(Path("/tmp").resolve())}
+    if sys.platform != "darwin":
+        deny |= set(SOCKET_DIRS)
     allow = [workspace, scratch, venv, ROOT / "python", *setup.readable]
     settings = {
         "autoMemoryEnabled": False,
@@ -405,20 +407,38 @@ def read_trace(path: Path) -> dict:
 # ── grading ───────────────────────────────────────────────────────────
 
 
-def confined(cmd: list[str], writable: list[Path]) -> list[str]:
-    """No network and no reads of HOME while the agent's code runs under the tests."""
+# Where a host keeps the sockets of its services. Docker's is as good as root, and a network
+# namespace does not cover it.
+SOCKET_DIRS = ("/run", "/tmp", "/var/tmp")
+
+
+def unix_socket_rules(reachable: list[Path]) -> str:
+    """macOS: no Unix socket but those below ``reachable`` and the name service."""
+    paths = "".join(f'(remote unix-socket (subpath "{p.resolve()}"))' for p in reachable)
+    paths += '(remote unix-socket (path-literal "/private/var/run/mDNSResponder"))'
+    return f"(deny network-outbound (remote unix-socket))(allow network-outbound {paths})"
+
+
+def confined(cmd: list[str], writable: list[Path], readable: Iterable[Path] = ()) -> list[str]:
+    """No network, no host sockets and no reads of HOME while the agent's code runs under tests.
+
+    ``readable`` names what the tests need below a hidden directory.
+    """
     if sys.platform == "darwin":
         rules = "(version 1)(allow default)(deny network-outbound (remote ip))"
         rules += '(deny file-write*)(allow file-write* (literal "/dev/null")'
         rules += "".join(f'(subpath "{p.resolve()}")' for p in writable) + ")"
         rules += '(allow network-outbound (remote ip "localhost:*"))'
-        rules += f'(deny file-read-data (subpath "{Path.home()}"))'
+        rules += f'(deny file-read-data (subpath "{Path.home()}"))' + unix_socket_rules(writable)
         return ["/usr/bin/sandbox-exec", "-p", rules, *cmd]
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise SystemExit("bubblewrap (bwrap) is needed to grade on Linux")
     args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net"]
-    args += ["--tmpfs", str(Path.home())]
+    for hidden in (*SOCKET_DIRS, str(Path.home())):
+        args += ["--tmpfs", hidden]
+    for path in readable:
+        args += ["--ro-bind-try", str(path), str(path)]
     for path in writable:
         args += ["--bind", str(path), str(path)]
     return [*args, *cmd]
@@ -437,12 +457,13 @@ def confined_server(cmd: list[str], visible: list[Path], data: Path) -> list[str
         rules += '(allow network-outbound (remote ip "localhost:*"))(deny file-read-data'
         rules += "".join(f' (subpath "{p}")' for p in hidden) + ")(allow file-read-data"
         rules += "".join(f' (subpath "{p.resolve()}")' for p in shown) + ")"
+        rules += unix_socket_rules(visible)
         return ["/usr/bin/sandbox-exec", "-p", rules, *cmd]
     args = ["bwrap", "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    for path in hidden:
+    for path in (*SOCKET_DIRS, *hidden):
         args += ["--tmpfs", str(path)]
     for path in shown:
-        args += ["--bind", str(path.resolve()), str(path)]
+        args += ["--bind-try", str(path.resolve()), str(path)]
     return [*args, *cmd]
 
 
@@ -530,7 +551,9 @@ def run_tests(
     cmd += [*repo.meta.get("pytest_args", []), *files]
     with log.open("ab") as out:
         start = out.tell()
-        _, timed_out = supervise(confined(cmd, [ws, home]), ws, env, out, out, TEST_TIMEOUT_S)
+        needs = [repo.venv(), ROOT / "python"]
+        cmd = confined(cmd, [ws, home], needs)
+        _, timed_out = supervise(cmd, ws, env, out, out, TEST_TIMEOUT_S)
     if timed_out:
         return "tests timed out"
     if not report.exists():

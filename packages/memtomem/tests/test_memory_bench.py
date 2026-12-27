@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import importlib
 import json
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -122,6 +125,34 @@ def test_agent_settings_deny_home_data_and_network(bench, tmp_path):
     assert {"WebFetch", "WebSearch"} <= set(settings["permissions"]["deny"])
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin" and not shutil.which("bwrap"), reason="needs bubblewrap"
+)
+@pytest.mark.parametrize("step", ["tests", "server"])
+def test_a_confined_step_cannot_reach_a_host_socket(bench, tmp_path, step):
+    """Docker's socket is as good as root, and closing the network does not close it."""
+    ask = ["/usr/bin/perl", "-MIO::Socket::UNIX", "-e"]
+    ask += ["exit(IO::Socket::UNIX->new(Peer => $ARGV[0]) ? 0 : 7)"]
+    # Short paths: a socket's path is limited to about 100 bytes.
+    host, own = (Path(tempfile.mkdtemp(prefix="mb", dir="/tmp")) for _ in range(2))
+    try:
+        if step == "tests":
+            wrapped = bench.confined(ask, [own])
+        else:
+            wrapped = bench.confined_server(ask, [own], tmp_path)
+        with socket.socket(socket.AF_UNIX) as outside, socket.socket(socket.AF_UNIX) as inside:
+            for server, folder in ((outside, host), (inside, own)):
+                server.bind(str(folder / "s"))
+                server.listen()
+            assert subprocess.run([*ask, str(host / "s")]).returncode == 0
+            assert subprocess.run([*wrapped, str(host / "s")]).returncode == 7
+            # A test or a server may still talk to a socket of its own.
+            assert subprocess.run([*wrapped, str(own / "s")]).returncode == 0
+    finally:
+        shutil.rmtree(host)
+        shutil.rmtree(own)
+
+
 def test_servers_do_not_inherit_the_workspace_import_path(bench, tmp_path):
     (tmp_path / "memtomem.py").write_text("raise SystemExit('the workspace copy was imported')")
     servers = {"mem": {"command": sys.executable, "env": {"KEEP": "1", "RT": "own"}}}
@@ -228,7 +259,7 @@ def graded(bench, repo, tmp_path, monkeypatch):
     )
     repo.meta |= {"url": str(source), "env": {"PYTHONPATH": "{ws}"}}
     monkeypatch.setattr(repo, "venv", lambda: Path(sys.prefix))
-    monkeypatch.setattr(bench, "confined", lambda cmd, writable: cmd)
+    monkeypatch.setattr(bench, "confined", lambda cmd, writable, readable=(): cmd)
 
     def run(patch: bytes) -> dict:
         box = tmp_path / f"box{len(list(tmp_path.glob('box*')))}"

@@ -14,7 +14,6 @@ import argparse
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
 import signal
@@ -23,6 +22,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+from bench import confined
 
 MAINTAINER = {"OWNER", "MEMBER", "COLLABORATOR"}
 DOC_SUFFIXES = {".md", ".rst", ".txt"}
@@ -358,27 +359,6 @@ def make_venv_from_setup(repo: Repo, args: argparse.Namespace) -> None:
     (repo.venv / ".ready").touch()
 
 
-def sandboxed(cmd: list[str], writable: list[Path]) -> list[str]:
-    """No network except loopback, no reads of HOME, no writes outside ``writable``."""
-    if platform.system() == "Darwin":
-        allow = "".join(f'(subpath "{p.resolve()}")' for p in writable)
-        profile = (
-            "(version 1)(allow default)(deny network-outbound (remote ip))"
-            '(allow network-outbound (remote ip "localhost:*"))'
-            f'(deny file-write*)(allow file-write* (literal "/dev/null"){allow})'
-            f'(deny file-read-data (subpath "{Path.home()}"))'
-        )
-        return ["/usr/bin/sandbox-exec", "-p", profile, *cmd]
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        raise SystemExit("bubblewrap (bwrap) is needed to run a project's tests on Linux")
-    args = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net"]
-    args += ["--tmpfs", str(Path.home())]
-    for path in writable:
-        args += ["--bind", str(path), str(path)]
-    return [*args, *cmd]
-
-
 def test_env(repo: Repo, tree: Path, box: Path) -> dict[str, str]:
     keep = {k: os.environ[k] for k in ("LANG", "LC_ALL", "USER", "LOGNAME") if k in os.environ}
     (box / "h").mkdir(exist_ok=True)
@@ -432,7 +412,7 @@ def run_tests(repo: Repo, tree: Path, box: Path, files: list[str]) -> dict[str, 
     cmd += [*repo.meta.get("pytest_args", []), *files]
     with (box / "log.txt").open("w") as log:
         proc = subprocess.Popen(
-            sandboxed(cmd, [box, tree]),
+            confined(cmd, [box, tree], [repo.box, ROOT / "python"]),
             cwd=tree,
             env=test_env(repo, tree, box),
             stdin=subprocess.DEVNULL,

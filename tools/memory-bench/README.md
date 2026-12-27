@@ -51,6 +51,7 @@ gets the same ones, one note per discussion (Amendment 4), through its own impor
 - Hidden tests are added after the agent has finished, in a separate copy, and run without network.
 - Test files, fixtures and `conftest.py` that the agent wrote are put back before grading.
 - An arm's MCP server cannot read HOME, the answers or the unpruned stores either.
+- Neither the tests nor an arm's server can reach a Unix socket of the host, such as Docker's.
 - Each result records the bench version, model, Claude Code version, arm revision and task hash. A
   run directory made with other settings is refused, not mixed in.
 - An arm whose server did not connect is an error and is run again. It never counts as a failure.
