@@ -25,7 +25,7 @@ MEMTOMEM_SMALL_HUB_REVISION: str | None = None
 # SHA-256 of both files. They are part of the embedding policy, so new weights never
 # share an index with vectors of the old ones.
 MEMTOMEM_SMALL_SHA256 = {
-    "model.onnx": "c75fb6444a0bb12525c48e789bf90a3fe0d468ec05ff8b9ef727147b73a15bda",
+    "model.onnx": "f1d8be3aa3b736de20529a10a8db037973e12c07fbe1d2509c572b5d9e0c48fb",
     "tokenizer.json": "9fb762c62954d937fcdaf57b659ba188c7a8a55073b91792f42b82d2821e5cbe",  # gitleaks:allow
 }
 # The graph uses 8-bit ``MatMulNBits``. Measured on arm64: 1.21 and older cannot open
@@ -225,7 +225,7 @@ class MemtomemSmall:
 
         In a larger batch, shorter texts are padded, and padding moves the quantized
         model's vectors a little: over 280 texts of mixed length, batches of 4 to 32
-        moved them by 0.0003 cosine on average (0.001 at most) and changed about 2% of
+        moved them by 0.0002 cosine on average (0.0006 at most) and changed about 2% of
         the five nearest neighbours. One per run was also the fastest.
         """
         yield from self.model.embed(documents, batch_size=1)
