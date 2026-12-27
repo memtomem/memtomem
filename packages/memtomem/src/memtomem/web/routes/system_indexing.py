@@ -839,6 +839,7 @@ async def add_memory(
     except MemoryScopeError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     author_notice = layout.notice(req.tags)
+    written = False  # Whether the entry may be on disk.
     entry_tags = layout.tagged(req.tags)
     retired = layout.refusal(req.content, req.title, entry_tags)
     if retired is not None:
@@ -1133,6 +1134,7 @@ async def add_memory(
                     tags=tags,
                     judged=judged,
                 )
+                written = True
                 if cancelled is not None:
                     search_pipeline.invalidate_cache()
                     raise cancelled
@@ -1234,6 +1236,12 @@ async def add_memory(
     except AppendLockError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TimeoutError as exc:
+        if layout.entry_files and written:
+            search_pipeline.invalidate_cache()
+            raise HTTPException(
+                status_code=500,
+                detail=unconfirmed_entry(target, None, "it timed out while it was indexed"),
+            ) from exc
         raise HTTPException(
             status_code=503, detail="Memory file is locked by another writer; try again."
         ) from exc

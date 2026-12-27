@@ -173,7 +173,8 @@ and the append is a commit of its own.
   the save is refused and nothing is written. So is an entry that is only a heading, which no search would find.
 - **Another program that changes the same file in the same instant is not excluded.** The locks bind memtomem's own writers. An editor
   that removes the new file after it was read back and before the old one is retired leaves neither text in the working tree. The
-  answer then names both files. Edits in a day file have the same limit.
+  answer then names both files. Edits in a day file have the same limit. A program that changes the new file while it is indexed, and
+  puts the text back before it is read back, leaves an index of the other text until the next `mm index --force`.
 - **A `.gitattributes` rule added later is not noticed until setup runs again.** Setup asks Git about the names it writes and about
   the files that are there.
 - **A memory of several chunks cannot be deleted with `mem_delete`.** Write the line to its file and index the file.

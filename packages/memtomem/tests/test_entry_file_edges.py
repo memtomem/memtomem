@@ -869,6 +869,109 @@ async def test_a_batch_stopped_by_the_marker_asks_for_a_new_key(opted_in):
     assert "with a new idempotency_key" in result and "can be sent again" not in result, result
 
 
+@every_surface
+async def test_a_timeout_after_the_write_is_not_called_a_lock(opted_in, surface):
+    cls = type(opted_in.comp.index_engine)
+
+    async def _index(self, target, **kw):
+        raise TimeoutError
+
+    opted_in.monkeypatch.setattr(cls, "index_file", _index)
+    result = await SURFACES[surface](opted_in, "Deploy on Tuesday")
+    (path,) = _memories(opted_in.tier)
+    assert str(path) in result and "locked by" not in result, result
+
+
+async def test_a_stopped_batch_says_what_an_earlier_call_saved(opted_in):
+    """Asking for a new key would save the later item a second time."""
+    from memtomem.server.tools import memory_crud
+
+    assert "Saved: [1]" in await _batch_of(opted_in, "one", "two", "three", key="k")
+    marker = opted_in.root / ".memtomem" / "shared-memory.json"
+    peek = type(opted_in.comp.storage).idempotency_peek
+    real = memory_crud._mem_add_core
+    calls = []
+
+    async def _core(**kw):
+        calls.append(kw["content"])
+        kw["batch_item"].stop = True
+        return "Error: the setup changed", None
+
+    async def _peek(self, tool, key):
+        state, stored = await peek(self, tool, key)
+        return (
+            ("pending", None) if len(calls) and stored and "PENDING" in marks else (state, stored)
+        )
+
+    marks: list[str] = []
+    assert real and marker.exists()
+    opted_in.monkeypatch.setattr(memory_crud, "_mem_add_core", _core)
+    opted_in.monkeypatch.setattr(type(opted_in.comp.storage), "idempotency_peek", _peek)
+    result = await _batch_of(opted_in, "one", "two", "new", key="k")
+    assert calls == ["one"] and "Saved: [1]" in result, result
+    assert "Not saved: [0, 2]" in result, result
+    calls.clear()
+    marks.append("PENDING")
+    result = await _batch_of(opted_in, "one", "two", "new", key="k")
+    assert "Not confirmed: [1] an earlier call" in result and "Not saved: [0, 2]" in result, result
+
+
+async def test_a_write_that_may_have_landed_marks_the_session(opted_in):
+    from memtomem.server.tools import memory_crud
+
+    marked = []
+
+    async def _mark(_app, session):
+        marked.append(session)
+
+    def _cut_off(target, *_a, **_k):
+        Path(target).write_bytes(b"## A")
+        raise OSError("disk full")
+
+    opted_in.monkeypatch.setattr(memory_crud, "mark_provenance_incomplete", _mark)
+    opted_in.monkeypatch.setattr(memory_writer, "append_entry", _cut_off)
+    result = await SURFACES["mcp_add"](opted_in, "Deploy on Tuesday")
+    assert "Look at the file" in result and marked, result
+
+
+def test_setup_asks_in_batches_and_about_names_of_any_script(repo, monkeypatch):
+    from memtomem.cli import mem_cmd
+
+    tier = repo / ".memtomem" / "memories"
+    tier.mkdir(parents=True)
+    for n in range(7):
+        (tier / f"메모 {n}.md").write_text("text\n", encoding="utf-8")
+    (repo / ".gitattributes").write_text('".memtomem/memories/메모 6.md" merge=union\n', "utf-8")
+    monkeypatch.setattr(mem_cmd, "_GIT_CHECK_BATCH", 3)
+    result = _init(*SETUP)
+    assert result.exit_code != 0 and "메모 6.md" in result.output, result.output
+
+    def _denied(_root):
+        raise PermissionError("no")
+
+    monkeypatch.setattr(mem_cmd, "_iter_audit_files_fail_closed", _denied)
+    assert _init(*SETUP).exit_code != 0
+
+
+async def test_a_quoted_author_is_nobody_without_one_in_the_header(opted_in):
+    path = opted_in.tier / "2026-01-02" / "2026-01-02-0123456789ab.md"
+    path.parent.mkdir()
+    created = "> created: 2026-01-02T03:04:05+00:00\n"
+    quoted = '> created: 2020-01-01T00:00:00+00:00\n> tags: ["ops", "author:Kim"]\n'
+    path.write_text(f"## A\n\n{created}\n{'a ' * 300}\n\n## B\n\n{quoted}\n{'b ' * 300}\n")
+    await opted_in.comp.index_engine.index_file(path)
+    rows = await opted_in.comp.storage.list_chunks_by_source(path)
+    assert any("ops" in row.metadata.tags for row in rows)
+    assert not [tag for row in rows for tag in row.metadata.tags if tag.startswith("author:")]
+
+
+def test_frontmatter_ends_where_the_chunker_ends_it():
+    from memtomem.shared_entry import entry_head
+
+    created = "> created: 2026-01-02T03:04:05+00:00"
+    assert entry_head(["---", "a: b", "---  ", "## A", "", created, ""]) == (3, 5, 6)
+
+
 async def test_the_header_of_the_file_decides_over_one_in_its_text(opted_in):
     header = '> created: 2026-01-02T03:04:05+00:00\n> tags: ["author:Jay"]\n'
     quoted = '> created: 2020-01-01T00:00:00+00:00\n> tags: ["ops", "author:Kim"]\n'

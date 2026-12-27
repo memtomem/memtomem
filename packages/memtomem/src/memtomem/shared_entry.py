@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from memtomem.chunking.markdown import _HEADING_RE, MarkdownChunker
+from memtomem.chunking.markdown import _HEADING_RE, MarkdownChunker, leading_frontmatter
 from memtomem.memory_scope import (
     NO_TEXT_REFUSAL,
     RETIRED_LINE_REFUSAL,
@@ -140,9 +140,9 @@ def entry_head(lines: list[str]) -> tuple[int, int, int]:
     """``(heading, header, end)``: where an entry file's heading and generated header are.
 
     ``heading`` is the row of its heading, or ``header`` without one. ``header`` to
-    ``end`` is the blockquote header ``memory_writer`` generates, empty when there is
-    none: only an exact creation line opens one, so a quotation the author begins
-    with is text.
+    ``end`` is the blockquote header ``memory_writer`` generates: an exact creation
+    line and the tags line below it, if any. It is empty without a creation line.
+    Any other quoted line is text, also right below the header.
     """
 
     def past_blank(at: int) -> int:
@@ -150,16 +150,15 @@ def entry_head(lines: list[str]) -> tuple[int, int, int]:
             at += 1
         return at
 
-    at = past_blank(0)
-    if at < len(lines) and lines[at] == "---" and "---" in lines[at + 1 :]:
-        # Frontmatter someone added by hand has to stay the first thing in the file.
-        at = past_blank(lines.index("---", at + 1) + 1)
-    heading = at
+    # Frontmatter someone added by hand has to stay the first thing in the file.
+    frontmatter = leading_frontmatter("\n".join(lines))
+    heading = at = past_blank(frontmatter.count("\n") if frontmatter else 0)
     if at < len(lines) and _HEADING_RE.match(lines[at]):
         at = past_blank(at + 1)
     end = at
     if at < len(lines) and CREATED_LINE_RE.fullmatch(lines[at]):
-        while end < len(lines) and lines[end].startswith(">"):
+        end += 1
+        if end < len(lines) and lines[end].startswith(TAGS_LINE):
             end += 1
     return heading, at, end
 
@@ -179,10 +178,20 @@ def stamp_entry_metadata(chunks: list[Chunk], text: str) -> None:
     author = author_tag_in(MarkdownChunker._extract_section_blockquote_tags(header)[0])
     created = MarkdownChunker._section_created_at(header)
     for chunk in chunks:
-        tags = chunk.metadata.tags
-        if author is not None:
-            tags = tuple(sorted({author, *(tag for tag in tags if author_tag_in([tag]) is None)}))
+        own = {tag for tag in chunk.metadata.tags if author_tag_in([tag]) is None}
+        tags = tuple(sorted(own if author is None else {*own, author}))
         chunk.metadata = replace(chunk.metadata, tags=tags, entry_created_at=created)
+
+
+def certainly_absent(path: Path) -> bool:
+    """Whether nothing is at ``path``, for certain."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def still_holds(written: WrittenSource, text: str) -> bool:
@@ -214,9 +223,10 @@ async def entry_confirmed(storage, source: WrittenSource, text: str, stats: Inde
     )
 
 
-def unconfirmed_entry(target: Path, stats: IndexingStats) -> str:
-    """What a save says when :func:`entry_confirmed` does not hold."""
-    cause = "; ".join(stats.errors) or "the file changed, or was not indexed"
+def unconfirmed_entry(target: Path, stats: IndexingStats | None, cause: str = "") -> str:
+    """What a save says when :func:`entry_confirmed` does not hold, or was not reached."""
+    if stats is not None:
+        cause = "; ".join(stats.errors) or "the file changed, or was not indexed"
     return (
         f"the entry was written to {target}, but it could not be confirmed as saved ({cause}). "
         "Do not send it again: look at the file, and run `mm index` on it if the entry is there."
@@ -225,6 +235,7 @@ def unconfirmed_entry(target: Path, stats: IndexingStats) -> str:
 
 #: The header ``memory_writer.format_entry_block`` puts under an entry's heading.
 #: An ``## `` line without it is part of the entry it is in.
+TAGS_LINE = "> tags: "
 CREATED_LINE_RE = re.compile(r"> created: \d{4}-\d{2}-\d{2}T[0-9:.+Z-]+")
 
 

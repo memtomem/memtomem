@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from collections.abc import Callable, Coroutine
 from datetime import datetime, timezone
@@ -40,10 +41,13 @@ from memtomem.memory_scope import (
     uses_entry_files,
 )
 from memtomem.shared_entry import (
+    TAGS_LINE,
     author_tag_in,
+    certainly_absent,
     entry_confirmed,
     entry_head,
     has_searchable_text,
+    still_holds,
 )
 from memtomem.source_provenance import (
     EXCLUDED_TARGET_DETAIL,
@@ -62,11 +66,11 @@ from memtomem.tools.memory_writer import (
     rewrite_whole_file,
 )
 
+logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from memtomem.models import Chunk, IndexingStats
     from memtomem.tools.memory_writer import JudgedSource
-
-_TAGS = "> tags: "
 
 
 def successor_text(edited: str, old: str, author_tag: str | None) -> str:
@@ -81,10 +85,10 @@ def successor_text(edited: str, old: str, author_tag: str | None) -> str:
     _, at, end = entry_head(lines)
     header = old_lines[old_at:old_end][:1] + lines[at + 1 : end] if old_at < old_end else []
     header = header or lines[at:end]
-    row = next((i for i, text in enumerate(header) if text.startswith(_TAGS)), len(header))
-    tags = MarkdownChunker._parse_tags_value("".join(header[row : row + 1])[len(_TAGS) :], [])
+    row = next((i for i, text in enumerate(header) if text.startswith(TAGS_LINE)), len(header))
+    tags = MarkdownChunker._parse_tags_value("".join(header[row : row + 1])[len(TAGS_LINE) :], [])
     if author_tag is not None and author_tag_in(tags) is None:
-        header[row : row + 1] = [_TAGS + json.dumps([*tags, author_tag], ensure_ascii=False)]
+        header[row : row + 1] = [TAGS_LINE + json.dumps([*tags, author_tag], ensure_ascii=False)]
     after = lines[end:]
     if after and after[0].strip():
         after.insert(0, "")
@@ -150,7 +154,7 @@ class EntryReplacement:
                     purge_if_excluded=True,
                     written_source=WrittenSource(source_path, pre_image.identity),
                 )
-                await self._require_retired(stats)
+                await self._require_retired(stats, WrittenSource(source_path, pre_image.identity))
                 return stats
 
             if self._deletes:
@@ -213,6 +217,15 @@ class EntryReplacement:
         """
         outcome = await settle_async_outcome("memory entry retirement", step)
         if outcome.cancelled is not None:
+            if outcome.error is not None:
+                # The caller is gone, so this is the only place that says it.
+                logger.error(
+                    "%s was being replaced or deleted when the call was cancelled, and that was "
+                    "not confirmed (%s). New file: %s. Look at them, then run `mm index` on them.",
+                    self._old,
+                    outcome.error,
+                    self.created,
+                )
             raise outcome.cancelled
         if outcome.error is not None:
             raise outcome.error
@@ -324,7 +337,7 @@ class EntryReplacement:
             # The name was taken since it was judged; that file is another writer's.
             raise RewriteRefusedError(str(exc)) from exc
         except OSError as exc:
-            if not await asyncio.to_thread(os.path.lexists, target):
+            if await asyncio.to_thread(certainly_absent, target):
                 raise RewriteRefusedError(
                     f"{target} could not be written ({exc}), so nothing was changed. Retry."
                 ) from exc
@@ -355,14 +368,17 @@ class EntryReplacement:
         for directory in (written.source_path.parent, written.source_path.parent.parent):
             fsync_dir(directory)
 
-    async def _require_retired(self, stats: IndexingStats) -> None:
-        """Raise unless the old file holds the line, and the index has nothing of it."""
+    async def _require_retired(self, stats: IndexingStats, old: WrittenSource) -> None:
+        """Raise unless the very file that was written holds the line alone, and the index
+        has nothing under the key it was stored by."""
         if stats.errors:
             raise IndexingError("; ".join(stats.errors))
         await asyncio.to_thread(self._recheck_layout)
-        if not holds_retired_line(indexer_text(await asyncio.to_thread(self._old.read_bytes))):
+        if stats.relinked_files or not await asyncio.to_thread(
+            still_holds, old, f"{RETIRED_ENTRY_LINE}\n"
+        ):
             raise IndexingError(f"{self._old} changed meanwhile")
-        if await self._storage.count_chunks_by_source(self._old):
+        if await self._storage.count_chunks_by_source(self._old, as_stored=True):
             raise IndexingError(f"the index still has the earlier text of {self._old}")
 
     def _write(self, pre_image: PreImage, base: str) -> None:
@@ -400,8 +416,9 @@ class EntryReplacement:
         at = self._chunk.metadata.start_line + self._line_shift
         # The edit can have moved the text down, below a heading of its own.
         rows.sort(key=lambda row: row.metadata.start_line)
-        before = [row for row in rows if row.metadata.start_line <= at]
-        return next(iter(before[-1:] or rows), None)
+        # The edit can have moved the text down, below a heading of its own.
+        after = [row for row in rows if row.metadata.end_line >= at]
+        return next(iter(after or rows[-1:]), None)
 
 
 def entry_replacement(

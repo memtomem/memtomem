@@ -132,7 +132,7 @@ If any item is not confirmed as saved, the result begins with `Error:`. A batch 
 line that marks a replaced file in any item is refused before anything is written.
 
 With an `idempotency_key` you can send the same batch again: what is saved already is not saved twice, for 24 hours. An item
-whose save was interrupted is reported as not saved and is not written again under that key. Look for it with `mm index` and a
+whose save was interrupted is reported as `Not confirmed` and is not written again under that key. Look for it with `mm index` and a
 search, and if it is not there, send it alone with a new key. Another batch may use the same key, because an item
 counts as repeated only at the same place with the same content.
 

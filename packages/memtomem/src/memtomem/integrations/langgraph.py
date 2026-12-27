@@ -636,6 +636,7 @@ class MemtomemStore:
             except MemoryScopeError as exc:
                 return {"error": "shared_layout_refused", "detail": str(exc)}
         author_notice = layout.notice(tags)
+        written = False  # Whether the entry may be on disk.
         tags = layout.tagged(tags)
         retired = layout.refusal(content, title, tags)
         if retired is not None:
@@ -762,6 +763,7 @@ class MemtomemStore:
                     }
                 try:
                     appended = append_entry(target, content, title=title, tags=tags, judged=judged)
+                    written = True
                 except SourceChangedError:
                     refusal = await refuse_changed_append(
                         comp.index_engine, target, judged, op="add"
@@ -804,6 +806,14 @@ class MemtomemStore:
         except AppendLockError as exc:
             return {"error": "index_blocked", "detail": f"Error: {exc}", "written": False}
         except TimeoutError:
+            if layout.entry_files and written:
+                comp.search_pipeline.invalidate_cache()
+                return {
+                    "error": "save_not_confirmed",
+                    "detail": unconfirmed_entry(target, None, "it timed out while it was indexed"),
+                    "written": True,
+                    "file": str(target),
+                }
             return {"error": "locked", "detail": f"{target} is locked by another process; retry."}
 
         # #2141: the store holds one ``Components`` — and one warmed search

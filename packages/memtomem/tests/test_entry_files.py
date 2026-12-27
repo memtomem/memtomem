@@ -409,7 +409,7 @@ async def test_a_batch_saves_each_item_on_its_own(opted_in, fails):
         assert await _texts(opted_in) == list(batch)
     else:
         # It may be on disk, and this call does not know, so it writes nothing again.
-        assert again.startswith("Error: 1 of 3 items") and "Not saved: [1]" in again, again
+        assert again.startswith("Error: 1 of 3 items") and "Not confirmed: [1]" in again, again
 
 
 async def test_batches_under_one_key_do_not_interfere(opted_in):
@@ -445,7 +445,7 @@ async def test_two_running_batches_under_one_key_write_no_item_twice(opted_in):
     go.set()
     assert (await first).startswith("Batch add complete")
     answer = await second
-    assert "Not saved: [0]" in answer and "Saved: [1]" in answer, answer
+    assert "Not confirmed: [0]" in answer and "Saved: [1]" in answer, answer
     assert await _texts(opted_in) == ["a", "b", "x"]
 
 

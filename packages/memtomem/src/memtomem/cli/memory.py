@@ -325,6 +325,7 @@ async def _add(
         except MemoryScopeError as exc:
             raise click.ClickException(str(exc)) from exc
         author_notice = layout.notice(tags)
+        written = False  # Whether the entry may be on disk.
         authored = layout.tagged(tags) or []
         retired = layout.refusal(content, title, authored)
         if retired is not None:
@@ -504,6 +505,7 @@ async def _add(
                             tags=tags,
                             judged=judged,
                         )
+                        written = True
                         if cancelled is not None:
                             raise cancelled
                     except SourceChangedError as exc:
@@ -542,6 +544,10 @@ async def _add(
             except AppendLockError as exc:
                 raise click.ClickException(str(exc)) from exc
             except TimeoutError as exc:
+                if layout.entry_files and written:
+                    raise click.ClickException(
+                        unconfirmed_entry(target, None, "it timed out while it was indexed")
+                    ) from exc
                 raise click.ClickException(
                     f"{target} is locked by another process (another server or "
                     "migrate in flight); retry."

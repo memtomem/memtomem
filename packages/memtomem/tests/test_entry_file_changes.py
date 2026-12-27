@@ -175,6 +175,95 @@ async def test_text_the_index_has_not_seen_is_not_deleted_with_the_memory(
 
 
 @surfaces
+async def test_a_note_right_below_the_header_is_text(opted_in, surface):  # noqa: F811
+    opted_in.comp.config.indexing.min_chunk_tokens = 0
+    await _mcp_add(opted_in, "# Deployment\n\nTuesday", title="A", tags=["ops"])
+    (path,) = _memories(opted_in.tier)
+    rows = await opted_in.comp.storage.list_chunks_by_source(path)
+    (chunk,) = [row for row in rows if "Tuesday" in row.content]
+    text = path.read_text(encoding="utf-8")
+    tags = next(row for row in text.splitlines() if row.startswith("> tags:"))
+    path.write_text(text.replace(f"{tags}\n\n", f"{tags}\n> a note by hand\n", 1), encoding="utf-8")
+    before = path.read_bytes()
+    assert before.count(b"by hand") == 1
+    ok, answer = await _delete(opted_in, chunk, surface)
+    assert not ok and "only deleted whole" in answer, answer
+    assert path.read_bytes() == before
+
+
+@surfaces
+async def test_an_old_file_replaced_by_a_link_is_not_called_deleted(opted_in, surface):  # noqa: F811
+    path, chunk = await _added(opted_in)
+    other = path.with_name(f"{_today()}-ffffffffffff.md")
+    other.write_bytes(RETIRED)
+    rewrite = entry_replacement_module.rewrite_whole_file
+
+    def _then_link(*args):
+        result = rewrite(*args)
+        path.unlink()
+        path.symlink_to(other)
+        return result
+
+    opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _then_link)
+    ok, answer = await _delete(opted_in, chunk, surface)
+    assert not ok and "was not confirmed" in answer, answer
+
+
+async def test_an_edit_of_a_later_section_answers_with_that_section(opted_in):  # noqa: F811
+    opted_in.comp.config.indexing.min_chunk_tokens = 0
+    await _mcp_add(opted_in, "first part\n\n### Later\n\nold text", title="A", tags=["ops"])
+    (path,) = _memories(opted_in.tier)
+    rows = await opted_in.comp.storage.list_chunks_by_source(path)
+    (chunk,) = [row for row in rows if "old text" in row.content]
+    ok, answer = await _edit(opted_in, chunk, "# Deployment\n\nTuesday", "web")
+    assert ok and "Tuesday" in answer and "first part" not in answer, answer
+
+
+@surfaces
+async def test_a_failed_write_of_unknown_outcome_is_not_called_unchanged(opted_in, surface):  # noqa: F811
+    _path, chunk = await _added(opted_in)
+
+    def _fails(*_a, **_k):
+        raise OSError("disk full")
+
+    opted_in.monkeypatch.setattr(entry_replacement_module, "append_blocks", _fails)
+    opted_in.monkeypatch.setattr(entry_replacement_module, "certainly_absent", lambda _p: False)
+    ok, answer = await _edit(opted_in, chunk, EDITED, surface)
+    assert not ok and "look at both files" in answer and "nothing was changed" not in answer
+
+
+def test_only_a_missing_path_is_certainly_absent(tmp_path, monkeypatch):
+    from memtomem.shared_entry import certainly_absent
+
+    assert certainly_absent(tmp_path / "none") and not certainly_absent(tmp_path)
+
+    def _denied(_self):
+        raise PermissionError("no")
+
+    monkeypatch.setattr(type(tmp_path), "lstat", _denied)
+    assert not certainly_absent(tmp_path / "none")
+
+
+async def test_a_cancelled_change_that_failed_is_in_the_log(opted_in, caplog):  # noqa: F811
+    import asyncio
+
+    path, chunk = await _added(opted_in)
+    loop = asyncio.get_running_loop()
+
+    def _cancel_and_fail(target, *_args):
+        loop.call_soon_threadsafe(task.cancel)
+        target.write_bytes(b"cut")
+        raise OSError("disk full")
+
+    opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _cancel_and_fail)
+    task = asyncio.ensure_future(_delete(opted_in, chunk))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    said = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any(str(path) in line and "disk full" in line for line in said), said
+
+
+@surfaces
 async def test_a_generated_header_is_no_second_part(opted_in, surface):  # noqa: F811
     """Text that begins with its own heading leaves the header a chunk of its own."""
     from memtomem.tools.memory_writer import append_entry, read_for_append

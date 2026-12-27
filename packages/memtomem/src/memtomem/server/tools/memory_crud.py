@@ -1383,17 +1383,6 @@ class _BatchItem:
     stop: bool = False
 
 
-def _is_absent(path: Path) -> bool:
-    """Whether nothing is at ``path``, for certain."""
-    try:
-        path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False
-    return False
-
-
 async def _mem_add_core(
     content: str,
     title: str | None,
@@ -1913,11 +1902,14 @@ async def _mem_add_core(
                                 await _release_idempotency_claim(app, ledger_tool, idempotency_key)
                             return (f"Error: {exc}", None)
                         except Exception as exc:
+                            from memtomem.shared_entry import certainly_absent
+
                             if layout.entry_files and not await asyncio.to_thread(
-                                _is_absent, target
+                                certainly_absent, target
                             ):
                                 # Written in part, or whole and failed at the close. The
                                 # claim stays: a retry could save the entry twice.
+                                appended_durable = True
                                 if batch_item is not None:
                                     batch_item.file = target
                                 raise IndexingError(
@@ -2269,6 +2261,10 @@ async def mem_edit(
     edit is refused with ``edit_base_mismatch``, the source text and its
     hash. Edit that text and send it back with ``base_hash``: it then
     replaces the source text verbatim.
+
+    Where a repository keeps one file per shared memory, the edited memory
+    goes to a new file with its creation time and author kept, and the old
+    file keeps one line.
 
     Editing an agent consolidation summary keeps its originals covered: the
     re-index moves their ``consolidated_into`` edges to the summary's new
@@ -2741,6 +2737,8 @@ async def mem_delete(
     the markdown file and the file is re-indexed. If that file is missing
     from disk, the chunk is removed from the index instead, as the Web UI's
     chunk delete does; the source is not written.
+    Where a repository keeps one file per shared memory, a memory is deleted
+    only whole: one part of a longer one is refused, and the answer says how.
     When source_file is given, all chunks from that file are removed from the
     index (the file itself is NOT deleted).
     When namespace is given, all chunks in that namespace are removed from the index.
@@ -2991,6 +2989,22 @@ def _batch_item_key(
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+_INTERRUPTED_ITEM = (
+    "an earlier call with this key began to save this item and did not report the end. It is still "
+    "running, or it stopped, so the item may be on disk without being indexed. It is not written "
+    "again while the key is held (24h). Run `mm index` on the shared memories and search for it "
+    "before you send it with a new key"
+)
+
+
+def _batch_saved_line(at: int, message: str, namespaces: dict[str, None], *, replay: bool) -> str:
+    """The ``Saved:`` line of an item from ``_mem_add_core``'s answer; notes its namespace."""
+    head, label = message.splitlines()[:2]
+    namespaces[label] = None
+    path = head.removeprefix("Memory added to ")
+    return f"[{at}] {path}" + (" (by an earlier call with this key)" * replay)
+
+
 async def _batch_add_entry_files(
     app: AppContext,
     entries: list[dict],
@@ -3022,15 +3036,25 @@ async def _batch_add_entry_files(
         if not value:
             skipped += 1
             continue
-        if item.stop:
-            stopped.append(at)
-            continue
-        item = _BatchItem()
         key = None
         if idempotency_key is not None:
             key = _batch_item_key(
                 project_root, idempotency_key, namespace, at, (title, value, tags)
             )
+        if item.stop:
+            # Nothing more is written. An earlier call can have saved this one.
+            state, stored = "absent", None
+            if key is not None:
+                state, stored = await app.storage.idempotency_peek(_BATCH_ITEM_LEDGER, key)
+            if stored is not None:
+                replays += 1
+                saved.append(_batch_saved_line(at, stored, namespaces, replay=True))
+            elif state == "absent":
+                stopped.append(at)
+            else:
+                uncertain.append(f"[{at}] {_INTERRUPTED_ITEM}")
+            continue
+        item = _BatchItem()
         try:
             message, stats = await _mem_add_core(
                 content=value,
@@ -3054,21 +3078,13 @@ async def _batch_add_entry_files(
         if item.file is not None and not item.confirmed:
             uncertain.append(f"[{at}] {item.file} ({message.removeprefix('Error: ')})")
         elif stats is not None or message.endswith(_REPLAY_MARKER):
-            head, label = message.splitlines()[:2]
             replay = stats is None
             replays += replay
             chunks += stats.indexed_chunks if stats else 0
-            namespaces[label] = None
-            path = head.removeprefix("Memory added to ")
-            saved.append(f"[{at}] {path}" + (" (by an earlier call with this key)" * replay))
+            saved.append(_batch_saved_line(at, message, namespaces, replay=replay))
+        elif key is not None and _idempotency_in_progress_error(key) in message:
+            uncertain.append(f"[{at}] {_INTERRUPTED_ITEM}")
         else:
-            if key is not None:
-                message = message.replace(
-                    _idempotency_in_progress_error(key),
-                    "an earlier call with this key began to save this item and did not report the "
-                    "end. It is still running, or it stopped, so the item may be on disk without "
-                    "being indexed. It is not written again while the key is held (24h)",
-                )
             unsaved.setdefault(message.removeprefix("Error: "), []).append(at)
             if item.stop:
                 stopped = unsaved[message.removeprefix("Error: ")]

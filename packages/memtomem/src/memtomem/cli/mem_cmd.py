@@ -29,6 +29,7 @@ import shutil
 import stat
 import subprocess  # nosec B404
 from dataclasses import asdict, dataclass
+from itertools import chain, islice
 from pathlib import Path
 from collections.abc import Iterator
 from typing import cast, get_args
@@ -474,6 +475,8 @@ _SAMPLE_ENTRIES = tuple(
     f".memtomem/memories/2000-01-01/{stem}-000000000000.md" for stem in _SAMPLE_STEMS
 )
 _SAMPLE_DAY_FILES = tuple(f".memtomem/memories/{stem}.md" for stem in _SAMPLE_STEMS)
+#: How many files one ``git check-attr`` is asked about.
+_GIT_CHECK_BATCH = 2000
 _SAMPLE_LOCK = ".memtomem/memories/2000-01-01/.2000-01-01-000000000000.md.lock"
 
 
@@ -514,36 +517,34 @@ def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
         questions.append(("check-ignore", _SAMPLE_LOCK, True))
     # The samples stand for the names to come. A rule can also cover some files that
     # are here already, such as those of one year.
-    entries, others = list(_SAMPLE_ENTRIES), list(_SAMPLE_DAY_FILES)
-    for path in (root / ".memtomem" / "memories").rglob("*.md"):
-        (entries if is_entry_file(path) else others).append(path.relative_to(root).as_posix())
-    names = "".join(f"{name}\0" for name in (*entries, *others))
+    tier = root / ".memtomem" / "memories"
+    entry = day = None
     try:
-        answer = _ask_git(root, "check-attr", "-z", "--stdin", "merge", stdin=os.fsencode(names))
+        here = (p for p in _iter_audit_files_fail_closed(tier) if p.suffix == ".md")
+        paths = chain(
+            (root / name for name in (*_SAMPLE_ENTRIES, *_SAMPLE_DAY_FILES)),
+            here if tier.is_dir() else (),
+        )
+        while names := list(islice(paths, _GIT_CHECK_BATCH)):
+            union = _merged_with_union(root, names)
+            entry = entry or next((p for p in names if is_entry_file(p) and p not in union), None)
+            day = day or next((p for p in names if not is_entry_file(p) and p in union), None)
     except OSError as exc:
         return unasked.format(exc)
-    if answer.returncode != 0:
-        return unasked.format(_git_failure(answer))
-    # ``path NUL attribute NUL value NUL``, for each path.
-    fields = answer.stdout.split(b"\0")
-    union = {
-        os.fsdecode(fields[i]) for i in range(0, len(fields) - 2, 3) if fields[i + 2] == b"union"
-    }
-    day = next((name for name in others if name in union), None)
     if day is not None and not _has_rule(
         _rule_file_bytes(root, ".gitattributes"), _WIDE_UNION_RULE
     ):
         return (
             "Git merges shared day files with `merge=union`, which mixes the entries of two "
             "branches without a conflict. Remove the rule that covers them; `git check-attr "
-            f"merge -- {day}` shows what Git uses."
+            f"merge -- {day.relative_to(root).as_posix()}` shows what Git uses."
         )
-    entry = next((name for name in entries if name not in union), None)
     if state[".gitattributes"] and entry is not None:
         return (
             "Git does not merge shared memory with `merge=union`. Another rule in a "
             ".gitattributes file, or in .git/info/attributes, overrules the one in "
-            f".gitattributes. `git check-attr merge -- {entry}` shows what Git uses."
+            f".gitattributes. `git check-attr merge -- {entry.relative_to(root).as_posix()}` "
+            "shows what Git uses."
         )
     for command, name, wanted in questions:
         try:
@@ -609,6 +610,19 @@ def _write_entry_files_setup(root: Path) -> None:
             f"  Commit .memtomem/{SHARED_MEMORY_MARKER}, .gitignore and .gitattributes. After "
             "cloning, each teammate runs `mm mem init --scope project_shared` once."
         )
+
+
+def _merged_with_union(root: Path, paths: list[Path]) -> set[Path]:
+    """Those of ``paths`` that Git merges with ``merge=union``. ``OSError`` without an answer."""
+    names = b"".join(os.fsencode(p.relative_to(root).as_posix()) + b"\0" for p in paths)
+    answer = _ask_git(root, "check-attr", "-z", "--stdin", "merge", stdin=names)
+    if answer.returncode != 0:
+        raise OSError(_git_failure(answer))
+    # ``path NUL attribute NUL value NUL``, for each path in turn.
+    values = answer.stdout.split(b"\0")[2::3]
+    if len(values) != len(paths):
+        raise OSError("git check-attr did not answer for every file")
+    return {p for p, value in zip(paths, values, strict=True) if value == b"union"}
 
 
 def _ask_git(root: Path, *args: str, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
