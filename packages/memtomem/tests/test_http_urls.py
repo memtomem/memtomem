@@ -299,6 +299,29 @@ def test_mm_status_does_not_show_a_password_that_ends_the_host_early(
     assert not shown(result.output + caplog.text)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("http://[fe80::1%이더넷]/v1", id="zone"),
+        pytest.param("https://h.example/" + "한" * 7400 + "/v1", id="over-long"),
+        pytest.param("https://h.example/\ud800/v1", id="surrogate"),
+    ],
+)
+def test_mm_status_reports_a_base_url_that_cannot_be_read(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    import json
+
+    _write_config(tmp_path, monkeypatch)
+    path = tmp_path / ".memtomem" / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["embedding"] |= {"provider": "openai", "base_url": url}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    result = CliRunner().invoke(cli, ["status"])
+    assert result.exit_code == 0, result.output
+    assert "  - embedding (openai) -> an unreadable URL: sends note text" in result.output
+
+
 def test_other_httpx_records_are_left_as_they_are(request_log) -> None:
     logger = logging.getLogger("httpx")
     logger.info("Attempt %d: %s", 2, "retrying")
