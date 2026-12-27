@@ -27,6 +27,7 @@ from memtomem.config import (
     environment_without_indexing_fields,
     memory_dir_kind,
     persistence_suffix,
+    rejected_embedding_files,
     rejected_section_error,
     rejected_sections,
     UnusableConfigFileError,
@@ -43,7 +44,12 @@ from memtomem.embedding.identity import (
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
-from memtomem.errors import ConfigError, RetryableError, TransactionOwnedError
+from memtomem.errors import (
+    ConfigError,
+    EmbeddingPolicyChangedError,
+    RetryableError,
+    TransactionOwnedError,
+)
 from memtomem.search.reranker.factory import create_reranker, load_reranker
 from memtomem.secret_masking import mask_secrets
 from memtomem.storage.base import WRITER_WAIT_S
@@ -1370,7 +1376,9 @@ async def remove_memory_dir(
     send the resolved path (#2539).
 
     While an environment variable sets the list, the route answers 409 and
-    changes nothing (#4451).
+    changes nothing (#4451). While a variable sets ``read_only_memory_dirs``,
+    the saved entries it replaces count too, and a removal whose remaining
+    directories overlap one of them is refused with 409 (#4509).
     """
     sys_mod = _sys()
     hr = getattr(sys_mod, "_hot_reload", _hot_reload)
@@ -1424,6 +1432,11 @@ async def remove_memory_dir(
                     raise HTTPException(status_code=404, detail="Directory not in memory_dirs")
                 if len(new_dirs) == 0:
                     raise HTTPException(status_code=400, detail="Cannot remove last memory_dir")
+                # A removal saves the remaining list in use, so every surviving
+                # entry must still be disjoint from any hidden protection (#4509).
+                _refuse_overlap_hidden_by_env(
+                    [resolve_path(Path(p).expanduser()) for p in new_dirs]
+                )
 
                 snapshot = _ConfigSnapshot(config, {"indexing": {"memory_dirs"}})
                 config.indexing.memory_dirs = new_dirs
@@ -1749,7 +1762,9 @@ async def memory_dirs_status(
 
 
 @router.get("/embedding-status", response_model=EmbeddingStatusResponse)
-async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusResponse:
+async def get_embedding_status(
+    request: Request, storage=Depends(get_storage)
+) -> EmbeddingStatusResponse:
     # ``stored_embedding_info`` reads the writer synchronously; wait for
     # another task's transaction first, with no ``await`` before the read (#3182).
     await wait_for_writer(storage, detail=WRITER_BUSY_READ_DETAIL)
@@ -1790,6 +1805,13 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
 
     # Only the reset dialog needs the raw count, including orphan vectors.
     vector_count = await embedding_vector_count(storage)
+    # Read both after the last ``await``: a reset may have cleared the record
+    # meanwhile, and a reload may have replaced the config.
+    mismatch = getattr(storage, "embedding_mismatch", None)
+    if mismatch is None:
+        # The stamp read above may be the one that reset replaced.
+        return EmbeddingStatusResponse(has_mismatch=False, coverage=coverage_out)
+    config = request.app.state.config
     return EmbeddingStatusResponse(
         has_mismatch=True,
         dimension_mismatch=mismatch["dimension_mismatch"],
@@ -1803,8 +1825,13 @@ async def get_embedding_status(storage=Depends(get_storage)) -> EmbeddingStatusR
             }
         ),
         configured=EmbeddingConfigInfo(**mismatch["configured"]),
-        missing_setting=missing_identity_setting(
-            mismatch["configured"].get("provider"), mismatch["configured"].get("model")
+        # What the reset route judges now, not what the store was opened with:
+        # a hot reload replaces the config and leaves both the record and the
+        # embedder alone (#4458).
+        rejected_config=rejected_embedding_files(config),
+        missing_setting=missing_identity_setting(config.embedding.provider, config.embedding.model),
+        restart_required=_config_left_live_embedder(
+            config, getattr(request.app.state, "live_embedding_identity", None)
         ),
         changed_while_open=bool(mismatch.get("changed_while_open")),
         coverage=coverage_out,
@@ -1827,6 +1854,7 @@ def _component_for(
     model: str | None,
     holder: object | None,
     enabled: bool,
+    artifact_path: str = "",
 ) -> ModelComponent:
     """Build a ``ModelComponent`` snapshot for one lazy loader.
 
@@ -1837,6 +1865,7 @@ def _component_for(
     """
     from memtomem.embedding.aliases import approx_size_mb, resolve_embedder_id
     from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
+    from memtomem.embedding.memtomem_small import loads_from_directory
     from memtomem.embedding.readiness import model_snapshot_present
 
     if not enabled or provider not in _INTROSPECTABLE_PROVIDERS or holder is None:
@@ -1851,7 +1880,7 @@ def _component_for(
     if fastembed_id:
         try:
             cache_dir = resolve_fastembed_cache_dir()
-            cache_present = model_snapshot_present(cache_dir, fastembed_id)
+            cache_present = model_snapshot_present(cache_dir, fastembed_id, artifact_path)
         except Exception:
             # Resolving the cache dir or stat'ing it should never raise in
             # practice; fall through to ``cache_present=False`` so the
@@ -1871,7 +1900,8 @@ def _component_for(
     elif load_error:
         state = "error"
     elif loading:
-        state = "downloading" if not cache_present else "loading"
+        local = loads_from_directory(fastembed_id or "", artifact_path)
+        state = "loading" if cache_present or local else "downloading"
     else:
         state = "cold"
 
@@ -1906,6 +1936,7 @@ async def get_model_readiness(
         model=emb_cfg.model,
         holder=embedder,
         enabled=True,
+        artifact_path=getattr(emb_cfg, "onnx_artifact_path", ""),
     )
 
     # Reranker: lives on the SearchPipeline. ``app.state.search_pipeline``
@@ -1926,6 +1957,18 @@ async def get_model_readiness(
     )
 
 
+def _config_left_live_embedder(config, live: EmbeddingIdentity | None) -> bool:
+    """Whether the reset route would refuse because the config was reloaded."""
+    if live is None:
+        return False
+    try:
+        return not EmbeddingIdentity.from_config(config.embedding).same_vectors_as(live)
+    except (OSError, RuntimeError, ValueError):
+        # The artifact's manifest or its path cannot be read (``RuntimeError``:
+        # a symlink loop on Python 3.12). The status still has to answer.
+        return False
+
+
 def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: EmbeddingIdentity) -> str:
     if configured.same_model_as(live):
         difference = (
@@ -1937,8 +1980,8 @@ def _live_embedder_differs_detail(configured: EmbeddingIdentity, live: Embedding
             f"The configuration now selects {configured}, but this server still embeds with {live}."
         )
     return (
-        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`;"
-        " if it then reports an embedding mismatch, run the reset there."
+        f"Embedding reset refused; nothing was changed. {difference} Restart `mm web`,"
+        " then compare the configuration with the stored settings."
     )
 
 
@@ -1983,13 +2026,16 @@ async def reset_embedding(
         raise HTTPException(
             status_code=409, detail=_live_embedder_differs_detail(identity, live_identity)
         )
-    await storage.reset_embedding_meta(
-        dimension=identity.dimension,
-        provider=identity.provider,
-        model=identity.model,
-        policy_fingerprint=identity.policy_fingerprint,
-        max_sequence_tokens=config.embedding.max_sequence_tokens,
-    )
+    try:
+        await storage.reset_embedding_meta(
+            dimension=identity.dimension,
+            provider=identity.provider,
+            model=identity.model,
+            policy_fingerprint=identity.policy_fingerprint,
+            max_sequence_tokens=config.embedding.max_sequence_tokens,
+        )
+    except EmbeddingPolicyChangedError as exc:
+        raise HTTPException(status_code=409, detail=exc.public_message or str(exc)) from exc
     # The check above ignores spelling (the provider's case); searches compare
     # the stamp verbatim, so the live embedder takes the spelling just stamped.
     # The vectors are already gone here, so a missing embedder must not fail the reset.

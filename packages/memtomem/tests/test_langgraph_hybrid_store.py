@@ -1133,3 +1133,11 @@ def test_items_storage_layout_carries_no_tier(store):
         "into that key means one database addresses rows per tier, which is "
         "the shape the hoisted gate cannot cover."
     )
+
+
+def test_a_japanese_query_matches_items_as_typed(tmp_path):
+    """``item_fts`` holds each text as written, so Core's character pairs are not used."""
+    with MemtomemHybridStore(tmp_path / "ja.db") as store:
+        store.put(("n",), "long", {"text": "設定方法の一覧"})
+        store.put(("n",), "short", {"text": "設定"})
+        assert [item.key for item in store.search((), query="設定方法")] == ["long"]
