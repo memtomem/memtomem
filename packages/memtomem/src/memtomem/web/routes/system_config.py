@@ -50,12 +50,10 @@ from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.sqlite_helpers import (
     RootMatchCache,
     fold_path_form,
-    norm_dir_prefix,
     norm_path,
     resolve_path,
     resolved_spelling,
-    resolves_under_any_root,
-    root_relative_path,
+    roots_overlap,
 )
 from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
@@ -1041,19 +1039,6 @@ def _refuse_if_env_sets_memory_dirs() -> None:
     )
 
 
-def _roots_overlap(one: Path, other: Path) -> bool:
-    """Whether either directory contains the other, or both are the same one.
-
-    A directory that does not exist yet has no identity to compare, so the
-    comparison of ``check_read_only_roots_disjoint`` is asked too. It still
-    knows an existing parent under another case (#2499).
-    """
-    if resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one]):
-        return True
-    a, b = norm_dir_prefix(one), norm_dir_prefix(other)
-    return root_relative_path(a, b) is not None or root_relative_path(b, a) is not None
-
-
 def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None:
     """Refuse a new writable root that overlaps a ``read_only_memory_dirs`` entry.
 
@@ -1064,7 +1049,7 @@ def _refuse_protected_overlap(resolved: Path, protected: Iterable[Path]) -> None
     case.
     """
     for entry in protected:
-        if _roots_overlap(resolved, entry):
+        if roots_overlap(resolved, entry):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1110,7 +1095,7 @@ def _refuse_overlap_hidden_by_env(writable: Iterable[Path]) -> None:
         ) from exc
     for root in writable:
         for entry in hidden:
-            if _roots_overlap(root, entry):
+            if roots_overlap(root, entry):
                 raise HTTPException(
                     status_code=409,
                     detail=(
