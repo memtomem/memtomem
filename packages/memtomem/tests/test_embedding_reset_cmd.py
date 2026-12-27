@@ -516,6 +516,7 @@ def test_apply_current_refuses_a_rejected_embedding_section(
     assert f"[embedding] in {label}" in result.stderr
     assert "dimension=384" in result.stderr
     assert "no vectors were deleted" in result.stderr
+    assert "do not reset. Otherwise run this command again" in result.stderr
     # The generic ConfigError hint names config.json and ``mm init``; neither
     # repairs a fragment.
     assert "Hint:" not in result.stderr

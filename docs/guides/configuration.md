@@ -583,7 +583,10 @@ those settings may not be the ones you wrote. A server still running on a valid 
 loaded before the file broke applies that one. Restart the MCP server and `mm web` after fixing
 the file. A file in `config.d` that cannot be used refuses even if it was not about embeddings,
 because its content is unknown; fix or remove it. A missing `config.json` does not refuse.
-`mm embedding-reset --mode status` keeps working and names the file and the reason.
+`mm embedding-reset --mode status` keeps working and names the file and the reason. While a file is
+left out, the indexing errors, `mem_status`, `mem_watchdog` and the Web UI banner name it instead
+of a reset. If fixing it restores the stored
+settings, restart any running server and do not reset: the vectors are valid.
 
 Saving a setting refuses too while `config.json` cannot be used, or while one of its sections is not
 an object, and leaves the file as it is. See [Saving over a broken file](#saving-over-a-broken-file).
@@ -591,10 +594,10 @@ an object, and leaves the file as it is. See [Saving over a broken file](#saving
 A process that was already running when another process changed the store's embedding settings
 finds out in one of two ways. A search that is checked against the store says so in its own
 notice. A refused vector write is recorded: from then on the process's status, indexing and
-banner messages say the stored settings changed while it was running. Do not reset from that
-process: a reset applies the settings it is running with and deletes the vectors built since. Run
-`uv run mm embedding-reset` in a shell to see the stored settings next to the configuration, make
-them agree, and restart that process.
+banner messages say the stored settings changed while it was running. A reset from that process
+is refused and changes nothing, because it would apply the settings it is running with and delete
+the vectors built since. Run `uv run mm embedding-reset` in a shell to see the stored settings next
+to the configuration, make them agree, and restart that process.
 
 To resolve it, pick **one** of:
 
@@ -697,8 +700,8 @@ To resolve it, pick **one** of:
 > - If it is embedding a file, it holds that file's lock. `mm index --force`
 >   gives up on the file after 10 seconds, indexes the others and exits with
 >   status 1. Run it again once the process has stopped.
-> - A reset started from it switches the store back to the old model and
->   deletes the new vectors.
+> - A reset started from it is refused, because it would switch the store back
+>   to the old model and delete the new vectors.
 
 `mem_status` emits a `warnings[]` array entry with this schema when a
 mismatch is detected:
@@ -828,6 +831,28 @@ The rebuild holds the store's write lock while it runs (about 9 seconds for 72,0
 `unicode61` and 54 seconds with `kiwipiepy` on one machine); other processes' writes wait for it
 and can fail if it takes longer than their timeout. It also discards FTS5 settings stored in the
 table by hand, such as a custom `rank`.
+
+### Japanese and Chinese text in the keyword index
+
+Japanese and Chinese are written without spaces, and `unicode61` reads a run of their characters
+as one word. The keyword index therefore stores such a run as overlapping pairs of characters:
+`東京都の人口` is found by `人口`, by `東京都` and by a whole question that shares pairs with it.
+Latin words written against such a run, as in `Redis設定`, are indexed as words of their own.
+
+- A chunk with at least as many Hangul characters as Japanese and Chinese ones is indexed as before.
+  A longer Japanese or Chinese phrase inside it is found only from its first character.
+- File names are matched as before: a query has to start the way the name, or a word of it, starts.
+- A query adds at most 256 such terms. A pasted page matches on its beginning.
+- A store set to `kiwipiepy` is not affected.
+
+Chunks indexed by memtomem 0.8.0 or earlier keep their old form until they change or the keyword
+index is rebuilt. Until then a query still matches them as typed, but most Japanese and Chinese
+questions miss them. They can also drop out of a result they were in: when another chunk holds every
+word of the query, chunks that hold only some of them are left out, and a newly indexed chunk can now
+be that one. Status does not report this. To bring the whole store up to date,
+upgrade every process that opens it, then follow the rebuild steps under
+[Prefix index of the keyword table](#prefix-index-of-the-keyword-table), with `unicode61`.
+The keyword index grows: 2,000 Japanese and 2,000 Chinese paragraphs took about 2.3 times the space.
 
 ## Query Expansion
 
@@ -995,9 +1020,12 @@ Two rules are worth knowing before you set it:
   Adding an overlapping directory in the Web UI is refused with HTTP 409.
   While an environment variable replaces the protected list, the saved
   entries it hides count too, for the new directory and for every other
-  one the save would write. If the saved protected list cannot be read
-  without the variable, for example because it already overlaps a saved
-  memory directory, every add is refused. The check covers only this
+  one the save would write. Removing a directory whose remaining list
+  would save an overlap is refused the same way; removing the
+  overlapping directory itself stays allowed when nothing left overlaps.
+  If the saved protected list cannot be read without the variable, for
+  example because it already overlaps a saved memory directory, every
+  add or remove is refused. The check covers only this
   overlap, not whether the rest of the configuration loads. A
   `MEMTOMEM_INDEXING` value is checked with only its `read_only_memory_dirs`
   key removed, so unsetting the whole variable can still give a different
