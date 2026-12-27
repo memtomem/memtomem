@@ -168,6 +168,12 @@ class EmbeddingConfig(ConfigModel):
             embeddinggemma2_contract_error,
             is_embeddinggemma2,
         )
+        from memtomem.embedding.memtomem_small import (
+            MEMTOMEM_SMALL_DIMENSION,
+            MEMTOMEM_SMALL_MAX_TOKENS,
+            is_memtomem_small,
+            memtomem_small_contract_error,
+        )
         from memtomem.embedding.profiles import e5_contract_error, is_bge_m3, is_e5
 
         auto_selected = self.provider.lower() == "onnx" and not self.model
@@ -196,8 +202,24 @@ class EmbeddingConfig(ConfigModel):
             error = embeddinggemma2_contract_error(self.model, self.dimension, self.onnx_variant)
             if error:
                 raise ValueError(error)
-        if self.onnx_variant == "fp32" and self.onnx_artifact_path:
-            raise ValueError("onnx_artifact_path is only used for explicit quantized variants")
+        small = self.provider.lower() == "onnx" and is_memtomem_small(self.model)
+        if small:
+            for key, value in {
+                "dimension": MEMTOMEM_SMALL_DIMENSION,
+                "max_sequence_tokens": MEMTOMEM_SMALL_MAX_TOKENS,
+            }.items():
+                if key not in self.model_fields_set:
+                    object.__setattr__(self, key, value)
+            error = memtomem_small_contract_error(
+                self.model, self.dimension, self.max_sequence_tokens, self.onnx_variant
+            )
+            if error:
+                raise ValueError(error)
+        if self.onnx_variant == "fp32" and self.onnx_artifact_path and not small:
+            raise ValueError(
+                "onnx_artifact_path is only used for explicit quantized variants "
+                "and memtomem-embed-small"
+            )
         if self.onnx_variant != "fp32":
             if self.provider.lower() != "onnx" or not (is_e5(self.model) or is_bge_m3(self.model)):
                 raise ValueError("quantized CPU profiles support ONNX E5-small and BGE-M3 only")
@@ -248,6 +270,7 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
     provider = config.provider.strip().lower() or "none"
     if provider == "onnx":
         from memtomem.embedding.embeddinggemma import embeddinggemma2_policy, is_embeddinggemma2
+        from memtomem.embedding.memtomem_small import is_memtomem_small, memtomem_small_policy
         from memtomem.embedding.profiles import (
             E5_REVISION,
             E5_TOKENIZER_SHA256,
@@ -260,6 +283,8 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
             extra = f":e5={E5_REVISION}:tokenizer={E5_TOKENIZER_SHA256}:mean:l2:query-passage:v1"
         elif is_embeddinggemma2(config.model):
             extra = embeddinggemma2_policy()
+        elif is_memtomem_small(config.model):
+            extra = memtomem_small_policy()
         variant = getattr(config, "onnx_variant", "fp32")
         if variant != "fp32":
             extra += f":{variant}:{variant_identity(config.onnx_artifact_path)}"
@@ -282,21 +307,23 @@ def stored_policy_variant_conflict(
     vectors, and a backfill never writes one. Callers check only stores that
     hold vectors; an empty store has nothing to protect.
 
-    EmbeddingGemma 2 is compared whole instead. Every policy written for its
-    vectors names the pinned revision and prompts, so any other policy means
-    the vectors came from somewhere else.
+    EmbeddingGemma 2 and memtomem's own small model are compared whole instead.
+    Every policy written for their vectors names the pinned files and prompts, so
+    any other policy means the vectors came from somewhere else.
     """
     from memtomem.embedding.embeddinggemma import is_embeddinggemma2
+    from memtomem.embedding.memtomem_small import MEMTOMEM_SMALL_MODEL, is_memtomem_small
     from memtomem.embedding.profiles import CPU_VARIANTS, variant_identity
 
     quantized = frozenset(CPU_VARIANTS[1:])
     policy = stored_policy or ""
-    if rebuilt.provider.strip().lower() == "onnx" and is_embeddinggemma2(rebuilt.model):
+    small = is_memtomem_small(rebuilt.model)
+    if rebuilt.provider.strip().lower() == "onnx" and (small or is_embeddinggemma2(rebuilt.model)):
         if policy == embedding_policy_fingerprint(rebuilt):
             return None
         return (
             f"the stored vectors (policy {policy!r}) were not built with this version's "
-            "embeddinggemma-2 files and prompts, so they cannot be reused; configure the model you "
+            f"{MEMTOMEM_SMALL_MODEL if small else 'embeddinggemma-2'} files and prompts, so they cannot be reused; configure the model you "
             "want, run apply_current, which deletes the stored vectors, then "
             "'mm index --force <path>' to re-embed"
         )
@@ -2460,16 +2487,35 @@ def _rejected_sections(config: object, section: str) -> list[str]:
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
         if entry.section in (None, section):
-            name = Path(entry.path).name
-            label = f"config.d/{name}" if entry.layer == "config.d" else name
             prefix = "" if entry.section is None else f"[{section}] in "
-            lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
+            lines.append(scrub_text(f"{prefix}{_config_file_label(entry)}: {entry.error}"))
     return lines
+
+
+def _config_file_label(entry: ConfigLoadDiagnostic) -> str:
+    """The file's name without its directory."""
+    name = Path(entry.path).name
+    return f"config.d/{name}" if entry.layer == "config.d" else name
 
 
 def rejected_embedding_sections(config: object) -> list[str]:
     """One line per file whose embedding settings could not be used."""
     return _rejected_sections(config, "embedding")
+
+
+def rejected_embedding_files(config: object) -> list[str]:
+    """The files :func:`rejected_embedding_sections` lists, by name only.
+
+    For advice that travels further than the diagnostics do: a reason can quote
+    the rejected value, and ``mm config show`` gives it (#4458).
+    """
+    return list(
+        dict.fromkeys(
+            scrub_text(_config_file_label(entry))
+            for entry in getattr(config, "load_diagnostics", ())
+            if entry.section in (None, "embedding")
+        )
+    )
 
 
 def incomplete_embedding_identity_reason(config: object) -> str | None:
@@ -2567,7 +2613,8 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
         return (
             "Embedding reset refused; no vectors were deleted. Part of the config could not be "
             f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
-            f"Fix each file named here, then {after_fix}."
+            "Fix each file named here. If that restores the stored settings, restart any "
+            f"running server and do not reset. Otherwise {after_fix}."
         )
     incomplete = incomplete_embedding_identity_reason(config)
     if incomplete is not None:

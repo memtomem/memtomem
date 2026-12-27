@@ -389,17 +389,21 @@ class TestUnsureLinksNothing:
         assert _UNATTRIBUTED in caplog.text
 
     @pytest.mark.asyncio
-    async def test_an_attribution_error_completes_the_keyed_share(self, stack, monkeypatch):
+    async def test_an_attribution_error_completes_the_keyed_share(self, stack, monkeypatch, caplog):
         # The copy is on disk and indexed by then; an error result, or a
         # released claim, would let a retry append it a second time.
         comp, _, ctx = stack
 
-        async def boom(app, chunk_id):
+        async def boom(app, chunk_id, **kwargs):
             raise RuntimeError("store read failed")
 
         monkeypatch.setattr(_append_target, "resolve_chunk", boom)
         source = await _source(comp, "zqboom copy body for the link.")
-        first = await _share(ctx, source, idempotency_key="k-share-boom")
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            first = await _share(ctx, source, idempotency_key="k-share-boom")
+        # The share swallows any error here, so check that it was this one.
+        (record,) = [r for r in caplog.records if "could not attribute" in r.getMessage()]
+        assert "store read failed" in str(record.exc_info[1])
         replay = await mem_agent_share(
             chunk_id=str(source.id),
             target=SHARED_NAMESPACE,
