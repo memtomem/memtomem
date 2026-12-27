@@ -105,6 +105,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   (768 dimensions). The default stays `multilingual-e5-small`. An existing index has to be
   reset, which deletes its vectors, and then force re-indexed.
 
+- **`memtomem-embed-small`, memtomem's own small multilingual embedding model, can be selected
+  on ONNX.** It is about 48 MB with 384 dimensions and is not published for download yet: set
+  `embedding.model=memtomem-embed-small` and point `embedding.onnx_artifact_path` at a local
+  directory with its `model.onnx` and `tokenizer.json`, which are checked against pinned
+  checksums. The default stays `multilingual-e5-small`. An existing index has to be reset, which
+  deletes its vectors, and then force re-indexed.
+
 ### Changed
 
 - **A question finds the notes that each hold part of its answer when keyword search runs alone.**
@@ -195,6 +202,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
+
+- **`mm embedding-reset` reads the settings the way indexing does.** A `config.d` fragment that
+  fits only the selected model's chunk budget was dropped, so a reset could delete the vectors
+  under settings that indexing then refused, or write folders into `config.json` that the
+  fragment had turned off. `--mode apply-current` now also stops, with nothing deleted, when
+  the chunk settings do not fit the model.
 
 - **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
   `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
