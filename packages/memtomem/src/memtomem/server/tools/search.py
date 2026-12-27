@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -36,7 +37,7 @@ from memtomem.server.formatters import (
 )
 from memtomem.server.helpers import _announce_dim_mismatch_once
 from memtomem.server.tool_registry import register
-from memtomem.server.tools._id_access import not_found, resolve_chunk
+from memtomem.server.tools._id_access import caller_boundary, not_found, resolve_chunk
 from memtomem.services.search_service import (
     InvalidRrfWeightError,
     InvalidTemporalBoundError,
@@ -294,13 +295,15 @@ async def mem_search(
     return output
 
 
-def _expand_visibility_spec(app: Any) -> dict[str, Any]:
+def _expand_visibility_spec(app: Any, project_context_root: Path | None) -> dict[str, Any]:
     """The visibility axes ``mem_expand`` reads neighbours under.
 
     One value, consumed twice: :func:`_expand_visibility_predicate` builds the
     Python screen from it, and ``storage.get_context_windows`` takes it as
     keyword arguments to count the same rows in SQL. Deriving them separately
     is how the two would drift.
+
+    ``project_context_root`` is the boundary the anchor was screened with.
     """
     config = app.config.search
     system_prefixes = tuple(config.system_namespace_prefixes or ())
@@ -308,7 +311,7 @@ def _expand_visibility_spec(app: Any) -> dict[str, Any]:
         "ns_filter": NamespaceFilter.parse(None, system_prefixes=system_prefixes),
         "system_prefixes": system_prefixes,
         "scope_filter": None,
-        "project_context_root": _resolve_project_context_root(app),
+        "project_context_root": project_context_root,
         "as_of_unix": int(time.time()),
     }
 
@@ -378,12 +381,13 @@ async def mem_expand(
     except (ValueError, TypeError):
         return f"Error: invalid chunk ID format: {chunk_id}"
 
-    chunk = await resolve_chunk(app, uid)
+    boundary = caller_boundary(app)
+    chunk = await resolve_chunk(app, uid, boundary=boundary)
     if chunk is None:
         return not_found(chunk_id)
 
     source_file = chunk.metadata.source_file
-    spec = _expand_visibility_spec(app)
+    spec = _expand_visibility_spec(app, boundary)
     # The neighbours are read after the anchor; storage leaves out any row a
     # redaction hold withholds at that read, so one committed in between stops
     # at the anchor already read while it was readable (#2777). The flag stays
