@@ -146,7 +146,7 @@ Everywhere else (a repository without this setup, and the `user` and `project_lo
 ### Undoing with git revert
 
 `git revert` of a commit that saved, edited or deleted a memory works, and so does reverting that revert or a
-merge commit. Index afterwards. Five cases need care:
+merge commit. Index afterwards. Six cases need care:
 
 - **The branch was already squash-merged.** Reverting the commit on that branch and merging it again takes nothing
   back, and Git does not say so. Revert the squash commit on the main branch, or delete the memories with
@@ -157,6 +157,8 @@ merge commit. Index afterwards. Five cases need care:
   the one you do not want.
 - **Two people had deleted it, and you revert one delete.** The memory comes back, although the other delete stands. Delete it again
   if it should be gone.
+- **Somebody had cherry-picked the commit you revert.** After both branches are merged, the memories of that commit are
+  still there, without a conflict. Revert it on the main branch as well, or delete the memories.
 - **A memory deleted on main, whose branch was squash-merged again afterwards.** The file then holds the text and the line that hides
   it. Reverting the delete raises no conflict, and Git may say there is nothing to commit, but the memory stays hidden. `mm index`
   reports `Still holds text: 1 replaced shared memory`, and `mm mem init --scope project_shared`, run again, lists the
