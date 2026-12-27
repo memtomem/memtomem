@@ -246,7 +246,7 @@ async def test_retryable_rescan_failure_is_bounded(small_queue, components, memo
 async def test_rescan_skips_a_root_removed_after_the_drop(components, memory_dir, tmp_path):
     watcher = FileWatcher(components.index_engine, components.config.indexing, debounce_ms=50)
     watcher._note_overflow(memory_dir / "dropped.md")
-    assert set(watcher._rescan_due) == {memory_dir}
+    assert set(watcher._rescan_due) == {str(memory_dir)}
     other = tmp_path / "other"
     other.mkdir()
     await watcher.reconfigure(
@@ -313,7 +313,7 @@ async def test_drop_during_a_walk_marks_the_root_again(components, memory_dir):
     watcher._note_overflow(memory_dir / "early.md")
     with mock.patch.object(components.index_engine, "index_path", walk):
         await watcher._rescan_overflowed_roots(set())
-        assert set(watcher._rescan_due) == {memory_dir}
+        assert set(watcher._rescan_due) == {str(memory_dir)}
         await watcher._rescan_overflowed_roots(set())
 
     assert walks == 2
@@ -331,7 +331,7 @@ async def test_drop_maps_to_the_most_specific_root(components, memory_dir):
     watcher._note_overflow(nested / "a.md")
     watcher._note_overflow(memory_dir / "b.md")
 
-    assert watcher._rescan_due == {nested: 1, memory_dir: 1}
+    assert watcher._rescan_due == {str(nested): 1, str(memory_dir): 1}
 
 
 async def test_only_the_first_drop_per_root_warns(components, memory_dir, caplog):
@@ -343,7 +343,7 @@ async def test_only_the_first_drop_per_root_warns(components, memory_dir, caplog
     drops = [r for r in caplog.records if "queue full" in r.getMessage()]
     assert [r.levelno for r in drops] == [logging.WARNING, logging.DEBUG, logging.DEBUG]
     assert all(str(memory_dir / f"d{i}.md") in r.getMessage() for i, r in enumerate(drops))
-    assert watcher._rescan_due == {memory_dir: 3}
+    assert watcher._rescan_due == {str(memory_dir): 3}
 
 
 async def test_root_removed_during_an_earlier_walk_is_skipped(components, memory_dir, tmp_path):
@@ -413,7 +413,7 @@ def _spy_replayed(watcher: FileWatcher) -> list[set[Path]]:
     real_rescan = watcher._rescan_overflowed_roots
 
     async def spy_rescan(pending):
-        replayed.append({p for paths in watcher._dropped_paths.values() for p in paths})
+        replayed.append({Path(p) for paths in watcher._dropped_paths.values() for p in paths})
         await real_rescan(pending)
 
     watcher._rescan_overflowed_roots = spy_rescan
@@ -493,11 +493,11 @@ async def test_rescan_replays_only_the_dropped_paths(components, memory_dir):
     watcher = FileWatcher(components.index_engine, components.config.indexing, debounce_ms=50)
     watcher._note_overflow(present)
 
-    pending: set[Path] = set()
+    pending: set[str] = set()
     await watcher._rescan_overflowed_roots(pending)
     await watcher._flush_batch(pending)
 
-    assert pending == {present}
+    assert pending == {str(present)}
     assert await components.storage.list_chunks_by_source(quiet)
 
 
@@ -516,28 +516,28 @@ async def test_drop_during_a_walk_is_replayed_by_the_next_rescan(components, mem
         return await real_index_path(path, *args, **kwargs)
 
     watcher._note_overflow(early)
-    pending: set[Path] = set()
+    pending: set[str] = set()
     with mock.patch.object(components.index_engine, "index_path", walk):
         await watcher._rescan_overflowed_roots(pending)
-        assert pending == {early}
-        assert watcher._dropped_paths == {memory_dir: {late}}
+        assert pending == {str(early)}
+        assert watcher._dropped_paths == {str(memory_dir): {str(late)}}
         await watcher._rescan_overflowed_roots(pending)
 
-    assert pending == {early, late}
+    assert pending == {str(early), str(late)}
     assert not watcher._dropped_paths
 
 
 async def test_replayed_path_does_not_inherit_backoff(components, memory_dir):
     watcher = FileWatcher(components.index_engine, components.config.indexing, debounce_ms=50)
     path = memory_dir / "busy.md"
-    watcher._retry_after[path] = 1e12
-    watcher._retry_attempts[path] = 4
+    watcher._retry_after[str(path)] = 1e12
+    watcher._retry_attempts[str(path)] = 4
     watcher._note_overflow(path)
 
     await watcher._rescan_overflowed_roots(set())
 
-    assert path not in watcher._retry_after
-    assert path not in watcher._retry_attempts
+    assert str(path) not in watcher._retry_after
+    assert str(path) not in watcher._retry_attempts
 
 
 async def test_stop_replays_a_dropped_delete_before_exiting(components, memory_dir):

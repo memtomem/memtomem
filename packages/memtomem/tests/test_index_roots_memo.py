@@ -221,7 +221,7 @@ def test_an_unresolvable_root_raises_for_every_file_with_its_own_exception(
         assert got.args == plain.value.args
         assert (got.errno, got.filename) == (13, "/denied")
     assert first.value is not second.value
-    assert poisoned not in memo._resolved
+    assert str(poisoned) not in memo._resolved
 
 
 @pytest.mark.parametrize("root", ["missing", "link"])
@@ -292,8 +292,8 @@ def test_a_root_whose_resolution_is_a_value_error_behaves_as_before(
         for f in (tree["nested"] / "id_rsa.md", tree["nested"] / "n.md"):
             plain = _outcome(lambda: _path_is_excluded(f, roots, spec))
             assert _outcome(lambda: _path_is_excluded(f, memo, spec)) == plain
-    assert poisoned not in memo._resolved
-    assert poisoned not in memo._prefixes
+    assert str(poisoned) not in memo._resolved
+    assert str(poisoned) not in memo._prefixes
 
 
 @pytest.mark.parametrize("make", [lambda: OSError(13, "denied"), lambda: ValueError("x"), _chained])

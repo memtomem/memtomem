@@ -129,27 +129,32 @@ target on it is gone, so no correct version of the TOC keeps the line.
 
 Every byte the file keeps must survive unchanged: surviving pointer entries
 (including the trailing hook prose memtomem does not parse), prose, comments,
-blank lines, headings, ordering, indentation, each surviving line's exact
-end-of-line terminator (LF vs CRLF), and the file's trailing-newline state.
+blank lines, headings, ordering, indentation, and each surviving line's exact
+end-of-line terminator (LF vs CRLF).
 There is **no reflow, no whitespace normalization, no re-sorting, and no
 budget trimming**. A `--fix` run on a file with zero `missing_target` links is
 a byte-for-byte identity.
 
-**Mechanism — splice, do not reconstruct.** `parse_memory_index` runs on
-`text.splitlines()`, which *strips* line terminators, so `IndexEntry.raw` and
-`ParsedIndex.other_lines` cannot by themselves preserve CRLF-vs-LF or the EOF
+**Mechanism — splice, do not reconstruct.** `parse_memory_index` takes its
+lines from `_index_lines(text)`, which *strips* line terminators, so
+`IndexEntry.raw` and `ParsedIndex.other_lines` cannot by themselves preserve CRLF-vs-LF or the EOF
 newline state. The contract therefore **forbids rebuilding the file from those
 fields**. `--fix` uses the parser only to identify the *line numbers* of the
 lines eligible under §1 (strict grammar satisfied, every link on the line
 `missing_target`), then removes exactly those lines from the **original
-text** — re-split with `splitlines(keepends=True)` (same 1-based indexing as
-the parser's terminator-stripped split), drop the identified indices, re-join —
-so every surviving line keeps its original terminator and the EOF state is
-untouched.
+text** — re-split with `_index_lines(text, keepends=True)` (same 1-based
+indexing as the parser's terminator-stripped split), drop the identified
+indices, re-join — so every surviving line keeps its original terminator, and the file
+ends as its last surviving line did.
+
+*Amended 2026-12-26 (#4469).* A line ends at `\r\n`, `\r` or `\n` only, which is
+what the Markdown parser counts. The split was `str.splitlines()`, which also
+ends a line at U+2028, U+2029, U+0085 and five control characters; after one of
+those, `--fix --apply` removed a live pointer line and kept the dead one.
 
 The apply-time read **must be newline-preserving**: the file's bytes decoded as
 UTF-8, **not** `Path.read_text()`, which applies Python's
-universal-newline translation and normalizes CRLF→LF *before* `splitlines`
+universal-newline translation and normalizes CRLF→LF *before* the split
 could preserve it. (The report and both `--fix` reads share one reader since
 the 2026-12-24 amendment to §5.) The Tier 2 implementation must ship a round-trip test proving
 byte-for-byte identity on a no-`missing_target` fixture across LF and CRLF,
