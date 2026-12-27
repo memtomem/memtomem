@@ -101,6 +101,14 @@ judgement for `thread` tasks with a measurement:
 No memory tool takes part in the selection. The result describes tasks on which the discussion
 matters, not all tasks: report how many candidates were screened beside it.
 
+### Amendment 3, 2026-12-27, before any held-out task was mined
+
+The primary comparison is judged on the held-out `thread` tasks that Amendment 2 selects, because
+the held-out repositories give too few strict `decision` tasks (about 12). The target and the
+interval rule stay the same. `decision` tasks are still run and reported apart. Every statement of
+the result says that the tasks were selected for depending on the discussion, that the deciding
+record names the same problem, and how many candidates were screened.
+
 ## Known limits
 
 - The memory is made of project records, not of an agent's own past sessions.
