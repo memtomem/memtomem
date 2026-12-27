@@ -323,6 +323,154 @@ def test_a_rejected_fragment_does_not_stop_the_migration(home: Path, path: Path)
     }
 
 
+@pytest.mark.parametrize(
+    "fragment_raw",
+    [
+        json.dumps({"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 100}}),
+        json.dumps({"indexing": "not-an-object"}),
+        "{invalid json",
+    ],
+    ids=["rejected-indexing", "non-object-indexing", "malformed-json"],
+)
+def test_an_ignored_fragment_does_not_write_default_memory_dirs(
+    home: Path, path: Path, fragment_raw: str
+) -> None:
+    """When config.json has no memory_dirs and a fragment's indexing values may be
+    missing, keep discovered dirs in memory and defer persisting until fixed (#4436)."""
+    codex = home / ".codex" / "memories"
+    codex.mkdir(parents=True)
+    frag = home / ".memtomem" / "config.d" / "10.json"
+    frag.parent.mkdir(parents=True, exist_ok=True)
+    write_new_revision(frag, fragment_raw)
+    _write(path, {})
+
+    config = build_fresh_config(strict_overrides=False)
+
+    assert _disk(path) == {}
+    assert config.indexing.auto_discover is True
+    assert codex.resolve() in {Path(p).expanduser().resolve() for p in config.indexing.memory_dirs}
+
+    write_new_revision(
+        frag, json.dumps({"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 512}})
+    )
+    reloaded = _load()
+    assert [Path(p) for p in reloaded.indexing.memory_dirs] == [
+        Path("~/.memtomem/memories"),
+        Path("/vault"),
+    ]
+
+    migrated = build_fresh_config(strict_overrides=False)
+    assert migrated.indexing.auto_discover is False
+    assert _disk(path)["indexing"] == {
+        "memory_dirs": [
+            str(Path("~/.memtomem/memories")),
+            str(Path("/vault")),
+            "~/.codex/memories",
+        ],
+        "auto_discover": False,
+    }
+
+
+@pytest.mark.parametrize("repaired_before_save", [False, True])
+def test_a_full_save_leaves_out_directories_of_a_deferred_migration(
+    home: Path, path: Path, repaired_before_save: bool
+) -> None:
+    """Nobody chose the discovered directories, so a save of every field skips them (#4436)."""
+    (home / ".codex" / "memories").mkdir(parents=True)
+    fragment = {"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 100}}
+    fixed = {"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 512}}
+    _write_fragment(home, "10.json", fragment)
+    _write(path, {})
+    config = build_fresh_config(strict_overrides=False)
+    config.search.default_top_k = 7
+    if repaired_before_save:
+        _write_fragment(home, "10.json", fixed)
+
+    save_config_overrides(config)
+
+    saved = _disk(path)
+    assert saved["search"] == TOP_K["search"]
+    assert "memory_dirs" not in saved.get("indexing", {})
+    _write_fragment(home, "10.json", fixed)
+    assert Path("/vault") in [Path(p) for p in _load().indexing.memory_dirs]
+
+
+@pytest.mark.parametrize("changed", [None, {"indexing.memory_dirs"}])
+def test_a_directory_added_after_a_deferred_migration_is_saved(
+    home: Path, path: Path, changed: set[str] | None
+) -> None:
+    codex = home / ".codex" / "memories"
+    codex.mkdir(parents=True)
+    added = home / "added"
+    _write_fragment(
+        home, "10.json", {"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 100}}
+    )
+    _write(path, {})
+    config = build_fresh_config(strict_overrides=False)
+    config.indexing.memory_dirs = [*config.indexing.memory_dirs, added]
+
+    save_config_overrides(config, changed=changed)
+    save_config_overrides(config)
+
+    saved = {Path(p).expanduser() for p in _disk(path)["indexing"]["memory_dirs"]}
+    assert {codex, added} <= saved
+
+
+def test_config_set_while_fragment_ignored_keeps_memory_dirs_unset(home: Path, path: Path) -> None:
+    _write_fragment(
+        home, "10.json", {"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 100}}
+    )
+    _write(path, {})
+
+    result = _set("search.default_top_k", "7")
+
+    assert result.exit_code == 0, result.output
+    assert _disk(path) == TOP_K
+
+    _write_fragment(
+        home, "10.json", {"indexing": {"memory_dirs": ["/vault"], "max_chunk_tokens": 512}}
+    )
+    assert [Path(p) for p in _load().indexing.memory_dirs] == [
+        Path("~/.memtomem/memories"),
+        Path("/vault"),
+    ]
+
+
+def test_migration_judges_override_memory_dirs_from_loaded_snapshot(
+    home: Path, path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A concurrent write adding memory_dirs after the load read must not cause
+    the migration to treat the loaded config as having held it."""
+    from memtomem import config as cfg_mod
+
+    _write_fragment(home, "10.json", {"indexing": INDEXING})
+    _write(path, {})
+    raced = {"indexing": {"memory_dirs": ["/raced"]}}
+
+    def racing_provider_dirs() -> list[Path]:
+        _write(path, raced)
+        return []
+
+    monkeypatch.setattr(cfg_mod, "_canonical_provider_dirs", racing_provider_dirs)
+    config = build_fresh_config(strict_overrides=False)
+
+    assert config.indexing.auto_discover is True
+    assert _disk(path) == raced
+
+
+def test_an_unrelated_rejected_fragment_still_completes_migration(home: Path, path: Path) -> None:
+    _write_fragment(home, "10.json", {"rerank": RERANK})
+    _write(path, {})
+
+    config = build_fresh_config(strict_overrides=False)
+
+    assert config.indexing.auto_discover is False
+    assert _disk(path)["indexing"] == {
+        "memory_dirs": [str(Path("~/.memtomem/memories"))],
+        "auto_discover": False,
+    }
+
+
 # ── MCP ─────────────────────────────────────────────────────────────────────
 
 
