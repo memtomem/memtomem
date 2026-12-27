@@ -63,14 +63,16 @@ While it is on, the search on every prompt stops and this happens instead:
 | :- | :- |
 | Claude runs `git commit` | One or two sentences of the commit message, unless it is routine (a merge, a version bump, a very short title), with the commit's files, the names it touched and hashes of the lines it added |
 
-Every commit the checkout gained while Claude's command ran is taken, at most the last
-eight, when both the author and the committer are the user the repository is
-configured for. Another session of yours that commits in the same checkout at that
-moment is included. Commits that a merge, rebase, cherry-pick or pull made are not,
-and neither are commits made in the background or by a command that then failed. A
-commit typed `test:` or `docs:` gets a note only when its message gives a reason.
-Decisions that no commit message states are missed. No note is made from what you type
-or Claude answers: a rule that Claude should always follow belongs in `CLAUDE.md`.
+Every commit that the project's checkouts, linked worktrees included, gained while
+Claude's command ran is taken, at most eight, when both the author and the committer
+are the user the repository is configured for. A commit that another session of yours
+makes in the project at that moment can be picked up and announced here; it then still
+counts as that session's for undo when its command contains the commit's title.
+Commits that a merge, rebase, cherry-pick or pull made are not, and neither are
+commits made in the background or by a command that then failed. A commit typed
+`test:` or `docs:` gets a note only when its message gives a reason. Decisions that no
+commit message states are missed. No note is made from what you type or Claude
+answers: a rule that Claude should always follow belongs in `CLAUDE.md`.
 
 A note is shown when your prompt shares enough rare words, names or file names with it.
 A prompt made mostly of words that none of the project's notes know needs more. After an
@@ -91,7 +93,7 @@ commands cover the rest, and Claude cannot start them on its own:
 
 ```text
 /memtomem-automation:memories   what is saved, its source, when and why it was shown
-/memtomem-automation:undo       undo this session's or project's last save; add session, project, all or a note's id
+/memtomem-automation:undo       undo this session's last save, or the project's if it has none; add session, project, all or a note's id
 /memtomem-automation:restore    bring back what the last undo removed
 ```
 

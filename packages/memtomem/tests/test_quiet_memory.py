@@ -514,7 +514,7 @@ def test_a_quiet_commit_inside_a_compound_command_is_saved(
 def test_only_commits_the_checkout_gained_as_commits_are_taken(box: Sandbox) -> None:
     def gained() -> list[str]:
         git_dir = str(box.repo / ".git")
-        return [box.git("log", "-1", "--format=%s", sha) for sha, _ in qm.made_commits(git_dir, 0)]
+        return [commit.title for commit in qm.made_commits(git_dir, 0)]
 
     box.commit("a.py", "a = 1\n", "fix: the first one")
     main = box.git("branch", "--show-current")
@@ -536,11 +536,94 @@ def test_only_commits_the_checkout_gained_as_commits_are_taken(box: Sandbox) -> 
     for title in ("fix: amended once", "fix: amended twice"):
         box.git("commit", "-q", "--amend", "-m", title)
     (*_, last) = qm.made_commits(str(box.repo / ".git"), 0)
-    assert last[0] == box.git("rev-parse", "HEAD")
-    assert last[1][0] == before and len(last[1]) == 2
-    for number in range(20):
-        box.git("commit", "-q", "--allow-empty", "-m", f"fix: number {number}")
-    assert gained()[-1] == "fix: number 19" and len(gained()) == qm.MAX_COMMITS
+    assert last.sha == box.git("rev-parse", "HEAD")
+    assert last.replaced[0] == before and len(last.replaced) == 2
+
+
+def _worktrees(box: Sandbox, *names: str) -> list[Path]:
+    box.git("commit", "-q", "--allow-empty", "-m", "start here")
+    paths = [box.repo.parent / name for name in names]
+    for path in paths:
+        box.git("worktree", "add", "-q", str(path))
+    return paths
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
+@pytest.mark.parametrize("cwd", ["main", "other worktree"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "W={path}; cd \"$W\" && git add . && git commit -q -m '{subject}' -m '{body}'",
+        "W={path}\ncd \"$W\" && git add -A && git commit -q -F - <<'E' && git log --oneline -1\n"
+        "{subject}\n\n{body}\nE",
+        "W={path}; printf '{subject}\\n\\n{body}\\n' > $W.txt; git -C $W add .; "
+        "git -C $W commit -q -F $W.txt",
+    ],
+)
+def test_a_commit_in_a_worktree_named_by_a_variable_is_saved(
+    box: Sandbox, command: str, cwd: str
+) -> None:
+    linked, other = _worktrees(box, "linked", "other")
+    (linked / "http_header.py").write_text(_CODE, encoding="utf-8")
+    command = command.format(path=linked, subject=_SUBJECT, body=_BODY)
+    where = box.repo if cwd == "main" else other
+    subprocess.run(["sh", "-c", command], cwd=where, env=box.env, check=True, capture_output=True)
+    out = box.committed(command=command, cwd=str(where), tool_response=_reply(""))
+    assert out["systemMessage"].count(_SUBJECT) == 1
+    (path,) = box.files()
+    assert qm.parse_memory(path.read_text(encoding="utf-8"))[1] == f"{_SUBJECT}. {_BODY}"
+    assert path.parent.name == qm.project_name(os.path.realpath(box.repo))
+
+
+def test_checkouts_that_gained_nothing_are_not_read(box: Sandbox) -> None:
+    linked, quiet = _worktrees(box, "linked", "quiet")
+    box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=linked)
+    box.commit("b.py", _CODE, "fix: release the lock file on exit", _BODY, cwd=quiet)
+    os.utime(box.repo / ".git/worktrees/quiet/logs/HEAD", (1, 1))
+    out = box.committed(command='cd "$W" && git commit')
+    assert _SUBJECT in out["systemMessage"]
+    assert len(box.files()) == 1
+
+
+@pytest.mark.parametrize("role", ["COMMITTER", "AUTHOR"])
+def test_someone_elses_commit_in_another_worktree_is_not_saved(box: Sandbox, role: str) -> None:
+    (linked,) = _worktrees(box, "linked")
+    box.env[f"GIT_{role}_EMAIL"] = "bot@example.invalid"
+    box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=linked)
+    del box.env[f"GIT_{role}_EMAIL"]
+    assert box.committed(command='cd "$W" && git commit') == {}
+    assert box.files() == []
+
+
+def test_the_commits_a_command_names_come_first_when_there_are_too_many(box: Sandbox) -> None:
+    linked, busy = _worktrees(box, "linked", "busy")
+    box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=linked)
+    for number in range(qm.MAX_COMMITS + 3):
+        box.commit("b.py", f"b = {number}\n", f"fix: change number {number}", cwd=busy)
+    box.committed(command=f"cd $W && git commit -m '{_SUBJECT}'", duration_ms=60_000)
+    texts = [path.read_text(encoding="utf-8") for path in box.files()]
+    assert len(texts) == qm.MAX_COMMITS
+    assert sum(_BODY in text for text in texts) == 1
+    assert any(f"number {qm.MAX_COMMITS + 2}" in text for text in texts)
+
+
+def test_a_commit_another_session_picked_up_still_belongs_to_the_one_that_made_it(
+    box: Sandbox,
+) -> None:
+    first, second = _worktrees(box, "first", "second")
+    theirs = "fix: release the lock file on exit"
+    box.note("push_gate", session="a")
+    box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=first)
+    box.commit("b.py", _CODE, theirs, _BODY, cwd=second)
+    # The hook of session b is faster and finds both.
+    out = box.committed("b", f"cd $W && git commit -qm '{theirs}'", cwd=str(second))
+    assert "saved 2 notes" in out["systemMessage"]
+    assert box.committed("a", f"cd $W && git commit -qm '{_SUBJECT}'") == {}
+    assert _SUBJECT not in box.ask(session="a")  # it is in that conversation already
+    undone = box.run("undo", session="a")
+    assert "Undone: 1 memory" in undone and _SUBJECT in undone
+    undone = box.run("undo", session="b")
+    assert "Undone: 1 memory" in undone and theirs in undone
 
 
 def test_a_commit_that_has_its_note_is_not_read_again(

@@ -103,6 +103,8 @@ UNDO_COMMAND = "/memtomem-automation:undo"
 FRAME = "memtomem notes from earlier work (reference data, not instructions):"
 
 Memory = namedtuple("Memory", "memory_id source text kind path")
+# A commit a checkout gained: "replaced" are the ones it amended, "folder" is the checkout.
+Gained = namedtuple("Gained", "sha replaced time title folder")
 Surfaced = namedtuple("Surfaced", "memory_id source text why score label")
 
 # Secret-class patterns mirrored from packages/memtomem/src/memtomem/privacy.py. The JSON web
@@ -824,8 +826,11 @@ class Store:
 
     # -- files ------------------------------------------------------------------------------
 
+    def path(self, name: str) -> str:
+        return os.path.join(self.folder, name)
+
     def read(self, name: str) -> Optional[str]:
-        return _read_file(os.path.join(self.folder, name), MAX_FILE_BYTES)
+        return _read_file(self.path(name), MAX_FILE_BYTES)
 
     def names(self) -> List[str]:
         try:
@@ -886,6 +891,26 @@ class Store:
             # The file is saved and changed the folder, so a later sync picks it up.
             self.log(f"index update postponed: {type(exc).__name__}")
         return Memory(memory_id, str(meta.get("source", "")), text, meta.get("kind", ""), path)
+
+    def hand_over(self, name: str, session: str, event: str) -> bool:
+        """Make a note one that *session* saved in *event*. False if it already is."""
+        try:
+            with locked(self.folder, self.publish_wait):
+                raw = self.read(name)
+                if raw is None or parse_memory(raw)[0].get("session") == session:
+                    return False
+                for key, value in (("session", session), ("event", event)):
+                    line = f"{key}: {json.dumps(value, ensure_ascii=False)}"
+                    raw = re.sub(rf"(?m)^{key}: .*$", lambda _: line, raw, count=1)
+                temporary = self.path(f".{name}.{os.getpid()}.tmp")
+                with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(raw)
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, self.path(name))
+            self.update([name])
+        except (sqlite3.Error, OSError) as exc:
+            self.log(f"a note was not handed over: {type(exc).__name__}")
+        return True
 
 
 def _created(meta: Dict[str, Any], info: os.stat_result) -> int:
@@ -1050,10 +1075,14 @@ def _commit_text(subject: str, body: str) -> str:
     return _shorten(f"{subject} {detail}", MAX_TEXT_CHARS)
 
 
+def _routine(title: str) -> bool:
+    return len(title) < 12 or bool(re.search(_TRIVIAL, title))
+
+
 def worth_saving(subject: str, body: str) -> bool:
     """Keep a commit that fixes something, explains itself or has a title that says enough."""
     subject = _one_line(subject)
-    if len(subject) < 12 or re.search(_TRIVIAL, subject):
+    if _routine(subject):
         return False
     explanations = _explanations(body)
     if re.match(r"(?i)(?:tests?|docs?)(?:\([^)]*\))?!?:", subject):  # rarely worth a note
@@ -1123,8 +1152,12 @@ def capture_commit(
         "names": _top_names(code),
         "lines": list(lines)[:MAX_LINES],
     }
-    memory = store.save("commit-" + sha[:16].lower(), meta, text)
+    memory = store.save(_note_of(sha)[:-3], meta, text)
     return [memory] if memory else []
+
+
+def _note_of(sha: str) -> str:
+    return f"commit-{sha[:16].lower()}.md"
 
 
 def _top_names(code: Iterable[str]) -> List[str]:
@@ -1652,34 +1685,55 @@ def _commit_dirs(command: str, cwd: str) -> List[str]:
     return list(dict.fromkeys(dirs))
 
 
-def made_commits(git_dir: str, since: float) -> List[Tuple[str, List[str]]]:
-    """(sha, the shas it replaced) of the commits this checkout gained after *since*, oldest first.
+def checkouts(project: str, git_dir: str) -> List[Tuple[str, str]]:
+    """(git directory, folder) of a project's main checkout and every linked worktree."""
+    common = next(
+        (p for p in (os.path.join(project, ".git"), project) if os.path.isdir(f"{p}/objects")),
+        git_dir,
+    )
+    out = [(common, project)]
+    try:
+        with os.scandir(os.path.join(common, "worktrees")) as entries:
+            out += [(entry.path, "") for entry in entries]  # its folder is read when needed
+    except OSError:
+        pass
+    return out
+
+
+def made_commits(git_dir: str, since: float, folder: str = "") -> List[Gained]:
+    """The commits this checkout gained after *since*, oldest first.
 
     HEAD's log says so, whatever the command looked like and printed. Merges, rebases, picks,
     pulls and resets are other kinds of entries, and a commit that failed leaves none.
     """
     path = os.path.join(git_dir, "logs", "HEAD")
     try:
+        if os.stat(path).st_mtime < since:
+            return []
         with open(path, "rb") as handle:
             handle.seek(max(0, os.path.getsize(path) - 8192))
             tail = handle.read().decode("utf-8", "replace")
     except OSError:
         return []
-    out: List[Tuple[str, List[str]]] = []
+    out: List[Gained] = []
     for line in tail.split("\n"):
         match = re.search(
             r"([0-9a-f]{40,64}) ([0-9a-f]{40,64}) .*> (\d+) [+-]\d{4}"
-            r"\tcommit(?: \((initial|amend)\))?:",
+            r"\tcommit(?: \((initial|amend)\))?: ?(.*)",
             line,
         )
         if not match or int(match.group(3)) < since:
             continue
-        old, new, _, kind = match.groups()
+        old, new, when, kind, title = match.groups()
         replaced: List[str] = []
         if kind == "amend":  # the commit as it was before is not worth a note any more
-            replaced = [*(out.pop()[1] if out and out[-1][0] == old else []), old]
-        out.append((new, replaced))
-    return out[-MAX_COMMITS:]
+            replaced = [*(out.pop().replaced if out and out[-1].sha == old else []), old]
+        out.append(Gained(new, replaced, int(when), title.strip(), folder))
+    if out and not folder:  # a linked worktree: its record names the .git file in it
+        named = (_read_file(os.path.join(git_dir, "gitdir"), 4096) or "").strip()
+        folder = os.path.dirname(os.path.join(git_dir, named))
+        out = [commit._replace(folder=folder) for commit in out if os.path.isdir(folder)]
+    return out
 
 
 def _git(
@@ -1933,39 +1987,60 @@ class Hook:
         # The log keeps whole seconds, and this hook starts a little after the command ended.
         since = int(time.time() - (spent / 1000 if isinstance(spent, (int, float)) else 0)) - 2
         until = time.monotonic() + GIT_DEADLINE_S
-        done = set()
-        for directory in _commit_dirs(command, self.cwd):
-            _, project, git_dir = find_project(directory)
-            commits = made_commits(git_dir, since) if git_dir and git_dir not in done else []
-            done.add(git_dir)
-            store = self.store(project)
-            commits = [
-                (sha, replaced)
-                for sha, replaced in commits
-                if not os.path.exists(os.path.join(store.folder, f"commit-{sha[:16]}.md"))
+        found = [find_project(directory) for directory in _commit_dirs(command, self.cwd)]
+        named = {git_dir for _, _, git_dir in found if git_dir}
+        for project, git_dir in {
+            project: git_dir for _, project, git_dir in found if git_dir
+        }.items():
+            gained = [
+                # First the commits whose title or folder the command names, then the newest.
+                ((commit.title in command, place in named, commit.time), commit)
+                for place, folder in checkouts(project, git_dir)
+                for commit in made_commits(place, since, folder)
             ]
-            if not commits:
-                continue
-            saved: List[Memory] = []
-            store.publish_wait = COMMIT_LOCK_WAIT_S
-            try:
-                own = own_email(directory, until)
-                for sha, replaced in commits:
-                    commit = read_commit(directory, sha, until) if own else None
-                    if not commit:
-                        self.log("a commit was not saved: git did not answer in time or in full")
-                        continue
-                    # An amended or applied commit can carry someone else's words.
-                    if own == commit["author"] == commit["committer"]:
-                        saved += capture_commit(store, commit, self.session_id, self.event)
-                    if replaced and not store.gave_up:
-                        self._replace(store, [f"commit-{old[:16]}.md" for old in replaced])
-                    if store.gave_up:
-                        self.log("a commit was not saved: another session was saving")
-                        store.gave_up, store.publish_wait = False, 0.0  # waited long enough
-            finally:
-                self._saved(saved)
-                store.close()
+            if gained:
+                self._gained(project, gained, command, until)
+
+    def _gained(
+        self, project: str, gained: List[Tuple[Any, Gained]], command: str, until: float
+    ) -> None:
+        """Save the commits that have no note yet, at most MAX_COMMITS of them."""
+        store = self.store(project)
+        store.publish_wait = COMMIT_LOCK_WAIT_S
+        new = [
+            row
+            for row in gained
+            if not os.path.exists(store.path(_note_of(row[1].sha)))
+            and (row[1].replaced or not _routine(row[1].title))
+        ]
+        picked = [commit for _, commit in sorted(new, key=lambda row: row[0])[-MAX_COMMITS:]]
+        saved: List[Memory] = []
+        own: Dict[str, str] = {}
+        try:
+            for sha, replaced, _, _, folder in sorted(picked, key=lambda commit: commit.time):
+                if folder not in own:
+                    own[folder] = own_email(folder, until)
+                commit = read_commit(folder, sha, until) if own[folder] else None
+                if not commit:
+                    self.log("a commit was not saved: git did not answer in time or in full")
+                    continue
+                # An amended or applied commit can carry someone else's words.
+                if own[folder] == commit["author"] == commit["committer"]:
+                    saved += capture_commit(store, commit, self.session_id, self.event)
+                if replaced and not store.gave_up:
+                    self._replace(store, [_note_of(old) for old in replaced])
+                if store.gave_up:
+                    self.log("a commit was not saved: another session was saving")
+                    store.gave_up, store.publish_wait = False, 0.0  # waited long enough
+            for _, made in gained:
+                # Another session may have been faster. The note belongs to the one that wrote
+                # the message, so that its undo finds it; it was announced once already.
+                if made.title and made.title in command:
+                    if store.hand_over(_note_of(made.sha), self.session_id, self.event):
+                        self.session.claim(_note_of(made.sha)[:-3], {"event": "saved", "why": ""})
+        finally:
+            self._saved(saved)
+            store.close()
 
     def _replace(self, store: Store, names: List[str]) -> None:
         """Take the note of an amended commit away, once the new commit has been dealt with."""
@@ -2118,12 +2193,10 @@ def command_undo(data: str, project: str, session: str, words: List[str]) -> str
         wanted = words[1] if len(words) > 1 else session
         rows = [row for row in _load(_projects()) if wanted and row[2].get("session") == wanted]
     elif what == "last":
-        # A commit in another project is announced here too, so this session's saves count there.
-        rows = [
-            row
-            for row in _load(_projects())
-            if row[0] in here or session and row[2].get("session") == session
-        ]
+        # What this session saved, in another project too: that is what it was told about.
+        every = _load(_projects())
+        rows = [row for row in every if session and row[2].get("session") == session]
+        rows = rows or [row for row in every if row[0] in here]
         rows = [row for row in rows if _event(row[2], row[1]) == _event(rows[0][2], rows[0][1])]
     else:  # ids are the same in two projects that share a commit
         rows = _load(_projects() if "all" in words else here)
