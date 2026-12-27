@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -164,6 +165,16 @@ def test_a_missing_or_changed_file_is_refused(model_dir: Path, name: str) -> Non
         small.memtomem_small_snapshot(str(model_dir))
     # Shown to callers as it is, so it must not carry a local path.
     assert str(model_dir) not in f"{changed.value}{missing.value}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a named pipe in the file system")
+def test_a_pipe_in_place_of_a_file_is_not_opened(model_dir: Path, monkeypatch) -> None:
+    """Opening one waits for a writer that never comes."""
+    (model_dir / "model.onnx").unlink()
+    os.mkfifo(model_dir / "model.onnx")
+    monkeypatch.setattr(profiles, "_verify_file", lambda *_: pytest.fail("opened"))
+    with pytest.raises(ValueError, match="has no model.onnx"):
+        small.memtomem_small_snapshot(str(model_dir))
 
 
 def test_a_decided_repository_is_downloaded_and_checked(
@@ -327,6 +338,8 @@ def session(model_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     from fastembed.common import onnx_model
 
     monkeypatch.setattr(onnx_model.ort, "InferenceSession", _Session)
+    # The stand-in does not depend on the installed runtime, so neither may the tests.
+    monkeypatch.setattr("onnxruntime.__version__", "1.24.4")
     return model_dir
 
 
@@ -602,6 +615,61 @@ def test_a_reset_deletes_nothing_it_could_not_rebuild(store, monkeypatch, how: s
     assert "no vectors were deleted" in result.output and _CAUSES[how] in result.output
     assert str(store.model) not in result.output
     assert _contents(store.db) == before
+
+
+def test_a_reset_reads_config_d_as_indexing_does(store) -> None:
+    """320 fits only this model's own chunk budget, so a loader that judges the fragment
+    without the model drops it, and with it the prefix that indexing then refuses."""
+    import memtomem.config
+
+    fragments = memtomem.config._config_d_path()
+    fragments.mkdir(parents=True)
+    fragment = {"indexing": {"max_chunk_tokens": 320, "chunk_input_prefix": "query: "}}
+    (fragments / "10-chunks.json").write_text(json.dumps(fragment), encoding="utf-8")
+    before = _contents(store.db)
+    result = _reset("--yes")
+    assert result.exit_code == 1, result.output
+    assert "chunk_input_prefix" in result.output
+    assert _contents(store.db) == before
+
+
+async def test_the_probe_reads_settings_paths_off_the_event_loop(
+    session, tmp_path, monkeypatch
+) -> None:
+    from memtomem.embedding.probe import require_reembedding
+
+    config = _store_config(session, tmp_path)
+    threads: list[threading.Thread] = []
+    apply = profiles.apply_e5_defaults
+    monkeypatch.setattr(
+        profiles,
+        "apply_e5_defaults",
+        lambda config: threads.append(threading.current_thread()) or apply(config),
+    )
+    await require_reembedding(config)
+    assert threads and threading.main_thread() not in threads
+
+
+@pytest.mark.requires_symlinks
+async def test_a_refusal_holds_no_path_from_another_check(
+    session, tmp_path, monkeypatch, caplog
+) -> None:
+    """A read-only root retargeted onto a writable one names both in its error."""
+    from memtomem.embedding.probe import require_reembedding
+    from memtomem.errors import ConfigError
+
+    config = _store_config(session, tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    link = tmp_path / "read only"
+    link.symlink_to(tmp_path / "elsewhere")
+    config.indexing.read_only_memory_dirs = [link]
+    await require_reembedding(config)
+    link.unlink()
+    link.symlink_to(tmp_path / "notes")
+    with pytest.raises(ConfigError, match="no vectors were deleted") as refused:
+        await require_reembedding(config)
+    assert str(tmp_path) not in str(refused.value)
+    assert "ValidationError" in str(refused.value) and "read only" in caplog.text
 
 
 def test_a_working_model_still_resets(store) -> None:

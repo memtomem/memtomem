@@ -79,6 +79,8 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
         load_config_d,
         load_config_overrides,
     )
+    from memtomem.config_signature import build_fresh_config
+    from memtomem.embedding.memtomem_small import selects_memtomem_small
     from memtomem.storage.sqlite_backend import SqliteBackend
 
     cfg = Mem2MemConfig()
@@ -86,6 +88,12 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
     # Reporting modes must not migrate config.json just to show guidance.
     # Storage initialization is retained; these are not read-only DB queries.
     load_config_overrides(cfg, migrate=(mode == "apply-current"))
+    if mode == "apply-current" and selects_memtomem_small(cfg.embedding):
+        # As indexing loads it: ``require_reembedding`` judges the chunk settings too,
+        # and the loaders above drop a fragment that fits only this model's budget.
+        cfg = build_fresh_config(
+            migrate=False, strict_overrides=False, quiet=True, validate_profile=False
+        )
 
     if mode == "apply-current":
         # Before the store is opened: opening can already record the policy of

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import platform
+import stat
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -16,6 +18,7 @@ from memtomem.embedding.hub_telemetry import hub_telemetry_off
 from memtomem.embedding.memtomem_small import (
     MEMTOMEM_SMALL_MODEL,
     MEMTOMEM_SMALL_TOKENIZER,
+    ReportableError,
     is_memtomem_small,
     memtomem_small_snapshot,
 )
@@ -130,8 +133,11 @@ def verify_pinned_files(root: Path, pins: Mapping[str, str]) -> None:
     """Raise ``ValueError`` unless every file named in *pins* has its SHA-256."""
     for name, expected in pins.items():
         path = root / name
-        stat = path.stat()
-        _verify_file(path, stat.st_mtime_ns, stat.st_size, expected)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            # Opening a pipe would wait for a writer.
+            raise FileNotFoundError(errno.ENOENT, "not a regular file", str(path))
+        _verify_file(path, info.st_mtime_ns, info.st_size, expected)
 
 
 def pinned_snapshot(repo: str, revision: str, pins: Mapping[str, str], cache_dir: Path) -> Path:
@@ -382,11 +388,11 @@ def apply_e5_defaults(config: Mem2MemConfig) -> None:
     tokenizer_path = _profile_tokenizer_path(config)
     name = "E5" if is_e5(config.embedding.model) else MEMTOMEM_SMALL_MODEL
     if config.indexing.chunk_input_prefix != "passage: ":
-        raise ValueError(f"{name} chunk_input_prefix must be 'passage: '")
+        raise ReportableError(f"{name} chunk_input_prefix must be 'passage: '")
     if config.indexing.chunk_model_tokens > 512 or not config.indexing.hard_max_chunk_tokens:
-        raise ValueError(f"{name} requires exact chunk budgets with chunk_model_tokens <= 512")
+        raise ReportableError(f"{name} requires exact chunk budgets with chunk_model_tokens <= 512")
     if config.indexing.chunk_tokenizer_path != tokenizer_path:
-        raise ValueError(
+        raise ReportableError(
             f"{name} requires its pinned model tokenizer; migrate the chunk configuration"
         )
     # Attribute assignment intentionally avoids recursive Pydantic validation;
