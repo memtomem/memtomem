@@ -29,7 +29,8 @@ The command registers the tier on your machine and writes:
 | `.gitignore` | `.memtomem/memories/**/.*.lock`, for the lock file each write leaves beside its entry |
 | `.gitattributes` | `merge=union` rules for the new one-memory files, so that a change made after a squash merge stays made. They do not cover day files, where they would mix memories. |
 
-Run it again whenever you like: it keeps what those files hold and adds only what is missing. If another rule in
+Run it again whenever you like: it keeps what those files hold and adds only what is missing. The one thing it
+removes is the wider `merge=union` rule that a preview build wrote. If another rule in
 the repository overrules one of these, the command says which check failed and does not turn the setup on.
 Add `--dry-run` to see the state first, and `--dry-run --json` for one JSON object.
 
@@ -114,8 +115,8 @@ every row with each of them. When both branches deleted the same memory, a cherr
 left to change, and Git asks what to do: `git cherry-pick --skip` drops it.
 
 If an edit stops halfway, nothing is undone. The message names the file that holds the new
-text and the file that may still hold the earlier one. Do not send the change again: delete the entry you do
-not want. If the new file could not be written completely, the message says so and the earlier text is unchanged.
+text and the file that may still hold the earlier one. Do not send the change again. Look at both files, run
+`mm index` on them, and delete the memory you do not want. A delete that stops halfway names its file in the same way.
 
 ### Saving several at once
 

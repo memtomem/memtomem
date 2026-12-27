@@ -1394,22 +1394,6 @@ def _is_absent(path: Path) -> bool:
     return False
 
 
-async def _entry_confirmed(app: AppContext, appended: Appended, stats: IndexingStats) -> bool:
-    """Whether the new entry file holds what was written, and the index has chunks of it.
-
-    The engine reports an embedding failure, an exclusion or a relink instead of
-    raising, and counts a file that was emptied meanwhile as current.
-    """
-    from memtomem.shared_entry import still_holds
-
-    return (
-        not stats.errors
-        and bool(stats.current_files)
-        and await app.storage.count_chunks_by_source(appended.source.source_path) > 0
-        and await asyncio.to_thread(still_holds, appended.source, appended.text)
-    )
-
-
 async def _mem_add_core(
     content: str,
     title: str | None,
@@ -1506,7 +1490,7 @@ async def _mem_add_core(
     and a tier that keeps no entry files any more refuses it.
 
     In a tier of entry files a key is completed only when the entry was confirmed
-    (:func:`_entry_confirmed`), and freed only when its file is certainly not there.
+    (``shared_entry.entry_confirmed``), and freed only when its file is certainly not there.
 
     Returns:
         Tuple of ``(user_facing_message, stats)``. ``stats`` is ``None``
@@ -1992,11 +1976,17 @@ async def _mem_add_core(
                             exc.mutation_outcome = "appended"
                             raise
                         await _flag_imprecise_write(app, provenance_session_id, stats)
-                        confirmed = not layout.entry_files or await _entry_confirmed(
-                            app, appended, stats
-                        )
-                        if batch_item is not None:
-                            batch_item.confirmed = confirmed
+                        if layout.entry_files:
+                            from memtomem.shared_entry import entry_confirmed, unconfirmed_entry
+
+                            if not await entry_confirmed(
+                                app.storage, appended.source, appended.text, stats
+                            ):
+                                # Raised, not returned beside its stats: every caller takes
+                                # those for a save. The claim stays pending, as above.
+                                raise IndexingError(unconfirmed_entry(target, stats))
+                            if batch_item is not None:
+                                batch_item.confirmed = True
                         display_ns = await _written_namespace_label(
                             app, target, effective_ns, stats
                         )
@@ -2022,21 +2012,12 @@ async def _mem_add_core(
                             result += f"\n- {fence_note}"
                         if author_notice is not None:
                             result += f"\n- {author_notice}"
-                        if not confirmed:
-                            cause = (
-                                "; ".join(stats.errors) or "the file changed, or was not indexed"
-                            )
-                            result = (
-                                f"Error: the entry was written to {target}, but it could not be "
-                                f"confirmed as saved ({cause}). Do not send it again: look at the "
-                                "file, and run `mm index` on it if the entry is there."
-                            )
                         # Fill in the won claim with the base result, under the lock. Only
                         # the deterministic base message is stored — the advisory tails
                         # below are non-deterministic and original-only. A complete failure
                         # leaves the row pending (never released — the append is durable),
                         # so a retry replays/blocks instead of duplicating.
-                        if idempotency_key is not None and confirmed:
+                        if idempotency_key is not None:
                             try:
                                 await app.storage.idempotency_complete(
                                     ledger_tool, idempotency_key, result
@@ -2226,7 +2207,8 @@ async def mem_add(
                          idempotent for 24h — a retry with the same key
                          returns the original result and writes nothing.
                          Only successful writes are recorded, so a failed
-                         call may be retried with the same key. Without a
+                         call may be retried with the same key, unless the
+                         answer says the entry may be on disk. Without a
                          key, semantics are at-least-once.
         allow_namespace_mix: Append even if ``file`` holds another
                              namespace (refused by default).
@@ -2453,6 +2435,7 @@ async def mem_edit(
                     base=edit_base,
                     expected_source_span_hash=meta.source_span_hash,
                 ),
+                storage=app.storage,
                 project_memory_dirs=app.config.indexing.project_memory_dirs,
             )
         except MemoryScopeError as exc:
@@ -2699,6 +2682,7 @@ async def _delete_chunk(
                     meta.end_line,
                     expected_source_span_hash=meta.source_span_hash,
                 ),
+                storage=app.storage,
                 project_memory_dirs=app.config.indexing.project_memory_dirs,
                 deletes=True,
             )
@@ -3113,6 +3097,9 @@ async def _batch_add_entry_files(
         result += (
             "\n- Send only the items that were not saved, not the whole batch."
             if idempotency_key is None
+            else "\n- The repository's setup for shared memory changed meanwhile, and this key belongs "
+            "to the earlier one. Send only the items that were not saved, with a new idempotency_key."
+            if item.stop
             else "\n- With the same idempotency_key the whole batch can be sent again: no item is "
             "written twice."
         )
@@ -3185,7 +3172,10 @@ async def mem_batch_add(
                          this write idempotent for 24h: a retried call with
                          the same key returns the original result and performs
                          no new write. Only successful writes are recorded — a
-                         failed call may be retried with the same key. Without
+                         failed call may be retried with the same key. Where a
+                         shared memory is a file of its own, this holds for each
+                         item instead: a saved one is not written again, and one
+                         that is not confirmed keeps the key for 24h. Without
                          a key, semantics stay at-least-once (a transport retry
                          may duplicate the entries).
         allow_namespace_mix: When True, append even though ``file`` already
@@ -3375,12 +3365,10 @@ async def mem_batch_add(
 
     if layout.entry_files:
         # One entry per file (ADR-0051), each with its own guard outcome.
-        from memtomem.server.tools.search import _resolve_project_context_root
-
         return await _batch_add_entry_files(
             app,
             entries,
-            project_root=_resolve_project_context_root(app),
+            project_root=layout.project_root,
             namespace=namespace,
             idempotency_key=idempotency_key,
             author_notice=author_notice,
@@ -3679,8 +3667,6 @@ async def mem_batch_add(
                             fence_note := preexisting_open_fence_notice(judged, appended)
                         ):
                             result += f"\n- {fence_note}"
-                        if author_notice is not None and appended.text:
-                            result += f"\n- {author_notice}"
                         # Fill in the won claim under the lock. A complete failure leaves the
                         # row pending (never released — the append is durable), so a retry
                         # replays/blocks instead of duplicating.

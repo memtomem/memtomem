@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from memtomem.chunking.markdown import MarkdownChunker
+from memtomem.chunking.markdown import _HEADING_RE, MarkdownChunker
 from memtomem.memory_scope import (
     NO_TEXT_REFUSAL,
     RETIRED_LINE_REFUSAL,
@@ -38,7 +38,7 @@ from memtomem.memory_scope import (
 
 if TYPE_CHECKING:
     from memtomem.config import Mem2MemConfig
-    from memtomem.models import Chunk
+    from memtomem.models import Chunk, IndexingStats
     from memtomem.tools.memory_writer import WrittenSource
 
 logger = logging.getLogger(__name__)
@@ -136,29 +136,53 @@ def author_tag_in(tags: Iterable[object] | None) -> str | None:
     return None
 
 
+def entry_head(lines: list[str]) -> tuple[int, int, int]:
+    """``(heading, header, end)``: where an entry file's heading and generated header are.
+
+    ``heading`` is the row of its heading, or ``header`` without one. ``header`` to
+    ``end`` is the blockquote header ``memory_writer`` generates, empty when there is
+    none: only an exact creation line opens one, so a quotation the author begins
+    with is text.
+    """
+
+    def past_blank(at: int) -> int:
+        while at < len(lines) and not lines[at].strip():
+            at += 1
+        return at
+
+    at = past_blank(0)
+    if at < len(lines) and lines[at] == "---" and "---" in lines[at + 1 :]:
+        # Frontmatter someone added by hand has to stay the first thing in the file.
+        at = past_blank(lines.index("---", at + 1) + 1)
+    heading = at
+    if at < len(lines) and _HEADING_RE.match(lines[at]):
+        at = past_blank(at + 1)
+    end = at
+    if at < len(lines) and CREATED_LINE_RE.fullmatch(lines[at]):
+        while end < len(lines) and lines[end].startswith(">"):
+            end += 1
+    return heading, at, end
+
+
 def stamp_entry_metadata(chunks: list[Chunk], text: str) -> None:
     """Give every chunk of an entry file the author and creation time of its header.
 
-    The file is one entry (ADR-0051), but the chunker ends the header's reach at
-    the next heading of its level or above, which a memory's own text can hold.
-    The chunks of any other file stay as the chunker made them.
+    The file is one entry (ADR-0051), so its header decides, over a header that is
+    part of the memory's own text. The chunker instead ends its reach at the next
+    heading of its level or above. The chunks of any other file stay as they are.
     """
     lines = text.split("\n")
-    at = next((i for i, row in enumerate(lines) if CREATED_LINE_RE.fullmatch(row)), None)
-    # Only as the entry's own header: nothing above it but a heading.
-    if at is None or sum(bool(row.strip()) for row in lines[:at]) > 1:
+    _, at, end = entry_head(lines)
+    if at == end:
         return
-    end = next((i for i in range(at, len(lines)) if not lines[i].startswith(">")), len(lines))
-    tags, _, _ = MarkdownChunker._extract_section_blockquote_tags("\n".join(lines[at:end]))
-    author = author_tag_in(tags)
-    created = MarkdownChunker._section_created_at("\n".join(lines[at:end]))
+    header = "\n".join(lines[at:end])
+    author = author_tag_in(MarkdownChunker._extract_section_blockquote_tags(header)[0])
+    created = MarkdownChunker._section_created_at(header)
     for chunk in chunks:
-        meta = chunk.metadata
-        if author is not None and author_tag_in(meta.tags) is None:
-            meta = replace(meta, tags=tuple(sorted({*meta.tags, author})))
-        if meta.entry_created_at is None:
-            meta = replace(meta, entry_created_at=created)
-        chunk.metadata = meta
+        tags = chunk.metadata.tags
+        if author is not None:
+            tags = tuple(sorted({author, *(tag for tag in tags if author_tag_in([tag]) is None)}))
+        chunk.metadata = replace(chunk.metadata, tags=tags, entry_created_at=created)
 
 
 def still_holds(written: WrittenSource, text: str) -> bool:
@@ -173,6 +197,29 @@ def still_holds(written: WrittenSource, text: str) -> bool:
         return False
     return indexer_text(data, errors="replace") == indexer_text(
         text.encode("utf-8", errors="replace"), errors="replace"
+    )
+
+
+async def entry_confirmed(storage, source: WrittenSource, text: str, stats: IndexingStats) -> bool:
+    """Whether the new entry file holds what was written, and the index has chunks of it.
+
+    The engine reports an embedding failure, an exclusion or a relink instead of
+    raising, and counts a file that was emptied meanwhile as current.
+    """
+    return (
+        not stats.errors
+        and bool(stats.current_files)
+        and await storage.count_chunks_by_source(source.source_path) > 0
+        and await asyncio.to_thread(still_holds, source, text)
+    )
+
+
+def unconfirmed_entry(target: Path, stats: IndexingStats) -> str:
+    """What a save says when :func:`entry_confirmed` does not hold."""
+    cause = "; ".join(stats.errors) or "the file changed, or was not indexed"
+    return (
+        f"the entry was written to {target}, but it could not be confirmed as saved ({cause}). "
+        "Do not send it again: look at the file, and run `mm index` on it if the entry is there."
     )
 
 
@@ -207,6 +254,8 @@ class WriteLayout:
     token: str | None = None
     #: ``author:<handle>``, or ``None`` when no name was found.
     author_tag: str | None = None
+    #: The project whose marker decided it, for a tier of entry files.
+    project_root: Path | None = None
 
     @property
     def entry_files(self) -> bool:
@@ -318,14 +367,15 @@ async def write_layout(
             f"so {named_file} cannot be used for a project_shared write; nothing was written. "
             f"Leave {named_file} out and the entry gets a file of its own."
         )
+    # ``uses_entry_files`` found ``path`` under ``<root>/.memtomem/memories``.
+    root = next(p for p in (path, *path.parents) if p.name == ".memtomem").parent
     handle = _author_handle(config.memory.author)
     if not handle:
-        # ``uses_entry_files`` found ``path`` under ``<root>/.memtomem/memories``.
-        root = next(p for p in (path, *path.parents) if p.name == ".memtomem").parent
         handle = await asyncio.to_thread(_author_from_git, root)
     return WriteLayout(
         scope,
         date_str,
         token=new_entry_token(),
         author_tag=f"{AUTHOR_TAG_PREFIX}{handle}" if handle else None,
+        project_root=root,
     )

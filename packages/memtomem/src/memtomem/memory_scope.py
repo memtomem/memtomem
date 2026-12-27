@@ -673,10 +673,6 @@ _DAY_FILE_RE = re.compile(
     r"(?P<date>\d{4}-\d{2}-\d{2})--(?P<slug>.+)-(?P<digest>[0-9a-f]{%d})\.md" % _NS_DIGEST_LEN
 )
 
-#: The two shapes that one does not match: the default namespace's day file, and a
-#: name whose readable part was empty (``한국어``), whose namespace cannot be read back.
-_OTHER_DAY_FILE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(--[0-9a-f]{%d})?\.md" % _NS_DIGEST_LEN)
-
 #: How many hex digits of a random token :func:`share_copy_file_name` appends.
 _SHARE_TOKEN_LEN = 12
 

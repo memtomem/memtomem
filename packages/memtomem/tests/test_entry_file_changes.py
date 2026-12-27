@@ -156,11 +156,18 @@ async def test_a_part_of_a_long_memory_is_not_deleted(opted_in, surface):  # noq
 
 
 @surfaces
-async def test_text_the_index_has_not_seen_is_not_deleted_with_the_memory(opted_in, surface):  # noqa: F811
-    """One stored row, and a second section that somebody added in an editor since."""
+@pytest.mark.parametrize(
+    "added", ["\n## B\n\n> created: 2026-01-02T03:04:05+00:00\n", "\none more paragraph\n"]
+)
+async def test_text_the_index_has_not_seen_is_not_deleted_with_the_memory(
+    opted_in,  # noqa: F811
+    surface,
+    added,
+):
+    """One stored row, and text that somebody added in an editor since."""
     path, chunk = await _added(opted_in)
     with open(path, "a", encoding="utf-8") as f:
-        f.write("\n## B\n\n> created: 2026-01-02T03:04:05+00:00\n")
+        f.write(added)
     before = path.read_bytes()
     ok, answer = await _delete(opted_in, chunk, surface)
     assert not ok and "only deleted whole" in answer, answer
@@ -215,8 +222,7 @@ async def test_the_old_text_stays_when_the_new_file_does_not_hold_it(opted_in, s
 
     opted_in.monkeypatch.setattr(opted_in.comp.index_engine, "index_file", _index)
     ok, answer = await _edit(opted_in, chunk, EDITED, surface)
-    assert not ok and f"{old} keeps the earlier text" in answer, answer
-    assert "was saved" not in answer
+    assert not ok and "look at both files" in answer and str(old) in answer, answer
     assert old.read_bytes() == before
 
 
@@ -308,7 +314,7 @@ async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
         return
     (path,) = new
     if fails == "partly written":
-        assert str(path) in answer and str(old) in answer and "Delete" in answer, answer
+        assert str(path) in answer and str(old) in answer and "whole or in part" in answer, answer
         return
     assert EDITED in path.read_text(encoding="utf-8")
     for said in (str(path), str(old), "Do not repeat the edit"):
@@ -317,40 +323,114 @@ async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
 
 @surfaces
 @pytest.mark.parametrize("act", ["edit", "delete"])
-@pytest.mark.parametrize("restore", ["works", "fails", "is not verified"])
-async def test_a_retirement_that_is_cut_off_says_what_the_file_holds(
+@pytest.mark.parametrize("holds", ["the earlier text", "a part of it", "another program's text"])
+async def test_a_retirement_that_fails_says_what_is_known_and_puts_nothing_back(
     opted_in,  # noqa: F811
     surface,
     act,
-    restore,
+    holds,
 ):
-    from memtomem.tools.memory_writer import RestoreOutcome
-
     path, chunk = await _added(opted_in)
     before = path.read_bytes()
+    left = {"the earlier text": before, "a part of it": before[:20]}.get(holds, b"theirs\n")
 
-    def _cut_off(target, *_args):
-        target.write_bytes(before[:20])
+    def _fails(target, *_args):
+        target.write_bytes(left)
         raise OSError("disk full")
 
-    opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _cut_off)
-    if restore != "works":
-        outcome = {"fails": "failed", "is not verified": "restored_unverified"}[restore]
-        opted_in.monkeypatch.setattr(
-            entry_replacement_module,
-            "restore_pre_image_quietly",
-            lambda *_a: RestoreOutcome(outcome),
-        )
-    ok, answer = (
-        await _edit(opted_in, chunk, EDITED, surface)
-        if act == "edit"
-        else await _delete(opted_in, chunk, surface)
-    )
+    opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _fails)
+    ok, answer = await _act_on(opted_in, chunk, act, surface)
     assert not ok and "disk full" in answer and str(path) in answer, answer
-    assert ("may be cut off" in answer) == (restore != "works"), answer
-    assert path.read_bytes() == (before if restore == "works" else before[:20])
+    certain = act == "delete" and holds == "the earlier text"
+    assert ("keeps the earlier text" in answer) == (holds == "the earlier text"), answer
+    assert ("was not confirmed" in answer) == (not certain), answer
+    assert path.read_bytes() == left
     new = set(_memories(opted_in.tier)) - {path}
     assert len(new) == (act == "edit") and all(str(f) in answer for f in new)
+
+
+async def _act_on(p, chunk, act: str, surface: str) -> tuple[bool, str]:
+    if act == "edit":
+        return await _edit(p, chunk, EDITED, surface)
+    return await _delete(p, chunk, surface)
+
+
+@surfaces
+@pytest.mark.parametrize("act", ["edit", "delete"])
+@pytest.mark.parametrize("how", ["not indexed", "old text back", "new text gone", "marker gone"])
+async def test_success_is_read_back_from_the_disk_and_the_index(
+    opted_in,  # noqa: F811
+    surface,
+    act,
+    how,
+):
+    """The engine reports a missing, relinked or skipped file without an error."""
+    path, chunk = await _added(opted_in)
+    before = path.read_bytes()
+    engine = opted_in.comp.index_engine
+    index_file = engine.index_file
+    if how == "new text gone" and act == "delete":
+        pytest.skip("a delete writes no new file")
+
+    async def _index(target, **kw):
+        if Path(target) != path:
+            return await index_file(target, **kw)
+        if how == "not indexed":
+            return dataclasses.replace(await index_file(opted_in.user / "none.md"), errors=())
+        stats = await index_file(target, **kw)
+        if how == "old text back":
+            path.write_bytes(before)
+        elif how == "new text gone":
+            (new,) = set(_memories(opted_in.tier)) - {path}
+            new.unlink()
+        elif how == "marker gone":
+            (opted_in.root / ".memtomem" / "shared-memory.json").unlink()
+        return stats
+
+    opted_in.monkeypatch.setattr(engine, "index_file", _index)
+    ok, answer = await _act_on(opted_in, chunk, act, surface)
+    assert not ok and "was not confirmed" in answer and str(path) in answer, answer
+
+
+@pytest.mark.parametrize("act", ["edit", "delete"])
+async def test_a_cancelled_retirement_is_indexed_first(opted_in, act):  # noqa: F811
+    """With the line on disk and the rows kept, search would go on finding the memory."""
+    import asyncio
+
+    path, chunk = await _added(opted_in)
+    rewrite = entry_replacement_module.rewrite_whole_file
+    loop = asyncio.get_running_loop()
+
+    def _then_cancel(*args):
+        result = rewrite(*args)
+        loop.call_soon_threadsafe(task.cancel)
+        return result
+
+    opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _then_cancel)
+    task = asyncio.ensure_future(_act_on(opted_in, chunk, act, "mcp"))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert path.read_bytes() == RETIRED
+    assert await opted_in.comp.storage.list_chunks_by_source(path) == []
+
+
+@surfaces
+async def test_an_edit_that_starts_with_its_own_heading_answers_with_the_new_text(
+    opted_in,  # noqa: F811
+    surface,
+):
+    _path, chunk = await _added(opted_in, tags=["ops"])
+    ok, answer = await _edit(opted_in, chunk, "# Deployment\n\nTuesday", surface)
+    assert ok, answer
+    if surface == "web":
+        assert "Tuesday" in answer and "Line 3" not in answer
+
+
+@surfaces
+async def test_a_hashtag_is_text_and_not_a_heading(opted_in, surface):  # noqa: F811
+    _path, chunk = await _added(opted_in, "#urgent")
+    ok, answer = await _delete(opted_in, chunk, surface)
+    assert ok, answer
 
 
 @surfaces
@@ -368,23 +448,21 @@ async def test_a_marker_that_changes_meanwhile_stops_the_change(
     path, chunk = await _added(opted_in)
     before = path.read_bytes()
     cls = entry_replacement_module.EntryReplacement
-    step = "_target" if when == "before the new file" else "_confirm_saved"
+    step = "_target" if when == "before the new file" else "_flush"
     if act == "delete":
         step = "_refuse_a_part"
     real = getattr(cls, step)
 
-    def _then_the_marker(self, *args):
-        result = real(self, *args)
+    def _then_the_marker(*args):
+        result = real(*args)
         marker = opted_in.root / ".memtomem" / "shared-memory.json"
         marker.unlink() if change == "leaves" else marker.write_text("{")
         return result
 
-    opted_in.monkeypatch.setattr(cls, step, _then_the_marker)
-    ok, answer = (
-        await _edit(opted_in, chunk, EDITED, surface)
-        if act == "edit"
-        else await _delete(opted_in, chunk, surface)
-    )
+    # ``_flush`` is static.
+    patched = staticmethod(_then_the_marker) if step == "_flush" else _then_the_marker
+    opted_in.monkeypatch.setattr(cls, step, patched)
+    ok, answer = await _act_on(opted_in, chunk, act, surface)
     assert not ok and "shared-memory.json" in answer, answer
     assert path.read_bytes() == before
     new = set(_memories(opted_in.tier)) - {path}

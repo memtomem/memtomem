@@ -55,7 +55,6 @@ from memtomem.indexing.redaction_exemption import declared_exemption, indexer_te
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
 from memtomem.memory_scope import (
     holds_retired_line,
-    is_retired_entry,
     keeps_entry_file,
     project_tier_dir,
     project_tier_is_relinked,
@@ -1331,6 +1330,7 @@ class IndexEngine:
         exempt: bool = False,
         projection: IndexProjection | None = None,
         decision_path: Path | None = None,
+        entry_file: bool | None = None,
     ) -> list[Chunk]:
         """Chunk ``content`` exactly as indexing would, post-processing included.
 
@@ -1380,6 +1380,10 @@ class IndexEngine:
         points out of it. Left out, ``decision_path`` is taken here from
         ``file_path``, so a caller that hands over the same spelling the indexer
         was handed, with the filesystem as it was then, gets the same answer.
+
+        ``entry_file`` is what ``_index_file`` read of the repository's marker
+        (:func:`keeps_entry_file`). The receipt records that answer, so a marker
+        that changes during the pass must not give the chunks another one.
         """
         from memtomem.indexing.privacy_projection import IndexProjection
 
@@ -1391,9 +1395,10 @@ class IndexEngine:
         elif projection is None:
             _, _, _, projection = self._gate_inputs(decision_path, content)
         content = projection.content
-        entry_file = keeps_entry_file(
-            decision_path, self._resolve_scope(decision_path, resolved=True)[0]
-        )
+        if entry_file is None:
+            entry_file = keeps_entry_file(
+                decision_path, self._resolve_scope(decision_path, resolved=True)[0]
+            )
         if entry_file and holds_retired_line(content):
             # ADR-0051: a replaced or deleted shared memory, whatever else a merge
             # left in the file. The caller drops its rows as for an empty file.
@@ -3474,6 +3479,8 @@ class IndexEngine:
         stored_scopes = self._stored_scope_rows(key_spellings(source_key), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
+        # ADR-0051, read once for the receipt, the chunks and the result.
+        entry_file = keeps_entry_file(decision_path, scope_val)
         receipt_policy = ""
         # Hash the text directly. ``digest()`` exists for structured policy
         # payloads and pushes its argument through ``json.dumps`` first, which
@@ -3501,7 +3508,7 @@ class IndexEngine:
                     # keeps them (ADR-0051): whether the retired line counts
                     # there depends on the repository's marker, which is not in
                     # the file. Every other receipt is what it was.
-                    **({"entry_files": True} if keeps_entry_file(decision_path, scope_val) else {}),
+                    **({"entry_files": True} if entry_file else {}),
                     "version": 2,  # Stored state pins content_hash in place of the chunk body.
                     # Code identity. Without it a receipt hit returns before
                     # ``chunk_content`` ever runs, so a chunker fix shipped in
@@ -3616,6 +3623,7 @@ class IndexEngine:
             exempt=masking_exempt,
             projection=projection,
             decision_path=decision_path,
+            entry_file=entry_file,
         )
         chunk_ms = (time.monotonic() - index_started) * 1000
 
@@ -3656,7 +3664,8 @@ class IndexEngine:
                 "errors": [],
                 "mutated": deleted > 0,
                 "current": True,
-                "retired_with_text": is_retired_entry(decision_path, scope_val, content)
+                "retired_with_text": entry_file
+                and holds_retired_line(content)
                 and bool(retired_entry_text(content)),
             }
 

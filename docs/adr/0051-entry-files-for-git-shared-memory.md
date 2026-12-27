@@ -71,14 +71,17 @@ rebased, on the own branch and on another person's, all stayed made.
 So in an opted-in repository:
 
 - **Delete** writes the line, for the whole memory only. Deleting one of several chunks is refused, and the answer says to
-  edit the memory instead, or how to retire the whole file. Whether a chunk is the whole memory is counted in the file as it is on
-  disk. A chunk of only the generated header does not count.
+  edit the memory instead, or how to retire the whole file. A chunk is the whole memory when the file on disk has no text outside
+  its lines but the heading and the generated header. Text added since the last index therefore stops a delete.
 - **Edit** writes the file's whole edited text to a new entry file and indexes it, then writes the line to the old one.
   The new file keeps when the entry was created and who wrote it even if the edit replaced the header. Before the old
-  file changes, the new one is read back, through the file that was written, and flushed to disk; it stays locked until the old
-  one is retired. The marker is read again under the new file's lock, and again right before the line is written. When a step
-  fails, both files stay and the answer names them, and no file is removed. Only a write of the line that was cut off is put back.
-  If that cannot be confirmed, the answer says that the old file may be cut off. A file that is retired already cannot be edited or deleted through a row the index still has.
+  file changes, the new one is read back, through the file that was written, and flushed to disk as far as the platform allows (on
+  Windows the file itself is not flushed). It stays locked until the old one is retired. The marker is read again under the new
+  file's lock, and again right before the line is written.
+- **An edit or a delete reports success only for what it read back**: the line in the old file, no rows of it in the index, and for
+  an edit the whole new text in the new file and the index. Once something was written, any other outcome names the files and asks to
+  look at them. No file is removed and nothing is put back: another program can have changed a file since. Writing the line and
+  indexing it run to their end when the caller is cancelled. A file that is retired already cannot be edited or deleted through a row the index still has.
 - **`mem_dedup_remove` refuses a pair with a member in the tier.** Two people can each remove the copy the other keeps.
   That changes two files, so the merge is clean and both copies are gone.
 - **An entry file that holds the line, anywhere in it, is retired** and indexes to no chunks. This applies only to a
@@ -168,6 +171,11 @@ and the append is a commit of its own.
     rebased later, because the rebase drops the merge.
 - **Text that contains the line `<!-- memtomem: replaced -->` on a line of its own cannot be saved**, by an add or by an edit:
   the save is refused and nothing is written. So is an entry that is only a heading, which no search would find.
+- **Another program that changes the same file in the same instant is not excluded.** The locks bind memtomem's own writers. An editor
+  that removes the new file after it was read back and before the old one is retired leaves neither text in the working tree. The
+  answer then names both files. Edits in a day file have the same limit.
+- **A `.gitattributes` rule added later is not noticed until setup runs again.** Setup asks Git about the names it writes and about
+  the files that are there.
 - **A memory of several chunks cannot be deleted with `mem_delete`.** Write the line to its file and index the file.
 - **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not
   there.

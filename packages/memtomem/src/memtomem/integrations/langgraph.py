@@ -518,7 +518,7 @@ class MemtomemStore:
         comp = await self._ensure_init()
         from memtomem import privacy
         from memtomem.memory_scope import MemoryScopeError, entry_file_exists_refusal
-        from memtomem.shared_entry import write_layout
+        from memtomem.shared_entry import entry_confirmed, unconfirmed_entry, write_layout
         from memtomem.tools.memory_writer import append_entry
 
         # Apply template
@@ -788,6 +788,16 @@ class MemtomemStore:
                     return {
                         "error": "index_blocked",
                         "detail": exc.mutation_detail("add", outcome="appended", surface="neutral"),
+                        "written": True,
+                        "file": str(target),
+                    }
+                if layout.entry_files and not await entry_confirmed(
+                    comp.storage, appended.source, appended.text, stats
+                ):
+                    comp.search_pipeline.invalidate_cache()
+                    return {
+                        "error": "save_not_confirmed",
+                        "detail": unconfirmed_entry(target, stats),
                         "written": True,
                         "file": str(target),
                     }

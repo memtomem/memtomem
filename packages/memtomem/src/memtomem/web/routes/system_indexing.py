@@ -818,7 +818,7 @@ async def add_memory(
         entry_file_exists_refusal,
         project_tier_dir,
     )
-    from memtomem.shared_entry import write_layout
+    from memtomem.shared_entry import entry_confirmed, unconfirmed_entry, write_layout
 
     shared_tier: Path | None = None
     if req.scope == "project_shared":
@@ -1169,6 +1169,11 @@ async def add_memory(
             # harmless; skipping it once is not.
             if stats.mutated:
                 search_pipeline.invalidate_cache()
+            if layout.entry_files and not await entry_confirmed(
+                storage, appended.source, appended.text, stats
+            ):
+                # Not a 503: sending it again could save the entry twice.
+                raise HTTPException(status_code=500, detail=unconfirmed_entry(target, stats))
 
             # Apply tags only to newly appended chunks (so existing entries in
             # the same file are not polluted with the new entry's tags).

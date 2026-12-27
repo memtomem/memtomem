@@ -313,7 +313,7 @@ async def _add(
             pmdirs = comp.config.indexing.project_memory_dirs
             if not is_project_tier_registered(base, pmdirs):
                 raise click.ClickException(project_tier_registration_error(base, scope))
-        from memtomem.shared_entry import write_layout
+        from memtomem.shared_entry import entry_confirmed, unconfirmed_entry, write_layout
 
         try:
             layout = await write_layout(
@@ -535,6 +535,10 @@ async def _add(
                                 "mm add", outcome="appended", surface="cli"
                             ).removeprefix("Error: ")
                         ) from exc
+                    if layout.entry_files and not await entry_confirmed(
+                        comp.storage, appended.source, appended.text, stats
+                    ):
+                        raise click.ClickException(unconfirmed_entry(target, stats))
             except AppendLockError as exc:
                 raise click.ClickException(str(exc)) from exc
             except TimeoutError as exc:

@@ -57,6 +57,7 @@ from memtomem.memory_scope import (
     SHARED_MEMORY_MARKER,
     MemoryScopeError,
     ProjectEntryRelinked,
+    is_entry_file,
     is_retired_entry,
     project_tier_dir,
     project_uses_entry_files,
@@ -511,19 +512,24 @@ def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
     ]
     if state[".gitignore"]:
         questions.append(("check-ignore", _SAMPLE_LOCK, True))
+    # The samples stand for the names to come. A rule can also cover some files that
+    # are here already, such as those of one year.
+    entries, others = list(_SAMPLE_ENTRIES), list(_SAMPLE_DAY_FILES)
+    for path in (root / ".memtomem" / "memories").rglob("*.md"):
+        (entries if is_entry_file(path) else others).append(path.relative_to(root).as_posix())
+    names = "".join(f"{name}\0" for name in (*entries, *others))
     try:
-        answer = _ask_git(root, "check-attr", "merge", "--", *_SAMPLE_ENTRIES, *_SAMPLE_DAY_FILES)
+        answer = _ask_git(root, "check-attr", "-z", "--stdin", "merge", stdin=os.fsencode(names))
     except OSError as exc:
         return unasked.format(exc)
     if answer.returncode != 0:
         return unasked.format(_git_failure(answer))
-    rows = answer.stdout.splitlines()
-    union = [
-        name
-        for name in (*_SAMPLE_ENTRIES, *_SAMPLE_DAY_FILES)
-        if f"{name}: merge: union".encode() in rows
-    ]
-    day = next((name for name in _SAMPLE_DAY_FILES if name in union), None)
+    # ``path NUL attribute NUL value NUL``, for each path.
+    fields = answer.stdout.split(b"\0")
+    union = {
+        os.fsdecode(fields[i]) for i in range(0, len(fields) - 2, 3) if fields[i + 2] == b"union"
+    }
+    day = next((name for name in others if name in union), None)
     if day is not None and not _has_rule(
         _rule_file_bytes(root, ".gitattributes"), _WIDE_UNION_RULE
     ):
@@ -532,7 +538,7 @@ def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
             "branches without a conflict. Remove the rule that covers them; `git check-attr "
             f"merge -- {day}` shows what Git uses."
         )
-    entry = next((name for name in _SAMPLE_ENTRIES if name not in union), None)
+    entry = next((name for name in entries if name not in union), None)
     if state[".gitattributes"] and entry is not None:
         return (
             "Git does not merge shared memory with `merge=union`. Another rule in a "
@@ -605,7 +611,7 @@ def _write_entry_files_setup(root: Path) -> None:
         )
 
 
-def _ask_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+def _ask_git(root: Path, *args: str, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
     """What ``git -C root`` answers. ``OSError``, with the cause, when it cannot be asked."""
     git = shutil.which("git")
     if git is None:
@@ -615,7 +621,7 @@ def _ask_git(root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(  # nosec B603
             [git, "-C", str(root), *args],
             env=env,
-            stdin=subprocess.DEVNULL,
+            input=stdin,
             capture_output=True,
             timeout=_GIT_CHECK_TIMEOUT_S,
             check=False,

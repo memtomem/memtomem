@@ -623,17 +623,19 @@ async def test_the_new_file_is_locked_until_the_old_one_is_retired(opted_in):
     from memtomem.context._atomic import async_writable_memory_file_lock
 
     path, chunk = await _added(opted_in)
-    rewrite = entry_replacement_module.EntryReplacement._retire
+    check = entry_replacement_module.EntryReplacement._require_retired
     tried = []
 
-    async def _retire(self, *args):
+    async def _require_retired(self, *args):
         with pytest.raises(TimeoutError):
             async with async_writable_memory_file_lock(self.created, timeout=0.05):
                 pass
         tried.append(self.created)
-        await rewrite(self, *args)
+        await check(self, *args)
 
-    opted_in.monkeypatch.setattr(entry_replacement_module.EntryReplacement, "_retire", _retire)
+    opted_in.monkeypatch.setattr(
+        entry_replacement_module.EntryReplacement, "_require_retired", _require_retired
+    )
     assert (await _edit(opted_in, chunk, "edited"))[0]
     assert tried and path.read_bytes() == RETIRED
 
@@ -646,7 +648,7 @@ async def test_a_batch_key_used_elsewhere_does_not_answer_for_the_items(opted_in
     app = AppContext.from_components(opted_in.comp)
     ctx = StubCtx(app)
     # The second is the key an item of the shared batch below has.
-    for key in ("k", _batch_item_key(app, "k", None, 0, ("Same", "ours", None))):
+    for key in ("k", _batch_item_key(opted_in.root, "k", None, 0, ("Same", "ours", None))):
         first = await mem_batch_add(entries=[{"value": "mine"}], idempotency_key=key, ctx=ctx)
         assert first.startswith("Batch add complete")
     assert "only a heading" in await _batch_of(opted_in, "## Only this", key="k")
@@ -654,6 +656,17 @@ async def test_a_batch_key_used_elsewhere_does_not_answer_for_the_items(opted_in
     assert "idempotent replay" not in result and len(_memories(opted_in.tier)) == 1, result
     again = await mem_batch_add(entries=[{"value": "mine"}], idempotency_key="k", ctx=ctx)
     assert "idempotent replay" in again
+
+
+def test_setup_asks_about_the_day_files_that_are_there(repo):
+    """A rule for one year says nothing about the names to come."""
+    tier = repo / ".memtomem" / "memories"
+    tier.mkdir(parents=True)
+    (tier / "2026-05-04.md").write_text("## A\n\ntext\n")
+    (repo / ".gitattributes").write_text(".memtomem/memories/2026-*.md merge=union\n")
+    result = _init(*SETUP)
+    assert result.exit_code != 0 and "2026-05-04.md" in result.output, result.output
+    assert not project_uses_entry_files(repo)
 
 
 @pytest.mark.parametrize("name", ["*--*.md", "*-????????????????.md", "20*.md"])
@@ -799,3 +812,99 @@ def test_a_known_tier_is_told_to_index_again_even_when_all_of_it_is_retired(repo
     path.parent.mkdir()
     path.write_text(f"{RETIRED_ENTRY_LINE}\n", encoding="utf-8")
     assert "mm index" in _init("--confirm-project-shared").output
+
+
+# ── a save is confirmed on every surface ─────────────────────────────────
+
+
+@every_surface
+@pytest.mark.parametrize("how", ["emptied", "embedding failed"])
+async def test_a_save_that_is_not_confirmed_is_not_a_success(opted_in, surface, how):
+    import dataclasses
+
+    engine = opted_in.comp.index_engine
+    index_file = engine.index_file
+
+    async def _index(target, **kw):
+        if how == "emptied":
+            Path(target).write_bytes(b"")
+        stats = await index_file(target, **kw)
+        return stats if how == "emptied" else dataclasses.replace(stats, errors=(how,))
+
+    opted_in.monkeypatch.setattr(engine, "index_file", _index)
+    # The CLI builds its own engine.
+    opted_in.monkeypatch.setattr(type(engine), "index_file", _of_class(type(engine), how))
+    result = await SURFACES[surface](opted_in, "Deploy on Tuesday")
+    (path,) = _memories(opted_in.tier)
+    assert "onfirmed" in result and str(path) in result, result
+
+
+def _of_class(cls, how: str):
+    import dataclasses
+
+    real = cls.index_file
+
+    async def _index(self, target, **kw):
+        if how == "emptied":
+            Path(target).write_bytes(b"")
+        stats = await real(self, target, **kw)
+        return stats if how == "emptied" else dataclasses.replace(stats, errors=(how,))
+
+    return _index
+
+
+async def test_a_batch_stopped_by_the_marker_asks_for_a_new_key(opted_in):
+    """Under the old key the day-file layout would write the saved items again."""
+    engine = opted_in.comp.index_engine
+    index_file = engine.index_file
+
+    async def _index(target, **kw):
+        stats = await index_file(target, **kw)
+        (opted_in.root / ".memtomem" / "shared-memory.json").unlink(missing_ok=True)
+        return stats
+
+    opted_in.monkeypatch.setattr(engine, "index_file", _index)
+    result = await _batch_of(opted_in, "one", "two", key="k")
+    assert "Saved: [0]" in result and "Not saved: [1]" in result, result
+    assert "with a new idempotency_key" in result and "can be sent again" not in result, result
+
+
+async def test_the_header_of_the_file_decides_over_one_in_its_text(opted_in):
+    header = '> created: 2026-01-02T03:04:05+00:00\n> tags: ["author:Jay"]\n'
+    quoted = '> created: 2020-01-01T00:00:00+00:00\n> tags: ["ops", "author:Kim"]\n'
+    body = f"## A\n\n{header}\n{'text ' * 200}\n\n## B\n\n{quoted}\n{'more ' * 200}\n"
+    # An unchanged chunk keeps its stored time, so each text has a file of its own.
+    for token, text in (("0" * 12, body), ("1" * 12, f"---\ntitle: x\n---\n{body}")):
+        path = opted_in.tier / "2026-01-02" / f"2026-01-02-{token}.md"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        await opted_in.comp.index_engine.index_file(path)
+        rows = await opted_in.comp.storage.list_chunks_by_source(path)
+        assert len(rows) > 1
+        for row in rows:
+            authors = {tag for tag in row.metadata.tags if tag.startswith("author:")}
+            assert authors == {"author:Jay"} and row.created_at.year == 2026
+        assert any("ops" in row.metadata.tags for row in rows)
+
+
+async def test_one_index_pass_reads_the_marker_once(opted_in):
+    """A marker that goes between two reads would certify retired text as current."""
+    import memtomem.indexing.engine as engine_module
+
+    path = opted_in.tier / "2026-01-02" / "2026-01-02-0123456789ab.md"
+    path.parent.mkdir()
+    path.write_text(f"{RETIRED_ENTRY_LINE}\n\n## A\n\ndeleted text\n", encoding="utf-8")
+    answers = [True]
+    opted_in.monkeypatch.setattr(
+        engine_module, "keeps_entry_file", lambda *_a: answers.pop() if answers else False
+    )
+    await opted_in.comp.index_engine.index_file(path)
+    assert await opted_in.comp.storage.list_chunks_by_source(path) == []
+
+
+def test_a_hashtag_on_the_first_line_is_no_heading():
+    from memtomem.shared_entry import entry_head
+
+    created = "> created: 2026-01-02T03:04:05+00:00"
+    assert entry_head(["# urgent", "", created, "", "text"]) == (0, 2, 3)
+    assert entry_head(["#urgent", "", created, "", "text"]) == (0, 0, 0)

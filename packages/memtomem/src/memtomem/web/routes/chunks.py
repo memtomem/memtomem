@@ -525,6 +525,7 @@ async def edit_chunk(
                     base=edit_base,
                     expected_source_span_hash=meta.source_span_hash,
                 ),
+                storage=storage,
                 project_memory_dirs=config.indexing.project_memory_dirs,
             )
         except MemoryScopeError as exc:
@@ -710,7 +711,7 @@ async def edit_chunk(
     # row or the pre-edit one; a chunk re-scoped out from under us during the
     # write falls back rather than returning a row the caller may not read.
     # An entry that was replaced lives on under a new row in its new file.
-    moved = await replacement.edited_chunk(storage) if replacement is not None else None
+    moved = await replacement.edited_chunk() if replacement is not None else None
     updated = await resolve_visible_chunk(
         storage, moved.id if moved is not None else chunk_id, project_context_root=_boundary(config)
     )
@@ -1059,6 +1060,7 @@ async def delete_chunk(
                             meta.end_line,
                             expected_source_span_hash=meta.source_span_hash,
                         ),
+                        storage=storage,
                         project_memory_dirs=config.indexing.project_memory_dirs,
                         deletes=True,
                     )
