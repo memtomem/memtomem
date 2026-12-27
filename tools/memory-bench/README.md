@@ -121,6 +121,12 @@ This was changed after seeing a result, on tuning repositories, because notes ab
 usually sit in one file. It may favour some tools over others. Results from before it are not
 compared with results from after it.
 
+### Amendment 5, 2026-12-27, before any model ran on the twelve added tuning repositories
+
+At most 40 validated tasks of one repository are screened: the first 40 by the SHA-256 of the task
+id. One repository had 153 of 427 tasks and would have decided the result. The same cap holds for
+the held-out repositories.
+
 ## Known limits
 
 - The memory is made of project records, not of an agent's own past sessions.
