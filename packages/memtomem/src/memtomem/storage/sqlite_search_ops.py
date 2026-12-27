@@ -13,6 +13,7 @@ from typing import AsyncIterator, Sequence
 from uuid import UUID
 
 from memtomem.constants import NON_SYSTEM_NAMESPACES
+from memtomem.embedding.identity import EmbeddingIdentity
 from memtomem.errors import (
     ExhaustiveDenseSearchLimitError,
     QueryEmbeddingDimensionError,
@@ -232,9 +233,20 @@ class SearchOpsMixin:
         metadata_filter: SearchMetadataFilter | None = None,
         source_filter: str | None = None,
         *,
+        probe_namespace: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]:
-        """``deadline`` bounds only the wait for a read connection (``_lease_read_db``)."""
+        """``deadline`` bounds only the wait for a read connection (``_lease_read_db``).
+
+        ``probe_namespace`` first asks whether the namespace *namespace_filter*
+        names holds any row this caller can see, and returns ``[]`` without
+        matching when it holds none. FTS5 finds every match in the store before
+        the namespace predicate applies, so a long query does most of
+        that work even when the namespace is empty (#3331). It is for lookups the
+        caller did not ask for: a skipped query is not parsed either, so one
+        FTS5 would reject returns ``[]`` instead of raising. A row committed
+        after the probe is seen by the next call.
+        """
         async with self._lease_read_db(deadline=deadline) as db:
             ns_clause = ""
             ns_params: list = []
@@ -252,6 +264,11 @@ class SearchOpsMixin:
                 scope_filter, project_context_root, column_alias="c."
             )
             scope_clause = f"AND ({scope_frag})"
+            probe_frag = ""
+            probe_params: list = []
+            if probe_namespace and namespace_filter is not None:
+                if namespace_filter.namespaces or namespace_filter.pattern:
+                    probe_frag, probe_params = namespace_sql(namespace_filter, column_alias="n.")
             tie_break = scope_sort_priority_case("c.")
             metadata_frag, metadata_params = _sb._metadata_filter_sql(
                 metadata_filter, column_alias="c."
@@ -325,6 +342,16 @@ class SearchOpsMixin:
             )
 
             def _query(conn: sqlite3.Connection) -> list:
+                if probe_frag:
+                    # CROSS JOIN keeps the namespace test in the outer loop. As
+                    # one table SQLite chose the scope index and read nearly
+                    # every row: 40 ms instead of 4 on a 48k-chunk store.
+                    probe_sql = f"""SELECT 1
+                           FROM chunks n CROSS JOIN chunks c ON c.rowid = n.rowid
+                           WHERE {probe_frag} {scope_clause} {_VISIBLE_SOURCE_C}
+                           LIMIT 1"""
+                    if conn.execute(probe_sql, probe_params + scope_params).fetchone() is None:
+                        return []
                 # ADR-0011 §6 + PR-D review #2: filter must run *inside* the
                 # FTS candidate selection, not after a post-LIMIT join. With
                 # the previous shape (``LIMIT k`` on chunks_fts MATCH, then
@@ -405,6 +432,7 @@ class SearchOpsMixin:
         escalate: bool = True,
         path_visibility: bool = False,
         deadline: float | None = None,
+        probe_identity: EmbeddingIdentity | None = None,
     ) -> list[SearchResult]:
         """``escalate=False`` keeps a non-exhaustive search to its first KNN pass.
 
@@ -414,6 +442,11 @@ class SearchOpsMixin:
         filter would otherwise drive the larger attempts, up to a full-table
         pass, for a handful of rows; it gets fewer than ``top_k`` instead.
         ``exhaustive`` is one full pass already and ignores it.
+
+        ``probe_identity`` is the identity *embedding* was made under
+        (``embedder_identity``). Pass it for a vector fresh from an embedder:
+        ``StaleQueryEmbeddingError`` is raised when the store has another one.
+        Leave it out for a vector read from the store.
         """
         # bm25-only mode (dimension=0) — no chunks_vec table to query. Return
         # early instead of raising OperationalError that the search pipeline
@@ -421,7 +454,10 @@ class SearchOpsMixin:
         if not self._has_vec_table:
             return []
 
-        async with self._lease_read_db(deadline=deadline) as db:
+        async with (
+            self._lease_read_db(deadline=deadline) as db,
+            self._verified_probe(db, probe_identity),
+        ):
             # Validate the query width HERE, not by sniffing sqlite-vec's error on
             # the first MATCH. ``chunks_vec`` is legitimately empty while chunks
             # survive — ``reset_embedding_meta`` drops and recreates the vector

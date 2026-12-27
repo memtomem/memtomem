@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 500" width="480" height="500" role="img" aria-labelledby="title desc">
   <title id="title">The memtomem session loop</title>
-  <desc id="desc">Session 1 in Claude Code runs /memtomem:handoff save, which writes one checkpoint record into the project's .memtomem/memories.local Markdown files. Session 2 in Codex CLI runs $memtomem-brief, which lists handoff IDs and recent updates, and $memtomem-handoff resume, which loads the checkpoint. After work and commits, back in Claude Code, /memtomem:harvest writes decisions, fixes, and preferences back into the same files.</desc>
+  <desc id="desc">Session 1 in Claude Code runs /memtomem:handoff save, which writes one checkpoint record into the project's .memtomem/memories.local Markdown files. Session 2 in Codex CLI runs $memtomem:memtomem-brief, which lists handoff IDs and recent updates, and $memtomem:memtomem-handoff resume, which loads the checkpoint. After work and commits, back in Claude Code, /memtomem:harvest writes decisions, fixes, and preferences back into the same files.</desc>
   <style>
     .bg { fill: #ffffff; }
     .box { fill: #f6f8fa; stroke: #d0d7de; stroke-width: 1.5; }
@@ -52,8 +52,8 @@
   <!-- Session 2 -->
   <rect class="box" x="20" y="284" width="280" height="88" rx="8"/>
   <text class="title" x="160" y="310" text-anchor="middle">Session 2 · Codex CLI</text>
-  <text class="cmd" x="160" y="334" text-anchor="middle">$memtomem-brief</text>
-  <text class="cmd" x="160" y="356" text-anchor="middle">$memtomem-handoff resume</text>
+  <text class="cmd" x="160" y="334" text-anchor="middle" style="font-size: 12px">$memtomem:memtomem-brief</text>
+  <text class="cmd" x="160" y="356" text-anchor="middle" style="font-size: 12px">$memtomem:memtomem-handoff resume</text>
 
   <path class="arrow" d="M 160 372 V 418" marker-end="url(#head)"/>
   <text class="label" x="172" y="400">work · commits</text>

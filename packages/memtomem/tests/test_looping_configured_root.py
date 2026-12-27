@@ -226,6 +226,23 @@ def test_doctor_fix_writes_nothing_for_the_loop(tmp_path, monkeypatch, kind):
     assert (healthy / "MEMORY.md").read_bytes() == index_before
 
 
+def test_doctor_fix_leaves_the_dir_a_loop_resolves_to_alone(tmp_path, monkeypatch):
+    """``memory -> memory/../other`` cannot be followed, but resolves to ``other`` (#4434)."""
+    _config, healthy, loop = _doctor_config(tmp_path, "self", monkeypatch)
+    other = loop.parent / "other"
+    other.mkdir()
+    index = other / "MEMORY.md"
+    index.write_text("- [Dead](gone.md)\n", encoding="utf-8")
+    loop.unlink()
+    loop.symlink_to(Path(loop.name) / ".." / "other")
+    assert resolve_path(loop) == resolve_path(other)
+
+    result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--apply"])
+
+    assert result.exception is None, result.output
+    assert index.read_text(encoding="utf-8") == "- [Dead](gone.md)\n"
+
+
 async def _wait_for_index(components, path: Path, text: str) -> bool:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 4.0

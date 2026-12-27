@@ -8,6 +8,7 @@ memory directory set in ``config.json`` and BM25-only search.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1280,6 +1281,164 @@ def test_mem_status_inside_a_daemon_names_it(denv: DaemonEnv) -> None:
     assert f"Shared daemon:   t (pid {proc.pid}, 1 connection(s))" in text
 
 
+@pytest.mark.parametrize(
+    "value, kept",
+    [
+        ("a" * 64, True),
+        ("A" * 64, False),
+        ("a" * 63, False),
+        ("a" * 64 + "\n", False),
+        (["a" * 64], False),
+        (None, False),
+    ],
+)
+def test_a_dependency_digest_of_another_shape_counts_as_not_sent(
+    tmp_path: Path, value: object, kept: bool
+) -> None:
+    import memtomem._admission as admission
+    import memtomem.server.daemon as daemon_mod
+
+    line = json.dumps(
+        {
+            "v": daemon_mod.PROTOCOL_VERSION,
+            "cwd": str(tmp_path),
+            "admission": dict.fromkeys(admission.FIELDS, ""),
+            "dependencies": value,
+        }
+    ).encode()
+
+    assert daemon_mod.parse_preamble(line).dependencies == (value if kept else None)
+
+
+def test_a_client_that_sends_no_dependency_digest_is_told_nothing(denv: DaemonEnv) -> None:
+    denv.start("t")
+    text = denv.connect().initialize().tool("mem_status")
+
+    assert "Shared daemon:" in text
+    assert "installed packages differ" not in text
+
+
+@pytest.mark.parametrize(
+    "ours, theirs, differ",
+    [("a", "b", True), ("a", "a", False), (None, "b", False), ("a", None, False)],
+)
+def test_packages_differ_only_when_both_sides_know_theirs(
+    tmp_path: Path, ours: str | None, theirs: str | None, differ: bool
+) -> None:
+    import memtomem.server.daemon as daemon_mod
+
+    daemon = daemon_mod.Daemon(
+        name="t",
+        idle_timeout_s=0,
+        frozen_store=tmp_path / "store.db",
+        runtime_dir=tmp_path,
+        sigterm_targets=[],
+        dependencies=ours,
+    )
+    assert daemon._dependencies_differ(theirs) is differ
+
+
+def _replaced(package: Path) -> None:
+    """As an installer does: another file under the name, here with equal content."""
+    other = package.with_name("other")
+    other.write_bytes(package.read_bytes())
+    stat = package.stat()
+    os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    other.replace(package)
+
+
+@pytest.mark.parametrize("change", [Path.unlink, _replaced], ids=["removed", "replaced"])
+def test_a_daemon_whose_package_is_not_the_one_it_loaded_turns_equal_sessions_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Callable[[Path], None]
+) -> None:
+    """``uv cache prune``, or an upgrade in place, under a running daemon."""
+    import memtomem
+    import memtomem.server.daemon as daemon_mod
+
+    package = tmp_path / "memtomem" / "__init__.py"
+    package.parent.mkdir()
+    package.touch()
+    monkeypatch.setattr(memtomem, "__file__", str(package))
+    daemon = daemon_mod.Daemon(
+        name="t",
+        idle_timeout_s=0,
+        frozen_store=tmp_path / "store.db",
+        runtime_dir=tmp_path,
+        sigterm_targets=[],
+        admission={"install": ["index"]},
+    )
+    assert daemon._differences({"install": ["index"]}) == []
+
+    change(package)
+
+    assert daemon._differences({"install": ["index"]}) == [
+        "install (the daemon's was removed or replaced)"
+    ]
+
+
+def test_a_package_replaced_while_the_daemon_starts_turns_equal_sessions_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the admission fields and the daemon, where the locks can wait."""
+    import memtomem
+    import memtomem._admission as admission
+    import memtomem._instance_registry as registry
+    import memtomem._runtime_paths as runtime_paths
+    import memtomem.config as config
+    import memtomem.server as server
+    import memtomem.server.daemon as daemon_mod
+    import memtomem.server.lifespan as lifespan
+
+    package = tmp_path / "memtomem" / "__init__.py"
+    package.parent.mkdir()
+    package.touch()
+    store = tmp_path / "store.db"
+    built: list[daemon_mod.Daemon] = []
+    build = daemon_mod.Daemon
+
+    class Built(Exception):
+        pass
+
+    def capture(**kwargs: object) -> None:
+        built.append(build(**kwargs))  # type: ignore[arg-type]
+        raise Built
+
+    def nothing(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(memtomem, "__file__", str(package))
+    monkeypatch.setattr(admission, "local_fields", lambda **_: {"install": ["index"]})
+    monkeypatch.setattr(lifespan, "_load_dotenv", nothing)
+    monkeypatch.setattr(lifespan, "_setup_logging", nothing)
+    monkeypatch.setattr(config, "refuse_relative_config_paths", nothing)
+    monkeypatch.setattr(server, "_sigterm_deferred", contextlib.nullcontext)
+    monkeypatch.setattr(server, "_install_sigterm_handler", nothing)
+    monkeypatch.setattr(server, "_claim_store_pid_file", nothing)
+    monkeypatch.setattr(runtime_paths, "ensure_runtime_dir", lambda: tmp_path)
+    monkeypatch.setattr(registry, "acquire_server_lifecycle_barrier", nothing)
+    monkeypatch.setattr(daemon_mod, "_resolve_frozen_store", lambda: (store, store))
+    monkeypatch.setattr(daemon_mod, "check_socket_path", nothing)
+    monkeypatch.setattr(daemon_mod, "_lock_lifetime", lambda *_: _replaced(package))
+    monkeypatch.setattr(daemon_mod, "Daemon", capture)
+
+    with pytest.raises(Built):
+        daemon_mod.main(["t"])
+
+    assert built[0]._differences({"install": ["index"]}) == [
+        "install (the daemon's was removed or replaced)"
+    ]
+
+
+def test_a_preamble_key_of_a_later_release_is_ignored(tmp_path: Path) -> None:
+    import memtomem._admission as admission
+    import memtomem.server.daemon as daemon_mod
+
+    fields = dict.fromkeys(admission.FIELDS, "")
+    payload = {"v": 2, "cwd": str(tmp_path), "admission": fields, "later": {"x": 1}}
+
+    assert daemon_mod.parse_preamble(json.dumps(payload).encode()).fields == fields
+
+
 def test_the_summary_is_published_only_while_the_daemon_serves(tmp_path: Path) -> None:
     import memtomem.server.daemon as daemon_mod
     from memtomem.server.context import shared_daemon_summary
@@ -1304,9 +1463,11 @@ def test_the_summary_is_published_only_while_the_daemon_serves(tmp_path: Path) -
 
 
 def test_mem_status_outside_a_daemon_has_no_shared_daemon_key() -> None:
+    from types import SimpleNamespace
+
     from memtomem.server.tools.status_config import _shared_daemon_runtime
 
-    assert _shared_daemon_runtime() == {}
+    assert _shared_daemon_runtime(SimpleNamespace(dependencies_differ=True)) == {}
 
 
 def test_a_terminal_failure_after_the_idle_exit_was_chosen_fails_the_exit(

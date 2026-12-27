@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from contextlib import asynccontextmanager
@@ -11,11 +12,15 @@ from click.testing import CliRunner
 
 from memtomem.config import (
     Mem2MemConfig,
+    load_config_d,
     load_config_overrides,
+    rejected_sections,
     coerce_and_validate,
     FIELD_CONSTRAINTS,
 )
 import logging
+
+from memtomem.config_signature import build_fresh_config
 
 import memtomem.observability.session_tracing as session_tracing
 from memtomem.observability.session_tracing import (
@@ -387,6 +392,57 @@ class TestConfigLoadLoudness:
 
         records = [r for r in caplog.records if "config load failed" in r.message]
         assert [r.levelno for r in records] == [logging.WARNING, logging.DEBUG]
+
+    @pytest.mark.parametrize("rejected_fragment", [False, True], ids=["plain", "fragment"])
+    def test_config_load_does_not_migrate_config_json(
+        self, rejected_fragment: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Reading the trace settings must not run the auto_discover migration (#4388).
+
+        This load does not know the final embedding profile, so with a fragment
+        it can accept an ``indexing`` section that the normal load rejects.
+        """
+        for name in list(os.environ):
+            if name.upper().startswith("MEMTOMEM_"):
+                monkeypatch.delenv(name)
+        set_home(monkeypatch, tmp_path)
+        store = tmp_path / ".memtomem"
+        store.mkdir()
+        (tmp_path / ".codex" / "memories").mkdir(parents=True)
+        data: dict = {
+            "session_trace": {"max_payload_chars": 4321},
+            "indexing": {"memory_dirs": ["/vault"]},
+        }
+        if rejected_fragment:
+            data["embedding"] = {
+                "provider": "onnx",
+                "model": "intfloat/multilingual-e5-small",
+                "dimension": 384,
+            }
+            data["indexing"]["target_chunk_tokens"] = 400
+            (store / "config.d").mkdir()
+            (store / "config.d" / "10.json").write_text(
+                json.dumps({"indexing": {"max_chunk_tokens": 320}}), encoding="utf-8"
+            )
+        config_json = store / "config.json"
+        config_json.write_text(json.dumps(data), encoding="utf-8")
+        content = config_json.read_bytes()
+        if rejected_fragment:
+            # The premise: the two loads reject different layers.
+            direct = Mem2MemConfig()
+            load_config_d(direct, quiet=True)
+            load_config_overrides(direct, migrate=False)
+            assert [(e.layer, e.section) for e in direct.load_diagnostics] == [
+                ("config.d", "indexing")
+            ]
+            canonical = build_fresh_config(migrate=False, strict_overrides=False)
+            assert list(rejected_sections(canonical)) == ["indexing"]
+
+        cfg = get_trace_config(force_reload=True)
+
+        # The file was read, not replaced by the disabled fallback.
+        assert cfg.max_payload_chars == 4321
+        assert config_json.read_bytes() == content
 
 
 class TestTraceSessionContext:
@@ -1037,7 +1093,9 @@ class TestConfigMaskingAndSecretsSecurity:
 
         monkeypatch.setattr(_hr, "reload_if_stale", AsyncMock(return_value=False))
         # Mock save_config_overrides to be noop
-        monkeypatch.setattr("memtomem.web.routes.system.save_config_overrides", lambda cfg: None)
+        monkeypatch.setattr(
+            "memtomem.web.routes.system.save_config_overrides", lambda cfg, **_: None
+        )
 
         res = await patch_config(
             request=request_mock,

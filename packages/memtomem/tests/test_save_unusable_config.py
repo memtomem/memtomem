@@ -81,10 +81,8 @@ def test_save_refuses_and_keeps_the_bytes(path: Path, content: bytes, reason: st
         (None, {}),
         ({}, {}),
         ({"nope": "x"}, {"nope": "x"}),
-        # A section that is an object but fails validation can be repaired by a save.
-        ({"rerank": {"min_pool": 100, "max_pool": 10}}, {}),
     ],
-    ids=["missing", "empty-object", "unknown-key", "rejected-section"],
+    ids=["missing", "empty-object", "unknown-key"],
 )
 def test_save_still_writes(path: Path, before: dict | None, kept: dict) -> None:
     if before is not None:

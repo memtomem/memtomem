@@ -384,8 +384,8 @@ cell(
 ### Codex
 
 ```text
-$memtomem-index 스킬로 /절대/경로/examples/onboarding/slateharbor/project만 색인해줘.
-$memtomem-search 스킬로 "legacy callback"을 검색해줘.
+$memtomem:memtomem-index 스킬로 /절대/경로/examples/onboarding/slateharbor/project만 색인해줘.
+$memtomem:memtomem-search 스킬로 "legacy callback"을 검색해줘.
 ```
 
 그다음 **새 대화**를 열고 아래 요청만 붙여보세요.

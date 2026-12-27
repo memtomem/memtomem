@@ -163,6 +163,63 @@ def test_sources_delete_updates_search_detail_navigation(
         expect(editor).to_have_value(B_DRAFT)
 
 
+def _save_a_from_sources(page: Page) -> None:
+    page.get_by_role("tab", name="Sources", exact=True).click()
+    browser = page.locator("#chunks-browser")
+    browser.get_by_role("button", name="Chunks", exact=True).click()
+    card = browser.locator(f'.chunk-card[data-chunk-id="{A}"]')
+    card.locator(".card-edit-btn").click()
+    editor = card.locator(".chunk-card-edit-area textarea")
+    expect(editor).to_have_value("a source")
+    editor.fill(SAVED_TEXT)
+    card.get_by_role("button", name="Save", exact=True).click()
+    expect(browser.locator(f'.chunk-card[data-chunk-id="{A_SAVED}"]')).to_contain_text(SAVED_TEXT)
+
+
+@pytest.mark.parametrize("same_chunk", [False, True], ids=["sibling", "retired"])
+def test_sources_save_clears_detail_lists_but_keeps_the_draft(
+    page: Page, mm_web_url: str, same_chunk: bool
+) -> None:
+    _install(page, search_second=not same_chunk)
+    selected = A if same_chunk else B
+    neighbour = _chunk(B, "B indexed", 4) if same_chunk else _chunk(A, "A indexed", 1)
+    page.route(
+        f"**/api/chunks/{selected}/similar?**",
+        lambda route: route.fulfill(json={"results": [{"chunk": neighbour, "score": 0.8}]}),
+    )
+    goto_after_i18n_init(page, mm_web_url, lang="en")
+    search = page.get_by_role("tab", name="Search", exact=True)
+    search.click()
+    page.locator("#search-input").fill("note")
+    page.locator("#d-view-btn").click()
+    editor = page.locator("#d-editor")
+    expect(editor).to_have_value(f"{selected[-1]} source")
+    editor.fill("My unsaved draft")
+
+    # These controls are hidden by default. Exercise their real click handlers.
+    page.evaluate("() => { show(qs('d-source-btn')); show(qs('d-similar-btn')); }")
+    source = page.locator("#d-source-btn")
+    similar = page.locator("#d-similar-btn")
+    source.click()
+    expect(page.locator("#source-chunks-list")).to_contain_text("A indexed")
+    similar.click()
+    expect(page.locator("#similar-list .similar-card")).to_be_visible()
+
+    _save_a_from_sources(page)
+    search.click()
+    expect(editor).to_have_value("My unsaved draft")
+    expect(page.locator("#source-chunks-panel")).to_be_hidden()
+    expect(page.locator("#similar-panel")).to_be_hidden()
+    expect(page.locator("#similar-list, #source-chunks-list")).to_have_text(["", ""])
+    if same_chunk:
+        expect(similar).to_be_disabled()
+    else:
+        expect(similar).to_be_enabled()
+    source.click()
+    expect(page.locator("#source-chunks-list")).to_contain_text(SAVED_TEXT)
+    expect(page.locator(f'#source-chunks-list [data-id="{A}"]')).to_have_count(0)
+
+
 def test_a_sources_save_fences_a_pre_write_detail_listing(page: Page, mm_web_url: str) -> None:
     _install(page, search_second=True)
     old_listing: list[Route] = []
@@ -175,16 +232,7 @@ def test_a_sources_save_fences_a_pre_write_detail_listing(page: Page, mm_web_url
         page.locator("#search-input").fill("note")
     expect(page.locator(f'.result-item.selected[data-id="{B}"]')).to_be_visible()
 
-    page.get_by_role("tab", name="Sources", exact=True).click()
-    browser = page.locator("#chunks-browser")
-    browser.get_by_role("button", name="Chunks", exact=True).click()
-    card = browser.locator(f'.chunk-card[data-chunk-id="{A}"]')
-    card.locator(".card-edit-btn").click()
-    editor = card.locator(".chunk-card-edit-area textarea")
-    expect(editor).to_have_value("a source")
-    editor.fill(SAVED_TEXT)
-    card.get_by_role("button", name="Save", exact=True).click()
-    expect(browser.locator(f'.chunk-card[data-chunk-id="{A_SAVED}"]')).to_contain_text(SAVED_TEXT)
+    _save_a_from_sources(page)
     assert len(old_listing) == 1
     old_listing[0].fulfill(
         json={"chunks": [_chunk(A, "A indexed", 1), _chunk(B, "B indexed", 4)], "total": 2}

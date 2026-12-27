@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import stat
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path, PurePath
@@ -100,7 +101,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from memtomem.models import Chunk, ChunkMetadata, IndexingStats
+    from memtomem.storage.base import StorageBackend
     from memtomem.tools.memory_writer import Appended, JudgedSource, PreImage, Rewrite
+
+    _Postcheck = Callable[[], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
@@ -112,13 +116,60 @@ _CHUNK_LOCK_MOVE_RETRIES = 3
 
 # ``mem_add``'s duplicate warning. The threshold is on the storage dense score,
 # ``1/(1+L2)``, not a cosine: for unit vectors 0.85 is a cosine of about 0.984.
-# Stored vectors embed the title heading with the body (and an untagged entry's
-# ``created`` line), so on one bge-m3 store the same body under another title
-# scored 0.894; an unrelated note, 0.50. Provisional until calibrated (#2944).
+# Target near copies. Lowering this to catch retitled entries also admits
+# changed claims (tools/retrieval-eval/measure_mem_add.py, #2944).
+_DUPLICATE_DENSE_MIN = 0.85
 # At most this many of the write's own chunks probe for neighbours; all of
 # them are excluded as "self".
-_DUPLICATE_DENSE_MIN = 0.85
 _DUPLICATE_PROBES = 8
+
+
+# Bounded chunking can move the heading into retrieval_context.
+_UNTAGGED_ENTRY_HEADER = re.compile(
+    r"(?:## [^\n]+\n\n)?> created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00(?:\n\n|\Z)"
+)
+
+
+def _matches_entry_body(stored: str, body: str) -> bool:
+    """Match one stored chunk after the generated untagged entry header."""
+    header = _UNTAGGED_ENTRY_HEADER.match(stored)
+    return header is not None and stored[header.end() :] == body
+
+
+async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
+    """Check the entry boundary only for a matching opening chunk."""
+    if not body or not _matches_entry_body(chunk.content, body):
+        return False
+
+    # Only inspect the physical successor for an entry boundary. An anchor
+    # lost to reindexing is inconclusive.
+    windows = await storage.get_context_windows(
+        chunk.metadata.source_file,
+        [chunk.id],
+        1,
+        ns_filter=None,
+        system_prefixes=(),
+        scope_filter=None,
+        project_context_root=None,
+        as_of_unix=None,
+        hide_unavailable=True,
+    )
+    window = windows.get(chunk.id)
+    if window is None:
+        return False
+    if not window.after:
+        return True
+    # A heading alone can be part of the same submission, even when it
+    # repeats the title. A heading-only entry can end at the timestamp.
+    following = window.after[0]
+    headings = following.metadata.heading_hierarchy
+    if not headings or not headings[-1].startswith("## "):
+        return False
+    if _UNTAGGED_ENTRY_HEADER.match(following.content):
+        return True
+    # The chunker strips a tagged entry's entire header. Look for a tag
+    # introduced at this H2, ignoring tags shared through file frontmatter.
+    return bool(set(following.metadata.tags).difference(chunk.metadata.tags))
 
 
 def _degraded_source_error(chunk_id: str) -> str:
@@ -697,6 +748,7 @@ async def _mutate_file_and_reindex(
     *,
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
+    postcheck: _Postcheck | None = None,
 ) -> tuple[IndexingStats | None, str | None]:
     """Backup-read → ``mutate`` → incremental re-index, rolling back on failure.
 
@@ -825,9 +877,22 @@ async def _mutate_file_and_reindex(
                 return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
             raise AssertionError("explain_read_only_span returned")
         mutation_completed = False
+        cancelled = None
         try:
             written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
             mutation_completed = True
+            if postcheck is not None:
+                # The deletion is provisional until the keeper passes again.
+                # Even cancellation during the write or check must go through
+                # the identity-checked restore before leaving the locks.
+                if cancelled is None:
+                    try:
+                        await postcheck()
+                    except asyncio.CancelledError as cancel:
+                        cancelled = cancel
+                if cancelled is not None:
+                    raise IndexingError("post-write check cancelled") from cancelled
+                postcheck = None
             if cancelled is not None:
                 # The rewrite already landed on disk without re-indexing: drop
                 # warmed results and mark the session incomplete while still
@@ -898,6 +963,15 @@ async def _mutate_file_and_reindex(
                 outcome, restore_cancelled = await drain_thread_write(
                     "memory rewrite rollback", restore_pre_image_quietly, source_file, pre_image
                 )
+                if mutation_completed and postcheck is not None:
+                    # The index still describes the pre-image. Reindexing a
+                    # clean restore here would disturb its receipt (#3425).
+                    restore_cancelled = cancelled or restore_cancelled
+                    if restore_cancelled is None and outcome is RestoreOutcome.restored:
+                        app.search_pipeline.invalidate_cache()
+                        if isinstance(exc, RetryableError):
+                            raise
+                        return None, _rollback_error(op, source_file, exc, outcome, reconciled=True)
                 if restore_cancelled is not None:
                     app.search_pipeline.invalidate_cache()
                     with anyio.CancelScope(shield=True):
@@ -1339,7 +1413,7 @@ async def _mem_add_core(
     from datetime import datetime, timezone
 
     from memtomem import privacy
-    from memtomem.tools.memory_writer import append_entry
+    from memtomem.tools.memory_writer import _split_leading_h2, append_entry
 
     app = await _get_app_initialized(ctx)
 
@@ -1869,10 +1943,19 @@ async def _mem_add_core(
                 project_context_root=effective_project_root or _resolve_project_context_root(app),
                 as_of_unix=int(time.time()),
             )
-            dupes = [n for n in similar if n.score >= _DUPLICATE_DENSE_MIN]
+            # Compare only neighbours that passed the same visibility and self filters.
+            body = content.strip()
+            if body.startswith("## "):
+                _, body = _split_leading_h2(body)
+            dupes = []
+            for n in similar:
+                if n.score >= _DUPLICATE_DENSE_MIN or await _is_repost(app.storage, n.chunk, body):
+                    dupes.append(n)
+                    if len(dupes) == 3:
+                        break
             if dupes:
                 result += "\n\n⚠ Similar memories found:"
-                for d in dupes[:3]:
+                for d in dupes:
                     preview = d.chunk.content[:80].replace("\n", " ")
                     result += f"\n  - (dense {d.score:.2f}) {preview}..."
     except Exception:
@@ -2338,7 +2421,7 @@ async def _delete_chunk(
     confirm_project_shared: bool,
     *,
     surface: str = "mem_delete",
-    precheck: Callable[[Chunk], Awaitable[str | None]] | None = None,
+    precheck: Callable[[Chunk], Awaitable[str | _Postcheck]] | None = None,
     index_only_if_missing: bool = False,
     explain_read_only: bool = False,
 ) -> str:
@@ -2346,8 +2429,9 @@ async def _delete_chunk(
 
     ``precheck`` runs under the file's locks, after every gate and before the
     pre-image read, on the fresh chunk; a string it returns is the refusal and
-    nothing past it runs. ``mem_dedup_remove`` uses it to check the member it
-    keeps. ``surface`` names the tool in the consent audit and its log line.
+    nothing past it runs. Otherwise it returns a check to run between the
+    rewrite and re-index. ``mem_dedup_remove`` uses it to recheck the keeper.
+    ``surface`` names the tool in the consent audit and its log line.
     ``explain_read_only`` sends a chunk stored read-only down the write path,
     where a line break other than LF is named with its repair (#3793), instead
     of refusing it at the flag; the dedup removal
@@ -2398,10 +2482,9 @@ async def _delete_chunk(
         refusal = _gate_b_refusal(meta, chunk_id, confirm_project_shared, surface=surface)
         if refusal is not None:
             return refusal
-        if precheck is not None:
-            refusal = await precheck(chunk)
-            if refusal is not None:
-                return refusal
+        postcheck = await precheck(chunk) if precheck is not None else None
+        if isinstance(postcheck, str):
+            return postcheck
         stats, mutate_err = await _mutate_file_and_reindex(
             app,
             meta.source_file,
@@ -2418,6 +2501,7 @@ async def _delete_chunk(
             ),
             op="delete",
             stored=meta,
+            postcheck=postcheck,
         )
         if mutate_err:
             return mutate_err

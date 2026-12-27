@@ -248,7 +248,7 @@ codex
 새 스레드에서 다음과 같이 요청하세요.
 
 ```text
-$memtomem-status 스킬로 현재 기억 저장소 상태를 확인해줘.
+$memtomem:memtomem-status 스킬로 현재 기억 저장소 상태를 확인해줘.
 ```
 
 결과를 믿기 전에 어느 서버가 호출에 응답했는지 함께 확인하세요.
@@ -286,8 +286,8 @@ Claude Code를 쓴다면 이 절은 건너뛰세요.
 ### Codex CLI에서 저장·검색
 
 ```text
-$memtomem-remember 스킬로 다음 개인 선호를 저장해줘: 모든 프로젝트에서 설명은 한국어로 받고, 코드 식별자는 원문 표기를 유지한다.
-$memtomem-search 스킬로 "코드 식별자는 원문"을 찾고 출처도 보여줘.
+$memtomem:memtomem-remember 스킬로 다음 개인 선호를 저장해줘: 모든 프로젝트에서 설명은 한국어로 받고, 코드 식별자는 원문 표기를 유지한다.
+$memtomem:memtomem-search 스킬로 "코드 식별자는 원문"을 찾고 출처도 보여줘.
 ```
 
 검색 결과에 방금 저장한 문장과 source path가 함께 나오면 성공입니다.
@@ -310,7 +310,7 @@ Claude Code:
 Codex CLI:
 
 ```text
-$memtomem-search 스킬로 "코드 식별자는 원문"을 찾고 출처도 보여줘.
+$memtomem:memtomem-search 스킬로 "코드 식별자는 원문"을 찾고 출처도 보여줘.
 ```
 
 새 대화에서도 같은 문장과 source path가 나오면 첫 설정이 끝났습니다.
@@ -330,7 +330,7 @@ Claude Code:
 Codex CLI:
 
 ```text
-$memtomem-setup 스킬로 /path/to/project/docs를 인덱싱하고 검색까지 확인해줘.
+$memtomem:memtomem-setup 스킬로 /path/to/project/docs를 인덱싱하고 검색까지 확인해줘.
 ```
 
 `setup`과 `index`는 **일회성 인덱싱**입니다. 디렉터리를 백그라운드 감시
@@ -363,7 +363,7 @@ Git 저장소가 아닌 폴더에서는 먼저 올바른 프로젝트
 같은 memtomem 저장소를 볼 수 있습니다.
 
 1. Claude Code의 `/memtomem:status`에서 database path를 확인합니다.
-2. Codex의 `$memtomem-status`에서도 database path를 확인합니다.
+2. Codex의 `$memtomem:memtomem-status`에서도 database path를 확인합니다.
 3. 두 경로가 같으면 한 도구에서 저장한 개인 선호를 다른 도구에서 검색합니다.
 
 프로젝트 전용 기억은 database path뿐 아니라 같은 프로젝트 루트와 저장
@@ -400,10 +400,10 @@ Git 저장소가 아닌 폴더에서는 먼저 올바른 프로젝트
 
 | 상황 | Claude Code | Codex CLI | 실제 동작 |
 |---|---|---|---|
-| 검색 상태 진단 | `/memtomem:status` | `$memtomem-status` | `mem_status` |
-| 과거 결정 검색 | `/memtomem:search 인증 모듈 교체 결정` | `$memtomem-search`로 인증 결정을 찾아줘. | `mem_search` |
-| 최근 기억 확인 | `/memtomem:recall 지난 7일` | `$memtomem-recall`로 지난 7일 기억을 보여줘. | `mem_recall` |
-| 확정된 내용 저장 | `/memtomem:remember 재시도는 3회로 제한한다.` | `$memtomem-remember`로 재시도 제한을 저장해줘. | `mem_add` |
+| 검색 상태 진단 | `/memtomem:status` | `$memtomem:memtomem-status` | `mem_status` |
+| 과거 결정 검색 | `/memtomem:search 인증 모듈 교체 결정` | `$memtomem:memtomem-search`로 인증 결정을 찾아줘. | `mem_search` |
+| 최근 기억 확인 | `/memtomem:recall 지난 7일` | `$memtomem:memtomem-recall`로 지난 7일 기억을 보여줘. | `mem_recall` |
+| 확정된 내용 저장 | `/memtomem:remember 재시도는 3회로 제한한다.` | `$memtomem:memtomem-remember`로 재시도 제한을 저장해줘. | `mem_add` |
 
 ## 안전하게 기억하기
 

@@ -184,8 +184,8 @@ async def test_a_bind_during_a_link_cannot_split_its_two_lookups(
     binds: list[str] = []
     real_resolve = cross_ref.resolve_chunk
 
-    async def _resolve_then_bind(app_, chunk_id):
-        chunk = await real_resolve(app_, chunk_id)
+    async def _resolve_then_bind(app_, chunk_id, **kwargs):
+        chunk = await real_resolve(app_, chunk_id, **kwargs)
         if not binds:
             binds.append(await mem_project_bind(project_root=str(b_root), ctx=ctx))
         return chunk

@@ -196,11 +196,18 @@ async def mem_reflect_save(
         from uuid import UUID
 
         # Best effort, like the links themselves: the insight is saved by now,
-        # and an error here would invite a retry that appends it again.
+        # and an error here would invite a retry that appends it again. Resolve
+        # the boundary once inside this guard and share it across attribution
+        # and every related chunk so a scope change between awaits cannot split
+        # them (#4460).
         try:
-            insight_id = await own_appended_chunk_id(app, stats, appended, allow_merged=True)
+            boundary = caller_boundary(app)
+            insight_id = await own_appended_chunk_id(
+                app, stats, appended, allow_merged=True, boundary=boundary
+            )
         except Exception:
             logger.warning("mem_reflect_save: could not attribute the insight", exc_info=True)
+            boundary = None
             insight_id = None
         if insight_id is None:
             logger.warning(
@@ -218,7 +225,7 @@ async def mem_reflect_save(
                     # reflection to it (ADR-0036). Skipped silently, like the
                     # invalid-UUID case below — a reflection is a summary, not
                     # a query, so one unusable id should not fail the save.
-                    if await resolve_chunk(app, UUID(cid)) is None:
+                    if await resolve_chunk(app, UUID(cid), boundary=boundary) is None:
                         logger.debug("Skipping out-of-boundary chunk in related_chunks: %s", cid)
                         continue
                     await app.storage.add_relation(

@@ -56,7 +56,7 @@ argument_hint = "[query]"
 input_kind = "search query"
 ui_name = "memtomem Search"
 ui_description = "Search indexed memories by topic"
-default_prompt = "Use $memtomem-search to find past decisions about authentication."
+default_prompt = "Use $memtomem:memtomem-search to find past decisions about authentication."
 user_scope_description = "Search indexed memtomem memories by topic. Use for past decisions, notes, findings, or context saved by this or another agent that shares the same memtomem store."
 
 [[workflows]]
@@ -73,7 +73,7 @@ argument_hint = "[date range]"
 input_kind = "date range or recent-memory request"
 ui_name = "memtomem Recall"
 ui_description = "Recall memories from a date range"
-default_prompt = "Use $memtomem-recall to show memories created last week."
+default_prompt = "Use $memtomem:memtomem-recall to show memories created last week."
 
 [[workflows]]
 id = "status"
@@ -86,7 +86,7 @@ implicit = true
 input_kind = "status request"
 ui_name = "memtomem Status"
 ui_description = "Check memory index health and coverage"
-default_prompt = "Use $memtomem-status to inspect the current memory index."
+default_prompt = "Use $memtomem:memtomem-status to inspect the current memory index."
 
 [[workflows]]
 id = "remember"
@@ -105,7 +105,7 @@ input_kind = "content to remember"
 input_verbatim = true
 ui_name = "memtomem Remember"
 ui_description = "Save an explicit memory entry safely"
-default_prompt = "Use $memtomem-remember to save this decision for later."
+default_prompt = "Use $memtomem:memtomem-remember to save this decision for later."
 
 [[workflows]]
 id = "index"
@@ -119,7 +119,7 @@ argument_hint = "[path]"
 input_kind = "file or directory path"
 ui_name = "memtomem Index"
 ui_description = "Index an explicitly selected path"
-default_prompt = "Use $memtomem-index to index the notes directory."
+default_prompt = "Use $memtomem:memtomem-index to index the notes directory."
 
 [[workflows]]
 id = "setup"
@@ -139,7 +139,7 @@ input_kind = "memory source path, or `project` for this repository's project mem
 user_scope_input_kind = "memory source path"
 ui_name = "memtomem Setup"
 ui_description = "Set up and verify memory search"
-default_prompt = "Use $memtomem-setup to configure a first searchable directory."
+default_prompt = "Use $memtomem:memtomem-setup to configure a first searchable directory."
 
 [[workflows]]
 id = "handoff"
@@ -156,7 +156,7 @@ argument_hint = "[save|resume|list|s|r|l] [target runtime or handoff id]"
 input_kind = "handoff operation (save, resume, or list)"
 ui_name = "memtomem Handoff"
 ui_description = "Save, resume, or list project handoffs"
-default_prompt = "Use $memtomem-handoff to save this work for the next coding agent."
+default_prompt = "Use $memtomem:memtomem-handoff to save this work for the next coding agent."
 
 [[workflows]]
 id = "brief"
@@ -176,7 +176,7 @@ input_optional = true
 input_optional_mode = "minimal"
 ui_name = "memtomem Brief"
 ui_description = "Read-only task briefing from project memories"
-default_prompt = "Use $memtomem-brief to brief past decisions and active context for this task."
+default_prompt = "Use $memtomem:memtomem-brief to brief past decisions and active context for this task."
 
 [[workflows]]
 id = "harvest"
@@ -211,4 +211,4 @@ input_optional = true
 input_optional_mode = "incremental"
 ui_name = "memtomem Harvest"
 ui_description = "Save durable session and commit learnings"
-default_prompt = "Use $memtomem-harvest to review this session and recent commits for durable memories."
+default_prompt = "Use $memtomem:memtomem-harvest to review this session and recent commits for durable memories."

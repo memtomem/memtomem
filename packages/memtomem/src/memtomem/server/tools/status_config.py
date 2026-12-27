@@ -9,7 +9,7 @@ import importlib.util
 from importlib.metadata import PackageNotFoundError, version as distribution_version
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,14 +23,29 @@ from memtomem._instance_registry import (
     store_digest_for as _store_digest_for,
 )
 from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
+    bind_embedding_identity,
+    embedder_identity,
+    embedding_mismatch_config_fix,
     embedding_reset_cost,
     embedding_reset_counts,
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
-from memtomem.errors import TransactionOwnedError
+from memtomem.decision_record import project_slug
+from memtomem.errors import (
+    ProjectContextUnresolved,
+    ProjectDirUnavailable,
+    ProjectWorktreesUnreadable,
+    TransactionOwnedError,
+)
 from memtomem.generation import ComponentGeneration
 from memtomem.runtime.components import prune_settled_generations
+from memtomem.runtime.project_context import (
+    one_line_path,
+    project_of_directory,
+    resolve_directory_argument,
+)
 from memtomem.server import mcp
 from memtomem.server.client_paths import client_cwd_of
 from memtomem.server.context import CtxType, _get_app_initialized
@@ -38,11 +53,10 @@ from memtomem.server.background import track_task
 from memtomem.server.error_handler import tool_handler
 from memtomem.server.tool_registry import register
 from memtomem.server.helpers import (
-    _embedding_mismatch_config_fix,
     _set_config_key,
     mcp_saved_fields,
 )
-from memtomem.secret_masking import is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
 if TYPE_CHECKING:
@@ -182,7 +196,7 @@ async def mem_stats(
     if mismatch is not None:
         stored = mismatch["stored"]
         cfg = mismatch["configured"]
-        config_fix = _embedding_mismatch_config_fix(mismatch)
+        config_fix = embedding_mismatch_config_fix(mismatch)
         fix = (
             f"To repair, {config_fix}."
             if config_fix
@@ -432,17 +446,53 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
     }
 
 
-def _shared_daemon_runtime() -> dict[str, object]:
+# A store this large or larger is told when its keyword index has no prefix
+# index. The saving grew with the store and showed no crossover in six
+# sub-samples of one 48,519-chunk store: with 100 questions (median 14 words)
+# the keyword statements of 10,000 chunks went from 119 to 51 ms at the median,
+# and those of 1,000 chunks from 15 to 7 ms (#4428).
+_PREFIX_INDEX_NOTICE_MIN_CHUNKS = 10_000
+
+
+async def _prefix_index_warning(storage: object, total_chunks: int) -> dict | None:
+    """The notice for a large store whose keyword index has no prefix index (#4428).
+
+    *total_chunks* is every chunk row of the store. The ``fix`` names the
+    guide and no command: its steps check the store and the tokenizer before
+    the rebuild, which this report cannot do for another process.
+    """
+    if total_chunks < _PREFIX_INDEX_NOTICE_MIN_CHUNKS:
+        return None
+    probe = getattr(storage, "keyword_index_is_legacy", None)
+    if probe is None or not await probe():
+        return None
+    return {
+        "kind": "keyword_index_no_prefix_index",
+        "chunks": total_chunks,
+        "detail": "This store's keyword index has no prefix index. Search still works, "
+        "but keyword matching can be slower, especially for long queries.",
+        "fix": "rebuild the keyword index once, following the steps in the guide: "
+        "before rebuilding, check the store and the intended tokenizer, and afterwards "
+        "the tokenizer the rebuild reports. The rebuild holds the store's write lock "
+        "while it runs",
+        "doc": "docs/guides/configuration.md#prefix-index-of-the-keyword-table",
+    }
+
+
+def _shared_daemon_runtime(app: AppContext) -> dict[str, object]:
     """``{"shared_daemon": {...}}`` inside a shared daemon (#3381), else ``{}``.
 
     A standalone server has no daemon, and the key is then absent, not null.
     A standalone server that a ``--shared NAME`` session fell back to carries
-    ``{"shared_fallback": {"name", "reason"}}`` instead.
+    ``{"shared_fallback": {"name", "reason"}}`` instead. ``dependencies_differ``
+    is about the session of *app*, and present only when true.
     """
     from memtomem.server.context import shared_daemon_summary, shared_fallback
 
     summary = shared_daemon_summary()
     if summary is not None:
+        if app.dependencies_differ:
+            summary = {**summary, "dependencies_differ": True}
         return {"shared_daemon": summary}
     fallback = shared_fallback()
     return {"shared_fallback": fallback} if fallback is not None else {}
@@ -484,6 +534,14 @@ async def collect_status_report(app: AppContext) -> dict:
         project_root = None
         project_context_unavailable = True
     bound_root = getattr(app, "bound_project_root", None)
+    # Containment gives a root the cwd is in. One it is not in was reached
+    # through a linked git worktree of that project's main checkout (#3948).
+    through_worktree = (
+        project_root is not None
+        and bound_root is None
+        and cwd is not None
+        and not cwd.is_relative_to(project_root)
+    )
 
     stored = getattr(app.storage, "stored_embedding_info", None)
     if stored:
@@ -675,7 +733,7 @@ async def collect_status_report(app: AppContext) -> dict:
                 "chunks": chunks,
                 "vectors": vectors,
                 "detail": detail,
-                "fix": _embedding_mismatch_config_fix(mismatch)
+                "fix": embedding_mismatch_config_fix(mismatch)
                 or "uv run mm embedding-reset --mode apply-current",
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
@@ -686,6 +744,17 @@ async def collect_status_report(app: AppContext) -> dict:
     tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
+    else:
+        # Not beside a tokenizer warning: both of those remedies end in a
+        # rebuild of the keyword index, and every rebuild creates the table
+        # with the prefix index. A store still without it shows this in the
+        # next report. An advisory, so a failed read reports nothing.
+        try:
+            prefix_warning = await _prefix_index_warning(app.storage, stats["total_chunks"])
+            if prefix_warning is not None:
+                warnings.append(prefix_warning)
+        except Exception:
+            logger.debug("keyword index probe failed", exc_info=True)
     # #1619: an explicitly enabled MMR silently does nothing without dense
     # retrieval (no vectors to diversify over) — surface the mismatch where
     # BM25-only operators will see it. MMR defaults to disabled, so this
@@ -785,9 +854,11 @@ async def collect_status_report(app: AppContext) -> dict:
                 if bound_root is not None
                 else "unavailable"
                 if project_context_unavailable
+                else "linked_worktree"
+                if through_worktree
                 else "cwd"
             ),
-            **_shared_daemon_runtime(),
+            **_shared_daemon_runtime(app),
         },
         "index": {
             "total_chunks": stats["total_chunks"],
@@ -1187,6 +1258,16 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
             ),
         ),
     ]
+    # Its own line: workflows read ``Project root:`` as a path with at most a
+    # trailing `` (bound)``.
+    if runtime.get("project_context_source") == "linked_worktree":
+        lines.append(
+            StatusLine(
+                "kv",
+                key="Linked worktree:".ljust(17),
+                value="CWD is a git worktree of this project's main checkout",
+            )
+        )
     if shared := runtime.get("shared_daemon"):
         lines.append(
             StatusLine(
@@ -1197,6 +1278,19 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
                 ),
             )
         )
+        if shared.get("dependencies_differ"):
+            lines.append(
+                StatusLine(
+                    "kv",
+                    key="".ljust(17),
+                    value=(
+                        "this session's installed packages differ; the daemon's are in use. "
+                        f"`mm daemon stop {shared['name']}` (without mm: `uvx --from memtomem "
+                        f"mm daemon stop {shared['name']}`) ends every session sharing it, "
+                        "and the next session to start brings up a daemon with its own"
+                    ),
+                )
+            )
     elif fallback := runtime.get("shared_fallback"):
         lines.append(
             StatusLine(
@@ -1349,22 +1443,69 @@ async def format_status_report(app: AppContext) -> str:
 @tool_handler
 async def mem_status(
     ctx: CtxType = None,
+    project_dir: str | None = None,
 ) -> str:
     """Show indexing statistics and current configuration summary.
 
-    Reports storage backend, embedding info, chunk/source counts, and warns
-    about orphaned source files (indexed but gone from disk — run
-    mem_cleanup_orphans).
+    Reports storage, embedding and index counts, and warns about orphaned
+    source files (gone from disk — run mem_cleanup_orphans).
 
     Configuration drift adds a ``Warnings`` block. Each entry has ``kind``
-    (an open enum — tolerate unrecognised values rather than erroring),
-    ``fix`` and an optional ``doc`` link. Some kinds add their own keys:
-    embedding mismatches carry ``stored``/``configured``;
-    ``concurrent_server_writers`` may carry ``same_parent``. These keys are
-    stable across versions, so probes can pattern-match on them.
+    (an open enum — tolerate unrecognised values), ``fix`` and an optional
+    ``doc`` link. Some kinds add keys: embedding mismatches carry
+    ``stored``/``configured``; ``concurrent_server_writers`` may carry
+    ``same_parent``. Keys are stable across versions.
+
+    Args:
+        project_dir: Absolute path; adds its project and whether this server uses it.
     """
     app = await _get_app_initialized(ctx)
-    return await format_status_report(app)
+    if project_dir is None:
+        return await format_status_report(app)
+    try:
+        directory = resolve_directory_argument(project_dir, "project_dir")
+    except ValueError as invalid:
+        return f"Error: {invalid}"
+    return f"{await format_status_report(app)}\n\n{_directory_project_block(app, directory)}"
+
+
+def _directory_project_block(app: AppContext, directory: Path) -> str:
+    """Which project ``directory`` belongs to, for the workflows that name one by it.
+
+    Paths are absolute here, not shortened as in the report: the workflows
+    compare them. ``server_project`` compares with the project this server's
+    project-scoped calls use, which a binding or another working directory can
+    make a different one. It is judged as strictly as a project-scoped read
+    judges it, so ``same`` is never said where that read would be refused.
+
+    Every value stays on its line. ``directory`` has no line break
+    (:func:`resolve_directory_argument`); a registered root that has one is
+    printed escaped (:func:`one_line_path`).
+    """
+    from memtomem.runtime.project_context import _resolve_project_context_root
+
+    lines = ["Project for directory", "---------------------", f"project_dir: {directory}"]
+    try:
+        found = project_of_directory(app.config.indexing.project_memory_dirs, directory)
+    except (ProjectDirUnavailable, ProjectWorktreesUnreadable) as unknown:
+        return "\n".join([*lines, "project_root: unknown", f"reason: {unknown}"])
+    if found.root is None:
+        return "\n".join([*lines, "project_root: none", "relation: none"])
+    lines += [f"project_root: {one_line_path(found.root)}", f"relation: {found.relation}"]
+    slug = project_slug(found.root.name)
+    if slug is not None:
+        lines.append(f"project_slug: {slug}")
+    try:
+        server_root = _resolve_project_context_root(app, scope="project_local")
+    except (ProjectContextUnresolved, ProjectDirUnavailable) as unresolved:
+        return "\n".join([*lines, "server_project: unknown", f"reason: {unresolved}"])
+    if server_root is None:
+        lines.append("server_project: none")
+    elif server_root == found.root:
+        lines.append("server_project: same")
+    else:
+        lines.append(f"server_project: different ({one_line_path(server_root)})")
+    return "\n".join(lines)
 
 
 class _ConfigSectionSnapshot:
@@ -1560,7 +1701,7 @@ async def mem_config(
             receipt = None
             if persist:
                 try:
-                    receipt = _save_or_restore(app.config, snapshot)
+                    receipt = _save_or_restore(app.config, snapshot, key)
                 except _PersistRefused as refused:
                     return str(refused)
 
@@ -1579,8 +1720,6 @@ async def mem_config(
 
             suffix = _persistence_suffix(key, receipt)
             result += suffix
-            if is_secret_key(key.rsplit(".", 1)[-1]):
-                return f"Set {key} = '***'{suffix}"
         return result
 
     config_dict = mask_secrets(app.config.model_dump())
@@ -1656,7 +1795,9 @@ class _PersistRefused(Exception):
     """A ``persist=True`` save failed in a way the caller reports, not raises."""
 
 
-def _save_or_restore(config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | None) -> SaveReceipt:
+def _save_or_restore(
+    config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | None, key: str
+) -> SaveReceipt:
     """Save the runtime config, restoring *snapshot* if the save fails.
 
     Writes only the sections MCP may change (:func:`mcp_saved_fields`), so the
@@ -1665,10 +1806,14 @@ def _save_or_restore(config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | N
     Timeouts and validation failures become :class:`_PersistRefused` with the
     message ``mem_config`` returns; anything else propagates after the restore.
     """
-    from memtomem.config import UnusableConfigFileError, save_config_overrides
+    from memtomem.config import (
+        UnsavedDependencyError,
+        UnusableConfigFileError,
+        save_config_overrides,
+    )
 
     try:
-        return save_config_overrides(config, mcp_saved_fields())
+        return save_config_overrides(config, mcp_saved_fields(), changed={key})
     except Exception as e:
         if snapshot is not None:
             snapshot.restore()
@@ -1677,7 +1822,7 @@ def _save_or_restore(config: Mem2MemConfig, snapshot: _ConfigSectionSnapshot | N
                 "Could not persist config: another process is writing "
                 "config.json. Runtime change rolled back; retry in a moment."
             ) from e
-        if isinstance(e, UnusableConfigFileError):
+        if isinstance(e, UnusableConfigFileError) and not isinstance(e, UnsavedDependencyError):
             # This process keeps the config it loaded, so after the file is
             # fixed a save would write its older values over the new ones.
             raise _PersistRefused(
@@ -1738,7 +1883,7 @@ async def _set_rerank_enabled(app: AppContext, value: str, persist: bool) -> str
             receipt = None
             if persist:
                 try:
-                    receipt = _save_or_restore(app.config, snapshot)
+                    receipt = _save_or_restore(app.config, snapshot, key)
                 except _PersistRefused as refused:
                     return str(refused)
             result += _persistence_suffix(key, receipt)
@@ -1947,6 +2092,15 @@ async def _revert_to_stored_locked(
     storage._chunk_budget_config = indexing.model_copy(deep=True)
     try:
         new_embedder = create_embedder(embedding)
+        # The storage above adopts the stored policy as recorded, which can be
+        # spelled differently from the one the config yields (a backfilled
+        # row). The embedder must carry the adopted one, or its own searches
+        # would be refused (#4439).
+        new_identity = embedder_identity(new_embedder)
+        if new_identity is not None:
+            bind_embedding_identity(
+                new_embedder, replace(new_identity, policy_fingerprint=stored_policy or "")
+            )
         if config.rerank.enabled:
             new_reranker = create_reranker(config.rerank)
         new_pipeline = create_search_pipeline(
@@ -2177,6 +2331,11 @@ async def mem_embedding_reset(
                 lines.append("\nNo mismatch — DB and config are in sync.")
         else:
             lines.append("\nWarning: Mismatch detected!")
+            if mismatch.get("changed_while_open"):
+                # Neither option below: both act from the settings this server
+                # started with, which the store has moved away from (#4444).
+                lines.append(f"  To fix it, {STALE_PROCESS_FIX}.")
+                return "\n".join(lines)
             if not blocked:
                 chunks, vectors = await embedding_reset_counts(app.storage)
                 if store_has_nothing_to_reset(chunks, vectors):
@@ -2203,7 +2362,8 @@ async def mem_embedding_reset(
         return "\n".join(lines)
 
     if mode == "apply_current":
-        from memtomem.config import embedding_policy_fingerprint, embedding_reset_refusal
+        from memtomem.config import embedding_reset_refusal
+        from memtomem.embedding.identity import EmbeddingIdentity
         from memtomem.errors import ConfigError
 
         # This server keeps the config it loaded at startup, so a fixed file
@@ -2215,13 +2375,26 @@ async def mem_embedding_reset(
             raise ConfigError(refusal)
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
+        applied = EmbeddingIdentity.from_config(config.embedding)
+        # The live embedder keeps the artifact it was built on, so a stamp taken
+        # from replaced files would describe vectors it does not make (#4445).
+        built_on = getattr(app.embedder, "expected_artifact", None)
+        if isinstance(built_on, str) and applied.artifact_digest != built_on:
+            raise ConfigError(
+                "Embedding reset refused; nothing was changed. The ONNX artifact files changed "
+                "after this server started, and its embedder was built for the earlier ones. "
+                "Restart the MCP server; if it then reports an embedding mismatch, run the reset "
+                "there."
+            )
         await app.storage.reset_embedding_meta(
-            dimension=config.embedding.dimension,
-            provider=config.embedding.provider,
-            model=config.embedding.model,
-            policy_fingerprint=embedding_policy_fingerprint(config.embedding),
+            dimension=applied.dimension,
+            provider=applied.provider,
+            model=applied.model,
+            policy_fingerprint=applied.policy_fingerprint,
             max_sequence_tokens=config.embedding.max_sequence_tokens,
         )
+        # The live embedder may carry a policy an earlier revert adopted.
+        bind_embedding_identity(app.embedder, applied)
         # The mismatch is cleared, so the background loops a degraded startup
         # skipped can run again (#2181). Called unconditionally: on a context
         # that already recovered this no-ops, and it is also the retry path

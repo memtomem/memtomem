@@ -7,6 +7,8 @@ documents.
 
 For bilingual labelled pairs scored through the conflict and near-duplicate
 paths, see [E5 similarity thresholds](./SIMILARITY_THRESHOLDS.md).
+For the dense scores of queries the corpus cannot answer, see
+[no-answer scores](./NO_ANSWER_SCORES.md).
 
 ## Dataset
 

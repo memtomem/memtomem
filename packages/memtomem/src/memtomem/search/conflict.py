@@ -6,7 +6,9 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from memtomem.embedding.identity import embedder_identity
 from memtomem.embedding.probe import embed_document_probe
+from memtomem.errors import StaleQueryEmbeddingError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -119,6 +121,7 @@ async def find_neighbours(
         embedding,
         top_k=top_k,
         project_context_root=project_context_root,
+        probe_identity=embedder_identity(embedder),
     )
 
     neighbours: list[NeighbourEvidence] = []
@@ -167,6 +170,11 @@ async def detect_conflicts(
 
     Returns:
         List of conflict candidates sorted by conflict_score descending.
+
+    Raises:
+        StaleQueryEmbeddingError: When the store's embedding identity no
+            longer matches the probe embedder (#4454); callers must not
+            mistake a refused probe for "no conflicts".
     """
     try:
         neighbours = await find_neighbours(
@@ -176,6 +184,8 @@ async def detect_conflicts(
             top_k=10,
             project_context_root=project_context_root,
         )
+    except StaleQueryEmbeddingError:
+        raise
     except Exception:
         logger.warning("Conflict detection failed", exc_info=True)
         return []

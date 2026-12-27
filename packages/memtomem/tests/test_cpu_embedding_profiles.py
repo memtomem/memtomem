@@ -15,6 +15,7 @@ from memtomem.config import (
     stored_policy_variant_conflict,
     validation_error_message,
 )
+from memtomem.embedding import profiles
 from memtomem.embedding.profiles import E5_TOKENIZER
 from memtomem.indexing.watcher import FileWatcher, _STOP_SENTINEL
 
@@ -425,3 +426,35 @@ def test_local_artifact_validation_needs_no_hub_cache(tmp_path, monkeypatch):
     (tmp_path / "model.onnx").write_bytes(b"changed")
     with pytest.raises(ValueError, match="checksum"):
         profiles.artifact_manifest(str(tmp_path), profiles.E5_MODEL, "int8-arm64")
+
+
+@pytest.mark.parametrize(
+    ("setting", "read"),
+    [
+        ("indexing.chunk_tokenizer_path", profiles.resolve_tokenizer),
+        (
+            "embedding.onnx_artifact_path",
+            lambda path: profiles.artifact_manifest(path, profiles.E5_MODEL, "int8-arm64"),
+        ),
+        ("embedding.onnx_artifact_path", profiles.variant_identity),
+        (
+            "embedding.onnx_artifact_path",
+            lambda path: Mem2MemConfig(embedding=_quantized_e5(path)),
+        ),
+    ],
+    ids=["tokenizer", "manifest", "identity", "e5-tokenizer"],
+)
+def test_an_unknown_user_in_a_path_names_its_setting(monkeypatch, setting, read):
+    """#4421: the bare "Could not determine home directory." names no setting."""
+    real = Path.expanduser
+
+    def no_home(self: Path) -> Path:
+        if str(self).startswith("~no-such-user"):
+            raise RuntimeError("Could not determine home directory.")
+        return real(self)
+
+    monkeypatch.setattr(Path, "expanduser", no_home)
+    path = "~no-such-user/bge-int8"
+    with pytest.raises(RuntimeError) as excinfo:
+        read(path)
+    assert str(excinfo.value) == f"{setting} {path}: Could not determine home directory."
