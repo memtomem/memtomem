@@ -364,7 +364,7 @@ describe('Move/Copy modal — apply gate round-trips (#1289)', () => {
   it('offers a destination-pinned "Sync now" follow-up when the apply needs sync', async () => {
     const ctx = await bootModal({
       applyResponses: [
-        { ok: true, body: { ...PLAN.body, status: 'ok', transferred: true, to_scope: 'project_shared', dst_project_scope_id: 'proj-dest', needs_sync: true, sync_command: 'cd /work/dest && mm context sync' } },
+        { ok: true, body: { ...PLAN.body, status: 'ok', transferred: true, to_scope: 'project_shared', dst_project_scope_id: 'proj-dest', needs_sync: true, sync_command: 'cd /work/dest && mm context sync --include=skills --scope project_shared' } },
       ],
     });
     await openModal(ctx);

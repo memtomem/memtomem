@@ -2092,7 +2092,7 @@ def test_scan_still_finds_what_the_line_scanner_found(
         # route paths.
         (context_sync_all, '"/context/sync-all"'),
         # the follow-up command the transfer result prints stays runnable.
-        (transfer, 'f"mm context sync --scope {to_scope}"'),
+        (transfer, 'f"mm context sync --include={kind} --scope {scope}"'),
     ],
 )
 def test_wire_identifiers_are_frozen(mod: object, wire_id: str) -> None:
