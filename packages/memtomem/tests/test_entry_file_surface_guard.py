@@ -43,7 +43,7 @@ ENTRY_WRITERS = {
     "server/tools/consolidation.py::_consolidate_apply_held": PLUMBING,
     "server/tools/memory_crud.py::_append_entries": PLUMBING,
     "server/tools/memory_crud.py::_mem_add_core": SHARED,
-    "server/tools/memory_crud.py::_batch_keeps_entry_files": PLUMBING,
+    "server/tools/memory_crud.py::_batch_destination": PLUMBING,
     "server/tools/memory_crud.py::_write_layout": PLUMBING,
     "server/tools/memory_crud.py::mem_batch_add": SHARED,
     "server/tools/multi_agent.py::mem_agent_share": PLUMBING,
@@ -76,6 +76,7 @@ NAMERS = {
     "consolidation_file_name",
     "write_layout",
     "_write_layout",
+    "_batch_destination",
 }
 APPENDERS = {"append_entry", "append_blocks", "format_entry_block"}
 IN_PLACE = {
@@ -172,7 +173,8 @@ def test_every_in_place_rewriter_is_classified():
 def test_a_shared_surface_uses_the_one_name_and_the_shared_rules(key):
     fn = _function(key)
     names = _names(fn)
-    assert names & {"write_layout", "_write_layout"}
+    # A batch takes the layout with its destination, from the one place that asks for both.
+    assert names & {"write_layout", "_write_layout", "_batch_destination"}
     assert {"target", "entry_files", "recheck"} <= names or "_day_file_retarget" in names
     assert "day_file_name" not in names
     assert not any(map(_builds_a_dated_markdown_name, ast.walk(fn)))

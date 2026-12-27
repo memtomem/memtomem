@@ -2544,6 +2544,15 @@ async def _memory_migrate_run(
         # records for files we never touched.
         read_only_roots = comp.config.indexing.read_only_memory_dirs
 
+        def _retired(src: Path) -> bool:
+            """A replaced or deleted shared memory (ADR-0051), which is only one in its place."""
+            from memtomem.indexing.redaction_exemption import indexer_text
+            from memtomem.memory_scope import holds_retired_line, keeps_entry_file
+
+            return keeps_entry_file(src, from_scope) and holds_retired_line(
+                indexer_text(src.read_bytes(), errors="replace")
+            )
+
         def _refuse_unmovable(src: Path, tgt: Path) -> None:
             """Refuse a pair that cannot be moved as planned (#4037).
 
@@ -2557,12 +2566,15 @@ async def _memory_migrate_run(
                 src_unchanged = _same_resolution(src.resolve(), src) and src.is_file()
                 to_dir_unchanged = _same_resolution(to_dir.resolve(), to_dir)
                 to_dir_usable = to_dir.is_dir() or not os.path.lexists(to_dir)
+                retired = src_unchanged and _retired(src)
             except (OSError, RuntimeError) as exc:
                 raise click.ClickException(f"Cannot check {src} for migration: {exc}") from exc
             if not src_unchanged:
                 raise click.ClickException(
                     f"Source is no longer the regular file that was planned: {src}."
                 )
+            if retired:
+                raise click.ClickException(f"{src} was replaced or deleted since it was planned.")
             if not to_dir_unchanged:
                 raise click.ClickException(f"Target directory is now reached by a link: {to_dir}.")
             if not to_dir_usable:
@@ -2587,6 +2599,11 @@ async def _memory_migrate_run(
                 raise click.ClickException(
                     f"Source {src} is not under --from={from_scope} directory {from_dir}."
                 )
+            if src.is_file() and _retired(src):
+                # Elsewhere the line means nothing, and what a merge left beside it
+                # would be searched again.
+                _emit_out(f"Skip {src.name}: it was replaced or deleted, and holds no memory.")
+                continue
             # Not resolved: a link at this name must be seen, not followed.
             tgt = to_dir / src.name
             _refuse_unmovable(src, tgt)
@@ -2643,6 +2660,10 @@ async def _memory_migrate_run(
                     raise click.exceptions.Exit(1)
 
             plan.append({"source": src, "target": tgt, "affected": affected, "lineage": lineage})
+
+        if not plan:
+            _emit_out("Nothing to migrate.")
+            return
 
         is_batch = len(plan) > 1
         for entry in plan:

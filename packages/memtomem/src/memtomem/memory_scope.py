@@ -855,8 +855,8 @@ _MARKER_MAX_BYTES = 4096
 #: What :func:`default_write_file_name` writes for an opted-in repository, below its
 #: ``{date}/`` directory: a day file's stem, ``-``, the token.
 _ENTRY_FILE_RE = re.compile(
-    r"(?P<date>\d{4}-\d{2}-\d{2})(?P<namespace>--.+)?-(?P<token>[0-9a-f]{%d})\.md"
-    % _SHARE_TOKEN_LEN
+    r"(?P<date>\d{4}-\d{2}-\d{2})(?P<namespace>--(?:.+-)?[0-9a-f]{%d})?"
+    r"-(?P<token>[0-9a-f]{%d})\.md" % (_NS_DIGEST_LEN, _SHARE_TOKEN_LEN)
 )
 
 
@@ -980,13 +980,15 @@ class EntryFileName(NamedTuple):
 
 
 def parse_entry_file(path: Path) -> EntryFileName | None:
-    """The parts of ``path``'s name, or ``None`` when it is not named like an entry file.
+    """The parts of ``path``'s name, or ``None`` when it is not an entry file's.
 
-    The directory is part of the name: a share copy and a file moved out of its
-    ``{date}/`` directory have the same basename and are not entry files.
+    The one answer to that question, for the index, the writers, setup and what
+    they report. It is the name :func:`default_write_file_name` writes, at the
+    place it writes it: ``.memtomem/memories/{date}/``. A share copy, a file moved
+    out of its directory and one deeper in the tier are not entry files.
     """
     m = _ENTRY_FILE_RE.fullmatch(path.name)
-    if m is None or path.parent.name != m["date"]:
+    if m is None or path.parts[-4:-1] != (".memtomem", "memories", m["date"]):
         return None
     return EntryFileName(m["date"], m["namespace"] or "", m["token"])
 

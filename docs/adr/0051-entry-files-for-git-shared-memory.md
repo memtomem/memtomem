@@ -37,8 +37,11 @@ that exists, and never appends to one. A batch creates one file per item: when s
 two people changing different items merged into garbled or doubled text. An entry file therefore holds one entry.
 
 **Nothing is undone.** Every item of a batch is written as one `mem_add`, with that call's own checks under its own lock.
-An item that fails leaves the others saved, and the result lists which items were saved, which were written but not
-indexed, and which were not saved and why. Input that can be judged before the first write (a secret, an open code fence, the
+An item that fails leaves the others saved, and the result lists which items were saved, which could not be confirmed, with
+the file to look at, and which were not saved and why. "Saved" means that the file which this call created was read back with
+exactly the entry in it, and that the index has chunks of it. A write that fails and leaves a file behind is uncertain: its
+ledger key stays taken, because a retry could save the entry twice. The project and the layout are decided once for the batch.
+When the marker changes meanwhile, the rest of the items are not saved. Input that can be judged before the first write (a secret, an open code fence, the
 retired line) still refuses the whole batch. With an idempotency key each item has its own ledger key: a digest of the caller's
 key, the project, the namespace argument, the item's place and its content. So a repeat skips what was saved, and
 another batch under the same key is another write, also after a batch elsewhere used that key. An earlier design undid a failed batch and let a repeat adopt the files of an
@@ -75,9 +78,11 @@ So in an opted-in repository:
   one is retired. When a step fails, both files stay and the answer names them; no file is removed and nothing is rolled
   back over the old one. A file that is retired already cannot be edited or deleted through a row the index still has.
 - **An entry file that holds the line, anywhere in it, is retired** and indexes to no chunks. This applies only to a
-  file with an entry-file name in an opted-in `project_shared` tier. Every index pass and check takes its chunks from one
+  file with exactly the name and place §1 gives, in an opted-in `project_shared` tier. One function answers that for the index, the
+  writers, `mm mem init` and `mm context memory-migrate`, which skips such a file and says so. Every index pass and check takes its chunks from one
   function, so the rule is there; other readers work from stored chunks. For such a file the index receipt includes that the
-  tier opted in, because the marker is not in the file; every other receipt is unchanged.
+  tier opted in, because the marker is not in the file; no other receipt has that field. (Every receipt also names the code that
+  wrote it, so a new version indexes all files again once, with or without this layout.)
   A pull that brings only the marker changes no memory file, so a running server does not notice it: `mm index` on the
   tier, once, settles it, and `mm mem init` prints that command. An entry whose own text holds the line is
   refused when it is written.
@@ -96,7 +101,9 @@ The entry carries the tag `author:<handle>`. The handle is `memory.author` when 
 contains one counts as no name. With neither, the write goes
 ahead without the tag and says so in its result.
 
-A tag needs no new header line, chunker rule or column. Released versions read it, `tag_filter` finds it, a change to
+The index gives every chunk of an entry file the author tag and creation time of its header. The chunker alone would not: it ends
+a header's reach at the next heading of the same level or above, and a memory's own text can hold one. Other files are chunked as
+before. A tag needs no new header line, chunker rule or column. Released versions read it, `tag_filter` finds it, a change to
 it updates metadata without a new embedding, and the ingress guard already scans tags. A separate `> author:` line was
 rejected: the chunker drops the header of a tagged entry and keeps that of an untagged one, so the line would be part
 of the searchable text only in some entries. The author is what the writer's machine says, not a verified identity.

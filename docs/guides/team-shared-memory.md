@@ -119,10 +119,10 @@ not want. If the new file could not be written completely, the message says so a
 | In the result | What to do |
 |---|---|
 | `Saved: [0] <file>` | Nothing. The number is the item's place in the batch, from 0. |
-| `Written, but not confirmed as indexed: [1] <file>` | The text is in that file. Do not send it again; run `mm index` on the file. |
+| `Not confirmed: [1] <file> (<cause>)` | The text may be in that file, whole or in part. Look at the file before you send the item again. If the entry is whole, run `mm index` on the file. If not, delete the file and send the item alone, with a new key if you used one. |
 | `Not saved: [2]: <reason>` | Fix the cause and send this item again. |
 
-If any item is not saved and indexed, the result begins with `Error:`. A batch with a secret, an open code fence or the
+If any item is not confirmed as saved, the result begins with `Error:`. A batch with a secret, an open code fence or the
 line that marks a replaced file in any item is refused before anything is written.
 
 With an `idempotency_key` you can send the same batch again: what is saved already is not saved twice, for 24 hours. An item

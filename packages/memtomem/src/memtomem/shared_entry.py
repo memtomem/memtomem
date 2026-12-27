@@ -18,7 +18,7 @@ import subprocess  # nosec B404
 import time
 import unicodedata
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,6 +38,8 @@ from memtomem.memory_scope import (
 
 if TYPE_CHECKING:
     from memtomem.config import Mem2MemConfig
+    from memtomem.models import Chunk
+    from memtomem.tools.memory_writer import WrittenSource
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +134,46 @@ def author_tag_in(tags: Iterable[object] | None) -> str | None:
         if isinstance(tag, str) and tag.strip().casefold().startswith(AUTHOR_TAG_PREFIX):
             return tag
     return None
+
+
+def stamp_entry_metadata(chunks: list[Chunk], text: str) -> None:
+    """Give every chunk of an entry file the author and creation time of its header.
+
+    The file is one entry (ADR-0051), but the chunker ends the header's reach at
+    the next heading of its level or above, which a memory's own text can hold.
+    The chunks of any other file stay as the chunker made them.
+    """
+    lines = text.split("\n")
+    at = next((i for i, row in enumerate(lines) if CREATED_LINE_RE.fullmatch(row)), None)
+    # Only as the entry's own header: nothing above it but a heading.
+    if at is None or sum(bool(row.strip()) for row in lines[:at]) > 1:
+        return
+    end = next((i for i in range(at, len(lines)) if not lines[i].startswith(">")), len(lines))
+    tags, _, _ = MarkdownChunker._extract_section_blockquote_tags("\n".join(lines[at:end]))
+    author = author_tag_in(tags)
+    created = MarkdownChunker._section_created_at("\n".join(lines[at:end]))
+    for chunk in chunks:
+        meta = chunk.metadata
+        if author is not None and author_tag_in(meta.tags) is None:
+            meta = replace(meta, tags=tuple(sorted({*meta.tags, author})))
+        if meta.entry_created_at is None:
+            meta = replace(meta, entry_created_at=created)
+        chunk.metadata = meta
+
+
+def still_holds(written: WrittenSource, text: str) -> bool:
+    """Whether the very file that was written holds ``text`` and nothing else now."""
+    from memtomem.indexing.redaction_exemption import indexer_text
+    from memtomem.tools.memory_writer import open_written
+
+    try:
+        with open_written(written) as handle:
+            data = handle.read()
+    except OSError:
+        return False
+    return indexer_text(data, errors="replace") == indexer_text(
+        text.encode("utf-8", errors="replace"), errors="replace"
+    )
 
 
 #: The header ``memory_writer.format_entry_block`` puts under an entry's heading.

@@ -432,7 +432,7 @@ _ENTRY_FILES_RULES = (
         # The default namespace's, and any other's (``--{slug}-{digest}`` or ``--{digest}``).
         tuple(
             f".memtomem/memories/{_DATE_GLOB}/{_DATE_GLOB}{namespace}-{_HEX_GLOB * 12}.md merge=union"
-            for namespace in ("", f"--*{_HEX_GLOB * 16}")
+            for namespace in ("", f"--{_HEX_GLOB * 16}", f"--*-{_HEX_GLOB * 16}")
         ),
     ),
 )
@@ -501,7 +501,8 @@ def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
 
     A rule that is written can still be overruled, by a later line or a file in a
     subdirectory. A rule ``state`` says is missing is not asked about: what Git
-    does without it says nothing about the setup.
+    does without it says nothing about the setup. That Git unions day files is
+    looked for in any case: no rule of the setup would change it.
     """
     unasked = "could not ask Git whether the rules for shared memory take effect ({})."
     questions = [
@@ -510,37 +511,34 @@ def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
     ]
     if state[".gitignore"]:
         questions.append(("check-ignore", _SAMPLE_LOCK, True))
-    if state[".gitattributes"]:
-        try:
-            answer = _ask_git(
-                root, "check-attr", "merge", "--", *_SAMPLE_ENTRIES, *_SAMPLE_DAY_FILES
-            )
-        except OSError as exc:
-            return unasked.format(exc)
-        if answer.returncode != 0:
-            return unasked.format(_git_failure(answer))
-        rows = answer.stdout.splitlines()
-        union = [
-            name
-            for name in (*_SAMPLE_ENTRIES, *_SAMPLE_DAY_FILES)
-            if f"{name}: merge: union".encode() in rows
-        ]
-        day = next((name for name in _SAMPLE_DAY_FILES if name in union), None)
-        if day is not None and not _has_rule(
-            _rule_file_bytes(root, ".gitattributes"), _WIDE_UNION_RULE
-        ):
-            return (
-                "Git merges shared day files with `merge=union`, which mixes the entries of two "
-                "branches without a conflict. Remove the rule that covers them; `git check-attr "
-                f"merge -- {day}` shows what Git uses."
-            )
-        entry = next((name for name in _SAMPLE_ENTRIES if name not in union), None)
-        if entry is not None:
-            return (
-                "Git does not merge shared memory with `merge=union`. Another rule in a "
-                ".gitattributes file, or in .git/info/attributes, overrules the one in "
-                f".gitattributes. `git check-attr merge -- {entry}` shows what Git uses."
-            )
+    try:
+        answer = _ask_git(root, "check-attr", "merge", "--", *_SAMPLE_ENTRIES, *_SAMPLE_DAY_FILES)
+    except OSError as exc:
+        return unasked.format(exc)
+    if answer.returncode != 0:
+        return unasked.format(_git_failure(answer))
+    rows = answer.stdout.splitlines()
+    union = [
+        name
+        for name in (*_SAMPLE_ENTRIES, *_SAMPLE_DAY_FILES)
+        if f"{name}: merge: union".encode() in rows
+    ]
+    day = next((name for name in _SAMPLE_DAY_FILES if name in union), None)
+    if day is not None and not _has_rule(
+        _rule_file_bytes(root, ".gitattributes"), _WIDE_UNION_RULE
+    ):
+        return (
+            "Git merges shared day files with `merge=union`, which mixes the entries of two "
+            "branches without a conflict. Remove the rule that covers them; `git check-attr "
+            f"merge -- {day}` shows what Git uses."
+        )
+    entry = next((name for name in _SAMPLE_ENTRIES if name not in union), None)
+    if state[".gitattributes"] and entry is not None:
+        return (
+            "Git does not merge shared memory with `merge=union`. Another rule in a "
+            ".gitattributes file, or in .git/info/attributes, overrules the one in "
+            f".gitattributes. `git check-attr merge -- {entry}` shows what Git uses."
+        )
     for command, name, wanted in questions:
         try:
             answer = _ask_git(root, command, "--quiet", "--no-index", "--", name)
@@ -567,6 +565,8 @@ def _write_entry_files_setup(root: Path) -> None:
     from memtomem.context._atomic import atomic_write_bytes, atomic_write_text
 
     state = _entry_files_state(root)
+    if (conflict := _entry_files_conflict(root, state)) is not None:
+        raise click.ClickException(f"{conflict} Fix that and run this again; nothing was written.")
     try:
         for name, why, rules in _ENTRY_FILES_RULES:
             if state[name]:

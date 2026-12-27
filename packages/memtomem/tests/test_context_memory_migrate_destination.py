@@ -597,3 +597,51 @@ def test_a_refused_rename_leaves_the_source(pair, monkeypatch):
     assert caught.value.errno == errno.ENOTSUP
     assert src.read_bytes() == b"one\r\ntwo\n"
     assert not dst.exists()
+
+
+# -- a replaced or deleted shared memory (ADR-0051) ---------------------------
+
+
+def _entry_file(tiers, token: str, text: str) -> Path:
+    marker = tiers.shared.parent / "shared-memory.json"
+    marker.write_text('{"layout": "entry-files", "version": 1}\n', encoding="utf-8")
+    path = tiers.shared / "2026-01-02" / f"2026-01-02-{token}.md"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+GONE = "<!-- memtomem: replaced -->\n\n## Old\n\nkept beside the line by a merge\n"
+
+
+@pytest.mark.parametrize("to", ["user", "project_local"])
+async def test_a_retired_entry_is_skipped_and_named(tiers, to):
+    """In another tier the line means nothing, and the old text would be searched again."""
+    gone = _entry_file(tiers, "0123456789ab", GONE)
+    live = _entry_file(tiers, "ba9876543210", "## A\n\ntext\n")
+    tiers.indexing.project_memory_dirs = [tiers.shared, tiers.local]
+    out: list[str] = []
+    await _memory_migrate_run(
+        [gone, live], "project_shared", to, True, False, False, stdout_buf=out, stderr_buf=[]
+    )
+    assert any(f"Skip {gone.name}" in line for line in out), out
+    assert gone.read_text(encoding="utf-8") == GONE and not live.exists()
+    there = tiers.user if to == "user" else tiers.local
+    assert (there / live.name).exists() and not (there / gone.name).exists()
+
+
+async def test_nothing_but_retired_entries_is_nothing_to_migrate(tiers):
+    gone = _entry_file(tiers, "0123456789ab", GONE)
+    out: list[str] = []
+    await _memory_migrate_run(
+        [gone], "project_shared", "user", True, False, False, stdout_buf=out, stderr_buf=[]
+    )
+    assert out[-1] == "Nothing to migrate." and gone.exists()
+
+
+async def test_an_entry_retired_during_the_wait_is_not_moved(tiers, monkeypatch):
+    entry = _entry_file(tiers, "0123456789ab", "## A\n\ntext\n")
+    _during_the_wait(monkeypatch, lambda: entry.write_text(GONE, encoding="utf-8"))
+    message, _ = await _run(entry, frm="project_shared", to="user")
+    assert "replaced or deleted" in message
+    assert entry.read_text(encoding="utf-8") == GONE and not (tiers.user / entry.name).exists()

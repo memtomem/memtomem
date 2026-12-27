@@ -1373,19 +1373,41 @@ def _judge_explicit_file(
 
 @dataclass(slots=True)
 class _BatchItem:
-    """What :func:`_mem_add_core` tells ``mem_batch_add`` even when it raises."""
+    """One entry of a batch in a tier of entry files, and what became of it (ADR-0051)."""
 
-    #: The entry's file, from the moment the entry is in it.
+    #: The entry's file, from the moment the entry may be in it.
     file: Path | None = None
+    #: The file holds the entry and the index has it.
+    confirmed: bool = False
+    #: The tier stopped keeping entry files: the rest of the batch has no place to go.
+    stop: bool = False
 
 
-def _unindexed(stats: IndexingStats) -> bool:
-    """Whether the index pass after an append left the new file out.
+def _is_absent(path: Path) -> bool:
+    """Whether nothing is at ``path``, for certain."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
 
-    The engine reports an embedding failure, an exclusion or a relink; it does
-    not raise them.
+
+async def _entry_confirmed(app: AppContext, appended: Appended, stats: IndexingStats) -> bool:
+    """Whether the new entry file holds what was written, and the index has chunks of it.
+
+    The engine reports an embedding failure, an exclusion or a relink instead of
+    raising, and counts a file that was emptied meanwhile as current.
     """
-    return bool(stats.errors) or not stats.current_files
+    from memtomem.shared_entry import still_holds
+
+    return (
+        not stats.errors
+        and bool(stats.current_files)
+        and await app.storage.count_chunks_by_source(appended.source.source_path) > 0
+        and await asyncio.to_thread(still_holds, appended.source, appended.text)
+    )
 
 
 async def _mem_add_core(
@@ -1480,9 +1502,11 @@ async def _mem_add_core(
     replay, or be replayed by, an ordinary ``mem_add`` key names its own.
 
     ``batch_item`` says this is one entry of a ``mem_batch_add`` (ADR-0051): the
-    caller recorded the consent for all of them, and the answer has no advice after it.
-    Its ``file`` is set once the entry is on disk. A key whose entry was not
-    indexed stays pending, so that a repeat does not report it as saved.
+    caller recorded the consent for all of them, the answer has no advice after it,
+    and a tier that keeps no entry files any more refuses it.
+
+    In a tier of entry files a key is completed only when the entry was confirmed
+    (:func:`_entry_confirmed`), and freed only when its file is certainly not there.
 
     Returns:
         Tuple of ``(user_facing_message, stats)``. ``stats`` is ``None``
@@ -1594,7 +1618,14 @@ async def _mem_add_core(
             project_root=project_root_override,
             named=target,
         )
+        if batch_item is not None and not layout.entry_files:
+            raise MemoryScopeError(
+                ".memtomem/shared-memory.json changed while the batch was saved, so the "
+                "repository keeps shared memory another way now. Send these items again."
+            )
     except MemoryScopeError as exc:
+        if batch_item is not None:
+            batch_item.stop = True
         return await refused(f"Error: {exc}")
     author_notice = layout.notice(tags)
     tags = layout.tagged(tags)
@@ -1806,6 +1837,8 @@ async def _mem_add_core(
                             )
                             layout.recheck(target)
                         except MemoryScopeError as exc:
+                            if batch_item is not None:
+                                batch_item.stop = True
                             return await refused(f"Error: {exc}")
                         if retarget is not None:
                             target = retarget
@@ -1896,15 +1929,21 @@ async def _mem_add_core(
                                 await _release_idempotency_claim(app, ledger_tool, idempotency_key)
                             return (f"Error: {exc}", None)
                         except Exception as exc:
+                            if layout.entry_files and not await asyncio.to_thread(
+                                _is_absent, target
+                            ):
+                                # Written in part, or whole and failed at the close. The
+                                # claim stays: a retry could save the entry twice.
+                                if batch_item is not None:
+                                    batch_item.file = target
+                                raise IndexingError(
+                                    f"writing {target} failed ({exc}), and it may hold the entry "
+                                    "or a part of it. Look at the file. If the entry is whole, "
+                                    "run `mm index` on it; if not, delete the file and save the "
+                                    "entry again, with another idempotency_key if you used one."
+                                ) from exc
                             if idempotency_key is not None:
                                 await _release_idempotency_claim(app, ledger_tool, idempotency_key)
-                            if layout.entry_files and await asyncio.to_thread(
-                                os.path.lexists, target
-                            ):
-                                raise IndexingError(
-                                    f"the entry was not saved: {target} could not be written "
-                                    "completely. Delete that file, then retry."
-                                ) from exc
                             raise
                         appended_durable = True
                         if batch_item is not None:
@@ -1953,6 +1992,11 @@ async def _mem_add_core(
                             exc.mutation_outcome = "appended"
                             raise
                         await _flag_imprecise_write(app, provenance_session_id, stats)
+                        confirmed = not layout.entry_files or await _entry_confirmed(
+                            app, appended, stats
+                        )
+                        if batch_item is not None:
+                            batch_item.confirmed = confirmed
                         display_ns = await _written_namespace_label(
                             app, target, effective_ns, stats
                         )
@@ -1978,14 +2022,21 @@ async def _mem_add_core(
                             result += f"\n- {fence_note}"
                         if author_notice is not None:
                             result += f"\n- {author_notice}"
+                        if not confirmed:
+                            cause = (
+                                "; ".join(stats.errors) or "the file changed, or was not indexed"
+                            )
+                            result = (
+                                f"Error: the entry was written to {target}, but it could not be "
+                                f"confirmed as saved ({cause}). Do not send it again: look at the "
+                                "file, and run `mm index` on it if the entry is there."
+                            )
                         # Fill in the won claim with the base result, under the lock. Only
                         # the deterministic base message is stored — the advisory tails
                         # below are non-deterministic and original-only. A complete failure
                         # leaves the row pending (never released — the append is durable),
                         # so a retry replays/blocks instead of duplicating.
-                        if idempotency_key is not None and (
-                            batch_item is None or not _unindexed(stats)
-                        ):
+                        if idempotency_key is not None and confirmed:
                             try:
                                 await app.storage.idempotency_complete(
                                     ledger_tool, idempotency_key, result
@@ -2923,14 +2974,23 @@ async def mem_delete(
 _BATCH_ITEM_LEDGER = "mem_batch_add:item"
 
 
-async def _batch_keeps_entry_files(app: AppContext, scope: str, file: str | None) -> bool:
-    """Whether a batch will be saved item by item. A marker that cannot be used refuses it later."""
-    if scope != "project_shared" or file:
-        return False
+async def _batch_destination(
+    app: AppContext, scope: TargetScope, file: str | None
+) -> tuple[tuple[Path, TargetScope, Path | None] | str | None, WriteLayout | None, str]:
+    """Where a batch goes and how the tier there keeps memory, decided once for the call.
+
+    ``(what file= names, or its refusal; the layout; why it has none)``. Asked
+    before the ledger: only a tier of day files answers a whole batch from it.
+    """
+    judged = _judge_explicit_file(app, file, scope) if file else None
+    if isinstance(judged, str):
+        return judged, None, judged
+    target, effective_scope = (judged[0], judged[1]) if judged else (None, scope)
     try:
-        return (await _write_layout(app, scope=scope, project_root=None, named=None)).entry_files
-    except MemoryScopeError:
-        return True
+        layout = await _write_layout(app, scope=effective_scope, project_root=None, named=target)
+    except MemoryScopeError as exc:
+        return judged, None, f"Error: {exc}"
+    return judged, layout, ""
 
 
 def _entry_parts(entry: dict) -> tuple[str | None, str, list[str] | None]:
@@ -2939,16 +2999,16 @@ def _entry_parts(entry: dict) -> tuple[str | None, str, list[str] | None]:
     return title or None, entry.get("value") or entry.get("content", ""), entry.get("tags")
 
 
-def _batch_item_key(app: AppContext, key: str, namespace: str | None, at: int, item: tuple) -> str:
+def _batch_item_key(
+    project_root: Path | None, key: str, namespace: str | None, at: int, item: tuple
+) -> str:
     """The ledger key of one entry of a keyed batch: the caller's key, its place and content.
 
     Another batch under the same key shares no entry's key, unless it has the same
     entry at the same place. The project is part of it as well, as for a decision
     record. A digest, because the caller's key may be as long as a key can be.
     """
-    from memtomem.server.tools.search import _resolve_project_context_root
-
-    parts = [key, str(_resolve_project_context_root(app)), namespace, at, item]
+    parts = [key, str(project_root), namespace, at, item]
     text = json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -2957,6 +3017,7 @@ async def _batch_add_entry_files(
     app: AppContext,
     entries: list[dict],
     *,
+    project_root: Path | None,
     namespace: str | None,
     idempotency_key: str | None,
     author_notice: str | None,
@@ -2966,24 +3027,32 @@ async def _batch_add_entry_files(
 
     Every entry is one :func:`_mem_add_core`, with that function's checks under
     its own lock and its own ledger key. Nothing is undone: the answer says what
-    happened to each entry, and one that is not indexed is not among the saved.
+    happened to each entry, and one that is not confirmed is not among the saved.
+    The project and the layout are the batch's: when the marker goes or changes
+    meanwhile, the rest is not saved.
     """
     saved: list[str] = []
-    unindexed: list[str] = []
+    uncertain: list[str] = []
     # By cause: a repository that takes no write refuses every entry for the same one.
     unsaved: dict[str, list[int]] = {}
     namespaces: dict[str, None] = {}
     replays = chunks = skipped = 0
+    item, stopped = _BatchItem(), []
 
     for at, entry in enumerate(entries):
         title, value, tags = _entry_parts(entry)
         if not value:
             skipped += 1
             continue
+        if item.stop:
+            stopped.append(at)
+            continue
         item = _BatchItem()
         key = None
         if idempotency_key is not None:
-            key = _batch_item_key(app, idempotency_key, namespace, at, (title, value, tags))
+            key = _batch_item_key(
+                project_root, idempotency_key, namespace, at, (title, value, tags)
+            )
         try:
             message, stats = await _mem_add_core(
                 content=value,
@@ -2995,6 +3064,7 @@ async def _batch_add_entry_files(
                 ctx=ctx,
                 scope="project_shared",
                 confirm_project_shared=True,
+                project_root_override=project_root,
                 idempotency_key=key,
                 ledger_tool=_BATCH_ITEM_LEDGER,
                 event_type="batch_add",
@@ -3003,9 +3073,8 @@ async def _batch_add_entry_files(
         except Exception as exc:
             logger.error("mem_batch_add item %d failed", at, exc_info=True)
             message, stats = public_error_reply(exc), None
-        if item.file is not None and (stats is None or _unindexed(stats)):
-            cause = "; ".join(stats.errors) if stats else message.removeprefix("Error: ")
-            unindexed.append(f"[{at}] {item.file} ({cause or 'the index did not take the file'})")
+        if item.file is not None and not item.confirmed:
+            uncertain.append(f"[{at}] {item.file} ({message.removeprefix('Error: ')})")
         elif stats is not None or message.endswith(_REPLAY_MARKER):
             head, label = message.splitlines()[:2]
             replay = stats is None
@@ -3023,11 +3092,13 @@ async def _batch_add_entry_files(
                     "being indexed. It is not written again while the key is held (24h)",
                 )
             unsaved.setdefault(message.removeprefix("Error: "), []).append(at)
+            if item.stop:
+                stopped = unsaved[message.removeprefix("Error: ")]
 
     total = len(entries) - skipped
-    if unsaved or unindexed:
+    if unsaved or uncertain:
         result = (
-            f"Error: {total - len(saved)} of {total} items were not saved and indexed; "
+            f"Error: {total - len(saved)} of {total} items were not confirmed as saved; "
             f"{len(saved)} were. Nothing was undone."
         )
     else:
@@ -3037,10 +3108,13 @@ async def _batch_add_entry_files(
     if skipped:
         result += f"\n- Skipped: {skipped} entries (empty content)"
     result += "".join(f"\n- Saved: {line}" for line in saved)
-    result += "".join(f"\n- Written, but not confirmed as indexed: {line}" for line in unindexed)
+    result += "".join(f"\n- Not confirmed: {line}" for line in uncertain)
+    if uncertain:
+        result += (
+            "\n- Look at a file that is not confirmed before you send its item again. If the entry "
+            "is whole, run `mm index` on the file."
+        )
     result += "".join(f"\n- Not saved: {at}: {cause}" for cause, at in unsaved.items())
-    if unindexed:
-        result += "\n- Do not send the written items again; run `mm index` on their files."
     if unsaved:
         result += (
             "\n- Send only the items that were not saved, not the whole batch."
@@ -3048,7 +3122,7 @@ async def _batch_add_entry_files(
             else "\n- With the same idempotency_key the whole batch can be sent again: no item is "
             "written twice."
         )
-    if author_notice is not None and (saved or unindexed):
+    if author_notice is not None and (saved or uncertain):
         result += f"\n- {author_notice}"
     if replays and replays == total:
         result += _REPLAY_MARKER
@@ -3145,9 +3219,11 @@ async def mem_batch_add(
     # Fast-path idempotent replay before the redaction loop so a retry doesn't
     # re-record per-entry privacy outcomes. Authoritative re-check is under the
     # file lock below.
-    # There the key belongs to the items, one record each (ADR-0051), and a batch
-    # recorded under it from somewhere else says nothing about them.
-    entry_files = await _batch_keeps_entry_files(app, scope, file)
+    # Where the tier keeps entry files, or cannot say, the key belongs to the items,
+    # one record each (ADR-0051), and a batch recorded under it from somewhere else
+    # says nothing about them.
+    judged_file, layout, layout_error = await _batch_destination(app, scope, file)
+    entry_files = not isinstance(judged_file, str) and (layout is None or layout.entry_files)
     if idempotency_key is not None and not entry_files:
         stored = await app.storage.idempotency_get("mem_batch_add", idempotency_key)
         if stored is not None:
@@ -3178,10 +3254,9 @@ async def mem_batch_add(
     target: Path | None = None
     # Day-file base for the issue #2005 re-target, like ``_mem_add_core``.
     day_base: Path | None = None
-    if file:
-        judged_file = _judge_explicit_file(app, file, scope)
-        if isinstance(judged_file, str):
-            return await refused(judged_file)
+    if isinstance(judged_file, str):
+        return await refused(judged_file)
+    if judged_file is not None:
         target, effective_scope, _ = judged_file
     else:
         effective_scope = scope
@@ -3226,10 +3301,8 @@ async def mem_batch_add(
     from memtomem.tools.memory_writer import entry_guard_text, entry_open_fence
 
     # As in ``_mem_add_core`` (ADR-0051): one author for the batch, in each entry.
-    try:
-        layout = await _write_layout(app, scope=effective_scope, project_root=None, named=target)
-    except MemoryScopeError as exc:
-        return await refused(f"Error: {exc}")
+    if layout is None:
+        return await refused(layout_error)
     author_notice = layout.notice(*[entry.get("tags") for entry in entries])
 
     def _entry_fields(entry: dict) -> tuple[str | None, str, list[str] | None]:
@@ -3308,9 +3381,12 @@ async def mem_batch_add(
 
     if layout.entry_files:
         # One entry per file (ADR-0051), each with its own guard outcome.
+        from memtomem.server.tools.search import _resolve_project_context_root
+
         return await _batch_add_entry_files(
             app,
             entries,
+            project_root=_resolve_project_context_root(app),
             namespace=namespace,
             idempotency_key=idempotency_key,
             author_notice=author_notice,

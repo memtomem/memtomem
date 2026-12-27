@@ -333,7 +333,16 @@ async def test_a_batch_is_one_file_per_entry_under_one_key(opted_in):
 
 
 @pytest.mark.parametrize(
-    "fails", ["append", "partly written", "index", "index quietly", "cancelled"]
+    "fails",
+    [
+        "append",
+        "partly written",
+        "wholly written",
+        "index",
+        "index quietly",
+        "emptied",
+        "cancelled",
+    ],
 )
 async def test_a_batch_saves_each_item_on_its_own(opted_in, fails):
     """A failure undoes nothing, stops no other item, and is never told as saved."""
@@ -350,7 +359,9 @@ async def test_a_batch_saves_each_item_on_its_own(opted_in, fails):
         calls["append"] += 1
         if calls["append"] == 2 and fails == "partly written":
             path.write_text("## Sa", encoding="utf-8")
-        if calls["append"] == 2 and fails in ("append", "partly written"):
+        if calls["append"] == 2 and fails == "wholly written":
+            append(path, content, **kw)
+        if calls["append"] == 2 and fails in ("append", "partly written", "wholly written"):
             raise OSError("disk full")
         return append(path, content, **kw)
 
@@ -360,6 +371,8 @@ async def test_a_batch_saves_each_item_on_its_own(opted_in, fails):
             raise RuntimeError("no index")
         if calls["index"] == 2 and fails == "cancelled":
             raise asyncio.CancelledError
+        if calls["index"] == 2 and fails == "emptied":
+            path.write_text("", encoding="utf-8")
         stats = await index_file(path, **kw)
         if calls["index"] == 2 and fails == "index quietly":
             return dataclasses.replace(stats, errors=("embedding failed",), current_files=0)
@@ -386,20 +399,16 @@ async def test_a_batch_saves_each_item_on_its_own(opted_in, fails):
         assert (failed is None) == (fails == "append")
         if failed is not None:
             assert str(failed) in result
-        assert ("not confirmed as indexed: [1]" in result) == fails.startswith("index")
+        assert ("Not confirmed: [1]" in result) == (fails != "append")
 
-    if fails == "partly written":
-        failed.unlink()
     again = await _batch_of(opted_in, *batch, key="k")
     files = _memories(opted_in.tier)
-    assert len(files) == 3 and set(files) >= set(left) - {failed if result else None}
-    written = "".join(f.read_text(encoding="utf-8") for f in files)
-    assert all(written.count(f"\n\n{text}\n") == 1 for text in batch), written
-    if fails in ("append", "partly written"):
+    assert len(files) == 3 and set(files) >= set(left)
+    if fails == "append":
         assert again.startswith("Batch add complete"), again
         assert await _texts(opted_in) == list(batch)
     else:
-        # It is on disk, and this call does not know that it was ever indexed.
+        # It may be on disk, and this call does not know, so it writes nothing again.
         assert again.startswith("Error: 1 of 3 items") and "Not saved: [1]" in again, again
 
 
@@ -523,20 +532,21 @@ async def test_a_replayed_key_creates_no_second_file(opted_in):
 
 @pytest.mark.parametrize("namespace", [None, "default", "shared:proj", "프로젝트", "a" * 200])
 def test_an_entry_file_declares_what_its_day_file_declares(tmp_path, namespace):
+    tier = tmp_path / ".memtomem" / "memories"
     day = day_file_name(namespace, "default", date_str="2026-01-02")
     name = default_write_file_name(namespace, "default", date_str="2026-01-02", token=TOKEN)
     assert name == f"2026-01-02/{day.removesuffix('.md')}-{TOKEN}.md"
-    assert day_file_declaration(tmp_path / name) == day_file_declaration(tmp_path / day)
-    parsed = parse_entry_file(tmp_path / name)
+    assert day_file_declaration(tier / name) == day_file_declaration(tier / day)
+    parsed = parse_entry_file(tier / name)
     assert parsed is not None and parsed.token == TOKEN
     again = parsed.successor(date_str="2026-03-04", token="ba9876543210")
-    assert parse_entry_file(tmp_path / again) == (
+    assert parse_entry_file(tier / again) == (
         "2026-03-04",
         parsed.namespace_part,
         "ba9876543210",
     )
     assert default_write_file_name(namespace, "default", date_str="2026-01-02", token=None) == day
-    assert not is_entry_file(tmp_path / day)
+    assert not is_entry_file(tier / day)
 
 
 @pytest.mark.parametrize(
@@ -550,7 +560,8 @@ def test_an_entry_file_declares_what_its_day_file_declares(tmp_path, namespace):
     ],
 )
 def test_other_names_are_not_entry_files(tmp_path, name):
-    assert not is_entry_file(tmp_path / name)
+    tier = tmp_path / ".memtomem" / "memories"
+    assert not is_entry_file(tier / name)
 
 
 def test_the_users_own_memories_directory_never_opts_in(tmp_path):

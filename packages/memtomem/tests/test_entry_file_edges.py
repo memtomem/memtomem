@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import pytest
 
 import memtomem.tools.memory_writer as memory_writer
 from memtomem.cli.mem_cmd import _ENTRY_FILES_RULES
-from memtomem.memory_scope import RETIRED_ENTRY_LINE, is_entry_file
+from memtomem.memory_scope import RETIRED_ENTRY_LINE, is_entry_file, keeps_entry_file
 from memtomem.tools import entry_replacement as entry_replacement_module
 from test_entry_file_changes import RETIRED, _added, _delete, _edit, _long, surfaces
 from test_entry_files import (  # noqa: F401  (fixtures)
@@ -216,8 +217,12 @@ async def test_opting_in_retires_what_was_indexed_before(project):
     assert await storage.list_chunks_by_source(path)
 
 
-async def test_every_other_receipt_is_what_it_was(opted_in, tmp_path):
-    """Nothing outside opted-in entry files is indexed again because this feature exists."""
+async def test_no_other_receipt_has_the_entry_files_field(opted_in, tmp_path):
+    """The marker is part of the receipt of an opted-in entry file only.
+
+    That is all it shows. A receipt also names the code that wrote it, so a new
+    version indexes every file again once, as every new version does.
+    """
     import memtomem.indexing.engine as engine_module
     from memtomem.indexing import source_receipt
 
@@ -236,7 +241,7 @@ async def test_every_other_receipt_is_what_it_was(opted_in, tmp_path):
     opted_in.comp.config.indexing.project_memory_dirs.append(plain)
     engine = opted_in.comp.index_engine
 
-    # A store written by a version that knows nothing of entry files.
+    # Receipts without the field, from this same code.
     with opted_in.monkeypatch.context() as patch:
         patch.setattr(engine_module, "keeps_entry_file", lambda *_a: False, raising=False)
         for path in paths:
@@ -515,6 +520,14 @@ async def test_the_cli_records_one_guard_outcome_per_write(opted_in, secret):
     assert recorded == ["pass" if secret == "nowhere" else "blocked"]
 
 
+async def _added_long(p, text: str):
+    before = set(_memories(p.tier))
+    result = await SURFACES["mcp_add"](p, text, title="Entry")
+    assert not result.startswith("Error"), result
+    (path,) = set(_memories(p.tier)) - before
+    return path, result
+
+
 # ── a file that is retired, and an entry that holds nothing to find ──────
 
 
@@ -690,6 +703,135 @@ def test_setup_finds_a_union_over_any_shape_of_day_file(repo, name):
     result = _init(*SETUP)
     assert result.exit_code != 0 and "without a conflict" in result.output, result.output
     assert not project_uses_entry_files(repo)
+
+
+def test_a_fresh_dry_run_reports_a_union_over_day_files(repo):
+    (repo / ".gitattributes").write_text("*.md merge=union\n")
+    report = json.loads(_init(*SETUP, "--dry-run", "--json").stdout)
+    assert report["refusal"]["reason"] == "entry_files_overruled", report
+    before = sorted(p.name for p in repo.iterdir())
+    assert _init(*SETUP).exit_code != 0
+    assert sorted(p.name for p in repo.iterdir() if p.name != ".memtomem") == before
+    assert (repo / ".gitattributes").read_text() == "*.md merge=union\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "is_one"),
+    [
+        ("2026-01-02/2026-01-02-0123456789ab.md", True),
+        ("2026-01-02/2026-01-02--team-a-0123456789abcdef-0123456789ab.md", True),
+        ("2026-01-02/2026-01-02--0123456789abcdef-0123456789ab.md", True),
+        ("2026-01-02/2026-01-02--notes-0123456789ab.md", False),
+        ("2026-01-02/2026-01-02--x0123456789abcdef-0123456789ab.md", False),
+        ("2026-01-02/notes-0123456789ab.md", False),
+        ("2026-01-03/2026-01-02-0123456789ab.md", False),
+        ("notes/2026-01-02/2026-01-02-0123456789ab.md", False),
+        ("2026-01-02-0123456789ab.md", False),
+    ],
+)
+def test_one_answer_to_what_an_entry_file_is(repo, name, is_one):
+    """The index, the merge rule and setup's report agree on name and depth."""
+    assert _init(*SETUP).exit_code == 0
+    path = repo / ".memtomem/memories" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"## A\n\ntext\n\n{RETIRED_ENTRY_LINE}\n", encoding="utf-8")
+    assert is_entry_file(path) == is_one
+    if "2026-01-03" not in name:  # A glob cannot compare the two dates.
+        rule = subprocess.run(
+            ["git", "-C", str(repo), "check-attr", "merge", "--", str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert rule.strip().endswith("union") == is_one, rule
+    report = json.loads(_init("--confirm-project-shared", "--dry-run", "--json").stdout)
+    assert report["replaced_with_text"] == ([name] if is_one else [])
+    assert keeps_entry_file(path, "project_shared") == is_one
+
+
+async def test_every_chunk_of_an_entry_names_its_author_and_time(opted_in, tmp_path):
+    """A heading in the text ends the header's reach for the chunker, in a rebuild too."""
+    filler = " ".join(["word"] * 600)
+    text = f"# Deployment\n\nTuesday {filler}\n\n## Rollback\n\nWednesday {filler}"
+    path, _ = await _added_long(opted_in, text)
+    created = next(r for r in path.read_text().splitlines() if r.startswith("> created:"))
+    engine, storage = opted_in.comp.index_engine, opted_in.comp.storage
+
+    async def rows():
+        found = await storage.list_chunks_by_source(path)
+        assert len(found) > 1
+        for row in found:
+            assert "author:Jay" in row.metadata.tags, row.content[:40]
+            assert row.created_at.isoformat() == created.removeprefix("> created: ")
+
+    await rows()
+    await storage.delete_by_source(path)
+    await engine.index_file(path)
+    await rows()
+
+    # Outside such a tier the same bytes chunk as they always did.
+    other = opted_in.user / "note.md"
+    other.write_bytes(path.read_bytes())
+    chunks = engine.chunk_content(other, other.read_text(encoding="utf-8"))
+    assert any("author:Jay" not in c.metadata.tags for c in chunks)
+
+
+@pytest.mark.parametrize("change", ["opts out", "breaks"])
+async def test_a_marker_that_changes_stops_the_rest_of_a_batch(opted_in, change):
+    """Later items would go to a day file, under keys only entry files use."""
+    marker = opted_in.root / ".memtomem" / "shared-memory.json"
+    index_file = opted_in.comp.index_engine.index_file
+    good = marker.read_bytes()
+
+    async def _index(path, **kw):
+        stats = await index_file(path, **kw)
+        marker.unlink() if change == "opts out" else marker.write_text("{", encoding="utf-8")
+        return stats
+
+    with opted_in.monkeypatch.context() as patch:
+        patch.setattr(opted_in.comp.index_engine, "index_file", _index)
+        result = await _batch_of(opted_in, "a", "b", "c", key="k")
+    assert "Saved: [0]" in result and "Not saved: [1, 2]" in result, result
+    assert "shared-memory.json" in result
+    (one,) = _memories(opted_in.tier)
+    marker.write_bytes(good)
+    again = await _batch_of(opted_in, "a", "b", "c", key="k")
+    assert again.startswith("Batch add complete"), again
+    assert len(_memories(opted_in.tier)) == 3 and one in _memories(opted_in.tier)
+
+
+async def test_a_batch_key_does_not_answer_for_a_named_file(opted_in):
+    from helpers import StubCtx
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools.memory_crud import mem_batch_add
+
+    ctx = StubCtx(AppContext.from_components(opted_in.comp))
+    entries = [{"value": "mine"}]
+    assert (await mem_batch_add(entries=entries, idempotency_key="k", ctx=ctx)).startswith("Batch")
+    result = await mem_batch_add(
+        entries=entries,
+        file=str(opted_in.tier / "team.md"),
+        confirm_project_shared=True,
+        idempotency_key="k",
+        ctx=ctx,
+    )
+    assert result.startswith("Error") and "file= cannot be used" in result, result
+
+
+async def test_a_single_save_that_may_have_landed_keeps_its_key(opted_in):
+    append = memory_writer.append_entry
+
+    def _late(*args, **kw):
+        append(*args, **kw)
+        raise OSError("no space left")
+
+    with opted_in.monkeypatch.context() as patch:
+        patch.setattr(memory_writer, "append_entry", _late)
+        result = await SURFACES["mcp_add"](opted_in, "once", idempotency_key="k")
+    (path,) = _memories(opted_in.tier)
+    assert result.startswith("Error") and str(path) in result, result
+    again = await SURFACES["mcp_add"](opted_in, "once", idempotency_key="k")
+    assert "in progress" in again and _memories(opted_in.tier) == [path]
 
 
 def test_a_known_tier_is_told_to_index_again_even_when_all_of_it_is_retired(repo):
