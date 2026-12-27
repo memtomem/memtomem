@@ -453,6 +453,7 @@ def test_a_plain_title_is_enough_from_four_words_on() -> None:
         ("test(cli): cover the age helper boundaries", "", False),
         ("docs: describe the retry limits", "The page now lists every limit there is.", False),
         ("docs(api)!: drop the old limits", "They went, because nobody could set them.", True),
+        ("docs: explain retries because clients time out", "", True),
         ("fix: test the retry limits before use", "", True),
     ],
 )
@@ -556,8 +557,8 @@ def _worktrees(box: Sandbox, *names: str) -> list[Path]:
         "W={path}; cd \"$W\" && git add . && git commit -q -m '{subject}' -m '{body}'",
         "W={path}\ncd \"$W\" && git add -A && git commit -q -F - <<'E' && git log --oneline -1\n"
         "{subject}\n\n{body}\nE",
-        "W={path}; printf '{subject}\\n\\n{body}\\n' > $W.txt; git -C $W add .; "
-        "git -C $W commit -q -F $W.txt",
+        "W={path}; git -C $W add .; printf '{subject}\\n\\n{body}\\n' > $W.txt; "
+        "git -C $W commit -q -F $W.txt; git -C $W log --oneline -1 | cut -c1-9",
     ],
 )
 def test_a_commit_in_a_worktree_named_by_a_variable_is_saved(
@@ -567,8 +568,10 @@ def test_a_commit_in_a_worktree_named_by_a_variable_is_saved(
     (linked / "http_header.py").write_text(_CODE, encoding="utf-8")
     command = command.format(path=linked, subject=_SUBJECT, body=_BODY)
     where = box.repo if cwd == "main" else other
-    subprocess.run(["sh", "-c", command], cwd=where, env=box.env, check=True, capture_output=True)
-    out = box.committed(command=command, cwd=str(where), tool_response=_reply(""))
+    done = subprocess.run(
+        ["sh", "-c", command], cwd=where, env=box.env, check=True, capture_output=True, text=True
+    )
+    out = box.committed(command=command, cwd=str(where), tool_response=_reply(done.stdout))
     assert out["systemMessage"].count(_SUBJECT) == 1
     (path,) = box.files()
     assert qm.parse_memory(path.read_text(encoding="utf-8"))[1] == f"{_SUBJECT}. {_BODY}"
@@ -580,9 +583,123 @@ def test_checkouts_that_gained_nothing_are_not_read(box: Sandbox) -> None:
     box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=linked)
     box.commit("b.py", _CODE, "fix: release the lock file on exit", _BODY, cwd=quiet)
     os.utime(box.repo / ".git/worktrees/quiet/logs/HEAD", (1, 1))
-    out = box.committed(command='cd "$W" && git commit')
+    # A log this old cannot hold a commit of this call, so it is not opened at all.
+    command = (
+        f"cd $W && git commit -m '{_SUBJECT}' && git commit -m 'fix: release the lock file on exit'"
+    )
+    out = box.committed(command=command)
     assert _SUBJECT in out["systemMessage"]
     assert len(box.files()) == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -qm 'fix: something else here'",
+        f"git commit -qm '{_SUBJECT} and as cp1252'",
+        f'git commit -qm "Reland {_SUBJECT}"',
+        "git log --grep=commit",
+        "git commit --dry-run",
+    ],
+)
+def test_a_recent_commit_in_another_worktree_is_left_to_its_own_session(
+    box: Sandbox, command: str
+) -> None:
+    (linked,) = _worktrees(box, "linked")
+    box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=linked)
+    assert box.committed(command=command, tool_response=_reply("[main 1234567] x")) == {}
+    assert box.files() == []
+    # The session that made it still finds it, by its folder or by its title.
+    assert _SUBJECT in box.committed("s2", cwd=str(linked))["systemMessage"]
+
+
+def test_a_command_for_another_repository_leaves_this_one_alone(
+    box: Sandbox, tmp_path: Path
+) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    box.git("init", "-q", cwd=other)
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)  # another terminal, a moment ago
+    box.commit("a.py", _CODE, "fix: release the lock file on exit", _BODY, cwd=other)
+    out = box.committed(command=f"git -C {other} commit -qm x")
+    assert "release the lock" in out["systemMessage"] and _SUBJECT not in out["systemMessage"]
+    assert len(box.files()) == 1
+
+
+def test_a_checkout_that_disappears_skips_only_itself(
+    box: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linked, gone = _worktrees(box, "linked", "gone")
+    monkeypatch.setenv("HOME", str(box.home))
+    monkeypatch.setenv("USERPROFILE", str(box.home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", box.env["GIT_CONFIG_GLOBAL"])
+    first = "fix: release the lock file on exit"
+    box.commit("b.py", _CODE, first, _BODY, cwd=gone)
+    box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=linked)
+    git = qm.own_email
+
+    def racing(folder: str, until: float) -> str:
+        if os.path.basename(folder) == "gone" and gone.exists():
+            shutil.rmtree(gone)
+        return git(folder, until)
+
+    monkeypatch.setattr(qm, "own_email", racing)
+    payload = {
+        "session_id": "s1",
+        "cwd": str(box.repo),
+        "tool_name": "Bash",
+        "tool_input": {"command": f"git commit -m '{first}'; git commit -m '{_SUBJECT}'"},
+        "duration_ms": 9000,
+    }
+    out = qm.handle("PostToolUse", payload, str(box.data), lambda message: None)
+    assert _SUBJECT in out and first not in out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a pipe")
+def test_a_log_that_is_not_a_file_does_not_block(box: Sandbox) -> None:
+    (linked,) = _worktrees(box, "linked")
+    log = box.repo / ".git/worktrees/linked/logs/HEAD"
+    log.unlink()
+    os.mkfifo(log)
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)
+    start = time.monotonic()
+    assert _SUBJECT in box.committed()["systemMessage"]
+    assert time.monotonic() - start < 60
+
+
+def test_a_long_log_is_read_from_its_end(box: Sandbox) -> None:
+    log = box.repo / ".git/logs/HEAD"
+    box.commit("z.py", "z = 1\n", "start here")
+    log.write_text("x" * 99 + "\n" + log.read_text(encoding="utf-8") * 900, encoding="utf-8")
+    box.commit("a.py", _CODE, _SUBJECT, _BODY)
+    assert _SUBJECT in box.committed()["systemMessage"]
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs file permissions")
+@pytest.mark.parametrize("part", ["trash", "batch"])
+def test_nothing_is_saved_while_the_trash_cannot_be_read(saved: Sandbox, part: str) -> None:
+    saved.run("undo")
+    trash = saved.home / ".memtomem/quiet-memory-trash"
+    folder = trash if part == "trash" else next(trash.iterdir())
+    folder.chmod(0)
+    try:
+        assert saved.committed() == {}
+        assert saved.files() == []
+    finally:
+        folder.chmod(0o700)
+
+
+def test_an_original_published_late_goes_when_its_amended_note_is_seen_again(
+    saved: Sandbox,
+) -> None:
+    (original,) = saved.files()
+    late = original.read_bytes()
+    saved.git("commit", "-q", "--amend", "-m", "fix: decode headers as cp1252 instead of latin-1")
+    saved.committed()
+    original.write_bytes(late)  # by a slower hook that had read the commit before
+    assert saved.committed() == {}
+    (left,) = saved.files()
+    assert "cp1252" in left.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("role", ["COMMITTER", "AUTHOR"])
@@ -591,39 +708,17 @@ def test_someone_elses_commit_in_another_worktree_is_not_saved(box: Sandbox, rol
     box.env[f"GIT_{role}_EMAIL"] = "bot@example.invalid"
     box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=linked)
     del box.env[f"GIT_{role}_EMAIL"]
-    assert box.committed(command='cd "$W" && git commit') == {}
+    assert box.committed(command=f"cd $W && git commit -m '{_SUBJECT}'") == {}
     assert box.files() == []
 
 
-def test_the_commits_a_command_names_come_first_when_there_are_too_many(box: Sandbox) -> None:
-    linked, busy = _worktrees(box, "linked", "busy")
-    box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=linked)
+def test_one_command_saves_at_most_the_newest_few(box: Sandbox) -> None:
     for number in range(qm.MAX_COMMITS + 3):
-        box.commit("b.py", f"b = {number}\n", f"fix: change number {number}", cwd=busy)
-    box.committed(command=f"cd $W && git commit -m '{_SUBJECT}'", duration_ms=60_000)
-    texts = [path.read_text(encoding="utf-8") for path in box.files()]
-    assert len(texts) == qm.MAX_COMMITS
-    assert sum(_BODY in text for text in texts) == 1
-    assert any(f"number {qm.MAX_COMMITS + 2}" in text for text in texts)
-
-
-def test_a_commit_another_session_picked_up_still_belongs_to_the_one_that_made_it(
-    box: Sandbox,
-) -> None:
-    first, second = _worktrees(box, "first", "second")
-    theirs = "fix: release the lock file on exit"
-    box.note("push_gate", session="a")
-    box.commit("a.py", _CODE, _SUBJECT, _BODY, cwd=first)
-    box.commit("b.py", _CODE, theirs, _BODY, cwd=second)
-    # The hook of session b is faster and finds both.
-    out = box.committed("b", f"cd $W && git commit -qm '{theirs}'", cwd=str(second))
-    assert "saved 2 notes" in out["systemMessage"]
-    assert box.committed("a", f"cd $W && git commit -qm '{_SUBJECT}'") == {}
-    assert _SUBJECT not in box.ask(session="a")  # it is in that conversation already
-    undone = box.run("undo", session="a")
-    assert "Undone: 1 memory" in undone and _SUBJECT in undone
-    undone = box.run("undo", session="b")
-    assert "Undone: 1 memory" in undone and theirs in undone
+        box.commit("b.py", f"b = {number}\n", f"fix: change number {number}")
+    box.committed(duration_ms=60_000)
+    texts = "".join(path.read_text(encoding="utf-8") for path in box.files())
+    assert len(box.files()) == qm.MAX_COMMITS
+    assert f"number {qm.MAX_COMMITS + 2}\n" in texts and "number 2\n" not in texts
 
 
 def test_a_commit_that_has_its_note_is_not_read_again(
@@ -645,7 +740,7 @@ def test_commits_in_two_repositories_are_both_saved(box: Sandbox, tmp_path: Path
     box.git("init", "-q", cwd=other)
     box.commit("a.py", _CODE, _SUBJECT, _BODY)
     box.commit("a.py", _CODE, "fix: release the lock file on exit", _BODY, cwd=other)
-    out = box.committed(command=f"git commit -qm x && cd {other} && git commit -qm y")
+    out = box.committed(command=f"git -C {box.repo} commit -qm x && cd {other} && git commit -qm y")
     assert _SUBJECT in out["systemMessage"] and "release the lock" in out["systemMessage"]
     assert len({path.parent for path in box.files()}) == 2
     assert "Undone: 2 memories" in box.run("undo")

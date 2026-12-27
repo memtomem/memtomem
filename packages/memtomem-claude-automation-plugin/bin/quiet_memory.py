@@ -501,8 +501,11 @@ def _safe(text: Any) -> str:
 # --------------------------------------------------------------------------------------------
 
 
-def _read_file(path: str, limit: int) -> Optional[str]:
-    """A regular file of at most *limit* bytes. Never follows a link, never waits on a pipe."""
+def _read_file(path: str, limit: int, tail: bool = False) -> Optional[str]:
+    """A regular file of at most *limit* bytes, or with *tail* the end of a longer one.
+
+    Never follows a link, never waits on a pipe.
+    """
     try:
         if os.path.islink(path):
             return None
@@ -512,8 +515,9 @@ def _read_file(path: str, limit: int) -> Optional[str]:
         return None
     try:
         info = os.fstat(handle)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        if not stat.S_ISREG(info.st_mode) or (info.st_size > limit and not tail):
             return None
+        os.lseek(handle, max(0, info.st_size - limit), os.SEEK_SET)
         chunks = []
         while limit >= 0:
             chunk = os.read(handle, min(limit + 1, 65_536))
@@ -826,11 +830,8 @@ class Store:
 
     # -- files ------------------------------------------------------------------------------
 
-    def path(self, name: str) -> str:
-        return os.path.join(self.folder, name)
-
     def read(self, name: str) -> Optional[str]:
-        return _read_file(self.path(name), MAX_FILE_BYTES)
+        return _read_file(os.path.join(self.folder, name), MAX_FILE_BYTES)
 
     def names(self) -> List[str]:
         try:
@@ -852,10 +853,19 @@ class Store:
             return False
         project = os.path.basename(self.folder)
         try:
-            batches = [b for b in os.listdir(self.trash) if b.endswith("-undo")]
+            for batch in os.listdir(self.trash):
+                if batch.endswith("-undo"):
+                    try:
+                        os.lstat(os.path.join(self.trash, batch, project, name))
+                        return True
+                    except FileNotFoundError:
+                        continue
+        except FileNotFoundError:
+            pass
         except OSError:
-            return False
-        return any(os.path.exists(os.path.join(self.trash, b, project, name)) for b in batches)
+            self.log("save skipped: the trash cannot be read, so it is not known what was undone")
+            return True
+        return False
 
     def save(self, memory_id: str, meta: Dict[str, Any], text: str) -> Optional[Memory]:
         """Write one new Markdown file, then index it.
@@ -891,26 +901,6 @@ class Store:
             # The file is saved and changed the folder, so a later sync picks it up.
             self.log(f"index update postponed: {type(exc).__name__}")
         return Memory(memory_id, str(meta.get("source", "")), text, meta.get("kind", ""), path)
-
-    def hand_over(self, name: str, session: str, event: str) -> bool:
-        """Make a note one that *session* saved in *event*. False if it already is."""
-        try:
-            with locked(self.folder, self.publish_wait):
-                raw = self.read(name)
-                if raw is None or parse_memory(raw)[0].get("session") == session:
-                    return False
-                for key, value in (("session", session), ("event", event)):
-                    line = f"{key}: {json.dumps(value, ensure_ascii=False)}"
-                    raw = re.sub(rf"(?m)^{key}: .*$", lambda _: line, raw, count=1)
-                temporary = self.path(f".{name}.{os.getpid()}.tmp")
-                with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-                    handle.write(raw)
-                os.chmod(temporary, 0o600)
-                os.replace(temporary, self.path(name))
-            self.update([name])
-        except (sqlite3.Error, OSError) as exc:
-            self.log(f"a note was not handed over: {type(exc).__name__}")
-        return True
 
 
 def _created(meta: Dict[str, Any], info: os.stat_result) -> int:
@@ -1086,7 +1076,7 @@ def worth_saving(subject: str, body: str) -> bool:
         return False
     explanations = _explanations(body)
     if re.match(r"(?i)(?:tests?|docs?)(?:\([^)]*\))?!?:", subject):  # rarely worth a note
-        return any(re.search(_REASON, sentence) for sentence in explanations)
+        return any(re.search(_REASON, sentence) for sentence in [subject, *explanations])
     if re.search(_FIX, subject) or explanations:
         return True
     return len(_words_in(subject)) >= MIN_TITLE_WORDS
@@ -1673,8 +1663,8 @@ def start_sync(store: Store) -> None:
 
 
 def _commit_dirs(command: str, cwd: str) -> List[str]:
-    """Folders a shell command may have committed in: its own, and those it names."""
-    base, dirs = cwd, [cwd]
+    """Folders that a shell command names with cd or -C."""
+    base, dirs = cwd, []
     named = r"""(?:^|[\s;&|(])(cd|-C)\s+("[^"]+"|'[^']+'|[^\s;&|)]+)"""
     for word, path in re.findall(named, command):
         path = os.path.join(base, os.path.expanduser(path.strip("\"'")))
@@ -1685,19 +1675,22 @@ def _commit_dirs(command: str, cwd: str) -> List[str]:
     return list(dict.fromkeys(dirs))
 
 
-def checkouts(project: str, git_dir: str) -> List[Tuple[str, str]]:
-    """(git directory, folder) of a project's main checkout and every linked worktree."""
-    common = next(
-        (p for p in (os.path.join(project, ".git"), project) if os.path.isdir(f"{p}/objects")),
-        git_dir,
-    )
-    out = [(common, project)]
+def checkouts(project: str) -> Dict[str, str]:
+    """The git directory and folder of a project's main checkout and every linked worktree."""
+    common = os.path.join(project, ".git")
+    common = common if os.path.isdir(common) else project
     try:
-        with os.scandir(os.path.join(common, "worktrees")) as entries:
-            out += [(entry.path, "") for entry in entries]  # its folder is read when needed
+        linked = os.listdir(os.path.join(common, "worktrees"))
     except OSError:
-        pass
-    return out
+        linked = []
+    # The folder of a linked one is read when it is needed.
+    return {common: project, **{os.path.join(common, "worktrees", name): "" for name in linked}}
+
+
+def _is_named(commit: Gained, command: str, printed: str) -> bool:
+    """Whether a call printed the commit's sha, or wrote its title as a line or a quoted text."""
+    title = rf"""(?m)(?:^|["'])\s*{re.escape(commit.title)}\s*(?:["']|$)"""
+    return commit.sha[:7] in printed or bool(commit.title and re.search(title, command))
 
 
 def made_commits(git_dir: str, since: float, folder: str = "") -> List[Gained]:
@@ -1710,11 +1703,9 @@ def made_commits(git_dir: str, since: float, folder: str = "") -> List[Gained]:
     try:
         if os.stat(path).st_mtime < since:
             return []
-        with open(path, "rb") as handle:
-            handle.seek(max(0, os.path.getsize(path) - 8192))
-            tail = handle.read().decode("utf-8", "replace")
     except OSError:
         return []
+    tail = _read_file(path, 8192, tail=True) or ""
     out: List[Gained] = []
     for line in tail.split("\n"):
         match = re.search(
@@ -1746,15 +1737,18 @@ def _git(
     import subprocess
     import threading
 
-    process = subprocess.Popen(
-        ["git", *arguments],
-        cwd=directory,
-        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat"),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        bufsize=0,
-    )
+    try:
+        process = subprocess.Popen(
+            ["git", *arguments],
+            cwd=directory,
+            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+    except OSError:  # the folder has just gone, for one
+        return None
     assert process.stdout is not None
     pipe = process.stdout.fileno()
     chunks: List[bytes] = []
@@ -1987,57 +1981,53 @@ class Hook:
         # The log keeps whole seconds, and this hook starts a little after the command ended.
         since = int(time.time() - (spent / 1000 if isinstance(spent, (int, float)) else 0)) - 2
         until = time.monotonic() + GIT_DEADLINE_S
-        found = [find_project(directory) for directory in _commit_dirs(command, self.cwd)]
-        named = {git_dir for _, _, git_dir in found if git_dir}
-        for project, git_dir in {
-            project: git_dir for _, project, git_dir in found if git_dir
-        }.items():
-            gained = [
-                # First the commits whose title or folder the command names, then the newest.
-                ((commit.title in command, place in named, commit.time), commit)
-                for place, folder in checkouts(project, git_dir)
-                for commit in made_commits(place, since, folder)
-            ]
+        response = self.payload.get("tool_response")
+        printed = str(response.get("stdout") or "") if isinstance(response, dict) else ""
+        places = [find_project(directory) for directory in _commit_dirs(command, self.cwd)]
+        here = find_project(self.cwd)
+        # A command that names another repository commits there, not where it was started.
+        if all(project == here[1] for _, project, git_dir in places if git_dir):
+            places.append(here)
+        for project in dict.fromkeys(project for _, project, git_dir in places if git_dir):
+            named = {git_dir: root for root, of, git_dir in places if of == project and git_dir}
+            gained = []
+            for place, root in {**checkouts(project), **named}.items():
+                commits = made_commits(place, since, root)
+                if place not in named:
+                    commits = [c for c in commits if _is_named(c, command, printed)]
+                gained += commits
             if gained:
-                self._gained(project, gained, command, until)
+                self._gained(project, sorted(gained, key=lambda commit: commit.time), until)
 
-    def _gained(
-        self, project: str, gained: List[Tuple[Any, Gained]], command: str, until: float
-    ) -> None:
-        """Save the commits that have no note yet, at most MAX_COMMITS of them."""
+    def _gained(self, project: str, gained: List[Gained], until: float) -> None:
+        """Save the commits that have no note yet, at most the newest MAX_COMMITS."""
         store = self.store(project)
         store.publish_wait = COMMIT_LOCK_WAIT_S
-        new = [
-            row
-            for row in gained
-            if not os.path.exists(store.path(_note_of(row[1].sha)))
-            and (row[1].replaced or not _routine(row[1].title))
+        have = set(store.names())
+        gained = [
+            commit
+            for commit in gained
+            if commit.replaced or not (_note_of(commit.sha) in have or _routine(commit.title))
         ]
-        picked = [commit for _, commit in sorted(new, key=lambda row: row[0])[-MAX_COMMITS:]]
         saved: List[Memory] = []
         own: Dict[str, str] = {}
         try:
-            for sha, replaced, _, _, folder in sorted(picked, key=lambda commit: commit.time):
-                if folder not in own:
-                    own[folder] = own_email(folder, until)
-                commit = read_commit(folder, sha, until) if own[folder] else None
-                if not commit:
-                    self.log("a commit was not saved: git did not answer in time or in full")
-                    continue
-                # An amended or applied commit can carry someone else's words.
-                if own[folder] == commit["author"] == commit["committer"]:
-                    saved += capture_commit(store, commit, self.session_id, self.event)
-                if replaced and not store.gave_up:
+            for sha, replaced, _, _, folder in gained[-MAX_COMMITS:]:
+                if _note_of(sha) not in have:
+                    if folder not in own:
+                        own[folder] = own_email(folder, until)
+                    commit = read_commit(folder, sha, until) if own[folder] else None
+                    if not commit:
+                        self.log("a commit was not saved: git did not answer in time or in full")
+                        continue
+                    # An amended or applied commit can carry someone else's words.
+                    if own[folder] == commit["author"] == commit["committer"]:
+                        saved += capture_commit(store, commit, self.session_id, self.event)
+                if not store.gave_up and have.intersection(map(_note_of, replaced)):
                     self._replace(store, [_note_of(old) for old in replaced])
                 if store.gave_up:
                     self.log("a commit was not saved: another session was saving")
                     store.gave_up, store.publish_wait = False, 0.0  # waited long enough
-            for _, made in gained:
-                # Another session may have been faster. The note belongs to the one that wrote
-                # the message, so that its undo finds it; it was announced once already.
-                if made.title and made.title in command:
-                    if store.hand_over(_note_of(made.sha), self.session_id, self.event):
-                        self.session.claim(_note_of(made.sha)[:-3], {"event": "saved", "why": ""})
         finally:
             self._saved(saved)
             store.close()
