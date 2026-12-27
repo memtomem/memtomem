@@ -148,6 +148,8 @@ async def mem_index(
         )
 
     errors, retryable_errors = _partition_index_errors(stats.errors, stats.retryable_errors)
+    unread = "; ".join(stats.unread_files)
+    retry_unread = "Retry: Call mem_index again once the file(s) can be read."
 
     if stats.errors and stats.total_files == 0:
         lines: list[str] = []
@@ -168,6 +170,9 @@ async def mem_index(
     if not stats.errors and not stats.total_chunks and app.index_engine.is_unsupported_file(target):
         removed = f"\n- Deleted (stale): {stats.deleted_chunks}" if stats.deleted_chunks else ""
         return f"Error: {unsupported_file_message(target)}{removed}"
+
+    if unread and len(stats.unread_files) == stats.total_files:
+        return f"Error (retryable): {unread}\n{retry_unread}"
 
     result = (
         f"Indexing complete:\n"
@@ -222,6 +227,8 @@ async def mem_index(
             f"    {error}" for error in retryable_errors
         )
         result += "\n- Retry: Call mem_index again once the chunk store is reachable."
+    if unread:
+        result += f"\n- Errors (retryable): {unread}\n- {retry_unread}"
     if stats.blocked_files:
         # ADR-0006 PR-A: name the skipped files so an operator can review them.
         result += "\n- Blocked files:\n" + "\n".join(f"    {p}" for p in stats.blocked_paths)

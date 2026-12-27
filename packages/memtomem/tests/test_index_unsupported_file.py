@@ -111,29 +111,19 @@ async def test_debounce_drain_calls_it_skipped(
     assert await _make_indexer(components)(str(file), None, False) == outcome
 
 
-async def test_mem_index_reports_an_error(
-    components, memory_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    file = memory_dir / "notes.jsonl"
-    file.write_text("{}\n", encoding="utf-8")
-    from contextlib import nullcontext
+@pytest.fixture
+def mem_index_app(components, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import asynccontextmanager
 
-    class _Gauge:
-        def write_in_flight(self):
-            class _Ctx(nullcontext):
-                async def __aenter__(self):
-                    return None
-
-                async def __aexit__(self, *exc):
-                    return None
-
-            return _Ctx()
+    @asynccontextmanager
+    async def write_in_flight():
+        yield
 
     app = SimpleNamespace(
         index_engine=components.index_engine,
         search_pipeline=components.search_pipeline,
         storage=components.storage,
-        write_in_flight=_Gauge().write_in_flight,
+        write_in_flight=write_in_flight,
     )
     monkeypatch.setattr(indexing_tool, "_get_app_initialized", AsyncMock(return_value=app))
     monkeypatch.setattr(
@@ -142,6 +132,12 @@ async def test_mem_index_reports_an_error(
         AsyncMock(return_value=(None, None, None)),
     )
     monkeypatch.setattr(indexing_tool, "record_write_provenance", AsyncMock())
+
+
+@pytest.mark.usefixtures("mem_index_app")
+async def test_mem_index_reports_an_error(memory_dir: Path) -> None:
+    file = memory_dir / "notes.jsonl"
+    file.write_text("{}\n", encoding="utf-8")
 
     out = await indexing_tool.mem_index(path=str(file))
 
@@ -168,6 +164,40 @@ def test_a_file_that_cannot_be_read_is_not_reported_as_indexed(home: Path, targe
 
     assert result.exit_code == 1
     assert "a.md: cannot be read (Permission denied)" in result.output
+
+
+@pytest.mark.usefixtures("mem_index_app", "unreadable")
+async def test_mem_index_reports_a_file_it_cannot_read(memory_dir: Path) -> None:
+    file = memory_dir / "a.md"
+    file.write_text("hello\n", encoding="utf-8")
+
+    out = await indexing_tool.mem_index(path=str(file))
+
+    assert out.startswith("Error (retryable): a.md: cannot be read (Permission denied)")
+    assert "Indexing complete" not in out
+
+
+@pytest.mark.usefixtures("mem_index_app")
+async def test_mem_index_reports_the_unreadable_file_of_a_folder(
+    memory_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem.indexing import engine
+
+    real = engine._read_source_bytes
+
+    def refuse(path: Path, *args: object, **kwargs: object):
+        if Path(path).name == "locked.md":
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "_read_source_bytes", refuse)
+    (memory_dir / "locked.md").write_text("hello\n", encoding="utf-8")
+    (memory_dir / "open.md").write_text("hello\n", encoding="utf-8")
+
+    out = await indexing_tool.mem_index(path=str(memory_dir))
+
+    assert "- Indexed: 1" in out
+    assert "locked.md: cannot be read (Permission denied)" in out
 
 
 @pytest.mark.usefixtures("unreadable")
