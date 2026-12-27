@@ -8,6 +8,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Report required checks on the queue SHA (see .github/merge-queue.md).
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   workflow_dispatch:
     inputs:
       refresh_baseline:
@@ -38,8 +42,8 @@ env:
 # Each job except the four aggregators (test (<os>), security-gates) has its own
 # concurrency group per PR: a job arriving in its group cancels the matching job
 # already there, and a newer run queues its jobs without waiting for the
-# older run to finish. Every other event keys on its own run id, so no main
-# push or manual dispatch cancels, or displaces a pending, job.
+# older run to finish. Merge groups, main pushes and manual dispatches each
+# use their own run id so they cannot cancel or displace each other's jobs.
 #
 # The groups are per job, not one for the workflow: a workflow-level group holds
 # the newer run with no jobs at all until the older run has completed, and a

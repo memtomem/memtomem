@@ -594,10 +594,14 @@ def test_ci_groups_each_job_per_pull_request_and_no_other_events() -> None:
     key = "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
 
     assert "concurrency" not in workflow
-    # YAML 1.1 reads the ``on:`` key as the boolean True. A ``types:`` list
-    # would add activities whose ref this key has not been checked against.
-    assert set(workflow[True]) == {"push", "pull_request", "workflow_dispatch"}, workflow[True]
-    assert set(workflow[True]["pull_request"]) == {"branches"}, workflow[True]["pull_request"]
+    # YAML 1.1 reads the ``on:`` key as the boolean True.
+    events = workflow[True]
+    assert set(events) == {"push", "pull_request", "merge_group", "workflow_dispatch"}
+    # Only the default PR activities have been checked against the ref key.
+    assert events["pull_request"] == {"branches": ["main"]}
+    assert events["merge_group"] == {"branches": ["main"], "types": ["checks_requested"]}
+    # Release preflight looks for a separate push run on the final main SHA.
+    assert events["push"] == {"branches": ["main"]}
     # ``always()`` with or without ``${{ }}`` counts. So does one inside a larger
     # condition, which may not run unconditionally; this fails, it never misses.
     always = {
