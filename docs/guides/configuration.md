@@ -1004,6 +1004,13 @@ Two rules are worth knowing before you set it:
   result. When that value and `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS` both
   carry a list, the check misses an overlap that appears after only one of
   them is unset.
+  `mm mem init` refuses such a project tier before it writes anything, and
+  names the protected entry. Saved entries that a variable hides count here
+  too, within the same limits, and so does every root in use that the
+  registration would copy because `config.json` holds no
+  `project_memory_dirs` list. It also stops when the configuration does not
+  load, with the variable or without it. Protection in a `config.d` file that
+  cannot be read is not seen.
 - **A configuration that asks for protection and fails to load is
   fatal.** An invalid `[indexing]` section is normally warned about and
   ignored, but ignoring one that set `read_only_memory_dirs` would leave

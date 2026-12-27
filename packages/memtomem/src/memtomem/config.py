@@ -5042,8 +5042,22 @@ def _resolved_dirs(dirs: Iterable[object]) -> set[str]:
     }
 
 
-def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
-    """Whether :func:`register_project_memory_dir` would leave the config as it is.
+@dataclass(frozen=True)
+class ProjectDirRegistration:
+    """What :func:`register_project_memory_dir` would find and write."""
+
+    registered: bool
+    new_roots: tuple[Path, ...]
+    """Roots a registration would write that config.json does not hold yet."""
+
+
+def inspect_project_memory_dir(
+    target_dir: Path, config_path: Path | None = None
+) -> ProjectDirRegistration:
+    """What a registration of *target_dir* would do, from one read of config.json.
+
+    Without a saved list a registration writes the whole list in use, so every
+    entry of that list is a new root, not only the tier.
 
     Takes no lock, since writers publish config.json with an atomic replace,
     so the answer can be stale by the time a registration runs. It is not
@@ -5053,7 +5067,21 @@ def project_memory_dir_registered(target_dir: Path, config_path: Path | None = N
     resolved = canonical_project_tier_dir(target_dir)
     path = config_path if config_path is not None else _override_path()
     existing = _read_registration_config(path)
-    return str(resolved) in _resolved_dirs(_registration_list(existing, path))
+    entries = _registration_list(existing, path)
+    if str(resolved) in _resolved_dirs(entries):
+        return ProjectDirRegistration(registered=True, new_roots=())
+    if isinstance(existing["indexing"].get("project_memory_dirs"), list):
+        return ProjectDirRegistration(registered=False, new_roots=(resolved,))
+    in_use = (Path(str(entry)) for entry in entries)
+    return ProjectDirRegistration(registered=False, new_roots=(resolved, *in_use))
+
+
+def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
+    """Whether :func:`register_project_memory_dir` would leave the config as it is.
+
+    Reads as :func:`inspect_project_memory_dir` does.
+    """
+    return inspect_project_memory_dir(target_dir, config_path).registered
 
 
 def register_project_memory_dir(target_dir: Path, config_path: Path | None = None) -> bool:
