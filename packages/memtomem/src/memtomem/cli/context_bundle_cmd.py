@@ -29,7 +29,7 @@ from memtomem.context.migrate import (
 from memtomem.context.privacy_scan import PrivacyScanError
 from memtomem.context.projects import UnknownProjectSelectorError
 from memtomem.context.scope_resolver import ArtifactKind
-from memtomem.context.transfer import TransferMode, TransferResult
+from memtomem.context.transfer import TransferMode, TransferResult, artifact_sync_command
 
 
 # ── migrate (PR-D C4) ───────────────────────────────────────────────────
@@ -178,7 +178,15 @@ def _print_migrate_scope_result(result: MigrateScopeResult, *, apply_: bool) -> 
     Dry-run prints the plan + a "run with --apply" hint. Apply prints a
     green-tick line plus any cleaned runtime fan-out paths so the user
     sees both halves of the move (canonical + stale fan-out).
+
+    A ``project_local`` destination gets no sync advice: that tier has no
+    runtime fan-out (ADR-0011 §3).
     """
+    sync_command = (
+        None
+        if result.to_scope == "project_local"
+        else artifact_sync_command(result.kind, result.to_scope)
+    )
     layout_note = " (flat layout)" if result.layout == "flat" else ""
     click.echo(f"Plan: migrate {result.kind}/{result.name}{layout_note}")
     click.echo(f"  from {result.from_scope}: {result.src_path}")
@@ -195,10 +203,8 @@ def _print_migrate_scope_result(result: MigrateScopeResult, *, apply_: bool) -> 
             for path in result.fanout_planned:
                 click.echo(f"    - {path}")
         click.echo("\nRun with --apply to execute.")
-        click.echo(
-            f"After apply, run `mm context sync --scope {result.to_scope}` "
-            f"to refresh runtime fan-out."
-        )
+        if sync_command:
+            click.echo(f"After apply, run `{sync_command}` to refresh runtime fan-out.")
         return
 
     click.secho(
@@ -221,10 +227,8 @@ def _print_migrate_scope_result(result: MigrateScopeResult, *, apply_: bool) -> 
         )
         for path in result.fanout_backed_up:
             click.echo(f"    - {path}")
-    click.echo(
-        f"\nNext: run `mm context sync --scope {result.to_scope}` to "
-        f"regenerate runtime fan-out at the new tier."
-    )
+    if sync_command:
+        click.echo(f"\nNext: run `{sync_command}` to regenerate runtime fan-out at the new tier.")
 
 
 def _migrate_memory_dispatch(
