@@ -47,9 +47,11 @@ from memtomem.cli.context_cmd import (
 from memtomem.config import (
     TargetScope,
     canonical_project_tier_dir,
-    project_memory_dir_registered,
+    environment_without_indexing_fields,
+    inspect_project_memory_dir,
     register_project_memory_dir,
 )
+from memtomem.errors import ConfigError
 from memtomem.memory_scope import (
     MemoryScopeError,
     ProjectEntryRelinked,
@@ -437,6 +439,65 @@ def _non_directory_entry(root: Path, tier: Path) -> str | None:
     return None
 
 
+def _check_registration(tier_dir: Path) -> tuple[bool, str | None]:
+    """Whether *tier_dir* is registered, and why ``mm mem init`` must refuse it, if it must.
+
+    The configuration refuses a project root that overlaps a ``read_only_memory_dirs``
+    entry, so registering one can keep memtomem from starting (#4525). Compared are the
+    tier, also when it is registered already, and every other root the registration would
+    newly save. Entries that a variable currently replaces count too: they apply again
+    once it is unset. Roots config.json already holds are not this command's to judge.
+
+    The registration read comes first. The loads after it are as tolerant as a start, and
+    would take a config.json that does not parse for one that protects nothing. Raises
+    what the reads raise.
+    """
+    from memtomem.config_signature import _build_config
+    from memtomem.storage.sqlite_helpers import roots_overlap
+
+    registration = inspect_project_memory_dir(tier_dir)
+    tier = canonical_project_tier_dir(tier_dir)
+    roots = registration.new_roots or (tier,)
+
+    def refusal(protected: list[Path], protects: str) -> str | None:
+        for root in roots:
+            for entry in protected:
+                if roots_overlap(root, entry):
+                    # As text: WindowsPath equality folds case, and the registration keeps
+                    # siblings that differ only in case apart (#4091).
+                    copied = str(root) != str(tier)
+                    named = f"{root}, which registering would save too," if copied else root
+                    return (
+                        f"{named} overlaps {entry}, which {protects}. A directory cannot "
+                        "be both a project memory directory and read-only. Nothing was changed."
+                    )
+        return None
+
+    in_use = _build_config(
+        quiet=True, strict_overrides=False, validate_profile=False
+    ).indexing.read_only_memory_dirs
+    message = refusal(in_use, "read_only_memory_dirs protects")
+    if message is not None:
+        return registration.registered, message
+
+    bare, variables = environment_without_indexing_fields(os.environ, {"read_only_memory_dirs"})
+    if not variables:
+        return registration.registered, None
+    names = " and ".join(variables)
+    try:
+        hidden = _build_config(
+            quiet=True, strict_overrides=False, validate_profile=False, _environ=bare
+        ).indexing.read_only_memory_dirs
+    except Exception as exc:
+        raise click.ClickException(
+            f"Nothing was changed. The environment sets read_only_memory_dirs through {names}, "
+            f"and the saved configuration cannot be loaded without it: {exc}"
+        ) from exc
+    return registration.registered, refusal(
+        hidden, f"the saved read_only_memory_dirs protects once {names} no longer replaces it"
+    )
+
+
 def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitReport:
     """Report the state ``mm mem init`` would start from. Writes nothing.
 
@@ -483,7 +544,9 @@ def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitRepor
     except ValueError as exc:
         return report.refuse("tier_path_invalid", str(exc))
     report.config_dir_resolved = str(config_path.parent.resolve())
-    report.registered = project_memory_dir_registered(tier_dir)
+    report.registered, protected = _check_registration(tier_dir)
+    if protected is not None:
+        return report.refuse("tier_protected", protected)
 
     report.ready = (
         not needs_confirmation
@@ -585,7 +648,9 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     by the indexer. This command is the explicit opt-in: it creates
     ``<project>/.memtomem/memories[.local]`` and appends it to
     ``indexing.project_memory_dirs`` in ``~/.memtomem/config.json``
-    (locked, atomic, idempotent).
+    (locked, atomic, idempotent). A tier that overlaps an
+    ``indexing.read_only_memory_dirs`` entry is refused before anything is
+    written.
 
     Registration is an explicit trust operation, so a real project root
     (``.git`` or ``pyproject.toml`` marker) is required — run ``git init``
@@ -679,6 +744,16 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     if blocker is not None:
         raise click.ClickException(_tier_not_directory_message(root, blocker))
 
+    # Before the first write to the project.
+    try:
+        _, protected = _check_registration(tier_dir)
+    except click.ClickException:
+        raise
+    except Exception as exc:  # any configuration read failure, as in the dry run
+        raise click.ClickException(str(exc) or type(exc).__name__) from exc
+    if protected is not None:
+        raise click.ClickException(protected)
+
     if scope == "project_local":
         try:
             wrote, msg = _append_gitignore_marker(root)
@@ -721,7 +796,7 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
         raise click.ClickException(
             "another process holds the config lock (~/.memtomem/config.json); retry in a moment."
         ) from exc
-    except (ValueError, OSError) as exc:
+    except (ConfigError, ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     if newly_registered:
