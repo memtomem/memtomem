@@ -302,7 +302,7 @@ def _undo() -> None:
     commands: dict[str, str] = {}
     failed: dict[str, Any] = {}
     for key, record in records.items():
-        label = labels.get(key, key)
+        label = labels.get(str(key), str(key))
         if command := _agent_connect.UNDO_COMMANDS.get(str(record.get("kind"))):
             commands[label] = command
             continue
