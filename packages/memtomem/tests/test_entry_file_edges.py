@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import memtomem.tools.memory_writer as memory_writer
+from memtomem.cli.mem_cmd import _ENTRY_FILES_RULES
 from memtomem.memory_scope import RETIRED_ENTRY_LINE, is_entry_file
 from memtomem.tools import entry_replacement as entry_replacement_module
 from test_entry_file_changes import RETIRED, _added, _delete, _edit, _long, surfaces
@@ -25,15 +26,12 @@ from test_entry_files import (  # noqa: F401  (fixtures)
     every_surface,
     opted_in,
     project,
+    project_uses_entry_files,
     repo,
 )
 
 
-UNION = (
-    ".memtomem/memories/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/*-"
-    + "[0-9a-f]" * 12
-    + ".md merge=union"
-)
+UNION = "\n".join(_ENTRY_FILES_RULES[1][2])
 
 
 def _link(link: Path, to: Path) -> None:
@@ -145,24 +143,6 @@ async def test_deleting_the_opening_of_a_long_memory_keeps_who_when_and_title(
     assert "## Long" in text and next(r for r in before if r.startswith("> created:")) in text
     for row in await opted_in.comp.storage.list_chunks_by_source(new):
         assert "author:Jay" in row.metadata.tags
-
-
-async def test_no_row_of_a_retired_file_survives_a_failed_reindex(opted_in):
-    """The rest of the memory is in its new file; the old rows would be a second copy."""
-    path, chunks = await _long(opted_in, "web")
-    engine = opted_in.comp.index_engine
-    index_file = engine.index_file
-
-    async def _index(target, **kw):
-        if Path(target) == path:
-            raise RuntimeError("no index for the retired file")
-        return await index_file(target, **kw)
-
-    opted_in.monkeypatch.setattr(engine, "index_file", _index)
-    ok, answer = await _delete(opted_in, chunks[1], "web")
-    assert ok, answer
-    assert path.read_bytes() == RETIRED
-    assert await opted_in.comp.storage.list_chunks_by_source(path) == []
 
 
 # ── which layout applies ─────────────────────────────────────────────────
@@ -318,7 +298,6 @@ async def test_an_address_in_the_author_setting_is_not_written(
     ],
 )
 def test_a_rule_that_overrules_the_setup_is_reported(repo, file, rule, said):
-    from memtomem.memory_scope import project_uses_entry_files
 
     # Written after the setup's own lines, so that it wins.
     path = repo / file
@@ -387,28 +366,6 @@ async def test_picking_a_delete_that_was_already_made_is_an_empty_pick(tmp_path,
 
 
 # ── stored keys, destinations and markers that move ──────────────────────
-
-
-async def test_cleaning_up_a_retired_file_never_follows_a_link(opted_in, tmp_path):
-    """The path is replaced by a link between the retirement and the cleanup."""
-    path, chunks = await _long(opted_in, "web")
-    other = opted_in.user / "other.md"
-    other.write_text("## Other\n\nunrelated text\n", encoding="utf-8")
-    engine, storage = opted_in.comp.index_engine, opted_in.comp.storage
-    await engine.index_file(other)
-    index_file = engine.index_file
-
-    async def _index(target, **kw):
-        if Path(target) != path:
-            return await index_file(target, **kw)
-        path.unlink()
-        _link(path, other)
-        raise RuntimeError("no index for the retired file")
-
-    opted_in.monkeypatch.setattr(engine, "index_file", _index)
-    await _delete(opted_in, chunks[1], "web")
-    assert [c.content for c in await storage.list_chunks_by_source(other)] == ["unrelated text"]
-    assert await storage.list_chunks_by_source(path, as_stored=True) == []
 
 
 @pytest.mark.parametrize("marked", [True, False])
@@ -494,7 +451,6 @@ async def test_an_address_hidden_from_the_first_look_is_not_written(opted_in, ra
 @pytest.mark.parametrize("answer", ["no git", "an error", "a timeout"])
 def test_setup_does_not_turn_on_what_git_did_not_confirm(repo, monkeypatch, answer):
     from memtomem.cli import mem_cmd
-    from memtomem.memory_scope import project_uses_entry_files
 
     real_run = subprocess.run
 
@@ -557,3 +513,188 @@ async def test_the_cli_records_one_guard_outcome_per_write(opted_in, secret):
     )
     await SURFACES["cli_add"](opted_in, key if secret == "in the text" else "plain")
     assert recorded == ["pass" if secret == "nowhere" else "blocked"]
+
+
+# ── a file that is retired, and an entry that holds nothing to find ──────
+
+
+async def _stale_row(p):
+    """A row of a file that is retired since the marker came with a pull."""
+    from memtomem.memory_scope import shared_memory_marker_path
+
+    shared_memory_marker_path(p.root).unlink(missing_ok=True)
+    path = p.tier / "2026-01-02" / "2026-01-02-0123456789ab.md"
+    path.parent.mkdir()
+    body = "> created: 2026-01-02T03:04:05+00:00\n\nthe same text\n"
+    path.write_text(f"\n## Gone\n\n{body}\n## Other\n\n{RETIRED_ENTRY_LINE}\n", encoding="utf-8")
+    await p.comp.index_engine.index_file(path)
+    rows = await p.comp.storage.list_chunks_by_source(path)
+    _write_marker(p.root)
+    return path, next(row for row in rows if "the same text" in row.content)
+
+
+@surfaces
+async def test_a_retired_file_is_not_changed_through_a_stale_row(project, surface):
+    """The row does not show the line, and an edit would bring the memory back."""
+    path, chunk = await _stale_row(project)
+    before = path.read_bytes()
+    for ok, answer in (
+        await _edit(project, chunk, "back again", surface),
+        await _delete(project, chunk, surface),
+    ):
+        assert not ok and "replaced or deleted already" in answer, answer
+    assert _memories(project.tier) == [path] and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("retired", ["kept", "removed"])
+async def test_dedup_takes_no_retired_file(project, retired):
+    from helpers import StubCtx
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools.dedup_decay import _read_members
+
+    path, chunk = await _stale_row(project)
+    key = str(path)
+    assert "was replaced or deleted" in _read_members([(retired, key, "project_shared")])
+    assert not isinstance(_read_members([(retired, key, "user")]), str)
+
+    from memtomem.server.tools.dedup_decay import mem_dedup_remove
+
+    live = path.with_name("2026-01-02-ffffffffffff.md")
+    live.write_text(
+        path.read_text(encoding="utf-8").replace(RETIRED_ENTRY_LINE, "a line"), encoding="utf-8"
+    )
+    await project.comp.index_engine.index_file(live)
+    rows = await project.comp.storage.list_chunks_by_source(live)
+    other = next(row for row in rows if "the same text" in row.content)
+    keep, drop = (chunk, other) if retired == "kept" else (other, chunk)
+    answer = await mem_dedup_remove(
+        keep_id=str(keep.id),
+        remove_id=str(drop.id),
+        confirm_project_shared=True,
+        ctx=StubCtx(AppContext.from_components(project.comp)),
+    )
+    assert "was replaced or deleted" in answer, answer
+    assert "the same text" in live.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("keeper", ["stays", "changes"])
+async def test_dedup_checks_the_keeper_again_before_it_retires_a_file(opted_in, keeper):
+    from helpers import StubCtx
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools.dedup_decay import mem_dedup_remove
+
+    kept, keep = await _added(opted_in, "the same text")
+    gone, drop = await _added(opted_in, "the same text")
+    for path in (kept, gone):
+        await opted_in.comp.index_engine.index_file(path)  # A plain pass records the receipt.
+    before = gone.read_bytes()
+    retire = entry_replacement_module.EntryReplacement._retire
+
+    async def _retire(self, *args):
+        if keeper == "changes":
+            kept.write_text("something else\n", encoding="utf-8")
+        await retire(self, *args)
+
+    opted_in.monkeypatch.setattr(entry_replacement_module.EntryReplacement, "_retire", _retire)
+    answer = await mem_dedup_remove(
+        keep_id=str(keep.id),
+        remove_id=str(drop.id),
+        confirm_project_shared=True,
+        ctx=StubCtx(AppContext.from_components(opted_in.comp)),
+    )
+    assert answer.startswith("Error") == (keeper == "changes"), answer
+    assert gone.read_bytes() == (before if keeper == "changes" else RETIRED)
+
+
+@every_surface
+async def test_an_entry_with_nothing_to_find_is_refused(opted_in, surface):
+    result = await SURFACES[surface](opted_in, "## Deploy on Tuesday")
+    assert result.startswith("Error") and "only a heading" in result, result
+    assert _memories(opted_in.tier) == []
+
+
+async def test_without_a_marker_a_heading_alone_is_saved_as_before(project):
+    assert not (await SURFACES["mcp_add"](project, "## Deploy on Tuesday")).startswith("Error")
+
+
+@surfaces
+async def test_an_edit_down_to_a_heading_is_refused(opted_in, surface):
+    path, chunk = await _added(opted_in)
+    before = path.read_bytes()
+    ok, answer = await _edit(opted_in, chunk, "## Deploy on Tuesday", surface)
+    assert not ok and "only a heading" in answer, answer
+    assert _memories(opted_in.tier) == [path] and path.read_bytes() == before
+
+
+@surfaces
+async def test_nothing_is_rolled_back_over_another_writer(opted_in, surface):
+    """What an editor adds to the retired file while its index pass fails is theirs."""
+    path, chunk = await _added(opted_in)
+    index_file = opted_in.comp.index_engine.index_file
+
+    async def _index(target, **kw):
+        if Path(target) != path:
+            return await index_file(target, **kw)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("added by an editor\n")
+        raise RuntimeError("no index")
+
+    opted_in.monkeypatch.setattr(opted_in.comp.index_engine, "index_file", _index)
+    ok, answer = await _edit(opted_in, chunk, "edited", surface)
+    assert not ok and "Do not repeat the edit" in answer, answer
+    assert path.read_bytes() == RETIRED + b"added by an editor\n"
+    (new,) = set(_memories(opted_in.tier)) - {path}
+    assert "edited" in new.read_text(encoding="utf-8")
+
+
+async def test_the_new_file_is_locked_until_the_old_one_is_retired(opted_in):
+    from memtomem.context._atomic import async_writable_memory_file_lock
+
+    path, chunk = await _added(opted_in)
+    rewrite = entry_replacement_module.EntryReplacement._retire
+    tried = []
+
+    async def _retire(self, *args):
+        with pytest.raises(TimeoutError):
+            async with async_writable_memory_file_lock(self.created, timeout=0.05):
+                pass
+        tried.append(self.created)
+        await rewrite(self, *args)
+
+    opted_in.monkeypatch.setattr(entry_replacement_module.EntryReplacement, "_retire", _retire)
+    assert (await _edit(opted_in, chunk, "edited"))[0]
+    assert tried and path.read_bytes() == RETIRED
+
+
+async def test_a_batch_key_used_elsewhere_does_not_answer_for_the_items(opted_in):
+    from helpers import StubCtx
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools.memory_crud import _batch_item_key, mem_batch_add
+
+    app = AppContext.from_components(opted_in.comp)
+    ctx = StubCtx(app)
+    # The second is the key an item of the shared batch below has.
+    for key in ("k", _batch_item_key(app, "k", None, 0, ("Same", "ours", None))):
+        first = await mem_batch_add(entries=[{"value": "mine"}], idempotency_key=key, ctx=ctx)
+        assert first.startswith("Batch add complete")
+    assert "only a heading" in await _batch_of(opted_in, "## Only this", key="k")
+    result = await _batch_of(opted_in, "ours", key="k")
+    assert "idempotent replay" not in result and len(_memories(opted_in.tier)) == 1, result
+    again = await mem_batch_add(entries=[{"value": "mine"}], idempotency_key="k", ctx=ctx)
+    assert "idempotent replay" in again
+
+
+@pytest.mark.parametrize("name", ["*--*.md", "*-????????????????.md", "20*.md"])
+def test_setup_finds_a_union_over_any_shape_of_day_file(repo, name):
+    (repo / ".gitattributes").write_text(f".memtomem/memories/{name} merge=union\n")
+    result = _init(*SETUP)
+    assert result.exit_code != 0 and "without a conflict" in result.output, result.output
+    assert not project_uses_entry_files(repo)
+
+
+def test_a_known_tier_is_told_to_index_again_even_when_all_of_it_is_retired(repo):
+    assert _init(*SETUP).exit_code == 0
+    path = repo / ".memtomem/memories/2026-01-02/2026-01-02-0123456789ab.md"
+    path.parent.mkdir()
+    path.write_text(f"{RETIRED_ENTRY_LINE}\n", encoding="utf-8")
+    assert "mm index" in _init("--confirm-project-shared").output

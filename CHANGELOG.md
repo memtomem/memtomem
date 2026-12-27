@@ -53,7 +53,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `git config user.name`. An edit writes a new file and leaves one constant line in the old one, and a
   delete leaves the same line, so changes to the same memory on two branches also merge. There
   `mem_batch_add` saves its items one by one and says what happened to each. Day files from before stay
-  readable: an edited entry moves out of its day file, and `--split-day-files` moves all of them. A
+  readable: an edited entry moves out of its day file. A
   teammate runs `mm mem init --scope project_shared` once after cloning, and that run prints the command that
   indexes the memories already there. A repository without the setup, and the `user` and
   `project_local` tiers, work as before. See

@@ -454,12 +454,13 @@ def _refusal(role: str, key: str, problem: str, remedy: str) -> str:
     return f"Error: the {role} member's file {key} {problem}; no lines were removed. {remedy}"
 
 
-def _read_members(keys: list[tuple[str, str]]) -> list[StoredSourceRead] | str:
-    """Read each member's file as the indexer would, or return the first refusal."""
+def _read_members(keys: list[tuple[str, str, str]]) -> list[StoredSourceRead] | str:
+    """Read each ``(role, key, scope)`` file as the indexer would, or return the first refusal."""
+    from memtomem.memory_scope import is_retired_entry
     from memtomem.storage.sqlite_helpers import stored_key_moved
 
     reads: list[StoredSourceRead] = []
-    for role, key in keys:
+    for role, key, scope in keys:
         if stored_key_moved(key):
             return _refusal(role, key, "now resolves to another file", _JUDGE_REMEDY)
         read = read_stored_source(key)
@@ -479,6 +480,9 @@ def _read_members(keys: list[tuple[str, str]]) -> list[StoredSourceRead] | str:
                 "has another hard-linked name, through which it can change unchecked",
                 _JUDGE_REMEDY,
             )
+        if is_retired_entry(Path(key), scope, read["text"]):
+            # Its rows can outlive it: the marker can arrive with a pull (ADR-0051).
+            return _refusal(role, key, "was replaced or deleted", _REINDEX_REMEDY)
         reads.append(read)
     return reads
 
@@ -582,7 +586,10 @@ async def _check_pair(
     if await asyncio.to_thread(_one_file, removed, keeper):
         return _same_file_refusal(removed, keeper)
     kept_key = str(keeper.metadata.source_file)
-    keys = [("removed", str(removed.metadata.source_file)), ("kept", kept_key)]
+    keys = [
+        ("removed", str(removed.metadata.source_file), removed.metadata.scope or "user"),
+        ("kept", kept_key, keeper.metadata.scope or "user"),
+    ]
     indexing = app.config.indexing
     # Under either setting an index pass records no receipt, so reindexing
     # cannot clear any refusal that compares against one.
@@ -608,7 +615,7 @@ async def _check_pair(
         if (reads[0]["device"], reads[0]["inode"]) == (reads[1]["device"], reads[1]["inode"]):
             return _same_file_refusal(removed, keeper)
         db = storage._get_db()
-        for (role, key), read in zip(keys, reads, strict=True):
+        for (role, key, _scope), read in zip(keys, reads, strict=True):
             if await app.storage.is_source_held(Path(key)):
                 return _refusal(role, key, "is held by the index", _HELD_REMEDY)
             receipt = receipt_as_stored(db, key)
@@ -666,7 +673,7 @@ async def _check_pair(
                 or not in_boundary(current, boundary)
                 or str(current.metadata.source_file) != kept_key
                 or await storage.is_source_held(Path(kept_key))
-                or await asyncio.to_thread(_read_members, [("kept", kept_key)]) != [kept_read]
+                or await asyncio.to_thread(_read_members, keys[1:]) != [kept_read]
                 or receipt_as_stored(db, kept_key) != kept_receipt
                 or state_as_stored(db, kept_key, dimension) != kept_rows
             ):

@@ -23,7 +23,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from memtomem.chunking.markdown import MarkdownChunker, _fence_line_set
 from memtomem.memory_scope import (
+    NO_TEXT_REFUSAL,
     RETIRED_LINE_REFUSAL,
     MemoryScopeError,
     default_write_file_name,
@@ -132,6 +134,64 @@ def author_tag_in(tags: Iterable[object] | None) -> str | None:
     return None
 
 
+#: The header ``memory_writer.format_entry_block`` puts under an entry's heading.
+#: An ``## `` line without it is part of the entry it is in.
+CREATED_LINE_RE = re.compile(r"> created: \d{4}-\d{2}-\d{2}T[0-9:.+Z-]+")
+
+
+def has_searchable_text(text: str) -> bool:
+    """Whether a file with ``text`` has a chunk to find, as the indexer chunks it.
+
+    A heading with nothing below it but the generated header has none. The
+    creation line of an entry without tags would be a chunk, and says nothing.
+    """
+    rows = [row for row in text.split("\n") if not CREATED_LINE_RE.fullmatch(row)]
+    chunks = MarkdownChunker().chunk_file(Path("entry.md"), "\n".join(rows))
+    return any(chunk.content.strip() for chunk in chunks)
+
+
+@dataclass(frozen=True, slots=True)
+class EntrySpan:
+    """One entry of a day file: ``text[start:end]``, exactly what its write appended."""
+
+    start: int
+    end: int
+    #: 1-based.
+    first_line: int
+
+
+def entry_at(text: str, first_line: int, last_line: int) -> EntrySpan | None:
+    """The one entry of a day file that holds these lines, or ``None``.
+
+    ``None`` also for a file with text before its first entry (frontmatter, a note
+    written by hand, an entry from before #2762): where that belongs is not known.
+    """
+    lines = text.split("\n")
+    # A chunk ends with the empty line before the next heading, which is the next entry's.
+    while first_line < last_line <= len(lines) and not lines[last_line - 1].strip():
+        last_line -= 1
+    fenced = _fence_line_set(text)
+    starts, below = [], ""
+    for i in range(len(lines) - 1, -1, -1):
+        if (
+            re.match(r"## \S", lines[i])
+            and i + 1 not in fenced
+            and CREATED_LINE_RE.fullmatch(below)
+        ):
+            starts.append(i - 1 if i and not lines[i - 1].strip() else i)
+        below = lines[i] if lines[i].strip() else below
+    starts.reverse()
+    if not starts or "".join(lines[: starts[0]]).strip():
+        return None
+    starts[0] = 0
+    for a, b in zip(starts, [*starts[1:], len(lines)], strict=True):
+        if a < first_line and last_line <= b:
+            start = sum(len(line) + 1 for line in lines[:a])
+            end = start + sum(len(line) + 1 for line in lines[a:b])
+            return EntrySpan(start, min(end, len(text)), a + 1)
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class WriteLayout:
     """Where one write goes and what it adds, decided once before its target is chosen.
@@ -214,11 +274,10 @@ class WriteLayout:
             return None
         from memtomem.tools.memory_writer import entry_block_view
 
-        return (
-            RETIRED_LINE_REFUSAL
-            if holds_retired_line(entry_block_view(content, title, tags))
-            else None
-        )
+        block = entry_block_view(content, title, tags)
+        if holds_retired_line(block):
+            return RETIRED_LINE_REFUSAL
+        return None if has_searchable_text(block) else NO_TEXT_REFUSAL
 
     def notice(self, *tag_lists: Sequence[str] | None) -> str | None:
         """What the result says when an entry with one of ``tag_lists`` has no author."""

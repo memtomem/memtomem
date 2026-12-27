@@ -54,7 +54,8 @@ from memtomem.tools.memory_writer import (
 if TYPE_CHECKING:
     from memtomem.indexing.engine import MutationOutcome, RemedySurface
     from memtomem.tools.memory_writer import Rewrite
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from memtomem.tools.entry_replacement import EntryReplacement
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
     from uuid import UUID
 
@@ -186,7 +187,7 @@ async def mutate_source_and_reindex(
     stored: ChunkMetadata | None = None,
     op: str = "edit",
     surface: RemedySurface = "web",
-    prepare: Callable[[PreImage], Awaitable[None]] | None = None,
+    replacement: EntryReplacement | None = None,
 ) -> IndexingStats:
     """Backup-read → ``mutate`` (in a worker thread) → incremental re-index with
     ``lock_held=True``, restoring the pre-image and re-raising on failure.
@@ -252,11 +253,9 @@ async def mutate_source_and_reindex(
     ``NonLfLineBreakError`` or ``StoredReadOnlyError`` from the pre-image the
     preflight judged, before the rollback region, having written nothing.
 
-    ``prepare`` runs after every gate and before ``mutate``, on the same
-    pre-image: what an edit writes elsewhere before ``source_file`` may change
-    (``tools/entry_replacement.py``, ADR-0051). Its refusals wrote nothing to
-    ``source_file``, so nothing is restored after them: a restore would undo
-    what another writer did to the file meanwhile.
+    ``replacement`` does the edit of an entry file instead of ``mutate``
+    (``tools/entry_replacement.py``, ADR-0051). It runs after every gate, on the
+    same pre-image, and has its own answers: nothing below rolls back for it.
     """
     if index_engine.is_excluded(source_file):
         raise ExcludedSourceError(str(source_file))
@@ -308,8 +307,8 @@ async def mutate_source_and_reindex(
     if mutate is None:
         await asyncio.to_thread(explain_read_only_span, pre_image.data)
         raise AssertionError("explain_read_only_span returned")
-    if prepare is not None:
-        await prepare(pre_image)
+    if replacement is not None:
+        return await replacement.run(pre_image, source_path)
     mutation_completed = False
     try:
         written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)

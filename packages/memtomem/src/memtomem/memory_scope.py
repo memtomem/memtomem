@@ -673,7 +673,9 @@ _DAY_FILE_RE = re.compile(
     r"(?P<date>\d{4}-\d{2}-\d{2})--(?P<slug>.+)-(?P<digest>[0-9a-f]{%d})\.md" % _NS_DIGEST_LEN
 )
 
-_BARE_DAY_FILE_RE = re.compile(r"\d{4}-\d{2}-\d{2}\.md")
+#: The two shapes that one does not match: the default namespace's day file, and a
+#: name whose readable part was empty (``한국어``), whose namespace cannot be read back.
+_OTHER_DAY_FILE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(--[0-9a-f]{%d})?\.md" % _NS_DIGEST_LEN)
 
 #: How many hex digits of a random token :func:`share_copy_file_name` appends.
 _SHARE_TOKEN_LEN = 12
@@ -1023,10 +1025,10 @@ def is_entry_file(path: Path) -> bool:
 #: memory back. With this line the union merge rule keeps both, and the line wins.
 RETIRED_ENTRY_LINE = "<!-- memtomem: replaced -->"
 
-#: What a day file holds once its entries were moved to files of their own. Not 0
-#: bytes: a branch from before the split that empties the same file would merge
-#: with that without a word, and the entries it deleted would live on.
-SPLIT_DAY_FILE_LINE = "<!-- memtomem: split into entry files -->"
+NO_TEXT_REFUSAL = (
+    "The entry is only a heading or a header, so no search would find it; nothing was written. "
+    "Add a line of text and retry."
+)
 
 RETIRED_LINE_REFUSAL = (
     f"The text holds the line `{RETIRED_ENTRY_LINE}`, which marks a replaced or deleted shared "
@@ -1060,7 +1062,7 @@ def retired_text_note(count: int) -> str:
 
 def is_day_file_name(name: str) -> bool:
     """Whether ``name`` is the default namespace's day file or another namespace's."""
-    return _BARE_DAY_FILE_RE.fullmatch(name) is not None or _DAY_FILE_RE.fullmatch(name) is not None
+    return bool(_OTHER_DAY_FILE_RE.fullmatch(name) or _DAY_FILE_RE.fullmatch(name))
 
 
 def keeps_entry_file(path: Path, scope: str) -> bool:

@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from memtomem.memory_scope import SPLIT_DAY_FILE_LINE, day_file_declaration, is_entry_file
-from memtomem.tools.day_files import day_file_entries, entry_at
+from memtomem.memory_scope import day_file_declaration, is_entry_file
+from memtomem.shared_entry import entry_at
 from test_entry_file_changes import (
     HOW,
     _change,
@@ -63,13 +63,13 @@ async def _live(p) -> list[str]:
     )
 
 
-async def _day_file_then_setup(clones, *, rule: str = UNION, setup: bool = True):
+async def _day_file_then_setup(clones, *, rule: str = UNION, setup: bool = True, names=NAMES):
     """Two clones of a repository whose day file holds four entries, set up afterwards."""
     ann, bob = await clones(marker=False)
     (first,) = _memories(ann.tier)
     first.unlink()
     ann.monkeypatch.chdir(ann.root)
-    for name in NAMES:
+    for name in names:
         assert not (await _mcp_add(ann, _text(name), title=name, tags=[name])).startswith("Error")
     if setup:
         _write_marker(ann.root, MARKER)
@@ -119,6 +119,50 @@ async def test_a_day_file_from_before_the_setup_is_never_merged_wrong(clones, ho
     assert await _live(ann) == sorted(want)
 
 
+def _append_like_an_older_version(p, *, amend: bool) -> None:
+    """A version that ignores the marker adds to the day file."""
+    from memtomem.tools.memory_writer import append_entry, read_for_append
+
+    day = _day_file(p)
+    append_entry(day, "appended", title="new", tags=["new"], judged=read_for_append(day))
+    _git(p.root, "commit", "-qam", "with an append", *["--amend"] * amend)
+
+
+@pytest.mark.parametrize("entry", ["first", "middle", "last", "only"])
+@pytest.mark.parametrize("acts", ["edit, edit", "edit, delete", "delete, delete", "edit, none"])
+@pytest.mark.parametrize("appends", ["", "in its own commit", "in the same commit"])
+async def test_when_changes_to_one_entry_of_a_day_file_merge(clones, entry, acts, appends):
+    """What the ADR and the guides say: a change to the last entry is next to an append.
+
+    A rebase takes the commits one by one, so it drops bob's change, which ann made
+    too, and then finds an append that nobody contradicts.
+    """
+    names = NAMES[:1] if entry == "only" else NAMES
+    name = {"middle": "beta", "last": NAMES[-1]}.get(entry, NAMES[0])
+    ann, bob = await _day_file_then_setup(clones, names=names)
+    ann_does, bob_does = acts.split(", ")
+    if bob_does == "none" and appends != "in its own commit":
+        pytest.skip("only one side changes, or there is nothing to put the append into")
+    await _change(ann, f"{name} line 0", ann_does)
+    if bob_does != "none":
+        await _change(bob, f"{name} line 0", bob_does)
+    if appends:
+        _append_like_an_older_version(bob, amend=appends == "in the same commit")
+    start = _git(ann.root, "rev-parse", "HEAD").stdout.strip()
+    want = [_said(n) for n in names if n != name] + ["appended"] * bool(appends)
+    want += [_said(name, w) for w, d in (("ann", ann_does), ("bob", bob_does)) if d == "edit"]
+    for how in ("merge", "rebase", "squash"):
+        merged = _combine(ann.root, bob.root, how)
+        alone = how == "rebase" and appends == "in its own commit" and bob_does != "none"
+        assert merged == (not appends or entry in ("first", "middle") or alone), how
+        if merged:
+            assert await _live(ann) == sorted(want), how
+        _git(ann.root, "rebase", "--abort", check=False)
+        _git(ann.root, "reset", "-q", "--hard")
+        _git(ann.root, "checkout", "-q", "main")
+        _git(ann.root, "reset", "-q", "--hard", start)
+
+
 async def test_the_wider_rule_merged_day_files_wrong_without_a_word(clones):
     """What was found, kept as the reason for the narrow rule: in place, and the old rule."""
     ann, bob = await _day_file_then_setup(clones, rule=WIDE, setup=False)
@@ -138,6 +182,10 @@ def test_the_union_rule_covers_entry_files_only(repo):
     want = {
         f"2026-01-02/2026-01-02-{token}.md": "union",
         f"2026-01-02/2026-01-02--shared-x-18433f36c5b7778a-{token}.md": "union",
+        f"2026-01-02/2026-01-02--18433f36c5b7778a-{token}.md": "union",
+        f"2026-01-02/notes-{token}.md": "unspecified",
+        f"2026-01-02/2026-01-02--notes-{token}.md": "unspecified",
+        "2026-01-02--18433f36c5b7778a.md": "unspecified",
         "2026-01-02.md": "unspecified",
         "2026-01-02--shared-x-18433f36c5b7778a.md": "unspecified",
         f"shared-copies/2026-01-02-{token}.md": "unspecified",
@@ -175,9 +223,9 @@ def test_setup_refuses_another_rule_that_unions_day_files(repo):
 # ── one entry leaves its day file ────────────────────────────────────────
 
 
-async def _day_file_opted_in(p) -> Path:
+async def _day_file_opted_in(p, namespace: str = "shared:proj") -> Path:
     for name in NAMES:
-        await _mcp_add(p, _text(name), title=name, tags=[name], namespace="shared:proj")
+        await _mcp_add(p, _text(name), title=name, tags=[name], namespace=namespace)
     (day,) = _memories(p.tier)
     _write_marker(p.root)
     return day
@@ -188,22 +236,28 @@ async def _chunk_of(p, path: Path, needle: str):
     return chunk
 
 
+def _beta(text: str) -> str:
+    return text[text.index("\n## beta") : text.index("\n## gamma")]
+
+
 @surfaces
-async def test_an_edited_entry_leaves_its_day_file(project, surface):
-    day = await _day_file_opted_in(project)
+# The name of the second one's day file is its digest alone.
+@pytest.mark.parametrize("namespace", ["shared:proj", "한국어"])
+async def test_an_edited_entry_leaves_its_day_file(project, surface, namespace):
+    day = await _day_file_opted_in(project, namespace)
     before = day.read_text(encoding="utf-8")
-    spans = day_file_entries(before)
-    beta = before[spans[1].start : spans[1].end]
+    beta = _beta(before)
     ok, answer = await _edit(
         project, await _chunk_of(project, day, "beta line 0"), "beta, new", surface
     )
     assert ok, answer
     assert day.read_text(encoding="utf-8") == before.replace(beta, "")
     (new,) = set(_memories(project.tier)) - {day}
-    assert is_entry_file(new) and day_file_declaration(new) == ("shared:proj", True)
+    assert is_entry_file(new) and new.name.startswith(day.stem)
+    assert day_file_declaration(new)[0] == (namespace if namespace.isascii() else None)
     assert new.read_text(encoding="utf-8") == beta.replace(_text("beta"), "beta, new")
     (row,) = await project.comp.storage.list_chunks_by_source(new)
-    assert (row.content, row.metadata.namespace) == ("beta, new", "shared:proj")
+    assert (row.content, row.metadata.namespace) == ("beta, new", namespace)
     # Nobody knows who wrote it, so nobody is named.
     assert set(row.metadata.tags) == {"beta"}
     if surface == "web":
@@ -216,13 +270,35 @@ async def test_an_edited_entry_leaves_its_day_file(project, surface):
 async def test_a_deleted_entry_leaves_the_same_day_file_as_an_edited_one(project, surface):
     day = await _day_file_opted_in(project)
     before = day.read_text(encoding="utf-8")
-    spans = day_file_entries(before)
     ok, answer = await _delete(project, await _chunk_of(project, day, "beta line 0"), surface)
     assert ok, answer
-    assert day.read_text(encoding="utf-8") == before[: spans[1].start] + before[spans[1].end :]
+    assert day.read_text(encoding="utf-8") == before.replace(_beta(before), "")
     assert _memories(project.tier) == [day]
     rest = await project.comp.storage.list_chunks_by_source(day)
     assert len(rest) == 3
+
+
+@surfaces
+@pytest.mark.parametrize("act", ["edit", "delete"])
+async def test_a_day_file_keeps_its_other_entries_when_its_write_is_cut_off(project, surface, act):
+    import memtomem.tools.entry_replacement as entry_replacement_module
+
+    day = await _day_file_opted_in(project)
+    before = day.read_bytes()
+
+    def _cut_off(path, *_args):
+        path.write_bytes(before[:40])
+        raise OSError("disk full")
+
+    project.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _cut_off)
+    chunk = await _chunk_of(project, day, "beta line 0")
+    ok, answer = (
+        await _edit(project, chunk, "beta, new", surface)
+        if act == "edit"
+        else await _delete(project, chunk, surface)
+    )
+    assert not ok, answer
+    assert day.read_bytes() == before
 
 
 async def test_text_that_is_not_one_entry_is_edited_in_place(project):
@@ -240,26 +316,20 @@ async def test_text_that_is_not_one_entry_is_edited_in_place(project):
 WHEN = "> created: 2026-01-02T03:04:05+00:00"
 
 
-def test_the_entries_of_a_day_file():
-    inner = f"\n## A\n\n{WHEN}\n\ntext\n\n## A heading of its own\n\nmore\n"
-    fenced = f"\n## B\n\n{WHEN}\n\n```\n## C\n\n{WHEN}\n```\n"
-    text = inner + fenced
-    spans = day_file_entries(text)
-    assert [text[s.start : s.end] for s in spans] == [inner, fenced]
-    assert entry_at(text, spans[1].first_line, spans[1].last_line) == spans[1]
-    assert entry_at(text, spans[0].first_line, spans[1].last_line) is None
-    for other in (
-        "",
-        "a note by hand\n",
-        f"a note by hand\n{inner}",
-        f"---\ntags: [x]\n---\n{inner}",
-        # The header above its heading, as versions before #2762 wrote it.
-        f"\n{WHEN}\n\n## A\n\ntext\n",
-    ):
-        assert day_file_entries(other) is None
-
-
-# ── splitting the day files ──────────────────────────────────────────────
+def test_the_entry_at_a_line_of_a_day_file():
+    first = f"\n## A\n\n{WHEN}\n\ntext\n\n## no entry\n\nmore\n"
+    second = f"\n## B\n\n{WHEN}\n\n```\n## C\n\n{WHEN}\n```\n"
+    text = first + second
+    rows = text.split("\n")
+    for needle, want in (("text", first), ("more", first), ("## B", second), ("```", second)):
+        at = rows.index(needle) + 1
+        span = entry_at(text, at, at)
+        assert span is not None and text[span.start : span.end] == want, needle
+    b = rows.index("## B") + 1
+    # A chunk ends with the empty line before the next heading.
+    assert entry_at(text, 2, b - 1) is not None
+    assert entry_at(text, 2, b) is None
+    assert entry_at(f"a note\n{text}", 3, 3) is None
 
 
 def _mm(home: Path, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -286,178 +356,6 @@ def _mm(home: Path, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 SHARED = ("--scope", "project_shared", "--confirm-project-shared")
-SPLIT = ("mem", "init", *SHARED, "--entry-files", "--split-day-files")
-
-
-@pytest.fixture
-def old_repo(repo, tmp_path):
-    """A committed repository with a day file in each of two namespaces and a note by hand."""
-    home = tmp_path / "home"
-    assert _mm(home, repo, "mem", "init", *SHARED).returncode == 0
-    for name, ns in (("alpha", None), ("beta", None), ("gamma", "shared:proj")):
-        extra = ("-n", ns) if ns else ()
-        done = _mm(home, repo, "add", _text(name), "--title", name, "--tags", name, *SHARED, *extra)
-        assert done.returncode == 0, done.stderr
-    (repo / ".memtomem" / "memories" / "2020-01-01.md").write_text("# By hand\n\ntext\n")
-    (repo / ".gitignore").write_text(".memtomem/memories/**/.*.lock\n")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-qm", "before")
-    return repo
-
-
-def test_a_split_moves_every_entry_once(old_repo, tmp_path):
-    home, tier = tmp_path / "home", old_repo / ".memtomem" / "memories"
-    before = {p: p.read_text(encoding="utf-8") for p in _memories(tier)}
-    looked = _mm(home, old_repo, *SPLIT, "--dry-run", "--json")
-    report = json.loads(looked.stdout)["split_day_files"]
-    assert sorted(report.values()) == [
-        "1 entries",
-        "2 entries",
-        "left as it is: it holds text that is not a saved entry",
-    ]
-    assert {p: p.read_text(encoding="utf-8") for p in _memories(tier)} == before
-    assert not _git(old_repo, "status", "--porcelain").stdout
-
-    done = _mm(home, old_repo, *SPLIT)
-    assert done.returncode == 0, done.stderr + done.stdout
-    days = [p for p in before if p.name != "2020-01-01.md"]
-    for day in days:
-        assert day.read_text(encoding="utf-8") == f"{SPLIT_DAY_FILE_LINE}\n"
-        moved = [p for p in _memories(tier) if p.name.startswith(f"{day.stem}-") and p != day]
-        moved = [p for p in moved if day_file_declaration(p) == day_file_declaration(day)]
-        texts = [p.read_text(encoding="utf-8") for p in moved]
-        assert sorted(texts) == sorted(
-            before[day][s.start : s.end] for s in day_file_entries(before[day])
-        )
-        assert all(map(is_entry_file, moved))
-    assert (tier / "2020-01-01.md").read_text() == "# By hand\n\ntext\n"
-    rows = json.loads(_mm(home, old_repo, "recall", "--format", "json", "--limit", "50").stdout)
-    assert sorted(r["content"] for r in rows if "saved before" in r["content"]) == sorted(
-        map(_text, ("alpha", "beta", "gamma"))
-    )
-    in_ns = _mm(home, old_repo, "recall", "-n", "shared:proj", "--format", "json").stdout
-    assert [r["content"] for r in json.loads(in_ns)] == [_text("gamma")]
-    assert "author:" not in "".join(p.read_text(encoding="utf-8") for p in _memories(tier))
-
-    # A second run has nothing to do, and an uncommitted split is not run over.
-    assert "uncommitted" in _mm(home, old_repo, *SPLIT).stderr
-    _git(old_repo, "add", "-A")
-    _git(old_repo, "commit", "-qm", "split")
-    again = _mm(home, old_repo, *SPLIT)
-    assert again.returncode == 0 and "Left 2020-01-01.md" in again.stdout
-    assert not _git(old_repo, "status", "--porcelain").stdout
-
-
-def _split_in(root: Path) -> None:
-    """The file part of a split, as ``split_day_file`` leaves it."""
-    from memtomem.tools.day_files import plan_split
-
-    tier = root / ".memtomem" / "memories"
-    for plan in plan_split(tier, [tier]):
-        for target, entry in plan.entries:
-            target.parent.mkdir(exist_ok=True)
-            target.write_text(entry, encoding="utf-8")
-        plan.path.write_text(f"{SPLIT_DAY_FILE_LINE}\n", encoding="utf-8")
-    _git(root, "add", "-A")
-    _git(root, "commit", "-qm", "split")
-
-
-@pytest.mark.parametrize("how", HOW)
-@pytest.mark.parametrize("entries", [1, 4])
-@pytest.mark.parametrize("on_branch", ["append", "edit in place", "edit", "delete", "delete all"])
-async def test_a_branch_from_before_the_split_conflicts(clones, how, entries, on_branch):
-    ann, bob = await _day_file_then_setup(clones, setup=False)
-    for p in (ann, bob):
-        text = _day_file(p).read_text(encoding="utf-8")
-        spans = day_file_entries(text)
-        _day_file(p).write_text(text[: spans[entries - 1].end], encoding="utf-8")
-        _git(p.root, "commit", "-qam", "same start", "--allow-empty")
-    _git(bob.root, "reset", "-q", "--hard", _git(ann.root, "rev-parse", "HEAD").stdout.strip()) if (
-        _git(
-            bob.root,
-            "cat-file",
-            "-e",
-            _git(ann.root, "rev-parse", "HEAD").stdout.strip(),
-            check=False,
-        ).returncode
-        == 0
-    ) else (
-        _git(bob.root, "fetch", "-q", str(ann.root), "main"),
-        _git(bob.root, "reset", "-q", "--hard", "FETCH_HEAD"),
-    )
-    await _index_all(bob)
-    _split_in(ann.root)
-    if on_branch in ("edit", "delete"):
-        # With the setup on the branch as well: the entry leaves the day file there.
-        _write_marker(bob.root)
-        await _change(bob, "alpha line 0", on_branch)
-    else:
-        day = _day_file(bob)
-        text = day.read_text(encoding="utf-8")
-        day.write_text(
-            {
-                "append": text + f"\n## late\n\n{WHEN}\n\nlate\n",
-                "edit in place": text.replace("alpha line 2", "alpha line two"),
-                "delete all": "",
-            }[on_branch],
-            encoding="utf-8",
-        )
-        _git(bob.root, "commit", "-qam", on_branch)
-    assert not _combine(ann.root, bob.root, how)
-
-
-@pytest.mark.parametrize("how", HOW)
-async def test_two_people_can_split_the_same_day_file(clones, how):
-    ann, bob = await _day_file_then_setup(clones)
-    _split_in(ann.root)
-    _split_in(bob.root)
-    assert _combine(ann.root, bob.root, how)
-    assert await _live(ann) == sorted(map(_text, NAMES))
-
-
-async def test_a_split_that_stopped_halfway_goes_on(project):
-    """Every entry is in its own file before the day file changes."""
-    from memtomem.tools import day_files
-
-    day = await _day_file_opted_in(project)
-    before = day.read_text(encoding="utf-8")
-    (plan,) = day_files.plan_split(project.tier, [project.tier])
-    import memtomem.tools.memory_writer as memory_writer
-
-    create, made = memory_writer.append_blocks, []
-
-    def _stops(path, blocks, **kw):
-        if len(made) == 2:
-            raise OSError("disk full")
-        made.append(path)
-        return create(path, blocks, **kw)
-
-    engine, storage = project.comp.index_engine, project.comp.storage
-    with project.monkeypatch.context() as patch:
-        patch.setattr(memory_writer, "append_blocks", _stops)
-        with pytest.raises(OSError):
-            await day_files.split_day_file(storage, engine, plan)
-    assert day.read_text(encoding="utf-8") == before
-    assert await day_files.split_day_file(storage, engine, plan) is None
-    assert len(_memories(project.tier)) == 5
-    rows = [c for f in _memories(project.tier) for c in await storage.list_chunks_by_source(f)]
-    assert sorted(c.content for c in rows) == sorted(map(_text, NAMES))
-    assert {c.metadata.namespace for c in rows} == {"shared:proj"}
-
-
-async def test_a_day_file_that_changed_since_the_plan_is_left(project):
-    from memtomem.tools import day_files
-
-    day = await _day_file_opted_in(project)
-    (plan,) = day_files.plan_split(project.tier, [project.tier])
-    with open(day, "a", encoding="utf-8") as f:
-        f.write(f"\n## late\n\n{WHEN}\n\nlate\n")
-    now = day.read_text(encoding="utf-8")
-    why = await day_files.split_day_file(project.comp.storage, project.comp.index_engine, plan)
-    assert "run this again" in why
-    assert day.read_text(encoding="utf-8") == now
-
-
 # ── reverts ──────────────────────────────────────────────────────────────
 
 
@@ -761,6 +659,50 @@ async def test_an_ordinary_replaced_file_is_not_reported(opted_in):
     assert retired_entry_text(path.read_text()) == ""
     stats = await opted_in.comp.index_engine.index_path(opted_in.tier)
     assert stats.retired_files_with_text == 0
+
+
+async def test_a_reverted_delete_stays_hidden_after_a_second_squash_until_the_line_goes(
+    clones, tmp_path
+):
+    """The documented limit, and the guide's way back with the commands it names."""
+    from memtomem.memory_scope import RETIRED_ENTRY_LINE
+
+    ann, _bob = await _entry_repo(clones)
+    _git(ann.root, "branch", "feature")
+    _git(ann.root, "reset", "-q", "--hard", "HEAD~1")
+    _git(ann.root, "merge", "-q", "--squash", "feature")
+    _git(ann.root, "commit", "-qm", "squash")
+    await _index_all(ann)
+    await _change(ann, "the memory", "delete")
+    _git(ann.root, "checkout", "-q", "feature")
+    assert not (await _mcp_add(ann, "another one")).startswith("Error")
+    _git(ann.root, "add", "-A")
+    _git(ann.root, "commit", "-qm", "more")
+    _git(ann.root, "checkout", "-q", "main")
+    deleted = _git(ann.root, "rev-parse", "HEAD").stdout.strip()
+    _git(ann.root, "merge", "-q", "--squash", "feature")
+    _git(ann.root, "commit", "-qm", "squash again")
+    # No conflict: the revert finds the text there already, so git has nothing to commit.
+    done = _git(ann.root, "revert", "--no-edit", deleted, check=False)
+    assert "nothing to commit" in done.stdout and "CONFLICT" not in done.stdout, done.stdout
+    assert await _mine(ann) == []
+
+    home = tmp_path / "mm-home"
+    said = " ".join(_mm(home, ann.root, "mem", "init", *SHARED).stdout.split())
+    (held,) = [f for f in _memories(ann.tier) if "the memory" in f.read_text(encoding="utf-8")]
+    assert "still hold text" in said and held.name in said.replace(" ", ""), said
+    said = " ".join(_mm(home, ann.root, "index", ".memtomem/memories").stdout.split())
+    assert "Still holds text: 1 replaced shared memory" in said, said
+
+    rows = held.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept = [row for row in rows if row.strip() != RETIRED_ENTRY_LINE]
+    assert len(kept) == len(rows) - 1
+    held.write_text("".join(kept), encoding="utf-8")
+    _git(ann.root, "commit", "-qam", "restore")
+    done = _mm(home, ann.root, "index", ".memtomem/memories")
+    assert done.returncode == 0 and "Still holds text" not in done.stdout, done.stdout
+    assert "the memory" in _mm(home, ann.root, "recall").stdout
+    assert await _mine(ann) == ["the memory"]
 
 
 async def test_an_index_pass_says_that_a_replaced_file_still_holds_text(repo, tmp_path):

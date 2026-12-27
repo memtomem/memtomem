@@ -54,7 +54,6 @@ from memtomem.indexing.append_attribution import AppendRegion, Attribution, attr
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
 from memtomem.memory_scope import (
-    SPLIT_DAY_FILE_LINE,
     holds_retired_line,
     is_retired_entry,
     keeps_entry_file,
@@ -1391,8 +1390,6 @@ class IndexEngine:
         elif projection is None:
             _, _, _, projection = self._gate_inputs(decision_path, content)
         content = projection.content
-        if content.strip() == SPLIT_DAY_FILE_LINE:
-            return []
         if holds_retired_line(content) and is_retired_entry(
             decision_path, self._resolve_scope(decision_path, resolved=True)[0], content
         ):

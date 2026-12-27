@@ -42,7 +42,6 @@ from memtomem.source_provenance import (
 from memtomem.tools.entry_replacement import (
     EntryReplacementIncompleteError,
     entry_replacement,
-    incomplete_once_created,
 )
 from memtomem.tools.memory_writer import (
     EditBaseMismatchError,
@@ -532,32 +531,29 @@ async def edit_chunk(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         try:
-            with incomplete_once_created(replacement):
-                stats = await mutate_source_and_reindex(
-                    index_engine,
+            stats = await mutate_source_and_reindex(
+                index_engine,
+                meta.source_file,
+                # ``expected_identity`` is the pre-image's: the rewrite refuses
+                # rather than recreating a source removed since it was read, or
+                # splicing a replacement at the old file's line numbers (#2367).
+                # A chunk stored read-only is checked for a line break other than
+                # LF instead, and written nothing (#3793).
+                None
+                if meta.source_read_only
+                else lambda pre: replace_chunk_body(
                     meta.source_file,
-                    # ``expected_identity`` is the pre-image's: the rewrite refuses
-                    # rather than recreating a source removed since it was read, or
-                    # splicing a replacement at the old file's line numbers (#2367).
-                    # A chunk stored read-only is checked for a line break other than
-                    # LF instead, and written nothing (#3793).
-                    None
-                    if meta.source_read_only
-                    else replacement.retire_old
-                    if replacement is not None
-                    else lambda pre: replace_chunk_body(
-                        meta.source_file,
-                        meta.start_line,
-                        meta.end_line,
-                        body.new_content,
-                        base=edit_base,
-                        expected_source_span_hash=meta.source_span_hash,
-                        expected_identity=pre.identity,
-                    ),
-                    force_unsafe=guard.decision == "bypassed",
-                    stored=meta,
-                    prepare=replacement.prepare if replacement is not None else None,
-                )
+                    meta.start_line,
+                    meta.end_line,
+                    body.new_content,
+                    base=edit_base,
+                    expected_source_span_hash=meta.source_span_hash,
+                    expected_identity=pre.identity,
+                ),
+                force_unsafe=guard.decision == "bypassed",
+                stored=meta,
+                replacement=replacement,
+            )
             # #2141, the web twin of ``memory_crud._mutate_file_and_reindex``:
             # the edit rewrote chunk text (or only its tags / line ranges,
             # which the counters report as ``skipped``), so a query warmed
@@ -1136,7 +1132,7 @@ async def delete_chunk(
                     # then raises is exactly the case the flag must cover.
                     mutation_attempted = True
                     if replacement is not None:
-                        await replacement.run(pre_image)
+                        stats = await replacement.run(pre_image, source_path)
                     else:
                         _, cancelled = await settle_thread_write(
                             "memory delete",
@@ -1251,14 +1247,15 @@ async def delete_chunk(
                         # holding the rewritten file since the write is held,
                         # not indexed as this delete (#3172): the engine reads
                         # the file the rewrite went through (#3320).
-                        stats = await index_engine.index_file(
-                            source,
-                            force=True,
-                            ingress_guarded=True,
-                            lock_held=True,
-                            purge_if_excluded=True,
-                            written_source=WrittenSource(source_path, pre_image.identity),
-                        )
+                        if replacement is None:
+                            stats = await index_engine.index_file(
+                                source,
+                                force=True,
+                                ingress_guarded=True,
+                                lock_held=True,
+                                purge_if_excluded=True,
+                                written_source=WrittenSource(source_path, pre_image.identity),
+                            )
                     except PrivacyRejection as exc:
                         # Removing the line made the rest of the file refusable
                         # (two lines joined into a match). Put the line back;
@@ -1285,18 +1282,6 @@ async def delete_chunk(
                         scope_held = stats.scope_held
                         excluded = bool(stats.excluded_files)
 
-                    if (
-                        replacement is not None
-                        and not replacement.from_day_file
-                        and await storage.list_chunks_by_source(source, as_stored=True)
-                    ):
-                        # The retired file holds no memory whatever the re-index
-                        # did, and what the delete left lives in the new file: no
-                        # row of the old one may stay searchable beside it. By the
-                        # stored key: resolving it would follow a link put there
-                        # since to another file's rows.
-                        async with storage.transaction(wait=WRITER_WAIT_S):
-                            await storage.delete_by_source(source, as_stored=True)
                     # A single-file index can report an error in IndexingStats instead
                     # of raising (for example, an embedding failure), or can finish with
                     # zero work after a read error.  Verify the target row rather than

@@ -11,6 +11,7 @@ import pytest
 
 from helpers import StubCtx
 from memtomem.server.component_factory import close_components, create_components
+from memtomem.cli.mem_cmd import _ENTRY_FILES_RULES
 from memtomem.config import Mem2MemConfig
 from memtomem.memory_scope import (
     RETIRED_ENTRY_LINE,
@@ -193,7 +194,7 @@ async def test_a_partial_delete_that_fails_keeps_both_texts(opted_in, surface, f
 
 
 @surfaces
-@pytest.mark.parametrize("lost", ["removed", "cut"])
+@pytest.mark.parametrize("lost", ["removed", "cut", "swapped"])
 async def test_the_old_text_stays_when_the_new_file_does_not_hold_it(opted_in, surface, lost):  # noqa: F811
     """Between the two steps somebody else can still touch the new file."""
     old, chunk = await _added(opted_in)
@@ -203,7 +204,12 @@ async def test_the_old_text_stays_when_the_new_file_does_not_hold_it(opted_in, s
     async def _index(path, **kw):
         stats = await index_file(path, **kw)
         if Path(path) != old:
-            Path(path).unlink() if lost == "removed" else Path(path).write_text("short")
+            text = Path(path).read_text(encoding="utf-8")
+            Path(path).write_text("short") if lost == "cut" else Path(path).unlink()
+            if lost == "swapped":  # Equal text, but not the file that was written.
+                keep = Path(path).with_name("other.txt")
+                keep.write_text(text, encoding="utf-8")
+                Path(path).symlink_to(keep)
         return stats
 
     opted_in.monkeypatch.setattr(opted_in.comp.index_engine, "index_file", _index)
@@ -294,7 +300,7 @@ async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
     ok, answer = await _edit(opted_in, chunk, EDITED, surface)
 
     assert not ok, answer
-    assert old.read_bytes() == before
+    assert old.read_bytes() == (RETIRED if fails == "index_old" else before)
     new = set(_memories(opted_in.tier)) - {old}
     if fails == "create":
         assert new == set() and "nothing was changed" in answer
@@ -378,6 +384,11 @@ OLD = f"""\n## Old title\n\n{WHEN}\n> tags: ["a", "author:Jay"]\n\nold body\n"""
         (
             f"---\ntags: [x]\n---\n{OLD}",
             f"---\ntags: [x]\n---\n{OLD}",
+        ),
+        # When it was created is not the edit's to say.
+        (
+            """## A\n\n> created: 2030-01-01T00:00:00+00:00\n> tags: ["b"]\n\nbody\n""",
+            f"""## A\n\n{WHEN}\n> tags: ["b", "author:Jay"]\n\nbody\n""",
         ),
         # An author the edit names is the caller's.
         (
@@ -571,11 +582,7 @@ async def _live(p) -> list[str]:
     return sorted(rows)
 
 
-UNION = (
-    ".memtomem/memories/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/*-"
-    + "[0-9a-f]" * 12
-    + ".md merge=union\n"
-)
+UNION = "\n".join([*_ENTRY_FILES_RULES[1][2], ""])
 
 
 async def _with_union(clones):

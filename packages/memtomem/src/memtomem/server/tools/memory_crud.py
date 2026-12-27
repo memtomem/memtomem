@@ -27,7 +27,6 @@ from memtomem.memory_scope import (
     MemoryScopeError,
     entry_file_exists_refusal,
     entry_is_link,
-    RETIRED_LINE_REFUSAL,
 )
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
@@ -805,16 +804,6 @@ def _unwritten_refusal(exc: Exception, op: str) -> str | None:
     return None
 
 
-def _replacement_error(replacement: EntryReplacement | None, error: str) -> str:
-    """``error``, with both files named when the changed text is in a new one already."""
-    if replacement is None or replacement.created is None:
-        return error
-    if "entry_replacement_incomplete" in error:
-        return error
-    cause = error.removeprefix("Error: ")
-    return f"Error: {replacement.incomplete_detail()} Cause: {cause}"
-
-
 async def _mutate_file_and_reindex(
     app: AppContext,
     source_file: Path,
@@ -878,10 +867,10 @@ async def _mutate_file_and_reindex(
     ``stored`` is the metadata of the chunk ``source_file`` came from, for
     :meth:`~memtomem.indexing.engine.IndexEngine.is_managed_source`.
 
-    ``replacement`` is an edit whose text goes to a new file (ADR-0051). Its
-    ``prepare`` runs after every gate and before ``mutate``, which then only
-    retires ``source_file``. It never writes there, so nothing is rolled back
-    after it.
+    ``replacement`` does the change of an entry file instead of ``mutate``
+    (ADR-0051), after every gate and on the same pre-image. It has its own
+    answers and nothing is rolled back for it; ``postcheck`` runs right before
+    it changes ``source_file``.
 
     Returns ``(stats, None)`` on success or ``(None, error_message)`` after
     a refusal or a rollback; ``op`` ("edit"/"delete") only shapes the messages.
@@ -960,18 +949,17 @@ async def _mutate_file_and_reindex(
         mutation_completed = False
         cancelled = None
         if replacement is not None:
-            # Ahead of the rollback region: until ``mutate`` runs, ``source_file``
-            # holds nothing of this call's, and a restore would undo somebody else.
             try:
-                await replacement.prepare(pre_image)
+                return await replacement.run(pre_image, source_path, postcheck), None
+            except SourceChangedError as exc:
+                return None, f"Error: {exc}"
             except Exception as exc:
                 refusal = _unwritten_refusal(exc, op)
                 if refusal is None:
                     raise
                 return None, refusal
             finally:
-                if replacement.created is not None:
-                    # The new file is on disk whatever happens next.
+                if replacement.changed:
                     app.search_pipeline.invalidate_cache()
                     with anyio.CancelScope(shield=True):
                         await flag_untracked_write(app, provenance_session_id)
@@ -2291,11 +2279,7 @@ async def mem_edit(
         return "Error: base_hash must be the 64-character hex hash an edit_base_mismatch returned."
 
     from memtomem import privacy
-    from memtomem.tools.entry_replacement import (
-        EntryReplacementIncompleteError,
-        entry_replacement,
-        incomplete_once_created,
-    )
+    from memtomem.tools.entry_replacement import entry_replacement
     from memtomem.tools.memory_writer import (
         IndexedBase,
         SourceBase,
@@ -2422,36 +2406,30 @@ async def mem_edit(
             )
         except MemoryScopeError as exc:
             return f"Error: {exc}"
-        try:
-            with incomplete_once_created(replacement):
-                stats, mutate_err = await _mutate_file_and_reindex(
-                    app,
-                    meta.source_file,
-                    # ``expected_identity`` is the pre-image's, so the rewrite refuses
-                    # rather than recreating a source removed since it was read, or
-                    # splicing a replacement at the removed file's line numbers (#2367).
-                    None
-                    if meta.source_read_only
-                    else replacement.retire_old
-                    if replacement is not None
-                    else lambda pre: replace_chunk_body(
-                        meta.source_file,
-                        meta.start_line,
-                        meta.end_line,
-                        new_content,
-                        base=edit_base,
-                        expected_source_span_hash=meta.source_span_hash,
-                        expected_identity=pre.identity,
-                    ),
-                    force_unsafe=guard.decision == "bypassed",
-                    op="edit",
-                    stored=meta,
-                    replacement=replacement,
-                )
-        except EntryReplacementIncompleteError as exc:
-            return f"Error: {exc}"
+        stats, mutate_err = await _mutate_file_and_reindex(
+            app,
+            meta.source_file,
+            # ``expected_identity`` is the pre-image's, so the rewrite refuses
+            # rather than recreating a source removed since it was read, or
+            # splicing a replacement at the removed file's line numbers (#2367).
+            None
+            if meta.source_read_only
+            else lambda pre: replace_chunk_body(
+                meta.source_file,
+                meta.start_line,
+                meta.end_line,
+                new_content,
+                base=edit_base,
+                expected_source_span_hash=meta.source_span_hash,
+                expected_identity=pre.identity,
+            ),
+            force_unsafe=guard.decision == "bypassed",
+            op="edit",
+            stored=meta,
+            replacement=replacement,
+        )
         if mutate_err:
-            return _replacement_error(replacement, mutate_err)
+            return mutate_err
         assert stats is not None
         if replacement is not None and replacement.stats is not None:
             left = (
@@ -2621,11 +2599,7 @@ async def _delete_chunk(
     combine with ``precheck``, whose checks are about the file the rewrite
     would change.
     """
-    from memtomem.tools.entry_replacement import (
-        EntryReplacementIncompleteError,
-        entry_replacement,
-        incomplete_once_created,
-    )
+    from memtomem.tools.entry_replacement import entry_replacement
     from memtomem.tools.memory_writer import line_removal_edit, remove_lines
 
     assert precheck is None or not index_only_if_missing
@@ -2686,33 +2660,27 @@ async def _delete_chunk(
         postcheck = await precheck(chunk) if precheck is not None else None
         if isinstance(postcheck, str):
             return postcheck
-        try:
-            with incomplete_once_created(replacement):
-                stats, mutate_err = await _mutate_file_and_reindex(
-                    app,
-                    meta.source_file,
-                    # See ``mem_edit``: the pre-image's identity is what keeps this
-                    # from recreating a source somebody else already removed (#2367).
-                    None
-                    if meta.source_read_only
-                    else replacement.retire_old
-                    if replacement is not None
-                    else lambda pre: remove_lines(
-                        meta.source_file,
-                        meta.start_line,
-                        meta.end_line,
-                        expected_source_span_hash=meta.source_span_hash,
-                        expected_identity=pre.identity,
-                    ),
-                    op="delete",
-                    stored=meta,
-                    postcheck=postcheck,
-                    replacement=replacement,
-                )
-        except EntryReplacementIncompleteError as exc:
-            return f"Error: {exc}"
+        stats, mutate_err = await _mutate_file_and_reindex(
+            app,
+            meta.source_file,
+            # See ``mem_edit``: the pre-image's identity is what keeps this
+            # from recreating a source somebody else already removed (#2367).
+            None
+            if meta.source_read_only
+            else lambda pre: remove_lines(
+                meta.source_file,
+                meta.start_line,
+                meta.end_line,
+                expected_source_span_hash=meta.source_span_hash,
+                expected_identity=pre.identity,
+            ),
+            op="delete",
+            stored=meta,
+            postcheck=postcheck,
+            replacement=replacement,
+        )
         if mutate_err:
-            return _replacement_error(replacement, mutate_err)
+            return mutate_err
         assert stats is not None
         if replacement is not None and replacement.stats is not None:
             return (
@@ -2951,6 +2919,20 @@ async def mem_delete(
     return "Provide chunk_id, source_file, or namespace."
 
 
+#: Apart from the whole-batch records of ``mem_batch_add``, whose keys callers choose.
+_BATCH_ITEM_LEDGER = "mem_batch_add:item"
+
+
+async def _batch_keeps_entry_files(app: AppContext, scope: str, file: str | None) -> bool:
+    """Whether a batch will be saved item by item. A marker that cannot be used refuses it later."""
+    if scope != "project_shared" or file:
+        return False
+    try:
+        return (await _write_layout(app, scope=scope, project_root=None, named=None)).entry_files
+    except MemoryScopeError:
+        return True
+
+
 def _entry_parts(entry: dict) -> tuple[str | None, str, list[str] | None]:
     """``(title, value, tags)`` of one ``mem_batch_add`` entry, as the caller gave them."""
     title = entry.get("key") or entry.get("title", "")
@@ -3014,7 +2996,7 @@ async def _batch_add_entry_files(
                 scope="project_shared",
                 confirm_project_shared=True,
                 idempotency_key=key,
-                ledger_tool="mem_batch_add",
+                ledger_tool=_BATCH_ITEM_LEDGER,
                 event_type="batch_add",
                 batch_item=item,
             )
@@ -3163,7 +3145,10 @@ async def mem_batch_add(
     # Fast-path idempotent replay before the redaction loop so a retry doesn't
     # re-record per-entry privacy outcomes. Authoritative re-check is under the
     # file lock below.
-    if idempotency_key is not None:
+    # There the key belongs to the items, one record each (ADR-0051), and a batch
+    # recorded under it from somewhere else says nothing about them.
+    entry_files = await _batch_keeps_entry_files(app, scope, file)
+    if idempotency_key is not None and not entry_files:
         stored = await app.storage.idempotency_get("mem_batch_add", idempotency_key)
         if stored is not None:
             return stored + _REPLAY_MARKER
@@ -3171,7 +3156,11 @@ async def mem_batch_add(
     async def refused(message: str, *, effect_reported: bool = False) -> str:
         # Every refusal from here to the claim answers through this (#3984).
         return await _refusal_unless_key_held(
-            app, "mem_batch_add", idempotency_key, message, effect_reported=effect_reported
+            app,
+            "mem_batch_add",
+            None if entry_files else idempotency_key,
+            message,
+            effect_reported=effect_reported,
         )
 
     mdirs = app.config.indexing.memory_dirs
@@ -3248,10 +3237,6 @@ async def mem_batch_add(
         title, value, tags = _entry_parts(entry)
         return title, value, layout.tagged(tags)
 
-    def _retired(entry: dict) -> str | None:
-        entry_title, value, entry_tags = _entry_fields(entry)
-        return layout.refusal(value, entry_title, entry_tags) if value else None
-
     # A block that leaves a fence open would make every block after it, and every
     # later entry in the file, code inside it (#3618). The whole batch is refused,
     # before any guard decision is taken or recorded.
@@ -3267,9 +3252,14 @@ async def mem_batch_add(
             "Whole batch rejected; close the fences and retry."
         )
 
-    retired = [i for i, e in enumerate(entries) if _retired(e)]
-    if retired:
-        return await refused(f"Error: items at indices {retired}: {RETIRED_LINE_REFUSAL}")
+    unusable: dict[str, list[int]] = {}
+    for idx, entry in enumerate(entries):
+        entry_title, value, entry_tags = _entry_fields(entry)
+        if value and (reason := layout.refusal(value, entry_title, entry_tags)) is not None:
+            unusable.setdefault(reason, []).append(idx)
+    if unusable:
+        why = " ".join(f"items at indices {at}: {reason}" for reason, at in unusable.items())
+        return await refused(f"Error: {why}")
 
     decisions: list[tuple[int, str, int]] = []  # (idx, decision, hit_count)
     for idx, entry in enumerate(entries):

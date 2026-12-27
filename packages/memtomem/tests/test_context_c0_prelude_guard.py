@@ -789,15 +789,9 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "The same source's adjacent sidecar, taken only if a writer already "
         "left one. Entered after the detached lock.",
     ),
-    ("tools/day_files.py", "split_day_file", 0, "async_writable_memory_file_lock"): (
-        MEMORY_L2,
-        "",
-        "Memory file (L2), the day file being split (ADR-0051). The new entry files "
-        "take none: they are created exclusively, under names that follow from it.",
-    ),
     (
         "tools/entry_replacement.py",
-        "EntryReplacement.prepare",
+        "EntryReplacement.run",
         0,
         "async_writable_memory_file_lock",
     ): (

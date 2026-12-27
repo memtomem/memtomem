@@ -27,7 +27,7 @@ The command registers the tier on your machine and writes:
 |---|---|
 | `.memtomem/shared-memory.json` | `{"layout": "entry-files", "version": 1}`. Every memtomem that supports it keeps one file per shared memory here. |
 | `.gitignore` | `.memtomem/memories/**/.*.lock`, for the lock file each write leaves beside its entry |
-| `.gitattributes` | A `merge=union` rule for the new one-memory files, so that a change made after a squash merge stays made. It does not cover day files, where it would mix memories. |
+| `.gitattributes` | `merge=union` rules for the new one-memory files, so that a change made after a squash merge stays made. They do not cover day files, where they would mix memories. |
 
 Run it again whenever you like: it keeps what those files hold and adds only what is missing. If another rule in
 the repository overrules one of these, the command says which check failed and does not turn the setup on.
@@ -135,7 +135,7 @@ Everywhere else (a repository without this setup, and the `user` and `project_lo
 ### Undoing with git revert
 
 `git revert` of a commit that saved, edited or deleted a memory works, and so does reverting that revert or a
-merge commit. Index afterwards. Four cases need care:
+merge commit. Index afterwards. Five cases need care:
 
 - **The branch was already squash-merged.** Reverting the commit on that branch and merging it again takes nothing
   back, and Git does not say so. Revert the squash commit on the main branch, or delete the memories with
@@ -146,6 +146,13 @@ merge commit. Index afterwards. Four cases need care:
   the one you do not want.
 - **Two people had deleted it, and you revert one delete.** The memory comes back, although the other delete stands. Delete it again
   if it should be gone.
+- **A memory deleted on main, whose branch was squash-merged again afterwards.** The file then holds the text and the line that hides
+  it. Reverting the delete raises no conflict, and Git may say there is nothing to commit, but the memory stays hidden. `mm index`
+  reports `Still holds text: 1 replaced shared memory`, and `mm mem init --scope project_shared`, run again, lists the
+  file under "These replaced memories still hold text". To get the memory back:
+  1. Open the file and delete the line `<!-- memtomem: replaced -->`.
+  2. Commit the file.
+  3. Run `mm index .memtomem/memories`.
 
 ### Merge a branch that holds a revert
 
@@ -167,23 +174,8 @@ makes `git pull` merge in this repository on your machine.
 Shared memories saved before the setup are in day files, many in one file. They keep working. When you edit
 one, it moves to a file of its own; when you delete one, it leaves the day file. Two branches that change the
 same memory, or memories that are apart, merge. Changes to two memories next to each other in one day file
-still conflict, and Git shows it.
-
-To move them all at once:
-
-```bash
-mm mem init --scope project_shared --entry-files --split-day-files --confirm-project-shared --dry-run
-mm mem init --scope project_shared --entry-files --split-day-files --confirm-project-shared
-git add .memtomem/memories && git commit -m "One file per shared memory"
-```
-
-- **Merge open branches first.** A branch from before the split that changed one of these day files gets a
-  conflict there. Keep the one-line version of the day file, then make the change again on the memory's new file.
-- Commit your memories before you run it. It refuses otherwise, so that the split is one change of its own.
-- Every memory keeps its text, creation time, tags and namespace. No author is added.
-- A day file with other text in it, such as a note written by hand, is left as it is and named.
-- Memories get new search rows. Use counts, relations and tags you changed only in memtomem's database stay
-  with the old rows.
+still conflict, and Git shows it. That includes the last memory in the file when somebody on an older version
+appends a new one after it.
 
 ## When someone uses an older version
 
@@ -205,6 +197,7 @@ alike in both cases, so read it. If you need the text, save it again as a new me
   that names another `author:` itself is taken as given.
 - **After a squash merge, a replaced file can hold old text beside the line.** memtomem ignores the whole
   file. A memory whose own text has that line on a line of its own is refused when you save it.
+- **A memory that is only a heading is refused**, because no search would find it. Add a line of text.
 - **Text stays in git history**, as every committed file does. The privacy guard scans a shared entry
   before it is written, and `force_unsafe` does not apply to this tier.
 - **Hand edits are ordinary edits.** When two people change the same lines of one memory file in an editor, the

@@ -41,7 +41,7 @@ An item that fails leaves the others saved, and the result lists which items wer
 indexed, and which were not saved and why. Input that can be judged before the first write (a secret, an open code fence, the
 retired line) still refuses the whole batch. With an idempotency key each item has its own ledger key: a digest of the caller's
 key, the project, the namespace argument, the item's place and its content. So a repeat skips what was saved, and
-another batch under the same key is another write. An earlier design undid a failed batch and let a repeat adopt the files of an
+another batch under the same key is another write, also after a batch elsewhere used that key. An earlier design undid a failed batch and let a repeat adopt the files of an
 interrupted one. Reviews kept finding cases where it removed or adopted a file that was not its own, so it was dropped.
 
 An explicit `file=` for `project_shared` is refused: two writers naming one file is the conflict this layout removes.
@@ -71,8 +71,9 @@ So in an opted-in repository:
   an edit's text does.
 - **Edit** writes the file's whole edited text to a new entry file and indexes it, then writes the line to the old one.
   The new file keeps when the entry was created and who wrote it even if the edit replaced the header. Before the old
-  file changes, the new one is read back and flushed to disk. When a step fails, both files stay and the answer names
-  them; no file is removed.
+  file changes, the new one is read back, through the file that was written, and flushed to disk; it stays locked until the old
+  one is retired. When a step fails, both files stay and the answer names them; no file is removed and nothing is rolled
+  back over the old one. A file that is retired already cannot be edited or deleted through a row the index still has.
 - **An entry file that holds the line, anywhere in it, is retired** and indexes to no chunks. This applies only to a
   file with an entry-file name in an opted-in `project_shared` tier. Every index pass and check takes its chunks from one
   function, so the rule is there; other readers work from stored chunks. For such a file the index receipt includes that the
@@ -107,25 +108,26 @@ a `merge=union` rule for entry files only, which it recognises by the shape of t
 day files, nor anything else that holds several entries: there `union` interleaves the entries of two branches without a
 conflict (measured: three of seven combinations of edits and deletes gave wrong text). Setup replaces the wider rule that
 earlier builds wrote, and refuses another rule that has the same effect. A teammate runs
-`mm mem init --scope project_shared` once after cloning. Setup asks Git whether the rules take effect for an entry and a
+`mm mem init --scope project_shared` once after cloning. Setup asks Git whether the rules take effect for every shape of name and a
 lock file, and does not write the marker when another rule overrules them. Finding a marker never registers a directory by itself:
 registration stays an explicit act of trust (ADR-0011).
 
 ### 5. Day files from before
 
-A repository that opts in can have day files with many entries. Without `union` a clash in one is a visible conflict,
-never wrong text. To have fewer of them:
+A repository that opts in can have day files with many entries. They stay as they are. Without `union` a clash in one is a
+visible conflict, never wrong text. To have fewer of them, a change moves the entry out: an edit writes the entry to an entry
+file and removes it from the day file, and a delete removes the same lines. Text that is not one saved entry is changed in
+place. With real git, by merge, rebase and squash:
 
-- **A change moves the entry out.** An edit writes the entry to an entry file and removes it from the day file; a delete
-  removes the same lines. Two branches that change the same entry therefore merge clean, as in §2, and so do changes to
-  entries that are apart. Changes to two *neighbouring* entries still conflict. Text that is not one saved entry is
-  changed in place.
-- **`--split-day-files` moves all of them at once.** The new names follow from the day file and the entry, so two branches
-  that both split merge clean. Each entry keeps its text, creation time, tags and namespace; none gets an author it did not
-  name. The day file keeps one line, `<!-- memtomem: split into entry files -->`, rather than nothing, so that a branch
-  from before the split conflicts in every case, one that emptied the same file included. A day file with other text in it
-  is left alone. The split needs committed memories and is one change to review. As with an edit, the new rows start
-  without what only the local database held: use counts, relations, and tags changed there.
+| On two branches | Result |
+|---|---|
+| Both change the same entry (first, middle, last, or the only one; two edits, an edit and a delete, two deletes) | clean |
+| Changes to entries that are apart | clean |
+| Changes to two *neighbouring* entries | conflict |
+| A version that ignores the marker appends an entry, and the first or a middle entry is changed | clean |
+| It appends an entry, and the last or only entry is changed on the other branch or on both | conflict: the append is the neighbour |
+
+The last row has one exception: a rebase is clean when both branches made the same change and the append is a commit of its own.
 
 ## Limits
 
@@ -138,6 +140,11 @@ never wrong text. To have fewer of them:
   never had, so to git the branch has not changed, and merging it again keeps the memories, without a word. This is how git
   treats every file, and memtomem has no part in it. A delete made through memtomem on that branch does stay made (§2), and
   so does a revert of the squash commit itself.
+- **A reverted delete can stay hidden after a second squash merge.** A branch is squash-merged, its memory is deleted on main,
+  and the branch is squash-merged again. The file then holds the line and the text. Reverting the delete raises no conflict,
+  because the text is there already, but the line stays and the memory stays hidden. `mm index` counts such a file
+  (`Still holds text`) and `mm mem init --scope project_shared` lists it. Removing the line by hand, committing and indexing
+  brings the memory back.
 - **Do not rebase a branch that holds a `git revert` of a memory change until it has landed; use merge.** A rebase replays
   commits one by one, and can then drop text or bring old text back without a conflict. Both cases are pinned by tests:
   - A branch holds a commit, its revert and the revert of that, and is squash-merged. A later rebase skips the commits whose
@@ -146,6 +153,11 @@ never wrong text. To have fewer of them:
   - You change a memory and revert that change, and a teammate edited or deleted the same memory. A rebase over their
     commit replays the revert, which restores the original text. Merging first does not help when the branch is
     rebased later, because the rebase drops the merge.
+- **Text that contains the line `<!-- memtomem: replaced -->` on a line of its own cannot be saved**, by an add or by an edit:
+  the save is refused and nothing is written. So is an entry that is only a heading, which no search would find.
+- **Moving an entry out of a day file rewrites that file in place**, truncating it and then writing the rest, as every edit in
+  a day file does with or without this layout. A write that fails is put back. If the machine stops between the two steps, the day
+  file's other entries are gone from the working tree, and Git has the last committed version.
 - **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not
   there.
 - **Cherry-picking a change that both branches made is an empty pick.** Two deletes of one memory are the same change, and
