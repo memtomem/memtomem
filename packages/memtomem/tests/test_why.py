@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -22,6 +23,7 @@ from memtomem.history import why
 from memtomem.history.commits import Commit, cleaned, searchable
 from memtomem.history.repository import find_repository
 from memtomem.server.tool_registry import ACTIONS
+from memtomem.storage import fts_tokenizer
 
 from .helpers import init_git_repo, set_home
 
@@ -227,6 +229,12 @@ def test_long_text_is_cut_to_the_paragraphs_nearest_the_question() -> None:
     assert len(why.nearest("word " * 2_000, "x", 500)) <= 500
 
 
+def test_the_marks_at_both_ends_fit_the_limit() -> None:
+    text = "aaaa\n\nbb " + "x" * 88 + "\n\ncccc"
+    for limit in range(20, len(text)):
+        assert len(why.nearest(text, "bb", limit)) <= limit
+
+
 def test_korean_questions_match_korean_messages(project: Path) -> None:
     commit(
         project,
@@ -248,6 +256,50 @@ def test_korean_questions_match_korean_messages(project: Path) -> None:
 def test_korean_particles_are_left_out_of_the_search(question: str, query: str) -> None:
     assert why.search_query(question, "unicode61") == query
     assert why.search_query(question, "kiwipiepy") == question
+
+
+@pytest.fixture
+def kiwi(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Start from a process that has not tried to import ``kiwipiepy``, and choose the result."""
+    monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+    monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+
+    def install(module: Any) -> None:
+        monkeypatch.setitem(sys.modules, "kiwipiepy", module)
+
+    return install
+
+
+def test_the_index_knows_the_tokenizer_that_made_it(project: Path, kiwi: Any) -> None:
+    (project / ".memtomem").mkdir()
+    commit(project, "캐시를 먼저 비운다\n\n오래된 값을 계속 읽게 된다")
+    kiwi(None)
+    assert why.search_query("캐시를 왜 비우나?", "kiwipiepy") == "캐시 비우"
+    repo = find_repository(project)
+    assert repo is not None
+    why._History(repo, "kiwipiepy").search("캐시")
+    with closing(sqlite3.connect(project / ".memtomem" / "history" / "index.db")) as db:
+        [settings] = db.execute("SELECT settings FROM state").fetchone()
+    assert settings.split("\0")[1] == "unicode61"
+
+
+def test_particles_that_the_tokenizer_splits_off_are_not_searched(project: Path, kiwi: Any) -> None:
+    class Kiwi:
+        def tokenize(self, text: str) -> list[Any]:
+            text = text.replace("에서", " 에서").replace("를", " 를")
+            return [SimpleNamespace(form=form) for form in text.split()]
+
+    kiwi(SimpleNamespace(Kiwi=Kiwi))
+    commit(project, "캐시를 먼저 비운다\n\n오래된 값을 계속 읽게 된다")
+    repo = find_repository(project)
+    assert repo is not None
+    found = why._History(repo, "kiwipiepy").search("캐시에서 왜")
+    assert [said.title for said in found] == ["캐시를 먼저 비운다"]
+
+
+def test_a_word_in_two_cases_counts_once(project: Path) -> None:
+    commit(project, "Teach the parser about the walrus, which it had not met")
+    assert ask(project, "Walrus walrus zebra") == []
 
 
 def test_a_linked_state_directory_is_not_written_through(project: Path, tmp_path: Path) -> None:

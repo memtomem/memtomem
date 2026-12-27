@@ -33,6 +33,15 @@ _KEY_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\
         ('{"client_secret": "abcd1234, hun\\"ter2", "user": "x"}', "ter2"),
         ('"Authorization": "Bearer ' + "ab12" * 6 + ' hunter2"', "hunter2"),
         ('WEBHOOK_SECRET="abcd1234 hunter2', "hunter2"),
+        # A value that ends in ``=`` is not a label.
+        ('{"client_secret": "abcd1234=, hunter2", "user": "x"}', "hunter2"),
+        ('WEBHOOK_SECRET="abcd1234=; hunter2"', "hunter2"),
+        ('WEBHOOK_SECRET="abcd1234\nhunter2" next', "hunter2"),
+        ("password:\n  'hun\n  ter2'\nnext line", "ter2"),
+        ('the passphrase is "don\'t forget horse battery" now', "battery"),
+        ('the passphrase is "that\'s horse battery" now', "battery"),
+        ("the passphrase is 'say \\'horse\\' battery' now", "battery"),
+        ('the passphrase is \\"that\'s horse battery\\" now', "battery"),
         ("CI used sk-ant-oat01-" + "Zz9_" * 10, "Zz9_"),
         (f"-----BEGIN PRIVATE KEY-----\n{_KEY_BODY}-----END PRIVATE KEY-----\nnext", "MIIE"),
         (f"> -----BEGIN RSA PRIVATE KEY-----\n> {_KEY_BODY}\nnext words here", "VJTUt9Us"),
@@ -179,6 +188,13 @@ def test_known_and_announced_secrets_leave_no_piece(text: str) -> None:
 )
 def test_hashes_names_and_prose_stay(text: str) -> None:
     assert mask_secrets(text) == (text, 0)
+
+
+def test_what_follows_a_quoted_value_or_its_line_stays() -> None:
+    masked, _ = mask_secrets('the passphrase is "that\'s horse battery" since May')
+    assert masked == f'the passphrase is "{MARK}" since May'
+    masked, _ = mask_secrets("We set\nWEBHOOK_SECRET=dGVz1DEyMzQ= in staging\nand it worked")
+    assert masked == f"We set\n{MARK}\nand it worked"
 
 
 def test_only_the_paragraph_of_a_hidden_hit_is_dropped() -> None:

@@ -147,14 +147,12 @@ def _wordy(value: str) -> float:
 
 # ── 1. The write guard's rules ────────────────────────────────────────
 
-# Most label rules match only up to the value, so the value has to be found here.
-_LABEL_END = re.compile(r"[:=]\s*([\"']?)$")
-# The others match a part of the value too, which may be inside a quote that is still open.
-_OPEN_QUOTE = re.compile(r"[:=]\s*([\"'])[^\n\"']+$")
+# A rule says that there is a secret, not where it ends, and guessing the end from quotes and
+# delimiters has let the rest of one through. So the rest of the line goes too.
+_SEPARATOR = re.compile(r"[:=]")
+_VALUE_START = re.compile(r"[:=]+>?\s*(\"\"\"|'''|[\"'`]?)")
 _TOKEN_REST = re.compile(r"[^\s\"'`,;)\]}>]*")
-_WORD_REST = re.compile(r"\S*")
 _MAX_VALUE = 4_000
-_MAX_PROSE_VALUE = 200
 
 
 def _guarded(text: str) -> Iterator[_Span]:
@@ -162,16 +160,25 @@ def _guarded(text: str) -> Iterator[_Span]:
     for start, end in sorted(hit.span for hit in privacy.scan(text)):
         if end <= done:
             continue
-        found = text[start:end]
-        label = _LABEL_END.search(found)
-        if label:
-            end = _labelled_end(text, end, label[1])
-        elif opened := _OPEN_QUOTE.search(found):
-            end = _labelled_end(text, start + opened.end(1), opened[1])
-        elif not found.endswith("@"):
-            end = _match_end(_TOKEN_REST, text, end)
-        done = max(done, end)
-        yield start, end
+        done = _line_end(text, max(end, _last_line(text, start, end)))
+        yield start, done
+
+
+def _last_line(text: str, start: int, end: int) -> int:
+    """A place in the last line of the value, which may be below the line of the hit."""
+    separator = _SEPARATOR.search(text, start, end)
+    value = separator and _VALUE_START.match(text, separator.start())
+    if not value:
+        return end
+    # YAML, and people, put the value on the next line that has one.
+    at, quote = value.end(), value[1]
+    closing = at
+    while quote and (closing := text.find(quote, closing, at + _MAX_VALUE)) >= 0:
+        before = text[at:closing]
+        if (len(before) - len(before.rstrip("\\"))) % 2 == 0:
+            return closing + len(quote)
+        closing += 1
+    return at
 
 
 def _match_end(pattern: re.Pattern[str], text: str, at: int) -> int:
@@ -182,38 +189,6 @@ def _match_end(pattern: re.Pattern[str], text: str, at: int) -> int:
 def _line_end(text: str, at: int) -> int:
     end = text.find("\n", at)
     return len(text) if end < 0 else end
-
-
-def _labelled_end(text: str, at: int, quote: str) -> int:
-    if not quote:
-        spaced = text[at : at + 1] in (" ", "\t")
-        while at < len(text) and text[at] in " \t":
-            at += 1
-        if at < len(text) and text[at] == "\n":
-            # YAML, and people, put the value on the next line that has one.
-            while at < len(text) and text[at].isspace():
-                at += 1
-            spaced = True
-        if text[at : at + 1] in ("'", '"', "`"):
-            quote, at = text[at], at + 1
-        elif not spaced:
-            return _match_end(_WORD_REST, text, at)
-        else:
-            # A passphrase has spaces, and nothing says where it stops before the line does.
-            end = text.find("\n", at, at + _MAX_PROSE_VALUE)
-            if end >= 0 or len(text) - at <= _MAX_PROSE_VALUE:
-                return end if end >= 0 else len(text)
-            return _match_end(_WORD_REST, text, at + _MAX_PROSE_VALUE)
-    if text.startswith(quote * 2, at):
-        quote, at = quote * 3, at + 2
-    closing = at
-    while (closing := text.find(quote, closing, at + _MAX_VALUE)) >= 0:
-        before = text[at:closing]
-        if (len(before) - len(before.rstrip("\\"))) % 2 == 0:
-            # ``"a"'b'`` is one shell word.
-            return _match_end(_TOKEN_REST, text, closing + len(quote))
-        closing += 1
-    return _line_end(text, at)
 
 
 # ── 2. Known tokens and private keys ──────────────────────────────────
@@ -443,7 +418,9 @@ _GAP = re.compile(
 )
 _LONGEST = 160
 _VALUE = re.compile(
-    r"[*_]{0,2}(?:\\{0,3}(?P<quote>[\"'`])(?P<quoted>[^\n\"'`]{1,300})|[“‘「『«](?P<curly>[^\n”’」』»]{1,300})"
+    # Up to the same quote. A backslash before the first one means that the last has one too.
+    r"[*_]{0,2}(?:(\\{1,3})?(?P<quote>[\"'`])"
+    r"(?P<quoted>(?:(?(1)(?!)|\\[^\n])|(?!\\{0,3}(?P=quote))[^\n]){1,300})|[“‘「『«](?P<curly>[^\n”’」』»]{1,300})"
     r"|(?P<bare>[^\s\"'`“”‘’<>「」\u3000-\u30ff\u3400-\u9fff\uac00-\ud7a3]{1,"
     + str(_LONGEST)
     + r"}))"

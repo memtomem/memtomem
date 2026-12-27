@@ -121,7 +121,9 @@ def search_query(question: str, tokenizer: str) -> str:
     The default tokenizer matches the beginning of a word, so ``재시도를`` does not find
     ``재시도는`` but ``재시도`` finds both. The Korean tokenizer splits particles off itself.
     """
-    if tokenizer != "unicode61" or not _HANGUL_RE.search(question):
+    from memtomem.storage.fts_tokenizer import resolved_tokenizer
+
+    if not _HANGUL_RE.search(question) or resolved_tokenizer(tokenizer) != "unicode61":
         return question
     words: list[str] = []
     for word in question.split():
@@ -163,7 +165,7 @@ def nearest(text: str, about: str, limit: int) -> str:
         shared = sum(math.log(1 + len(parts) / common[w]) for w in words[n] & wanted)
         return shared / math.log(10 + len(words[n]))
 
-    room = limit
+    room = limit - len(_CUT)  # there may be a mark at both ends
     chosen: list[int] = []
     for n in sorted(range(len(parts)), key=lambda n: (-nearness(n), n)):
         cost = len(parts[n]) + len(_CUT) + 4
@@ -208,8 +210,11 @@ class _History:
     """
 
     def __init__(self, repo: Repository, tokenizer: str) -> None:
+        from memtomem.storage.fts_tokenizer import resolved_tokenizer
+
         self._repo = repo
-        self._tokenizer = tokenizer
+        # The index records it, so it has to be the one that is really used.
+        self._tokenizer = resolved_tokenizer(tokenizer)
 
     def search(self, question: str, limit: int = COMMITS) -> list[Said]:
         head = head_commit(self._repo.top)
@@ -330,8 +335,9 @@ class _History:
     def _terms(self, question: str) -> list[str]:
         query = self._indexed(search_query(question, self._tokenizer))
         words = _WORD_RE.findall(query.replace("_", " "))
-        ignored = _QUESTION_WORDS | _KOREAN_QUESTION_WORDS
-        kept = [w for w in words if w.casefold() not in ignored]
+        # The Korean tokenizer makes words of the particles.
+        ignored = _QUESTION_WORDS.union(_KOREAN_QUESTION_WORDS, _KOREAN_ENDINGS)
+        kept = [w for w in map(str.lower, words) if w not in ignored]
         # Korean particles follow the word, so its beginning is what has to match.
         return list(dict.fromkeys(f'"{w}"*' if _HANGUL_RE.search(w) else f'"{w}"' for w in kept))
 
