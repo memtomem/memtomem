@@ -8,6 +8,7 @@ import os
 import re
 import stat
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
 from uuid import UUID
@@ -2294,6 +2295,11 @@ async def mem_edit(
         ) + _rewrite_notices("edit", stats, meta.source_file)
 
 
+SHARED_DELETE_REFUSAL = (
+    "Error: deleting scope='project_shared' chunks requires confirm_project_shared=True."
+)
+
+
 def _gate_b_refusal(
     meta: ChunkMetadata, chunk_id: str, confirm_project_shared: bool, *, surface: str
 ) -> str | None:
@@ -2310,7 +2316,7 @@ def _gate_b_refusal(
             f"{surface} rejected project_shared chunk without confirmation",
             extra={"chunk_id": chunk_id, "scope": inferred_scope},
         )
-        return "Error: deleting scope='project_shared' chunks requires confirm_project_shared=True."
+        return SHARED_DELETE_REFUSAL
     privacy.emit_project_shared_confirmation(
         surface=surface,
         mechanism="param",
@@ -2414,6 +2420,17 @@ async def _delete_row_of_missing_source(
     )
 
 
+@dataclass(frozen=True)
+class ChunkDeletion:
+    """A completed file rewrite, distinct from a refusal or rollback message."""
+
+    message: str
+    notices: str
+
+    def __str__(self) -> str:
+        return self.message + self.notices
+
+
 async def _delete_chunk(
     app: AppContext,
     uid: UUID,
@@ -2424,7 +2441,7 @@ async def _delete_chunk(
     precheck: Callable[[Chunk], Awaitable[str | _Postcheck]] | None = None,
     index_only_if_missing: bool = False,
     explain_read_only: bool = False,
-) -> str:
+) -> str | ChunkDeletion:
     """Remove one chunk's lines from its file and re-index it: ``mem_delete``'s chunk branch.
 
     ``precheck`` runs under the file's locks, after every gate and before the
@@ -2506,11 +2523,12 @@ async def _delete_chunk(
         if mutate_err:
             return mutate_err
         assert stats is not None
-        return (
+        return ChunkDeletion(
             f"Memory deleted from {meta.source_file}\n"
             f"- Lines {meta.start_line}-{meta.end_line} removed\n"
-            f"- Re-indexed: {stats.indexed_chunks} chunks"
-        ) + _rewrite_notices("delete", stats, meta.source_file)
+            f"- Re-indexed: {stats.indexed_chunks} chunks",
+            _rewrite_notices("delete", stats, meta.source_file),
+        )
 
 
 @mcp.tool()
@@ -2553,7 +2571,7 @@ async def mem_delete(
         except (ValueError, TypeError):
             return f"Error: invalid chunk ID format: {chunk_id}"
 
-        return await _delete_chunk(
+        result = await _delete_chunk(
             app,
             uid,
             chunk_id,
@@ -2561,6 +2579,7 @@ async def mem_delete(
             index_only_if_missing=True,
             explain_read_only=True,
         )
+        return str(result)
 
     # Spanned around the bulk branches rather than inside them: each awaits
     # before it knows how much it deleted, and the flag has to name the

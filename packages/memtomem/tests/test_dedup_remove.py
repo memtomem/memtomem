@@ -1,9 +1,7 @@
 """``mem_dedup_remove``: a duplicate removal checks both members against their files (#3419).
 
 Each member's file and rows must still match its source index receipt, the two must be in
-different files, and neither file may have another hard-linked name. Receipts are written
-only by a plain index pass (not ``force``, not the guarded re-index a CRUD write runs), so
-every fixture indexes with a plain ``index_file`` call.
+different files, and neither file may have another hard-linked name.
 """
 
 from __future__ import annotations
@@ -245,44 +243,64 @@ async def test_independent_section_can_be_removed_before_a_sibling(bm25_only_com
     assert remaining.metadata.start_line < sibling.metadata.start_line
 
 
-async def test_a_keeper_without_a_receipt_is_refused_until_a_plain_reindex(
-    bm25_only_components,
-):
-    comp, mem_dir = bm25_only_components
-    removed_file, kept_file = mem_dir / "a.md", mem_dir / "b.md"
-    removed_file.write_text(_note("Router-X"), encoding="utf-8")
-    kept_file.write_text(_note("Router-X"), encoding="utf-8")
-    await _index(comp, removed_file)
-    await _index(comp, kept_file, force=True)  # a forced pass records no receipt
-    removed = await _alarm_chunk(comp, removed_file)
-    kept = await _alarm_chunk(comp, kept_file)
+async def test_missing_receipt_still_requires_reindex(pair):
+    comp, removed_file, kept_file, removed, kept = pair
+    db = comp.storage._get_db()
+    db.execute("DELETE FROM source_index_receipts WHERE source_file=?", (str(kept_file),))
+    db.commit()
     before = _snapshot(comp, removed_file, kept_file)
 
     refused = await _remove(comp, removed.id, kept.id)
     assert refused.startswith(f"Error: the kept member's file {kept_file} has no index receipt")
-    assert "not `--force`" in refused
+    assert "mm index" in refused
     assert _snapshot(comp, removed_file, kept_file) == before
 
     await _index(comp, kept_file)
     assert (await _remove(comp, removed.id, kept.id)).startswith("Memory deleted from")
 
 
-async def test_no_receipt_under_auto_summarize_names_the_setting(bm25_only_components):
+@pytest.mark.parametrize(
+    "mode", ["force", "namespace", "reassign_namespaces", "auto_summarize", "enrich_chunk_context"]
+)
+async def test_non_reusable_pass_can_certify_a_pair(bm25_only_components, mode):
     comp, mem_dir = bm25_only_components
     removed_file, kept_file = mem_dir / "a.md", mem_dir / "b.md"
+    options = {}
+    if mode in ("auto_summarize", "enrich_chunk_context"):
+        setattr(comp.index_engine._config, mode, True)
+    else:
+        options[mode] = "work" if mode == "namespace" else True
     for source in (removed_file, kept_file):
         source.write_text(_note("Router-X"), encoding="utf-8")
-    await _index(comp, removed_file)
-    await _index(comp, kept_file, force=True)
+        await _index(comp, source, **options)
     removed = await _alarm_chunk(comp, removed_file)
     kept = await _alarm_chunk(comp, kept_file)
-    comp.config.indexing.auto_summarize = True
-
     result = await _remove(comp, removed.id, kept.id)
+    assert result.startswith("Memory deleted from"), result
+    assert BODY not in removed_file.read_text(encoding="utf-8")
+    assert kept_file.read_text(encoding="utf-8") == _note("Router-X")
 
-    assert "has no index receipt" in result
-    assert "indexing.auto_summarize on record no receipt" in result
-    assert "mm index" not in result
+
+async def test_remove_immediately_after_mem_add(bm25_only_components):
+    from memtomem.server.tools.memory_crud import mem_add
+
+    comp, mem_dir = bm25_only_components
+    ctx = StubCtx(AppContext.from_components(comp))
+    a, b = mem_dir / "a.md", mem_dir / "b.md"
+    for source in (a, b):
+        added = await mem_add(BODY, title="Alarm", file=source.name, ctx=ctx)
+        assert not added.startswith("Error"), added
+    (removed,) = await comp.storage.list_chunks_by_source(a)
+    (kept,) = await comp.storage.list_chunks_by_source(b)
+    original_a, original_b = a.read_bytes(), b.read_bytes()
+    b.write_text("changed", encoding="utf-8")
+    assert "changed since" in await _remove(comp, removed.id, kept.id)
+    assert a.read_bytes() == original_a
+    b.write_bytes(original_b)
+    result = await _remove(comp, removed.id, kept.id)
+    assert result.startswith("Memory deleted from"), result
+    assert BODY.strip() not in a.read_text(encoding="utf-8")
+    assert b.read_bytes() == original_b
 
 
 async def test_an_older_receipt_still_counts_under_auto_summarize(pair):
@@ -788,3 +806,132 @@ async def test_distinct_case_variant_files_are_not_refused_as_one(bm25_only_comp
     kept = await _alarm_chunk(comp, kept_file)
 
     assert (await _remove(comp, removed.id, kept.id)).startswith("Memory deleted from")
+
+
+async def test_check_only_receipt_cannot_skip_the_next_pass(pair):
+    from memtomem.indexing.source_receipt import reusable
+
+    comp, a, _, _, _ = pair
+    db = comp.storage._get_db()
+
+    def receipt():
+        return db.execute(
+            "SELECT source_hash, policy FROM source_index_receipts WHERE source_file=?",
+            (str(a),),
+        ).fetchone()
+
+    source_hash, policy = receipt()
+    assert policy
+    await _index(comp, a, force=True)
+    assert tuple(receipt()) == (source_hash, "")
+    for candidate in (policy, ""):
+        assert reusable(db, str(a), source_hash, candidate, comp.embedder.dimension) is None
+    await _index(comp, a)
+    assert tuple(receipt()) == (source_hash, policy)
+
+
+async def _web_remove(comp, removed, kept, **options):
+    from httpx import ASGITransport, AsyncClient
+
+    from memtomem.web.app import create_app
+
+    app = create_app(lifespan=None, mode="dev")
+    for name in ("storage", "index_engine", "search_pipeline", "config", "embedder"):
+        setattr(app.state, name, getattr(comp, name))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        return await client.post(
+            "/api/dedup/remove", json={"remove_id": str(removed), "keep_id": str(kept), **options}
+        )
+
+
+async def test_web_removal_survives_reindex(pair):
+    comp, a, b, removed, kept = pair
+    await _index(comp, a, force=True, ingress_guarded=True)
+    before = b.read_bytes()
+    response = await _web_remove(comp, removed.id, kept.id)
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted"] == 1
+    assert BODY not in a.read_text(encoding="utf-8")
+    assert b.read_bytes() == before
+    await _index(comp, a)
+    assert await comp.storage.get_chunk(removed.id) is None
+    assert await comp.storage.get_chunk(kept.id) is not None
+
+
+@pytest.mark.parametrize(
+    "problem", ["stale", "missing", "missing_keeper", "rows", "same", "unknown"]
+)
+async def test_web_refusal_never_deletes_an_index_row(pair, problem):
+    comp, a, b, removed, kept = pair
+    keep_id = kept.id
+    expected = 409
+    if problem == "stale":
+        b.write_text(_note("Router-Y"), encoding="utf-8")
+    elif problem == "missing":
+        a.unlink()
+    elif problem == "missing_keeper":
+        b.unlink()
+    elif problem == "rows":
+        db = comp.storage._get_db()
+        db.execute("UPDATE chunks SET tags=? WHERE id=?", ('["changed"]', str(kept.id)))
+        db.commit()
+    elif problem == "same":
+        keep_id = removed.id
+        expected = 422
+    elif problem == "unknown":
+        keep_id = uuid4()
+        expected = 404
+    files = [f for f in (a, b) if f.exists()]
+    before = _snapshot(comp, *files)
+    response = await _web_remove(comp, removed.id, keep_id)
+    assert response.status_code == expected, response.text
+    assert _snapshot(comp, *files) == before
+
+
+async def test_web_removal_rechecks_the_keeper_and_rolls_back(pair, monkeypatch):
+    comp, a, b, removed, kept = pair
+    original = _snapshot(comp, a)
+    check = dedup_decay._check_pair
+
+    async def change_after_check(*args):
+        recheck = await check(*args)
+        b.write_text(_note("Router-Y"), encoding="utf-8")
+        return recheck
+
+    monkeypatch.setattr(dedup_decay, "_check_pair", change_after_check)
+    response = await _web_remove(comp, removed.id, kept.id)
+    assert response.status_code == 409, response.text
+    assert "rolled back" in response.json()["detail"]
+    assert _snapshot(comp, a) == original
+    assert b.read_text(encoding="utf-8") == _note("Router-Y")
+
+
+async def test_web_requires_a_visible_project_and_explicit_consent(
+    bm25_only_components, tmp_path, monkeypatch
+):
+    comp, _ = bm25_only_components
+    project = tmp_path / "project"
+    shared = project / ".memtomem" / "memories"
+    shared.mkdir(parents=True)
+    (project / ".git").mkdir()
+    comp.config.indexing.project_memory_dirs = [shared]
+    a, b = shared / "a.md", shared / "b.md"
+    for source in (a, b):
+        source.write_text(_note("Router-X"), encoding="utf-8")
+        await _index(comp, source)
+    removed = await _alarm_chunk(comp, a)
+    kept = await _alarm_chunk(comp, b)
+    assert removed.metadata.scope == "project_shared"
+    before = _snapshot(comp, a, b)
+    monkeypatch.chdir(tmp_path)
+    hidden = await _web_remove(comp, removed.id, kept.id, confirm_project_shared=True)
+    assert hidden.status_code == 404, hidden.text
+    monkeypatch.chdir(project)
+    refused = await _web_remove(comp, removed.id, kept.id)
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["detail"]["detail"] == "blocked_project_shared"
+    assert _snapshot(comp, a, b) == before
+    confirmed = await _web_remove(comp, removed.id, kept.id, confirm_project_shared=True)
+    assert confirmed.status_code == 200, confirmed.text
+    assert BODY not in a.read_text(encoding="utf-8")
+    assert b.read_text(encoding="utf-8") == _note("Router-X")

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from uuid import UUID
+
+from pydantic import BaseModel, StrictBool
 
 from memtomem.web.schemas.core import ChunkOut
 
 __all__ = [
     "DedupCandidateOut",
     "DedupScanResponse",
+    "DedupRemoveRequest",
     "MergeRequest",
     "MergeResponse",
 ]
@@ -57,3 +60,9 @@ class MergeRequest(BaseModel):
 class MergeResponse(BaseModel):
     deleted: int
     kept_id: str
+
+
+class DedupRemoveRequest(BaseModel):
+    keep_id: UUID
+    remove_id: UUID
+    confirm_project_shared: StrictBool = False

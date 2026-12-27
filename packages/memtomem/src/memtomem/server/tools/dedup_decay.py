@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from memtomem.indexing.engine import IndexEngine
     from memtomem.models import Chunk, ChunkTopology
     from memtomem.search.dedup import DedupCandidate, DedupCoverage
+    from memtomem.server.tools.memory_crud import ChunkDeletion
 
 
 #: The most pairs one ``mem_dedup_scan`` call returns.
@@ -426,10 +427,7 @@ async def mem_dedup_merge(
     return f"Merge complete: {would_or_did} chunks deleted, keep_id={keep_id}"
 
 
-_REINDEX_REMEDY = (
-    "Run `mm index <file>` on it (plain, not `--force`, which records no receipt), "
-    "then mem_dedup_scan again."
-)
+_REINDEX_REMEDY = "Run `mm index <file>` on it, then mem_dedup_scan again."
 _JUDGE_REMEDY = "Read the file(s) and remove the copy with mem_delete."
 _HELD_REMEDY = (
     "Clear the hold first: a file whose project tier is no longer registered needs that tier "
@@ -583,15 +581,6 @@ async def _check_pair(
         return _same_file_refusal(removed, keeper)
     kept_key = str(keeper.metadata.source_file)
     keys = [("removed", str(removed.metadata.source_file)), ("kept", kept_key)]
-    indexing = app.config.indexing
-    # Under either setting an index pass records no receipt, so reindexing
-    # cannot clear any refusal that compares against one.
-    receipt_remedy = (
-        "Index passes with indexing.enrich_chunk_context or indexing.auto_summarize on "
-        "record no receipt, so this file cannot be checked here. " + _JUDGE_REMEDY
-        if indexing.enrich_chunk_context or indexing.auto_summarize
-        else _REINDEX_REMEDY
-    )
     storage = cast("SqliteBackend", app.storage)
     dimension = app.embedder.dimension
     async with _busy_is_retryable(), app.storage.transaction(wait=WRITER_WAIT_S):
@@ -613,7 +602,7 @@ async def _check_pair(
                 return _refusal(role, key, "is held by the index", _HELD_REMEDY)
             receipt = receipt_as_stored(db, key)
             if receipt is None:
-                return _refusal(role, key, "has no index receipt", receipt_remedy)
+                return _refusal(role, key, "has no index receipt", _REINDEX_REMEDY)
             if not receipt[2]:
                 # Written by code that did not mark its receipts, which includes
                 # every version that could file one under another source's key
@@ -623,14 +612,14 @@ async def _check_pair(
                     key,
                     "has an index receipt from a version that did not mark its receipts, "
                     "so it cannot be relied on",
-                    receipt_remedy,
+                    _REINDEX_REMEDY,
                 )
             if read["content_hash"] != receipt[0]:
-                return _refusal(role, key, "changed since it was indexed", receipt_remedy)
+                return _refusal(role, key, "changed since it was indexed", _REINDEX_REMEDY)
             rows = state_as_stored(db, key, dimension)
             if rows is None or rows[0] != receipt[1]:
                 return _refusal(
-                    role, key, "has stored rows that differ from its last index", receipt_remedy
+                    role, key, "has stored rows that differ from its last index", _REINDEX_REMEDY
                 )
             if role == "kept":
                 kept_read, kept_receipt, kept_rows = read, receipt, rows
@@ -731,9 +720,20 @@ async def mem_dedup_remove(
         keep_id: UUID of the duplicate that stays
         confirm_project_shared: Required when remove_id is a project_shared chunk
     """
+    app = await _get_app_initialized(ctx)
+    return str(
+        await remove_duplicate(
+            app, remove_id, keep_id, confirm_project_shared, surface="mem_dedup_remove"
+        )
+    )
+
+
+async def remove_duplicate(
+    app: AppContext, remove_id: str, keep_id: str, confirm_project_shared: bool, *, surface: str
+) -> str | ChunkDeletion:
+    """Run the same locked checks, rewrite and rollback for MCP and Maintenance."""
     from memtomem.server.tools.memory_crud import _delete_chunk
 
-    app = await _get_app_initialized(ctx)
     try:
         remove_uuid = UUID(remove_id)
         keep_uuid = UUID(keep_id)
@@ -763,7 +763,7 @@ async def mem_dedup_remove(
         remove_uuid,
         remove_id,
         confirm_project_shared,
-        surface="mem_dedup_remove",
+        surface=surface,
         precheck=precheck,
     )
 

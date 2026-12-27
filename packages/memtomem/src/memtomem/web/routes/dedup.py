@@ -1,4 +1,4 @@
-"""Deduplication scan and merge endpoints."""
+"""Deduplication scan, merge and checked removal endpoints."""
 
 from __future__ import annotations
 
@@ -7,15 +7,28 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from memtomem.errors import RetryableError
+from memtomem.runtime.components import Components
 from memtomem.search.dedup import parse_scan_cursor
-from memtomem.web.deps import get_dedup_scanner, get_search_pipeline
+from memtomem.server.context import AppContext
+from memtomem.server.tools.dedup_decay import remove_duplicate
+from memtomem.server.tools.memory_crud import SHARED_DELETE_REFUSAL, ChunkDeletion
+from memtomem.web.deps import (
+    get_config,
+    get_dedup_scanner,
+    get_embedder,
+    get_index_engine,
+    get_search_pipeline,
+    get_storage,
+)
 from memtomem.web.schemas import (
     DedupCandidateOut,
+    DedupRemoveRequest,
     DedupScanResponse,
     MergeRequest,
     MergeResponse,
 )
-from memtomem.web.schemas.core import chunk_to_out
+from memtomem.web.schemas.core import DeleteResponse, chunk_to_out
 
 router = APIRouter(prefix="/dedup", tags=["dedup"])
 
@@ -120,3 +133,47 @@ async def merge_duplicates(
         # on this path too.
         search_pipeline.invalidate_cache()
     return MergeResponse(deleted=deleted, kept_id=body.keep_id)
+
+
+@router.post("/remove", response_model=DeleteResponse)
+async def remove_duplicate_from_file(
+    body: DedupRemoveRequest,
+    storage=Depends(get_storage),
+    index_engine=Depends(get_index_engine),
+    config=Depends(get_config),
+    search_pipeline=Depends(get_search_pipeline),
+    embedder=Depends(get_embedder),
+) -> DeleteResponse:
+    """Remove a duplicate from its file, rechecking the keeper before committing."""
+    if body.keep_id == body.remove_id:
+        raise HTTPException(status_code=422, detail="Choose two different chunks.")
+
+    # Borrow the web server's live dependencies. This context starts no services
+    # and does not own the handles. The shared rewrite takes the source sidecar.
+    app = AppContext.from_components(
+        Components(config, storage, embedder, index_engine, search_pipeline)
+    )
+    surface = "web_api_dedup_remove"
+    try:
+        result = await remove_duplicate(
+            app,
+            str(body.remove_id),
+            str(body.keep_id),
+            body.confirm_project_shared,
+            surface=surface,
+        )
+    except RetryableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if isinstance(result, ChunkDeletion):
+        return DeleteResponse(deleted=1, warning=result.notices.removeprefix("\n- ") or None)
+    if result == SHARED_DELETE_REFUSAL:
+        raise HTTPException(
+            status_code=403,
+            detail={"detail": "blocked_project_shared", "surface": surface, "message": result},
+        )
+    if result in (
+        f"Error: chunk {body.keep_id} not found.",
+        f"Error: chunk {body.remove_id} not found.",
+    ):
+        raise HTTPException(status_code=404, detail="Chunk not found")
+    raise HTTPException(status_code=409, detail=result.removeprefix("Error: "))
