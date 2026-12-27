@@ -149,6 +149,8 @@ def _wordy(value: str) -> float:
 
 # Most label rules match only up to the value, so the value has to be found here.
 _LABEL_END = re.compile(r"[:=]\s*([\"']?)$")
+# The others match a part of the value too, which may be inside a quote that is still open.
+_OPEN_QUOTE = re.compile(r"[:=]\s*([\"'])[^\n\"']+$")
 _TOKEN_REST = re.compile(r"[^\s\"'`,;)\]}>]*")
 _WORD_REST = re.compile(r"\S*")
 _MAX_VALUE = 4_000
@@ -164,6 +166,8 @@ def _guarded(text: str) -> Iterator[_Span]:
         label = _LABEL_END.search(found)
         if label:
             end = _labelled_end(text, end, label[1])
+        elif opened := _OPEN_QUOTE.search(found):
+            end = _labelled_end(text, start + opened.end(1), opened[1])
         elif not found.endswith("@"):
             end = _match_end(_TOKEN_REST, text, end)
         done = max(done, end)

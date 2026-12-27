@@ -40,4 +40,25 @@ def find_repository(start: Path) -> Repository | None:
     common = Path(ask("--path-format=absolute", "--git-common-dir") or here / ".git")
     # A linked worktree shares its main checkout's memories (ADR-0050).
     main = common.parent.resolve() if common.name == ".git" else here
-    return Repository(top=here, project=main if (main / ".git").exists() else here)
+    linked = main != here and _is_worktree_of(here, main, common)
+    return Repository(top=here, project=main if linked else here)
+
+
+def _is_worktree_of(here: Path, main: Path, common: Path) -> bool:
+    """Whether *main* is a checkout that lists *here* as its linked worktree.
+
+    Git also answers in a directory that holds a copy of a ``.git`` file, and that must not
+    reach a project (ADR-0050 D2). Beside a bare ``repo/.git``, ``repo`` is no checkout.
+    """
+    from memtomem.indexing.dir_stats import linked_worktree_owner
+
+    if linked_worktree_owner(here, [main]) != (main, here):
+        return False
+    question = ("config", "--type=bool", "--default=false", "--get", "core.bare")
+    try:
+        bare = git(here, f"--git-dir={common}", *question, timeout=20)
+    except HistoryError as exc:
+        if exc.__cause__ is not None:
+            raise
+        return False
+    return bare.strip() != b"true"

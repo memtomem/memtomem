@@ -29,13 +29,15 @@ _TRAILER = re.compile(
     re.IGNORECASE,
 )
 _PREFIX = r"^(?:\[[^\]]{1,40}\]\s*)?(?:(?:chore|build|ci|deps|fix|docs)(?:\([^)]*\))?!?:\s*)?"
-_VERSION = r"\W{0,2}v?\d+(?:\.[\dx]+)+[\w.+-]*\W{0,2}"
+# Possessive, and few repeats below: a title made for it could otherwise take forever.
+_VERSION = r"\W{0,2}v?\d+(?:\.[\dx]+)++[\w.+-]*+\W{0,2}"
 _NUMBER = r"\s*(?:\(#\d+\))?\s*$"
 _RELEASE = re.compile(
     rf"^chore\(release\)|{_PREFIX}(?:"
     # ``release the lock`` is not a release: a version has to follow, or nothing.
     rf"(?:(?:prepare|start|cut|tag|publish|bump|update)\s+)?(?:for\s+|the\s+|docs for\s+)*"
-    rf"(?:new\s+)?(?:release|version|bump)?\s*(?:version|to|for|of|from {_VERSION} to)*\s*{_VERSION}"
+    rf"(?:new\s+)?(?:release|version|bump)?\s*"
+    rf"(?:(?:version|to|for|of|from {_VERSION} to)\s*){{0,3}}{_VERSION}"
     rf"(?:\s*(?:release|final|dev))?|"
     rf"bump(?:ing)?\s+(?:the\s+)?(?:dev\s+)?version(?:\s+number)?(?:\s+to\s+\S+)?|version bump|"
     rf"bump to dev version|(?:add\s+)?(?:a\s+)?new changelog(?: entry| section)?|"

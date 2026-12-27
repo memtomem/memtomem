@@ -187,6 +187,7 @@ def nearest(text: str, about: str, limit: int) -> str:
 # ── The history ───────────────────────────────────────────────────────
 
 _STATE = Path(".memtomem") / "history"
+_INDEX = "index.db"
 _SCHEMA_VERSION = "1"
 _CANDIDATES = 40
 # Words of a question, not of its subject. Everything else is weighed by how rare it is.
@@ -227,7 +228,7 @@ class _History:
         """
         if (self._repo.project / ".memtomem").is_dir():
             try:
-                path = _state_directory(self._repo.project) / "index.db"
+                path = _state_directory(self._repo.project) / _INDEX
                 for attempt in range(2):
                     try:
                         with closing(sqlite3.connect(path, timeout=10)) as db:
@@ -360,9 +361,12 @@ class _History:
             if shared[row] < needed or ref in taken:
                 continue
             said = self._commit(sha, question)
-            if said is None or _squashed(said.title) in taken:
+            if said is None:
                 continue
-            taken |= {ref, said.ref}
+            squashed = _squashed(said.title)
+            if squashed in taken:
+                continue
+            taken |= {ref, said.ref, squashed} - {""}
             found.append(said)
             if len(found) == limit:
                 break
@@ -383,8 +387,8 @@ class _History:
 def _state_directory(project: Path) -> Path:
     from memtomem.context._atomic import atomic_write_text
 
-    # Refuses a linked directory: it could lead out of the project.
-    refuse_relinked_project_entry(project, _STATE, judge_leaf=True)
+    # Refuses a linked directory or index: SQLite would write through it, out of the project.
+    refuse_relinked_project_entry(project, _STATE / _INDEX, judge_leaf=True)
     directory = project / _STATE
     directory.mkdir(parents=True, exist_ok=True)
     ignore = directory / ".gitignore"

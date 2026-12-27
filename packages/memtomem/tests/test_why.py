@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -262,6 +263,67 @@ def test_a_linked_state_directory_is_not_written_through(project: Path, tmp_path
     assert list(elsewhere.iterdir()) == []
 
 
+def test_a_linked_index_is_not_written_through(project: Path, tmp_path: Path) -> None:
+    commit(project, "Teach the parser about the walrus, which it had not met")
+    elsewhere = tmp_path / "elsewhere.db"
+    state = project / ".memtomem" / "history"
+    state.mkdir(parents=True)
+    try:
+        (state / "index.db").symlink_to(elsewhere)
+    except OSError:
+        pytest.skip("symlinks are not available")
+    assert ask(project, "parser walrus")
+    assert not elsewhere.exists()
+    elsewhere.write_bytes(b"not a database" * 100)
+    assert ask(project, "parser walrus")
+    assert elsewhere.read_bytes() == b"not a database" * 100
+    assert (state / "index.db").is_symlink()
+
+
+def test_a_copied_git_file_does_not_reach_the_project(project: Path, tmp_path: Path) -> None:
+    linked = tmp_path / "linked"
+    _git(project, "worktree", "add", "-q", "-b", "other", str(linked))
+    found = find_repository(linked)
+    assert found is not None and found.project == project.resolve()
+    pointers = (f"gitdir: {project / '.git'}\n", (linked / ".git").read_text(encoding="utf-8"))
+    for n, pointer in enumerate(pointers):
+        copy = tmp_path / f"copy{n}"
+        copy.mkdir()
+        (copy / ".git").write_text(pointer, encoding="utf-8")
+        found = find_repository(copy)
+        assert found is not None and found.project == found.top == copy.resolve()
+
+
+def test_a_worktree_beside_a_bare_repository_is_its_own_project(
+    project: Path, tmp_path: Path
+) -> None:
+    box = tmp_path / "box"
+    box.mkdir()
+    _git(tmp_path, "clone", "-q", "--bare", str(project), str(box / ".git"))
+    _git(box / ".git", "worktree", "add", "-q", "-b", "other", str(box / "tree"))
+    found = find_repository(box / "tree")
+    assert found is not None and found.project == found.top == (box / "tree").resolve()
+
+
+@pytest.mark.parametrize("squash_first", [True, False])
+def test_one_pull_request_is_shown_once_in_either_order(project: Path, squash_first: bool) -> None:
+    more = "\n\nThe walrus parser: parser, walrus, parser, walrus."
+    less = "\n\n" + FILLER
+    squash, merge = (more, less) if squash_first else (less, more)
+    commit(project, f"Teach the parser about the walrus (#12){squash}")
+    _git(project, "checkout", "-q", "-b", "side", "HEAD~1")
+    commit(project, "Something of the side branch, in several words")
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    message = f"Merge pull request #12 from a/b\n\nLet the parser know the walrus{merge}"
+    _git(project, *identity, "merge", "-q", "--no-ff", "-m", message, "-")
+    expected = (
+        "Teach the parser about the walrus (#12)"
+        if squash_first
+        else ("Let the parser know the walrus")
+    )
+    assert ask(project, "parser walrus") == [expected]
+
+
 def test_one_pull_request_is_shown_once(project: Path) -> None:
     commit(project, "Teach the parser about the walrus (#12)\n\nIt had not met one before.")
     _git(project, "checkout", "-q", "-b", "side", "HEAD~1")
@@ -285,11 +347,27 @@ def _message(text: str, *, merge: bool = False, author: str = "A <a@b.co>") -> C
         "fix typo",
         "chore(release): 1.4.0 with a few more words here",
         "Bump httpx from 0.27.0 to 0.28.1 in the dev group",
+        "new release version for 1.2.0",
+        "Prepare the release from 1.2.0 to 1.3.0 (#12)",
         "Update the lock file for the new resolver\n\nupdated-dependencies:\n- x",
     ],
 )
 def test_commits_that_explain_nothing_are_not_indexed(message: str) -> None:
     assert searchable(_message(message)) is None
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "release " + "from 1.0.  to" * 2_000 + " x",
+        "release 1" + ".0" * 5_000 + " x",
+        "release 1.0" + " " * 5_000 + "x",
+    ],
+)
+def test_a_title_made_to_be_slow_is_not(title: str) -> None:
+    started = time.monotonic()
+    searchable(_message(title))
+    assert time.monotonic() - started < 10
 
 
 def test_bots_and_bare_merges_are_not_indexed_but_reverts_are() -> None:
