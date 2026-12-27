@@ -197,12 +197,12 @@ so, set up keyword search, and print the commands that turn semantic search on l
 
 ```bash
 mm init --non-interactive --preset english
-mm embedding-reset --mode apply-current --yes
+mm embedding-reset --mode apply-current     # asks first; answer y
 mm index --force ~/memories     # one line for each memory folder it found
 ```
 
 Close your agents and `mm web` first, and run them once the model host (`huggingface.co`) can
-be reached. If one is interrupted, start again from the first. `mm init` sets the database path
+be reached. If one fails, stop and start again from the first. `mm init` sets the database path
 and the memory folders again, so if you changed those since, follow
 [Switching models on an existing index](embeddings.md#switching-models-on-an-existing-index)
 instead.
@@ -264,14 +264,16 @@ rather than run their prompts against EOF.
 
 ## First use
 
-### 1. Check the empty store
+### 1. Check the store
 
 ```bash
 mm status
 ```
 
-A new store reports zero chunks. This confirms that the config and database
-can be opened before you write anything.
+This confirms that the config and database can be opened. After `mm setup`, or
+`mm init` with its defaults accepted, the store already holds your existing notes
+or one first note. After `mm init --non-interactive`, or if you declined indexing,
+it reports zero chunks.
 
 ### 2. Add one memory
 

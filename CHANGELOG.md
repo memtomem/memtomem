@@ -219,11 +219,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   wizard now downloads and loads the model before it saves the config, and Ctrl-C skips the download;
   `--non-interactive` asks the model host for it without downloading. When the model is not
   available, setup says why, saves keyword search instead, and prints the commands that turn
-  semantic search on later. A store that already holds vectors of that model keeps its settings, and
-  one that holds vectors of another model stops init before it saves anything.
+  semantic search on later. For a store that already holds vectors, init stops before it saves
+  anything.
 
 - **`mm index` reports a file it cannot read.** It printed `Indexed 1 file(s)` and exited 0; it now
-  names the file and exits 1. `mm index --debounce-window` keeps such a file queued for a retry.
+  names the file and exits 1, and `mem_index` reports it too. `mm index --debounce-window` and
+  `mm index --flush` now exit 1 when they try such a file, which stays queued. The fifth failed
+  attempt drops it from the queue and says so.
 
 - **`mm index <file>` and `mem_index` say so when a file's type is not indexed.** Naming a file
   of a type no chunker takes, such as `notes.jsonl`, printed `Indexed 1 file(s): 0 new` and
