@@ -67,7 +67,8 @@ Every commit the checkout gained while Claude's command ran is taken, at most th
 eight, when both the author and the committer are the user the repository is
 configured for. Another session of yours that commits in the same checkout at that
 moment is included. Commits that a merge, rebase, cherry-pick or pull made are not,
-and neither are commits made in the background or by a command that then failed.
+and neither are commits made in the background or by a command that then failed. A
+commit typed `test:` or `docs:` gets a note only when its message gives a reason.
 Decisions that no commit message states are missed. No note is made from what you type
 or Claude answers: a rule that Claude should always follow belongs in `CLAUDE.md`.
 

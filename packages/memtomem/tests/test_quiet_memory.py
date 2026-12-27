@@ -448,25 +448,16 @@ def test_a_plain_title_is_enough_from_four_words_on() -> None:
 
 
 @pytest.mark.parametrize(
-    ("refuse", "kept"),
+    ("subject", "body", "kept"),
     [
-        ("none", {"bare", "plain", "reason", "code"}),
-        ("no reason", {"reason", "code"}),
-        ("all", {"code"}),
+        ("test(cli): cover the age helper boundaries", "", False),
+        ("docs: describe the retry limits", "The page now lists every limit there is.", False),
+        ("docs(api)!: drop the old limits", "They went, because nobody could set them.", True),
+        ("fix: test the retry limits before use", "", True),
     ],
 )
-def test_test_and_docs_commits_can_be_refused(
-    monkeypatch: pytest.MonkeyPatch, refuse: str, kept: set[str]
-) -> None:
-    assert qm.REFUSE_TEST_DOCS == "none"
-    monkeypatch.setattr(qm, "REFUSE_TEST_DOCS", refuse)
-    commits = {
-        "bare": ("test(cli): cover the age helper boundaries", ""),
-        "plain": ("docs: describe the retry limits", "The page now lists every limit there is."),
-        "reason": ("docs(api)!: drop the old limits", "They went, because nobody could set them."),
-        "code": ("fix: test the retry limits before use", ""),
-    }
-    assert {name for name, commit in commits.items() if qm.worth_saving(*commit)} == kept
+def test_a_test_or_docs_commit_needs_a_reason(subject: str, body: str, kept: bool) -> None:
+    assert qm.worth_saving(subject, body) is kept
 
 
 @pytest.mark.parametrize(
