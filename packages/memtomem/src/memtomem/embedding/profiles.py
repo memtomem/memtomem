@@ -135,8 +135,9 @@ def verify_pinned_files(root: Path, pins: Mapping[str, str]) -> None:
         path = root / name
         info = path.stat()
         if not stat.S_ISREG(info.st_mode):
-            # Opening a pipe would wait for a writer.
-            raise FileNotFoundError(errno.ENOENT, "not a regular file", str(path))
+            # Opening a pipe would wait for a writer. Not ``FileNotFoundError``, which
+            # makes ``pinned_snapshot`` download again.
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
         _verify_file(path, info.st_mtime_ns, info.st_size, expected)
 
 

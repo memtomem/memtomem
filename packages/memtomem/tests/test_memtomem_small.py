@@ -173,7 +173,7 @@ def test_a_pipe_in_place_of_a_file_is_not_opened(model_dir: Path, monkeypatch) -
     (model_dir / "model.onnx").unlink()
     os.mkfifo(model_dir / "model.onnx")
     monkeypatch.setattr(profiles, "_verify_file", lambda *_: pytest.fail("opened"))
-    with pytest.raises(ValueError, match="has no model.onnx"):
+    with pytest.raises(ValueError, match="cannot be read"):
         small.memtomem_small_snapshot(str(model_dir))
 
 
@@ -630,6 +630,65 @@ def test_a_reset_reads_config_d_as_indexing_does(store) -> None:
     result = _reset("--yes")
     assert result.exit_code == 1, result.output
     assert "chunk_input_prefix" in result.output
+    assert _contents(store.db) == before
+
+
+@pytest.mark.parametrize("extra", ["read_only_memory_dirs", "auto_discover"])
+def test_a_reset_keeps_a_fragment_only_this_model_accepts(store, tmp_path, extra: str) -> None:
+    """Judged without the model, the fragment was dropped: the read-only roots stopped
+    the reset, and without ``auto_discover`` the migration added provider folders."""
+    import memtomem.config
+
+    provider_memory = tmp_path / "home" / ".claude" / "projects" / "x" / "memory"
+    provider_memory.mkdir(parents=True)
+    (provider_memory / "m.md").write_text("# m\n", encoding="utf-8")
+    (tmp_path / "ro").mkdir()
+    values = {"read_only_memory_dirs": [str(tmp_path / "ro")], "auto_discover": False}
+    fragments = memtomem.config._config_d_path()
+    fragments.mkdir(parents=True)
+    fragment = {"indexing": {"max_chunk_tokens": 320, "auto_discover": False, extra: values[extra]}}
+    (fragments / "10-chunks.json").write_text(json.dumps(fragment), encoding="utf-8")
+    config_file = memtomem.config._override_path()
+    before = config_file.read_bytes()
+    result = _reset("--yes")
+    assert result.exit_code == 0, result.output
+    assert config_file.read_bytes() == before
+    assert _contents(store.db)[0] == []
+
+
+@pytest.mark.parametrize("source", ["config.json", "environment"])
+def test_a_padded_provider_deletes_nothing(store, monkeypatch, source: str) -> None:
+    """The policy fingerprint strips the name; the embedder factory does not."""
+    from pydantic import ValidationError
+
+    if source == "config.json":
+        store.configure(
+            {
+                "provider": "onnx ",
+                "model": _NAME,
+                "dimension": 384,
+                "max_sequence_tokens": 512,
+                "onnx_artifact_path": str(store.model),
+            }
+        )
+    else:
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__PROVIDER", "onnx ")
+        monkeypatch.setenv("MEMTOMEM_EMBEDDING__MODEL", _NAME)
+    before = _contents(store.db)
+    assert before[0]
+    result = _reset("--yes")
+    assert result.exit_code == 1
+    if source == "environment":
+        assert isinstance(result.exception, ValidationError)
+    assert "has spaces around it" in result.output + str(result.exception)
+    assert _contents(store.db) == before
+
+
+def test_an_unknown_home_in_the_artifact_path_is_a_plain_error(store) -> None:
+    store.configure({"provider": "onnx", "model": _NAME, "onnx_artifact_path": "~nouser9/m"})
+    before = _contents(store.db)
+    result = _reset("--yes")
+    assert result.exit_code == 1 and "embedding.onnx_artifact_path ~nouser9/m" in result.output
     assert _contents(store.db) == before
 
 

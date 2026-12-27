@@ -557,8 +557,8 @@ created before this cap was enabled, force-reindex every memory directory so
 old and new vectors use the same prefix policy. Set
 `MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS=0` before restart to retain the
 model's previous maximum context instead. This paragraph describes models other
-than `multilingual-e5-small`, which does not truncate passages (see
-[CPU ONNX profiles](#cpu-onnx-profiles)).
+than `multilingual-e5-small` and `memtomem-embed-small`, which do not truncate
+passages and reject `0` (see [CPU ONNX profiles](#cpu-onnx-profiles)).
 
 The ONNX CPU memory arena changes allocator reuse only, so toggling it does not
 change the embedding policy fingerprint and does not require re-indexing. It is

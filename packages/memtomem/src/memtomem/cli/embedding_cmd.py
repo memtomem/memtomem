@@ -73,27 +73,24 @@ def embedding_reset(mode: str, assume_yes: bool) -> None:
 
 async def _run(mode: str, *, assume_yes: bool = False) -> None:
     from memtomem.config import (
-        Mem2MemConfig,
         embedding_policy_fingerprint,
         embedding_reset_refusal,
-        load_config_d,
-        load_config_overrides,
     )
     from memtomem.config_signature import build_fresh_config
-    from memtomem.embedding.memtomem_small import selects_memtomem_small
     from memtomem.storage.sqlite_backend import SqliteBackend
 
-    cfg = Mem2MemConfig()
-    load_config_d(cfg)
+    # The load indexing uses, so a fragment is judged against the selected model's
+    # chunk budget. Without profile validation: this command repairs a store, and
+    # ``require_reembedding`` checks the profile where a reset depends on it.
     # Reporting modes must not migrate config.json just to show guidance.
     # Storage initialization is retained; these are not read-only DB queries.
-    load_config_overrides(cfg, migrate=(mode == "apply-current"))
-    if mode == "apply-current" and selects_memtomem_small(cfg.embedding):
-        # As indexing loads it: ``require_reembedding`` judges the chunk settings too,
-        # and the loaders above drop a fragment that fits only this model's budget.
+    try:
         cfg = build_fresh_config(
-            migrate=False, strict_overrides=False, quiet=True, validate_profile=False
+            migrate=(mode == "apply-current"), strict_overrides=False, validate_profile=False
         )
+    except RuntimeError as exc:
+        # ``expand_setting_path``: an unknown ``~user``. It names the setting.
+        raise click.ClickException(str(exc)) from exc
 
     if mode == "apply-current":
         # Before the store is opened: opening can already record the policy of
