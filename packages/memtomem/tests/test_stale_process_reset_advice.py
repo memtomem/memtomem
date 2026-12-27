@@ -308,14 +308,22 @@ class TestProvenance:
 
     @from_open
     async def test_a_failed_stamp_read_undoes_the_reset(self, opened):
-        """The read sits inside the reset's transaction, so its failure rolls back."""
+        """The read after the new stamp sits inside the transaction, so its failure rolls back.
+
+        The first read only checks for a stale process, before anything changes (#4465).
+        """
         _, storage = opened
         before = await storage.read_embedding_stamp_fresh()
+        real = storage._read_stamp_rows
+        reads = []
 
-        def fail(_db):
-            raise sqlite3.OperationalError("disk I/O error")
+        def fail_the_second(db):
+            reads.append(real(db))
+            if len(reads) == 2:
+                raise sqlite3.OperationalError("disk I/O error")
+            return reads[-1]
 
-        storage._read_stamp_rows = fail  # type: ignore[method-assign]
+        storage._read_stamp_rows = fail_the_second  # type: ignore[method-assign]
         with pytest.raises(sqlite3.OperationalError):
             await storage.reset_embedding_meta(
                 dimension=THIRD.dimension,
@@ -325,6 +333,8 @@ class TestProvenance:
             )
         del storage._read_stamp_rows
 
+        assert len(reads) == 2
+        assert reads[1]["embedding_model"] == THIRD.model  # the new stamp was there to undo
         assert await storage.read_embedding_stamp_fresh() == before
         assert before["model"] == "model-new" and before["vectors"] == 3
         assert storage._embedding_model == "model-old"

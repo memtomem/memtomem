@@ -619,7 +619,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   error and the write refusal itself. The Web UI banner says the same and hides its Reset button,
   and `GET /api/embedding-status` reports `changed_while_open`. The same holds when a mismatch that
   was there at startup is followed by another change. A mismatch that is still the one found at
-  startup keeps its advice. The reset itself is not refused from such a process (#4465).
+  startup keeps its advice. A reset from such a process is refused and changes nothing (#4465): the
+  store is checked under the write lock, also when no write was refused before.
 
 - **A configured path with an unknown `~user` is reported with its setting (#4421).** `mm init` and the
   config loader said only "Could not determine home directory." when they checked such a path. For

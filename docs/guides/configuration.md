@@ -591,10 +591,10 @@ an object, and leaves the file as it is. See [Saving over a broken file](#saving
 A process that was already running when another process changed the store's embedding settings
 finds out in one of two ways. A search that is checked against the store says so in its own
 notice. A refused vector write is recorded: from then on the process's status, indexing and
-banner messages say the stored settings changed while it was running. Do not reset from that
-process: a reset applies the settings it is running with and deletes the vectors built since. Run
-`uv run mm embedding-reset` in a shell to see the stored settings next to the configuration, make
-them agree, and restart that process.
+banner messages say the stored settings changed while it was running. A reset from that process
+is refused and changes nothing, because it would apply the settings it is running with and delete
+the vectors built since. Run `uv run mm embedding-reset` in a shell to see the stored settings next
+to the configuration, make them agree, and restart that process.
 
 To resolve it, pick **one** of:
 
@@ -697,8 +697,8 @@ To resolve it, pick **one** of:
 > - If it is embedding a file, it holds that file's lock. `mm index --force`
 >   gives up on the file after 10 seconds, indexes the others and exits with
 >   status 1. Run it again once the process has stopped.
-> - A reset started from it switches the store back to the old model and
->   deletes the new vectors.
+> - A reset started from it is refused, because it would switch the store back
+>   to the old model and delete the new vectors.
 
 `mem_status` emits a `warnings[]` array entry with this schema when a
 mismatch is detected:
