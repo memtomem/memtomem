@@ -4728,5 +4728,75 @@ class TestPrefixIndexNoticeDocs:
         )
 
 
+def test_the_tokenizer_mismatch_points_at_a_heading_that_exists() -> None:
+    from memtomem.server.tools import status_config
+
+    storage = types.SimpleNamespace(fts_tokenizer_effective="unicode61")
+    warning = status_config._keyword_index_tokenizer_warning(
+        "unicode61", storage, frozenset({"kiwipiepy"})
+    )
+    assert warning is not None
+    assert warning["doc"] == "docs/guides/configuration.md#rebuild-the-keyword-index"
+    section = _read(_CONFIGURATION_GUIDE).split("\n### Rebuild the keyword index\n", 1)[1]
+    assert f"`{warning['kind']}`" in section.split("\n## ", 1)[0]
+
+
 async def _async_true() -> bool:
     return True
+
+
+# ── ``mm context sync`` examples name the kinds they push (#4499) ─────────────
+
+# These options qualify an artifact push, and only ``--include`` selects one.
+_SYNC_ARTIFACT_OPTIONS = {"--scope", "--label", "--runtime", "--force-unsafe"}
+
+
+def _sync_examples_missing_include(text: str) -> list[str]:
+    """Code units in Markdown *text* that run such a sync without ``--include``."""
+    missing = []
+    for _, unit in _markdown_code_units(text):
+        for line in unit.splitlines():
+            _, found, arguments = line.partition("context sync")
+            options = {word.partition("=")[0] for word in arguments.split()}
+            if found and options & _SYNC_ARTIFACT_OPTIONS and "--include" not in options:
+                missing.append(line.strip())
+    return missing
+
+
+@pytest.mark.parametrize(
+    ("text", "missing"),
+    [
+        ("run `mm context sync --scope user`", ["mm context sync --scope user"]),
+        ("run `mm context\nsync --label v1`", ["mm context sync --label v1"]),
+        (
+            "```bash\nmm context sync --scope user\nmm context sync --include=agents\n```",
+            ["mm context sync --scope user"],
+        ),
+        (
+            "```bash\nmm context sync \\\n  --runtime claude\n```",
+            ["mm context sync --runtime claude"],
+        ),
+        ("```bash\nmm context sync \\\n  --include=agents --scope user\n```", []),
+        ("`mm context sync --scope user --include agents`", []),
+        ("`mm context sync` without `--label`", []),
+        ("```bash\nmm context sync --all-projects --yes\n```", []),
+    ],
+)
+def test_sync_example_scan(text: str, missing: list[str]) -> None:
+    assert [" ".join(line.split()) for line in _sync_examples_missing_include(text)] == missing
+
+
+def test_sync_examples_with_artifact_options_name_the_kinds() -> None:
+    """Without ``--include`` a sync pushes no artifact and regenerates CLAUDE.md etc."""
+    found = {
+        (path.relative_to(_REPO_ROOT).as_posix(), example)
+        for path in _tracked_markdown()
+        if path != _REPO_ROOT / "CHANGELOG.md"
+        for example in _sync_examples_missing_include(_read(path))
+    }
+    # A table cell that names the option, not a command to run. Subtracted, not expected:
+    # without Git metadata ``_tracked_markdown()`` leaves the ADRs out.
+    found.discard(
+        ("docs/adr/0011-canonical-artifact-scope-hierarchy.md", "mm context sync --scope=...")
+    )
+    assert not found

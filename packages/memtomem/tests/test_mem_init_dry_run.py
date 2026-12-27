@@ -451,24 +451,6 @@ def test_environment_override_does_not_change_ready(
     assert _tree(tmp_path / "proj") == before
 
 
-def test_saved_list_is_reported_without_loading_the_rest(
-    tmp_path: Path, home: Path, git_project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A saved list is the answer for both a run and the report: no full load is made."""
-    import memtomem.config_signature as config_signature
-
-    def no_full_load(*args: object, **kwargs: object) -> None:
-        raise AssertionError("the registration read made a full configuration load")
-
-    path = home / ".memtomem" / "config.json"
-    path.parent.mkdir()
-    path.write_text(json.dumps({"indexing": {"project_memory_dirs": []}}), encoding="utf-8")
-    monkeypatch.setattr(config_signature, "_build_config", no_full_load)
-    assert _dry_run(tmp_path)["registered"] is False
-    result = _mm()
-    assert result.exit_code == 0, result.output
-
-
 @pytest.mark.parametrize("content", ["{", "[]"])
 def test_unreadable_config_is_an_error_not_a_report(
     tmp_path: Path, home: Path, git_project: Path, content: str

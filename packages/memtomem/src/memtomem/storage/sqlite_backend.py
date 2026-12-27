@@ -60,6 +60,12 @@ from memtomem.models import (
     ScopeFilter,
 )
 from memtomem.storage import fts_tokenizer as _fts
+from memtomem.storage.fts_tokenizer_record import (
+    fts_index_is_empty,
+    note_fts_rows_written,
+    read_fts_tokenizers,
+    replace_fts_tokenizers,
+)
 from memtomem.storage.sqlite_helpers import (
     decode_tags_column,
     deserialize_f32,
@@ -357,8 +363,12 @@ class SqliteBackend(
         chunk_budget_config: "IndexingConfig | None" = None,
         fts_tokenizer: str = "unicode61",
         bm25_path_fallback: bool = True,
+        rejected_embedding_config: Sequence[str] = (),
     ) -> None:
         self._config = config
+        # Files whose embedding settings were left out of the ones given here.
+        # Advice about a mismatch names them, because a reset is refused (#4458).
+        self.set_rejected_embedding_config(rejected_embedding_config)
         # This backend's FTS tokenizer, from ``search.tokenizer``. Index-time
         # and query-time tokenization have to agree per database, and the
         # backend that indexes a database is the one that queries it, so the
@@ -1689,6 +1699,7 @@ class SqliteBackend(
             # The stamp is not the one this backend opened or wrote: advice
             # built from this record names a restart, never a reset (#4444).
             "changed_while_open": self._mismatch_changed_while_open,
+            "rejected_config": list(self._rejected_embedding_config),
             "stored": {
                 "dimension": stored_dim,
                 "provider": stored_prov,
@@ -1704,6 +1715,13 @@ class SqliteBackend(
                 "max_sequence_tokens": cfg_max,
             },
         }
+
+    def set_rejected_embedding_config(self, files: Sequence[str]) -> None:
+        """Record which config files a mismatch's advice has to name.
+
+        ``mm web`` calls it again when it reloads the config under this backend.
+        """
+        self._rejected_embedding_config = tuple(files)
 
     def clear_embedding_mismatch(self) -> None:
         """Clear cached embedding mismatch flags.
@@ -1875,6 +1893,14 @@ class SqliteBackend(
             ) from exc
         self._transaction_owner = task
         try:
+            # Check under the write lock before dropping chunks_vec: if another
+            # process restamped the store after this backend opened (or after a
+            # prior reset/revert), applying this process's older config would
+            # delete the newer vectors (#4465).
+            if self._stamp_left_baseline(self._read_stamp_rows(db)):
+                raise EmbeddingPolicyChangedError.vetted(
+                    f"Embedding reset refused; nothing was changed. To fix it, {STALE_PROCESS_FIX}."
+                )
             db.execute("DROP TABLE IF EXISTS chunks_vec")
             db.execute("DROP TABLE IF EXISTS chunks_vec_info")
             self._dimension = dimension
@@ -2378,7 +2404,7 @@ class SqliteBackend(
                         for c, _ in to_update
                     ],
                 )
-                db.executemany(
+                fts_updates = db.executemany(
                     "UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?",
                     [
                         (
@@ -2389,6 +2415,13 @@ class SqliteBackend(
                         for c, rowid in to_update
                     ],
                 )
+                # Recorded before anything else can fail: inside a borrowed
+                # transaction the caller may catch a later error and commit
+                # these rows. A chunk without its sidecar row matched nothing.
+                if fts_updates.rowcount > 0:
+                    note_fts_rows_written(
+                        db, _fts.usable_tokenizer(tokenizer), index_was_empty=False
+                    )
                 vec_updates = [(c, rowid) for c, rowid in to_update if c.embedding]
                 if vec_updates and self._has_vec_table:
                     self._fence_vector_write(db)
@@ -2509,6 +2542,8 @@ class SqliteBackend(
                                 rowid_batch,
                             )
 
+                    # After the scrub above, which can remove the last row.
+                    fts_was_empty = fts_index_is_empty(db)
                     db.executemany(
                         "INSERT INTO chunks_fts(rowid, content, source_file) VALUES (?,?,?)",
                         [
@@ -2520,6 +2555,10 @@ class SqliteBackend(
                             for c in to_insert
                             if str(c.id) in new_rowid_map
                         ],
+                    )
+                    # Before the vectors, for the reason given at the update.
+                    note_fts_rows_written(
+                        db, _fts.usable_tokenizer(tokenizer), index_was_empty=fts_was_empty
                     )
                     if vec_inserts and self._has_vec_table:
                         db.executemany(
@@ -3550,6 +3589,9 @@ class SqliteBackend(
                     finally:
                         cursor.close()
                     if tokenizer == self._fts_tokenizer:
+                        replace_fts_tokenizers(
+                            conn, _fts.usable_tokenizer(tokenizer) if total else None
+                        )
                         conn.commit()
                         return total
                     conn.rollback()
@@ -3709,6 +3751,15 @@ class SqliteBackend(
         async with self._lease_read_db() as db:
             stored = await self._run_read_in_thread(db, _stored_statement)
         return stored is not None and " ".join(stored.split()) == LEGACY_CHUNKS_FTS_STORED_SQL
+
+    async def keyword_index_tokenizers(self) -> frozenset[str] | None:
+        """The tokenizers known to have written the keyword index, or ``None`` (#3404).
+
+        See :func:`read_fts_tokenizers`. Read from the store on every call:
+        another process can change it.
+        """
+        async with self._lease_read_db() as db:
+            return await self._run_read_in_thread(db, read_fts_tokenizers)
 
     async def get_dense_coverage(self, project_context_root: Path | None = None) -> dict[str, int]:
         """Return dense-vector coverage: ``{"total": N, "with_dense": M}``.

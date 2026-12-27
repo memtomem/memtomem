@@ -190,6 +190,14 @@ def test_offline_never_goes_online(tmp_path, pins, hub, monkeypatch) -> None:
     assert hub == [True]
 
 
+def test_a_directory_in_place_of_a_file_is_not_downloaded_again(tmp_path, pins, hub) -> None:
+    _write(_snapshot_dir(tmp_path), {k: v for k, v in pins.items() if k != _FILES[0]})
+    (_snapshot_dir(tmp_path) / _FILES[0]).mkdir(parents=True)
+    with pytest.raises(OSError, match="not a regular file"):
+        eg.embeddinggemma2_snapshot(tmp_path)
+    assert hub == [True]
+
+
 @pytest.mark.parametrize("corrupted", _FILES)
 def test_a_corrupted_file_is_refused(tmp_path, pins, hub, corrupted) -> None:
     _write(_snapshot_dir(tmp_path), {**pins, corrupted: b"something else"})

@@ -3824,6 +3824,7 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
     """
     from memtomem._file_access import expand_setting_path
     from memtomem.embedding.aliases import resolve_embedder_id
+    from memtomem.embedding.memtomem_small import check_local_files
     from memtomem.embedding.profiles import (
         artifact_manifest,
         is_tokenizer_identifier,
@@ -3839,6 +3840,8 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
             resolve_embedder_id(cfg.embedding.model),
             cfg.embedding.onnx_variant,
         )
+    if not artifact or expand_setting_path("embedding.onnx_artifact_path", artifact).is_absolute():
+        check_local_files(cfg.embedding)
     if not cfg.indexing.hard_max_chunk_tokens:
         return
     if onnx and 0 < cfg.embedding.max_sequence_tokens < cfg.indexing.chunk_model_tokens:
