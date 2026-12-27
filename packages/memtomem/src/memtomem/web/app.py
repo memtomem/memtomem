@@ -821,6 +821,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "file_watcher_started",
                 "file_watcher_resume_blocked",
                 "config_signature",
+                "config_reload_generation",
                 "last_reload_error",
             ):
                 if hasattr(app.state, name):
