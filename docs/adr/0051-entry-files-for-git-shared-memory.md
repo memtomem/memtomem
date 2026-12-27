@@ -34,11 +34,17 @@ digits, chosen once per operation before the target is resolved, so a namespace 
 This is the name ADR-0043 already decodes for a share copy, so a rebuild restores the namespace in released versions
 too, with the limits a day file's name has today (long or unusual namespaces do not decode). The write refuses a file
 that exists, and never appends to one. A batch creates one file per item: when several items shared a file,
-two people changing different items merged into garbled or doubled text. An entry file therefore holds one entry. A batch
-that fails removes the files it created, so the caller sees all or nothing. A process that dies halfway cannot do that.
-Repeating the call with the same idempotency key finds the files that were written and completes the rest **in
-the cases tested**; a review found others where it does not, and that part is under decision. Do not rely on it. **Without a key, an interrupted batch leaves a visible part of itself.** An explicit `file=` for `project_shared` is
-refused: two writers naming one file is the conflict this layout removes.
+two people changing different items merged into garbled or doubled text. An entry file therefore holds one entry.
+
+**Nothing is undone.** Every item of a batch is written as one `mem_add`, with that call's own checks under its own lock.
+An item that fails leaves the others saved, and the result lists which items were saved, which were written but not
+indexed, and which were not saved and why. Input that can be judged before the first write (a secret, an open code fence, the
+retired line) still refuses the whole batch. With an idempotency key each item has its own ledger key: a digest of the caller's
+key, the project, the namespace argument, the item's place and its content. So a repeat skips what was saved, and
+another batch under the same key is another write. An earlier design undid a failed batch and let a repeat adopt the files of an
+interrupted one. Reviews kept finding cases where it removed or adopted a file that was not its own, so it was dropped.
+
+An explicit `file=` for `project_shared` is refused: two writers naming one file is the conflict this layout removes.
 
 ### 2. A change retires the old file
 
@@ -64,8 +70,9 @@ So in an opted-in repository:
 - **Delete** writes the line. When the chunk was only part of a long memory, the rest first goes to a new entry file, as
   an edit's text does.
 - **Edit** writes the file's whole edited text to a new entry file and indexes it, then writes the line to the old one.
-  The new file records the old one's token in its header (`> replaces: <token>`), and keeps when the entry was created
-  and who wrote it even if the edit replaced the header.
+  The new file keeps when the entry was created and who wrote it even if the edit replaced the header. Before the old
+  file changes, the new one is read back and flushed to disk. When a step fails, both files stay and the answer names
+  them; no file is removed.
 - **An entry file that holds the line, anywhere in it, is retired** and indexes to no chunks. This applies only to a
   file with an entry-file name in an opted-in `project_shared` tier. Every index pass and check takes its chunks from one
   function, so the rule is there; other readers work from stored chunks. For such a file the index receipt includes that the
@@ -76,8 +83,8 @@ So in an opted-in repository:
 - **A retired file is left as git merged it.** Rewriting it to the line alone would change files in a checkout whose
   owner did not ask for it.
 
-Two concurrent edits both survive as two memories that name the same `replaces` token, which is how a reader can tell. An
-edit wins over a concurrent delete.
+Two concurrent edits both survive as two memories with the same creation time and author. An edit wins over a concurrent
+delete.
 
 Removing old retired files is a later, separate command.
 
@@ -126,12 +133,19 @@ never wrong text. To have fewer of them:
   revert, or a merge commit. Reverting an add or an edit whose memory was edited or deleted later is a conflict, because
   the commit's file is a retired line by then. So is reverting an add or an edit on one branch while another branch changes the
   memory. Reverting one of two concurrent edits brings the original text back beside
-  the other edit.
+  the other edit. Reverting one of two deletes of the same memory brings it back, although the other delete stands.
 - **`git revert` on a branch that was already squash-merged takes nothing back.** The revert removes files that the merge base
   never had, so to git the branch has not changed, and merging it again keeps the memories, without a word. This is how git
   treats every file, and memtomem has no part in it. A delete made through memtomem on that branch does stay made (§2), and
   so does a revert of the squash commit itself.
-
+- **Do not rebase a branch that holds a `git revert` of a memory change until it has landed; use merge.** A rebase replays
+  commits one by one, and can then drop text or bring old text back without a conflict. Both cases are pinned by tests:
+  - A branch holds a commit, its revert and the revert of that, and is squash-merged. A later rebase skips the commits whose
+    change the main branch already has and replays the revert alone, so the text is gone.
+    `git rebase --reapply-cherry-picks` avoids this one only.
+  - You change a memory and revert that change, and a teammate edited or deleted the same memory. A rebase over their
+    commit replays the revert, which restores the original text. Merging first does not help when the branch is
+    rebased later, because the rebase drops the merge.
 - **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not
   there.
 - **Cherry-picking a change that both branches made is an empty pick.** Two deletes of one memory are the same change, and

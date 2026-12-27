@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,6 @@ from memtomem.memory_scope import (
     RETIRED_ENTRY_LINE,
     day_file_declaration,
     is_entry_file,
-    parse_entry_file,
 )
 from memtomem.server.context import AppContext
 from memtomem.tools import entry_replacement as entry_replacement_module
@@ -87,11 +87,7 @@ async def test_an_edit_goes_to_a_new_file_and_retires_the_old_one(opted_in, surf
     assert old.read_bytes() == RETIRED
     (new,) = set(_memories(opted_in.tier)) - {old}
     assert is_entry_file(new) and day_file_declaration(new) == ("shared:proj", True)
-    token = parse_entry_file(old).token  # type: ignore[union-attr]
-    created = next(line for line in before.splitlines() if line.startswith("> created:"))
-    assert new.read_text(encoding="utf-8") == before.replace(BODY, EDITED).replace(
-        created, f"{created}\n> replaces: {token}"
-    )
+    assert new.read_text(encoding="utf-8") == before.replace(BODY, EDITED)
     storage = opted_in.comp.storage
     assert await storage.list_chunks_by_source(old) == []
     (row,) = await storage.list_chunks_by_source(new)
@@ -113,9 +109,7 @@ async def test_the_edited_entry_can_be_edited_again(opted_in, surface):  # noqa:
     ok, answer = await _edit(opted_in, chunk, "third text", surface)
     assert ok, answer
     (third,) = set(_memories(opted_in.tier)) - {first, second}
-    text = third.read_text(encoding="utf-8")
-    assert text.count("> replaces:") == 1
-    assert f"> replaces: {parse_entry_file(second).token}" in text  # type: ignore[union-attr]
+    assert third.read_text(encoding="utf-8").count("> created:") == 1
     assert first.read_bytes() == second.read_bytes() == RETIRED
 
 
@@ -151,15 +145,21 @@ async def test_deleting_part_of_a_long_memory_moves_the_rest(opted_in, surface):
     assert path.read_bytes() == RETIRED
     (new,) = set(_memories(opted_in.tier)) - {path}
     text = new.read_text(encoding="utf-8")
-    assert f"> replaces: {parse_entry_file(path).token}" in text  # type: ignore[union-attr]
     assert "Paragraph 0." in text and chunks[1].content.strip() not in text
     rows = await opted_in.comp.storage.list_chunks_by_source(new)
     assert len(rows) >= len(chunks) - 1
 
 
+def _only_starts(*args, **_kw):
+    """The disk fills up after the first bytes of a new file."""
+    args[0].write_bytes(args[1][0].encode()[:20])
+    raise OSError("disk full")
+
+
 @surfaces
-@pytest.mark.parametrize("fails", ["index_new", "retire"])
-async def test_a_partial_delete_that_fails_leaves_the_memory_whole(opted_in, surface, fails):  # noqa: F811
+@pytest.mark.parametrize("fails", ["index_new", "index_new_quietly", "retire", "partly written"])
+async def test_a_partial_delete_that_fails_keeps_both_texts(opted_in, surface, fails):  # noqa: F811
+    """Nothing is undone: both files stay, and the answer names them."""
     path, chunks = await _long(opted_in, surface)
     before = path.read_bytes()
     engine = opted_in.comp.index_engine
@@ -168,7 +168,10 @@ async def test_a_partial_delete_that_fails_leaves_the_memory_whole(opted_in, sur
     async def _index(target, **kw):
         if fails == "index_new" and Path(target) != path:
             raise RuntimeError("no index for the new file")
-        return await index_file(target, **kw)
+        stats = await index_file(target, **kw)
+        if fails == "index_new_quietly" and Path(target) != path:
+            return dataclasses.replace(stats, errors=("embedding failed",))
+        return stats
 
     def _refuse(*_a, **_k):
         raise SourceRemovedError("the old file is gone")
@@ -176,10 +179,38 @@ async def test_a_partial_delete_that_fails_leaves_the_memory_whole(opted_in, sur
     opted_in.monkeypatch.setattr(engine, "index_file", _index)
     if fails == "retire":
         opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _refuse)
+    if fails == "partly written":
+        opted_in.monkeypatch.setattr(entry_replacement_module, "append_blocks", _only_starts)
     ok, answer = await _delete(opted_in, chunks[1], surface)
-    if surface == "mcp" or fails == "index_new":
-        assert not ok, answer
-    assert _memories(opted_in.tier) == [path] and path.read_bytes() == before
+    assert not ok and "entry_replacement_incomplete" in answer, answer
+    (new,) = set(_memories(opted_in.tier)) - {path}
+    assert path.read_bytes() == before
+    assert str(path) in answer and str(new) in answer
+    if fails != "partly written":
+        text = new.read_text(encoding="utf-8")
+        assert "Paragraph 5." in text and chunks[1].content.strip() not in text
+        assert "Do not repeat the delete" in answer
+
+
+@surfaces
+@pytest.mark.parametrize("lost", ["removed", "cut"])
+async def test_the_old_text_stays_when_the_new_file_does_not_hold_it(opted_in, surface, lost):  # noqa: F811
+    """Between the two steps somebody else can still touch the new file."""
+    old, chunk = await _added(opted_in)
+    before = old.read_bytes()
+    index_file = opted_in.comp.index_engine.index_file
+
+    async def _index(path, **kw):
+        stats = await index_file(path, **kw)
+        if Path(path) != old:
+            Path(path).unlink() if lost == "removed" else Path(path).write_text("short")
+        return stats
+
+    opted_in.monkeypatch.setattr(opted_in.comp.index_engine, "index_file", _index)
+    ok, answer = await _edit(opted_in, chunk, EDITED, surface)
+    assert not ok and f"{old} keeps the earlier text" in answer, answer
+    assert "was saved" not in answer
+    assert old.read_bytes() == before
 
 
 @surfaces
@@ -224,7 +255,8 @@ async def test_an_unusable_marker_refuses_both_changes(opted_in, surface):  # no
 
 @surfaces
 @pytest.mark.parametrize(
-    "fails", ["create", "index_new", "index_new_quietly", "empty", "index_old"]
+    "fails",
+    ["create", "partly written", "index_new", "index_new_quietly", "empty", "index_old"],
 )
 async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
     old, chunk = await _added(opted_in)
@@ -242,8 +274,6 @@ async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
             raise RuntimeError("no index for the old file")
         stats = await index_file(path, **kw)
         if fails == "index_new_quietly" and new:
-            import dataclasses
-
             return dataclasses.replace(stats, errors=("embedding failed",))
         return stats
 
@@ -256,6 +286,8 @@ async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
 
     if fails == "create":
         opted_in.monkeypatch.setattr(entry_replacement_module, "append_blocks", _refuse)
+    elif fails == "partly written":
+        opted_in.monkeypatch.setattr(entry_replacement_module, "append_blocks", _only_starts)
     elif fails == "empty":
         opted_in.monkeypatch.setattr(entry_replacement_module, "rewrite_whole_file", _refuse)
 
@@ -268,6 +300,9 @@ async def test_no_failure_loses_text(opted_in, surface, fails):  # noqa: F811
         assert new == set() and "nothing was changed" in answer
         return
     (path,) = new
+    if fails == "partly written":
+        assert str(path) in answer and str(old) in answer and "Delete" in answer, answer
+        return
     assert EDITED in path.read_text(encoding="utf-8")
     for said in (str(path), str(old), "Do not repeat the edit"):
         assert said in answer, answer
@@ -300,7 +335,11 @@ async def test_an_edit_the_guard_refuses_writes_no_file(opted_in, surface):  # n
     hit = privacy.scan("AKIA" + "ABCDEFGHIJKLMNOP")
     real = privacy.scan
     opted_in.monkeypatch.setattr(
-        privacy, "scan", lambda text, **kw: hit if "> replaces:" in text else real(text, **kw)
+        privacy,
+        "scan",
+        lambda text, **kw: (
+            hit if "Line three" in text and "> created:" in text else real(text, **kw)
+        ),
     )
     ok, answer = await _edit(opted_in, chunk, EDITED, surface)
     assert not ok, answer
@@ -309,7 +348,6 @@ async def test_an_edit_the_guard_refuses_writes_no_file(opted_in, surface):  # n
 
 # ── the header line ──────────────────────────────────────────────────────
 
-T = "0123456789ab"
 WHEN = "> created: 2026-01-02T03:04:05+00:00"
 OLD = f"""\n## Old title\n\n{WHEN}\n> tags: ["a", "author:Jay"]\n\nold body\n"""
 
@@ -319,46 +357,42 @@ OLD = f"""\n## Old title\n\n{WHEN}\n> tags: ["a", "author:Jay"]\n\nold body\n"""
     [
         (
             OLD.replace("old body", "new body"),
-            f"""\n## Old title\n\n{WHEN}\n> replaces: {T}\n> tags: ["a", "author:Jay"]\n\nnew body\n""",
-        ),
-        (
-            OLD.replace(WHEN, f"{WHEN}\n> replaces: ffffffffffff"),
-            OLD.replace(WHEN, f"{WHEN}\n> replaces: {T}"),
+            f"""\n## Old title\n\n{WHEN}\n> tags: ["a", "author:Jay"]\n\nnew body\n""",
         ),
         # The heading and header were replaced by the edit.
         (
             "## A\n\nbody\n",
-            f"""## A\n\n{WHEN}\n> replaces: {T}\n> tags: ["author:Jay"]\n\nbody\n""",
+            f"""## A\n\n{WHEN}\n> tags: ["author:Jay"]\n\nbody\n""",
         ),
         # A quotation is text, whatever it says.
         (
-            "## A\n\n> replaces: the old way\n\nbody\n",
-            f"""## A\n\n{WHEN}\n> replaces: {T}\n> tags: ["author:Jay"]\n\n> replaces: the old way\n\nbody\n""",
+            "## A\n\n> replaces: 0123456789ab\n\nbody\n",
+            f"""## A\n\n{WHEN}\n> tags: ["author:Jay"]\n\n> replaces: 0123456789ab\n\nbody\n""",
         ),
         # The opening was deleted, and the heading with it.
         (
             "the rest\n",
-            f"""## Old title\n\n{WHEN}\n> replaces: {T}\n> tags: ["author:Jay"]\n\nthe rest\n""",
+            f"""## Old title\n\n{WHEN}\n> tags: ["author:Jay"]\n\nthe rest\n""",
         ),
         # Somebody added frontmatter by hand; it stays first.
         (
             f"---\ntags: [x]\n---\n{OLD}",
-            f"---\ntags: [x]\n---\n{OLD}".replace(WHEN, f"{WHEN}\n> replaces: {T}"),
+            f"---\ntags: [x]\n---\n{OLD}",
         ),
         # An author the edit names is the caller's.
         (
             f"""## A\n\n{WHEN}\n> tags: ["author:Kim"]\n\nbody\n""",
-            f"""## A\n\n{WHEN}\n> replaces: {T}\n> tags: ["author:Kim"]\n\nbody\n""",
+            f"""## A\n\n{WHEN}\n> tags: ["author:Kim"]\n\nbody\n""",
         ),
     ],
 )
 def test_the_header_of_a_successor(edited, expected):
-    assert successor_text(edited, OLD, T, "author:Jay") == expected
+    assert successor_text(edited, OLD, "author:Jay") == expected
 
 
 def test_a_successor_without_a_known_author_names_none():
     old = OLD.replace('\n> tags: ["a", "author:Jay"]', "")
-    assert successor_text(old, old, T, None) == old.replace(WHEN, f"{WHEN}\n> replaces: {T}")
+    assert successor_text(old, old, None) == old
 
 
 # ── two clones ───────────────────────────────────────────────────────────
@@ -486,9 +520,6 @@ async def test_two_clones_merge_without_a_conflict(clones, how, ann_does, bob_do
     said = ["Line 3 ", "from ann", "from bob", "as ann says", "as bob says"]
     assert [phrase for phrase in said if phrase in text] == kept
     assert "<<<<" not in text
-    if (ann_does, bob_does) == ("edit", "edit"):
-        (first,) = [f for f in _memories(ann.tier) if f.read_bytes() == RETIRED]
-        assert text.count(f"> replaces: {parse_entry_file(first).token}") == 2  # type: ignore[union-attr]
 
     # And the merged tree indexes to exactly those memories.
     await ann.comp.index_engine.index_path(ann.tier)
@@ -648,7 +679,7 @@ async def test_the_line_is_ordinary_text_anywhere_else(opted_in):  # noqa: F811
     engine = opted_in.comp.index_engine
     held = f"## A\n\nold text\n{RETIRED_ENTRY_LINE}\nmore\n"
     day = _today()
-    entry = f"{day}/{day}-{T}.md"
+    entry = f"{day}/{day}-0123456789ab.md"
     (opted_in.root / ".memtomem" / "memories.local").mkdir()
     local = opted_in.root / ".memtomem" / "memories.local"
     opted_in.comp.config.indexing.project_memory_dirs.append(local)

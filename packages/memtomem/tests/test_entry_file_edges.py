@@ -4,14 +4,13 @@
 
 from __future__ import annotations
 
-import dataclasses
 import subprocess
 from pathlib import Path
 
 import pytest
 
 import memtomem.tools.memory_writer as memory_writer
-from memtomem.memory_scope import RETIRED_ENTRY_LINE, is_entry_file, parse_entry_file
+from memtomem.memory_scope import RETIRED_ENTRY_LINE, is_entry_file
 from memtomem.tools import entry_replacement as entry_replacement_module
 from test_entry_file_changes import RETIRED, _added, _delete, _edit, _long, surfaces
 from test_entry_files import (  # noqa: F401  (fixtures)
@@ -63,11 +62,11 @@ async def test_a_tag_that_quotes_the_line_is_an_ordinary_tag(opted_in, surface):
     assert RETIRED_ENTRY_LINE in chunk.metadata.tags
 
 
-# ── only what this call created is removed ───────────────────────────────
+# ── another writer's file is left alone ───────────────────────────────
 
 
 @pytest.mark.parametrize("theirs", ["", "\n## Same"])
-async def test_a_batch_never_removes_a_file_another_writer_created(opted_in, theirs):
+async def test_a_batch_leaves_a_file_another_writer_created(opted_in, theirs):
     """It appears between the check and the exclusive create, which then refuses."""
     create = memory_writer._create_judged
     taken: list[Path] = []
@@ -80,44 +79,9 @@ async def test_a_batch_never_removes_a_file_another_writer_created(opted_in, the
 
     opted_in.monkeypatch.setattr(memory_writer, "_create_judged", _raced)
     result = await _batch_of(opted_in, "alpha", "beta")
-    assert result.startswith("Error"), result
-    assert _memories(opted_in.tier) == taken
+    assert result.startswith("Error: 1 of 2") and "Saved: [1]" in result, result
+    assert taken[0] in _memories(opted_in.tier) and len(_memories(opted_in.tier)) == 2
     assert taken[0].read_text(encoding="utf-8") == theirs
-
-
-async def test_a_batch_is_undone_whatever_line_breaks_its_text_has(opted_in):
-    index_file = opted_in.comp.index_engine.index_file
-    calls = []
-
-    async def _index(path, **kw):
-        calls.append(path)
-        if len(calls) == 2:
-            raise RuntimeError("no index")
-        return await index_file(path, **kw)
-
-    opted_in.monkeypatch.setattr(opted_in.comp.index_engine, "index_file", _index)
-    result = await _batch_of(opted_in, "one\r\ntwo\r\nthree", "beta")
-    assert "nothing was kept" in result, result
-    assert _memories(opted_in.tier) == []
-
-
-async def test_a_batch_the_index_reports_as_failed_is_undone(opted_in):
-    """The engine returns an embedding failure; it does not raise it."""
-    index_file = opted_in.comp.index_engine.index_file
-    calls = []
-
-    async def _index(path, **kw):
-        calls.append(path)
-        stats = await index_file(path, **kw)
-        failed = {"errors": ("embedding failed",), "current_files": 0}
-        return dataclasses.replace(stats, **failed) if len(calls) == 2 else stats
-
-    with opted_in.monkeypatch.context() as patch:
-        patch.setattr(opted_in.comp.index_engine, "index_file", _index)
-        result = await _batch_of(opted_in, "alpha", "beta", "gamma", key="k")
-    assert "item 2 of 3" in result and "embedding failed" in result, result
-    assert _memories(opted_in.tier) == []
-    assert not (await _batch_of(opted_in, "alpha", "beta", "gamma", key="k")).startswith("Error")
 
 
 @surfaces
@@ -137,112 +101,19 @@ async def test_a_failure_before_the_old_file_changes_restores_nothing(opted_in, 
     assert _memories(opted_in.tier) == [path]
 
 
-# ── a batch whose process died ───────────────────────────────────────────
-
-
-async def _die_during_batch(p, *texts: str, key: str, after: int) -> list[Path]:
-    """Leave what a killed process leaves: some files, and a claim nobody finishes."""
-    import asyncio
-
-    from memtomem.server.tools import memory_crud
-
-    index_file = p.comp.index_engine.index_file
-    calls = []
-
-    async def _index(path, **kw):
-        calls.append(path)
-        if len(calls) == after:
-            raise asyncio.CancelledError
-        return await index_file(path, **kw)
-
-    async def _nothing(*_a, **_k):
-        return []
-
-    with p.monkeypatch.context() as patch:
-        patch.setattr(p.comp.index_engine, "index_file", _index)
-        patch.setattr(memory_crud, "_undo_created_entries", _nothing)
-        patch.setattr(memory_crud, "_release_idempotency_claim", _nothing)
-        with pytest.raises(asyncio.CancelledError):
-            await _batch_of(p, *texts, key=key)
-    left = _memories(p.tier)
-    assert len(left) == after
-    return left
-
-
-async def test_repeating_an_interrupted_batch_finishes_it(opted_in):
-    texts = ("alpha", "beta", "gamma")
-    left = await _die_during_batch(opted_in, *texts, key="k", after=2)
-    result = await _batch_of(opted_in, *texts, key="k")
-    assert result.startswith("Batch add complete (3 entries)"), result
-    files = _memories(opted_in.tier)
-    assert len(files) == 3 and set(left) < set(files)
-    stored = sorted(
-        [c.content for f in files for c in await opted_in.comp.storage.list_chunks_by_source(f)]
-    )
-    assert stored == sorted(texts)
-    assert "idempotent replay" in await _batch_of(opted_in, *texts, key="k")
-
-
-async def test_an_entry_changed_since_the_interruption_is_not_written_again(opted_in):
-    left = await _die_during_batch(opted_in, "alpha", "beta", key="k", after=2)
-    await opted_in.comp.index_engine.index_file(left[0])
-    (chunk,) = await opted_in.comp.storage.list_chunks_by_source(left[0])
-    gone = chunk.content
-    assert (await _delete(opted_in, chunk))[0]
-    result = await _batch_of(opted_in, "alpha", "beta", key="k")
-    assert result.startswith("Batch add complete"), result
-    assert _memories(opted_in.tier) == left
-    kept = [c.content for f in left for c in await opted_in.comp.storage.list_chunks_by_source(f)]
-    assert gone not in kept and len(kept) == 1
-
-
-async def test_a_file_cut_off_by_the_interruption_is_named_not_accepted(opted_in):
-    left = await _die_during_batch(opted_in, "alpha", "beta", key="k", after=1)
-    whole = left[0].read_bytes()
-    left[0].write_bytes(whole[:-4])
-    result = await _batch_of(opted_in, "alpha", "beta", key="k")
-    assert result.startswith("Error") and str(left[0]) in result, result
-    assert _memories(opted_in.tier) == left and left[0].read_bytes() == whole[:-4]
-
-
-async def test_a_batch_still_running_elsewhere_is_not_taken_over(opted_in, monkeypatch):
-    import asyncio
-
-    from memtomem.context import _atomic
-
-    monkeypatch.setattr(_atomic, "_CRUD_SIDECAR_LOCK_BUDGET_S", 0.3)
-    index_file = opted_in.comp.index_engine.index_file
-    started, go = asyncio.Event(), asyncio.Event()
-
-    async def _slow(path, **kw):
-        started.set()
-        await go.wait()
-        return await index_file(path, **kw)
-
-    monkeypatch.setattr(opted_in.comp.index_engine, "index_file", _slow)
-    first = asyncio.create_task(_batch_of(opted_in, "alpha", "beta", key="k"))
-    await started.wait()
-    second = await _batch_of(opted_in, "alpha", "beta", key="k")
-    go.set()
-    assert "in progress" in second
-    assert (await first).startswith("Batch add complete")
-    assert len(_memories(opted_in.tier)) == 2
-
-
 # ── what an edit may not lose ────────────────────────────────────────────
 
 
 @surfaces
 async def test_an_edit_keeps_a_quotation_that_looks_like_a_header(opted_in, surface):
     path, chunk = await _added(opted_in)
-    quoted = "> replaces: the previous deployment procedure"
+    quoted = "> replaces: 0123456789ab"
     ok, answer = await _edit(opted_in, chunk, f"## New\n\n{quoted}\n\nDetails", surface)
     assert ok, answer
     (new,) = set(_memories(opted_in.tier)) - {path}
     text = new.read_text(encoding="utf-8")
     assert quoted in text and "Details" in text
-    token = parse_entry_file(path).token  # type: ignore[union-attr]
-    assert text.count(f"> replaces: {token}\n") == 1
+    assert text.count("> replaces:") == 1
 
 
 @surfaces

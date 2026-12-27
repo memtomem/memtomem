@@ -42,7 +42,6 @@ ENTRY_WRITERS = {
     # Names its own unique file and hands it to ``_mem_add_core``.
     "server/tools/consolidation.py::_consolidate_apply_held": PLUMBING,
     "server/tools/memory_crud.py::_append_entries": PLUMBING,
-    "server/tools/memory_crud.py::_save_batch_entry": PLUMBING,
     "server/tools/memory_crud.py::_mem_add_core": SHARED,
     "server/tools/memory_crud.py::_write_layout": PLUMBING,
     "server/tools/memory_crud.py::mem_batch_add": SHARED,

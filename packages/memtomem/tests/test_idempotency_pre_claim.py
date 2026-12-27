@@ -592,11 +592,9 @@ def _mentions(node: ast.AST, name: str) -> bool:
 
 
 def _hands_over(value: ast.expr | None) -> bool:
-    """``return await other(..., refused=refused)``: the rest of the call, claim included."""
+    """``return await _batch_add_entry_files(...)``: one ``_mem_add_core`` and key per entry."""
     call = value.value if isinstance(value, ast.Await) else None
-    return isinstance(call, ast.Call) and any(
-        k.arg == "refused" and _mentions(k.value, "refused") for k in call.keywords
-    )
+    return isinstance(call, ast.Call) and _mentions(call.func, "_batch_add_entry_files")
 
 
 def _unrouted_refusals(func: ast.AsyncFunctionDef) -> list[int]:
@@ -651,13 +649,15 @@ class TestPositionalGuard:
         source = inspect.getsource(memory_crud)
         assert _unrouted_refusals(_function(source, name)) == []
 
-    def test_the_batch_of_entry_files_routes_its_own_refusals(self):
+    def test_the_batch_of_entry_files_claims_only_through_the_core(self):
         """``mem_batch_add`` hands it the rest of the call (ADR-0051)."""
         func = _function(inspect.getsource(memory_crud), "_batch_add_entry_files")
         nodes = list(_own_scope(func))
-        (claim,) = [n.lineno for n in nodes if _calls_attr(n, "idempotency_claim")]
-        early = [n for n in nodes if isinstance(n, ast.Return) and n.lineno < claim]
-        assert early and all(_is_refused(n.value) for n in early)
+        assert not any(_calls_attr(n, "idempotency_claim") for n in nodes)
+        (call,) = [
+            n for n in nodes if isinstance(n, ast.Call) and _mentions(n.func, "_mem_add_core")
+        ]
+        assert "idempotency_key" in {k.arg for k in call.keywords}
 
     _WITNESS = textwrap.dedent(
         """

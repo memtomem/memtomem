@@ -1136,7 +1136,7 @@ async def delete_chunk(
                     # then raises is exactly the case the flag must cover.
                     mutation_attempted = True
                     if replacement is not None:
-                        await replacement.run(pre_image, storage)
+                        await replacement.run(pre_image)
                     else:
                         _, cancelled = await settle_thread_write(
                             "memory delete",

@@ -7,8 +7,8 @@ line (``memory_scope.RETIRED_ENTRY_LINE``), the same bytes whoever changed it an
 whether it was edited or deleted. Both sides of a merge then hold the same file.
 
 The order is what keeps the text safe. The whole new text is on disk and indexed
-before the old file loses a byte, so a failure at any point leaves the earlier
-text, the new one, or both, and never neither.
+before the old file loses a byte, and nothing here removes a file. A failure at
+any point leaves the earlier text or both, and the answer names the two files.
 """
 
 from __future__ import annotations
@@ -17,10 +17,8 @@ import asyncio
 import json
 import logging
 import os
-import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -53,8 +51,8 @@ from memtomem.tools.memory_writer import (
     PreImage,
     Rewrite,
     SourceChangedError,
-    WrittenSource,
     append_blocks,
+    append_size_refusal,
     read_bound_pre_image,
     read_for_append,
     rewrite_whole_file,
@@ -65,87 +63,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The header lines ``memory_writer`` and this module generate. Only an exact one is
-# taken for generated: a quotation the author opens with is text.
-_CREATED_RE = CREATED_LINE_RE
-_REPLACES_RE = re.compile(r"> replaces: [0-9a-f]{12}")
 _TAGS = "> tags: "
-
-
-@dataclass(frozen=True, slots=True)
-class CreatedEntry:
-    """An entry file this process created: what may be removed again, and nothing else.
-
-    ``identity`` comes off the descriptor of the exclusive create.
-    """
-
-    path: Path
-    identity: tuple[int, int] | None
-    text: str
-
-    def remove(self) -> bool:
-        """Remove the file; whether it is gone.
-
-        Only the created file, holding the bytes written to it or, after a write
-        that failed, their beginning. One somebody has replaced or added to is
-        theirs, and one the filesystem gave no identity is not provably ours.
-        """
-        try:
-            info = self.path.lstat()
-            if self.identity is None or (info.st_dev, info.st_ino) != self.identity:
-                return False
-            # As the text-mode write put it on disk.
-            written = self.text.replace("\n", os.linesep).encode("utf-8")
-            if not written.startswith(self.path.read_bytes()):
-                return False
-            self.path.unlink()
-        except FileNotFoundError:
-            return True
-        except OSError:
-            logger.warning("Could not remove the new entry file %s", self.path, exc_info=True)
-            return False
-        return True
-
-
-def is_written_entry(data: bytes, content: str, title: str | None, tags: list[str] | None) -> bool:
-    """Whether an entry file holds the entry ``append_entry`` writes for these arguments.
-
-    Its creation time, and an untitled entry's heading, are taken from the file.
-    A retired one counts: the entry was written, and changed since. The author is
-    not compared, as another setting can apply by now.
-    """
-    from memtomem.indexing.redaction_exemption import indexer_text
-    from memtomem.tools.memory_writer import _render_entry_block
-
-    text = indexer_text(data, errors="replace")
-    if holds_retired_line(text):
-        return True
-    lines = text.split("\n")
-    heading, at, end = _entry_head(lines)
-    created = next((r for r in lines[at:end] if _CREATED_RE.fullmatch(r)), None)
-    if created is None:
-        return False
-    in_file = MarkdownChunker._extract_section_blockquote_tags("\n".join(lines[at:]))[0]
-    author = author_tag_in(in_file)
-    # The caller's tags, with the author the file names in the author's place.
-    kept = [author if author_tag_in([tag]) else tag for tag in tags or []]
-    if author is not None and author not in kept:
-        kept.append(author)
-    expected = _render_entry_block(
-        content,
-        title,
-        [tag for tag in kept if tag is not None],
-        created=created.removeprefix("> created: "),
-        untitled_heading=lambda: lines[heading],
-    )
-    return indexer_text(expected.encode("utf-8", errors="replace"), errors="replace") == text
 
 
 def _entry_head(lines: list[str]) -> tuple[int, int, int]:
     """``(heading, header, end)`` rows of a file's first entry.
 
     ``heading`` is the row of its heading, or ``header`` without one. ``header``
-    to ``end`` is the generated blockquote header, empty when there is none.
+    to ``end`` is the blockquote header ``memory_writer`` generates, empty when
+    there is none: only an exact creation line opens one, so a quotation the
+    author begins with is text.
     """
 
     def past_blank(at: int) -> int:
@@ -161,31 +88,25 @@ def _entry_head(lines: list[str]) -> tuple[int, int, int]:
     if at < len(lines) and lines[at].startswith("#"):
         at = past_blank(at + 1)
     end = at
-    if at < len(lines) and (_CREATED_RE.fullmatch(lines[at]) or _REPLACES_RE.fullmatch(lines[at])):
+    if at < len(lines) and CREATED_LINE_RE.fullmatch(lines[at]):
         while end < len(lines) and lines[end].startswith(">"):
             end += 1
     return heading, at, end
 
 
-def successor_text(edited: str, old: str, token: str | None, author_tag: str | None) -> str:
+def successor_text(edited: str, old: str, author_tag: str | None) -> str:
     """The text of the file that replaces ``old``, from the ``edited`` text of its entry.
 
     The one place a successor's header is made. It is the edited one, and always
-    says which file it replaces (``token``), when the entry was created, and who
-    wrote it: an edit that replaced the heading and header, or a delete that took
-    the lines they were on, does not change those facts. A delete that took the
-    heading gets it back, since the rest is still that memory.
+    says when the entry was created and who wrote it: an edit that replaced the
+    heading and header, or a delete that took the lines they were on, does not
+    change those facts. A delete that took the heading gets it back, since the
+    rest is still that memory. Every other line of ``edited`` is kept.
     """
     old_lines, lines = old.split("\n"), edited.split("\n")
     old_heading, old_at, old_end = _entry_head(old_lines)
     heading, at, end = _entry_head(lines)
-    header = [row for row in lines[at:end] if not _REPLACES_RE.fullmatch(row)]
-    if not any(_CREATED_RE.fullmatch(row) for row in header):
-        header[:0] = [row for row in old_lines[old_at:old_end] if _CREATED_RE.fullmatch(row)][:1]
-    if token is not None:
-        # An entry that leaves a day file replaces no file.
-        at_created = bool(header) and _CREATED_RE.fullmatch(header[0]) is not None
-        header.insert(int(at_created), f"> replaces: {token}")
+    header = lines[at:end] or old_lines[old_at:old_end][:1]
     if author_tag is not None:
         row = next((i for i, text in enumerate(header) if text.startswith(_TAGS)), None)
         tags = [] if row is None else MarkdownChunker._parse_tags_value(header[row][7:], [])
@@ -204,7 +125,7 @@ def successor_text(edited: str, old: str, token: str | None, author_tag: str | N
 
 
 class EntryReplacementIncompleteError(RewriteRefusedError):
-    """The new file holds its text, but the old file was not retired.
+    """A new file is there, whole or in part, and the old file was not retired.
 
     A ``RewriteRefusedError`` because the callers' answer is the same: the old
     file is not rolled back, which here would write to a file this edit never
@@ -233,7 +154,6 @@ class EntryReplacement:
         deletes: bool = False,
     ) -> None:
         self._deletes = deletes
-        self._written: CreatedEntry | None = None
         self._engine = index_engine
         self._source_file = source_file
         self._name = name
@@ -242,6 +162,7 @@ class EntryReplacement:
         self._chunk = chunk
         self._project_memory_dirs = project_memory_dirs
         self._base = ""
+        self._text = ""
         self._line_shift = 0
         #: The entry's place in a day file; ``None`` for a file that is one entry.
         self._span: EntrySpan | None = None
@@ -276,9 +197,7 @@ class EntryReplacement:
             return None
         if holds_retired_line(edited):
             raise RewriteRefusedError(RETIRED_LINE_REFUSAL)
-        result = successor_text(
-            edited, old, self._name.token or None, author_tag_in(self._chunk.metadata.tags)
-        )
+        result = successor_text(edited, old, author_tag_in(self._chunk.metadata.tags))
         self._line_shift = result.count("\n") - edited.count("\n")
         return result
 
@@ -287,7 +206,7 @@ class EntryReplacement:
 
         Raises:
             EntryReplacementIncompleteError: The new file is there and was not
-                indexed, so the old one keeps its text.
+                written whole or not indexed, so the old one keeps its text.
             RewriteRefusedError: The new file could not be written; nothing was.
             StaleSourceProvenanceError: The edit itself was refused; nothing was
                 written.
@@ -340,6 +259,9 @@ class EntryReplacement:
             raise RewriteRefusedError(str(exc)) from exc
         if judged.existed:
             raise RewriteRefusedError(entry_file_exists_refusal(target))
+        size = len(text.replace("\n", os.linesep).encode("utf-8"))
+        if (too_large := append_size_refusal(0, size)) is not None:
+            raise RewriteRefusedError(too_large)
         # The whole file is judged, as the index will judge it, while it is not
         # on disk yet: a git-tracked directory must not hold a refused text.
         preflight = await asyncio.to_thread(
@@ -359,31 +281,24 @@ class EntryReplacement:
         if blocker is not None:
             raise RewriteRefusedError(blocker.removeprefix("Error: "))
 
-        def _own(source: WrittenSource) -> None:
-            self._written = CreatedEntry(source.source_path, source.identity, text)
-
+        self._text = text
         try:
             appended, cancelled = await settle_thread_write(
-                "memory entry replacement",
-                append_blocks,
-                target,
-                [text],
-                judged=judged,
-                on_created=_own,
+                "memory entry replacement", append_blocks, target, [text], judged=judged
             )
-        except (SourceChangedError, UnsupportedSourceError, OSError) as exc:
-            # The old file is as it was; what may be left is part of the new one.
-            if self._written is not None and not await asyncio.to_thread(self._written.remove):
-                raise EntryReplacementIncompleteError(
-                    f"{target} could not be written completely, so nothing was changed and "
-                    f"{self._source_file} keeps the earlier text. Delete the new file."
+        except SourceChangedError as exc:
+            # The name was taken since it was read; that file is another writer's.
+            raise RewriteRefusedError(str(exc)) from exc
+        except OSError as exc:
+            if not await asyncio.to_thread(os.path.lexists, target):
+                raise RewriteRefusedError(
+                    f"{target} could not be written, so nothing was changed. Retry."
                 ) from exc
-            detail = (
-                str(exc)
-                if isinstance(exc, (SourceChangedError, UnsupportedSourceError))
-                else (f"{target} could not be written, so nothing was changed. Retry.")
-            )
-            raise RewriteRefusedError(detail) from exc
+            raise EntryReplacementIncompleteError(
+                f"entry_replacement_incomplete: {target} could not be written completely, so "
+                f"{self._source_file} keeps the earlier text and nothing was lost. Delete "
+                f"{target}, which holds a part of the text at most, and then retry."
+            ) from exc
         self.created = target
         if cancelled is not None:
             raise cancelled
@@ -401,11 +316,37 @@ class EntryReplacement:
         if self.stats.errors or not self.stats.current_files:
             raise EntryReplacementIncompleteError(self.incomplete_detail())
 
+    def _confirm_saved(self) -> None:
+        """Ask the disk, not this process, for the new text before the old one goes."""
+        from memtomem.context._atomic import fsync_dir
+        from memtomem.indexing.redaction_exemption import indexer_text
+
+        if self.created is None:
+            return
+        cause = None
+        try:
+            # Writable, because Windows flushes no other kind of handle.
+            with self.created.open("r+b") as handle:
+                whole = indexer_text(handle.read()) == indexer_text(self._text.encode("utf-8"))
+                os.fsync(handle.fileno())
+        except (OSError, UnicodeDecodeError) as exc:
+            whole, cause = False, exc
+        if not whole:
+            raise EntryReplacementIncompleteError(
+                f"entry_replacement_incomplete: {self.created} could not be confirmed to hold the "
+                f"new text, so {self._source_file} keeps the earlier text. Look at both files "
+                "before you try again."
+            ) from cause
+        for directory in (self.created.parent, self.created.parent.parent):
+            fsync_dir(directory)
+
     def retire_old(self, pre_image: PreImage) -> Rewrite:
         """Leave the constant line in an entry file, and a day file without the entry.
 
-        Refused when the file changed since it was read.
+        Refused when the file changed since it was read, or when the new file no
+        longer holds the text.
         """
+        self._confirm_saved()
 
         def _retire(text: str) -> str:
             if text != self._base:
@@ -416,52 +357,15 @@ class EntryReplacement:
 
         return rewrite_whole_file(self._source_file, pre_image.identity, _retire)
 
-    async def run(self, pre_image: PreImage, storage) -> None:
+    async def run(self, pre_image: PreImage) -> None:
         """Both steps, for a surface that re-indexes the old file itself."""
-        try:
+        with incomplete_once_created(self):
             await self.prepare(pre_image)
             _, cancelled = await settle_thread_write(
                 "memory entry replacement", self.retire_old, pre_image
             )
-        except EntryReplacementIncompleteError:
-            if await self.undo_delete(storage):
-                raise RewriteRefusedError(
-                    "The rest of the memory could not be indexed in a new file; nothing was "
-                    "deleted. Retry."
-                ) from None
-            raise
-        except Exception as exc:
-            if self.created is None or await self.undo_delete(storage):
-                raise
-            raise EntryReplacementIncompleteError(self.incomplete_detail()) from exc
         if cancelled is not None:
             raise cancelled
-
-    async def undo_delete(self, storage) -> bool:
-        """Remove the new file of a partial delete that did not finish; whether it is gone.
-
-        It holds only text the old file still has, so with the old file as it
-        was the delete has simply not happened. An edit's new file is the only
-        copy of the edited text and is never removed.
-        """
-        if not self._deletes or self._written is None:
-            return False
-        created = self._written
-
-        def _undo() -> bool:
-            from memtomem.indexing.redaction_exemption import indexer_text
-
-            try:
-                intact = indexer_text(self._source_file.read_bytes()) == self._base
-            except (OSError, UnicodeDecodeError):
-                return False
-            return intact and created.remove()
-
-        if not await asyncio.to_thread(_undo):
-            return False
-        await storage.delete_by_source(created.path)
-        self.created = self._written = None
-        return True
 
     def incomplete_detail(self) -> str:
         saved, change = (
@@ -470,8 +374,8 @@ class EntryReplacement:
         return (
             f"entry_replacement_incomplete: the {saved} was saved to {self.created}, but the "
             f"{change} did not finish, so {self._source_file} may still hold the earlier text. "
-            f"Nothing was lost. Do not repeat the {change}: run `mm index` on the new file if search "
-            "does not find it, and delete the earlier entry if it is still there."
+            f"Neither file was removed. Do not repeat the {change}: run `mm index` on the new file "
+            "if search does not find it, and delete the earlier entry if it is still there."
         )
 
     async def edited_chunk(self, storage) -> Chunk | None:

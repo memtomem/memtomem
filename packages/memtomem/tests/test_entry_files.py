@@ -289,16 +289,13 @@ async def test_a_namespace_change_under_the_lock_converges_on_one_file(opted_in,
 @every_surface
 async def test_a_file_already_at_the_name_is_not_appended_to(opted_in, surface):
     import memtomem.shared_entry as shared_entry
-    from memtomem.server.tools import memory_crud
 
     taken = opted_in.tier / _today() / f"{_today()}-{TOKEN}.md"
     taken.parent.mkdir()
     taken.write_text("someone else's\n", encoding="utf-8")
-    for module in (shared_entry, memory_crud):
-        opted_in.monkeypatch.setattr(module, "new_entry_token", lambda: TOKEN)
+    opted_in.monkeypatch.setattr(shared_entry, "new_entry_token", lambda: TOKEN)
     result = await SURFACES[surface](opted_in, "must not be appended")
-    said = "there already" if surface == "mcp_batch_add" else "already exists"
-    assert result.startswith("Error") and said in result, result
+    assert result.startswith("Error") and "already exists" in result, result
     assert taken.read_text(encoding="utf-8") == "someone else's\n"
 
 
@@ -315,6 +312,12 @@ async def _batch_of(p, *texts: str, key: str | None = None) -> str:
     )
 
 
+async def _texts(p) -> list[str]:
+    """Every indexed memory of the tier."""
+    files = _memories(p.tier)
+    return sorted([c.content for f in files for c in await p.comp.storage.list_chunks_by_source(f)])
+
+
 async def test_a_batch_is_one_file_per_entry_under_one_key(opted_in):
     result = await _batch_of(opted_in, "alpha", "", "beta", key="k")
     assert result.startswith("Batch add complete (3 entries)") and "Skipped: 1" in result
@@ -324,74 +327,177 @@ async def test_a_batch_is_one_file_per_entry_under_one_key(opted_in):
         assert str(path) in result
         text = path.read_text(encoding="utf-8")
         assert text.count("> created:") == text.count("author:Jay") == 1
-    again = await _batch_of(opted_in, "alpha", key="k")
-    assert again.startswith(result)
+    again = await _batch_of(opted_in, "alpha", "", "beta", key="k")
+    assert "idempotent replay" in again and all(str(path) in again for path in files)
     assert _memories(opted_in.tier) == files
 
 
-@pytest.mark.parametrize("fails", ["append", "partly written", "index", "cancelled"])
-async def test_a_batch_that_fails_halfway_keeps_nothing(opted_in, fails):
+@pytest.mark.parametrize(
+    "fails", ["append", "partly written", "index", "index quietly", "cancelled"]
+)
+async def test_a_batch_saves_each_item_on_its_own(opted_in, fails):
+    """A failure undoes nothing, stops no other item, and is never told as saved."""
     import asyncio
+    import dataclasses
 
     import memtomem.tools.memory_writer as memory_writer
 
     engine = opted_in.comp.index_engine
-    create, index_file = memory_writer.append_blocks, engine.index_file
+    append, index_file = memory_writer.append_entry, engine.index_file
     calls = {"append": 0, "index": 0}
 
-    def _append(path, blocks, *, judged, on_created):
+    def _append(path, content, **kw):
         calls["append"] += 1
-        if calls["append"] == 3 and fails == "partly written":
-            create(path, [blocks[0][:20]], judged=judged, on_created=on_created)
-        if calls["append"] == 3 and fails in ("append", "partly written"):
+        if calls["append"] == 2 and fails == "partly written":
+            path.write_text("## Sa", encoding="utf-8")
+        if calls["append"] == 2 and fails in ("append", "partly written"):
             raise OSError("disk full")
-        return create(path, blocks, judged=judged, on_created=on_created)
+        return append(path, content, **kw)
 
     async def _index(path, **kw):
         calls["index"] += 1
-        if calls["index"] == 3 and fails == "index":
+        if calls["index"] == 2 and fails == "index":
             raise RuntimeError("no index")
-        if calls["index"] == 3 and fails == "cancelled":
+        if calls["index"] == 2 and fails == "cancelled":
             raise asyncio.CancelledError
-        return await index_file(path, **kw)
+        stats = await index_file(path, **kw)
+        if calls["index"] == 2 and fails == "index quietly":
+            return dataclasses.replace(stats, errors=("embedding failed",), current_files=0)
+        return stats
 
+    batch = ("a", "b", "c")
     with opted_in.monkeypatch.context() as patch:
-        patch.setattr(memory_writer, "append_blocks", _append)
+        patch.setattr(memory_writer, "append_entry", _append)
         patch.setattr(engine, "index_file", _index)
         if fails == "cancelled":
             with pytest.raises(asyncio.CancelledError):
-                await _batch_of(opted_in, "a", "b", "c", "d", key="k")
+                await _batch_of(opted_in, *batch, key="k")
+            result = ""
         else:
-            result = await _batch_of(opted_in, "a", "b", "c", "d", key="k")
-            assert "item 3 of 4" in result and "nothing was kept" in result, result
-    assert _memories(opted_in.tier) == []
-    assert await opted_in.comp.storage.recall_chunks(limit=10) == []
-    # Nothing was saved, so the same key may be used again.
-    assert not (await _batch_of(opted_in, "a", "b", "c", "d", key="k")).startswith("Error")
-    assert len(_memories(opted_in.tier)) == 4
+            result = await _batch_of(opted_in, *batch, key="k")
+    left = _memories(opted_in.tier)
+    if fails == "cancelled":
+        assert len(left) == 2
+    else:
+        assert result.startswith("Error: 1 of 3 items") and "2 were" in result, result
+        said_saved = [r for r in result.splitlines() if r.startswith("- Saved:")]
+        assert [r.split()[2] for r in said_saved] == ["[0]", "[2]"]
+        (failed,) = [f for f in left if not any(str(f) in r for r in said_saved)] or [None]
+        assert (failed is None) == (fails == "append")
+        if failed is not None:
+            assert str(failed) in result
+        assert ("not confirmed as indexed: [1]" in result) == fails.startswith("index")
+
+    if fails == "partly written":
+        failed.unlink()
+    again = await _batch_of(opted_in, *batch, key="k")
+    files = _memories(opted_in.tier)
+    assert len(files) == 3 and set(files) >= set(left) - {failed if result else None}
+    written = "".join(f.read_text(encoding="utf-8") for f in files)
+    assert all(written.count(f"\n\n{text}\n") == 1 for text in batch), written
+    if fails in ("append", "partly written"):
+        assert again.startswith("Batch add complete"), again
+        assert await _texts(opted_in) == list(batch)
+    else:
+        # It is on disk, and this call does not know that it was ever indexed.
+        assert again.startswith("Error: 1 of 3 items") and "Not saved: [1]" in again, again
 
 
-async def test_a_failed_batch_names_a_file_it_may_not_remove(opted_in):
-    """A file somebody added to since is theirs."""
+async def test_batches_under_one_key_do_not_interfere(opted_in):
+    """Each item has its own key: the caller's, its place and what it says."""
+    await _batch_of(opted_in, "a", "b", key="k")
+    for texts in (("x", "b"), ("b", "a"), ("a", "b", "c"), ("a", "a")):
+        result = await _batch_of(opted_in, *texts, key="k")
+        assert result.startswith("Batch add complete"), result
+    # Only an equal item at an equal place is a repeat.
+    assert await _texts(opted_in) == ["a", "a", "b", "b", "c", "x"]
+    # And only under the same key.
+    assert (await _batch_of(opted_in, "a", key="other")).startswith("Batch add complete")
+    assert await _texts(opted_in) == ["a", "a", "a", "b", "b", "c", "x"]
+
+
+async def test_two_running_batches_under_one_key_write_no_item_twice(opted_in):
+    import asyncio
+
     engine = opted_in.comp.index_engine
     index_file = engine.index_file
-    seen: list[Path] = []
+    started, go = asyncio.Event(), asyncio.Event()
 
-    async def _index(path, **kw):
-        seen.append(Path(path))
-        if len(seen) == 2:
-            with open(seen[0], "a", encoding="utf-8") as f:
-                f.write("a teammate's line\n")
-            raise RuntimeError("no index")
+    async def _slow(path, **kw):
+        started.set()
+        await go.wait()
         return await index_file(path, **kw)
 
+    opted_in.monkeypatch.setattr(engine, "index_file", _slow)
+    first = asyncio.create_task(_batch_of(opted_in, "a", "b", key="k"))
+    await started.wait()
+    second = asyncio.create_task(_batch_of(opted_in, "a", "x", key="k"))
+    await asyncio.sleep(0.05)
+    go.set()
+    assert (await first).startswith("Batch add complete")
+    answer = await second
+    assert "Not saved: [0]" in answer and "Saved: [1]" in answer, answer
+    assert await _texts(opted_in) == ["a", "b", "x"]
+
+
+async def test_a_batch_item_is_gated_when_it_is_written(opted_in):
+    """Excluded or read-only since the batch began: the item is refused, not written."""
+    engine = opted_in.comp.index_engine
+    index_file = engine.index_file
+
+    async def _index(path, **kw):
+        stats = await index_file(path, **kw)
+        opted_in.monkeypatch.setattr(engine, "is_excluded", lambda _path: True)
+        return stats
+
     opted_in.monkeypatch.setattr(engine, "index_file", _index)
-    result = await _batch_of(opted_in, "a", "b", key="k")
-    assert result.startswith("Error") and str(seen[0]) in result and str(seen[1]) not in result
-    assert _memories(opted_in.tier) == [seen[0]]
-    opted_in.monkeypatch.setattr(engine, "index_file", index_file)
-    again = await _batch_of(opted_in, "a", "b", key="k")
-    assert str(seen[0]) in again and "not as this entry was written" in again, again
+    result = await _batch_of(opted_in, "a", "b", "c")
+    assert "Saved: [0]" in result and "Not saved: [1, 2]" in result, result
+    assert len(_memories(opted_in.tier)) == 1
+
+
+async def test_a_batch_follows_a_namespace_change_between_items(opted_in):
+    from memtomem.server.tools import memory_crud
+
+    ctx = StubCtx(AppContext.from_components(opted_in.comp))
+    app = ctx.request_context.lifespan_context
+    engine = opted_in.comp.index_engine
+    index_file = engine.index_file
+
+    async def _index(path, **kw):
+        stats = await index_file(path, **kw)
+        app.current_namespace = "bbb"
+        return stats
+
+    app.current_namespace = "aaa"
+    opted_in.monkeypatch.setattr(engine, "index_file", _index)
+    result = await memory_crud.mem_batch_add(
+        entries=[{"value": "one"}, {"value": "two"}],
+        scope="project_shared",
+        confirm_project_shared=True,
+        ctx=ctx,
+    )
+    assert "- Namespace: aaa" in result and "- Namespace: bbb" in result, result
+    assert {day_file_declaration(f) for f in _memories(opted_in.tier)} == {
+        ("aaa", True),
+        ("bbb", True),
+    }
+
+
+async def test_a_batch_records_one_guard_outcome_per_item_and_one_consent(opted_in):
+    from memtomem import privacy
+
+    consents = []
+    opted_in.monkeypatch.setattr(
+        privacy, "emit_project_shared_confirmation", lambda **kw: consents.append(kw["surface"])
+    )
+    before = privacy.snapshot()["by_tool"].get("mem_batch_add", {}).get("pass", 0)
+    alone = privacy.snapshot()["by_tool"].get("mem_add", {}).get("pass", 0)
+    await _batch_of(opted_in, "a", "b")
+    after = privacy.snapshot()["by_tool"]
+    assert after["mem_batch_add"]["pass"] == before + 2
+    assert after.get("mem_add", {}).get("pass", 0) == alone
+    assert consents == ["mem_batch_add"]
 
 
 @every_surface

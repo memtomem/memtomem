@@ -159,12 +159,10 @@ class WriteLayout:
         config: Mem2MemConfig,
         *,
         scope: str | None,
-        token: str | None = None,
     ) -> Path:
         """The default target under ``base``, judged where it resolves (#2807).
 
-        ``scope`` is ``resolve_scope_target``'s, for a day file. ``token`` names
-        another entry of the same operation.
+        ``scope`` is ``resolve_scope_target``'s, for a day file.
 
         Raises:
             MemoryScopeError: The path leads out of the tier or, for an entry
@@ -174,7 +172,7 @@ class WriteLayout:
             namespace,
             config.namespace.default_namespace,
             date_str=self.date_str,
-            token=(token or self.token) if self.entry_files else None,
+            token=self.token,
         )
         dirs = config.indexing.project_memory_dirs
         if self.entry_files:

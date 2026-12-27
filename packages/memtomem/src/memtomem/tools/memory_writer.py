@@ -421,13 +421,7 @@ def open_fence_refusal(run: str) -> str:
     )
 
 
-def append_blocks(
-    file_path: Path,
-    blocks: Sequence[str],
-    *,
-    judged: JudgedSource,
-    on_created: Callable[[WrittenSource], None] | None = None,
-) -> Appended:
+def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSource) -> Appended:
     """Append pre-formatted entry blocks to the file a preflight judged, in ONE write.
 
     All-or-nothing (issue #1573): a batch of entries is composed into a
@@ -473,10 +467,6 @@ def append_blocks(
     write is not seen. This includes a file this call created, which another
     process can link before the ``fstat``; it stays, holding none of this
     append's bytes, as it does after a size refusal on that descriptor.
-
-    ``on_created`` is told which file this call created, right after the
-    exclusive create and before anything is written to it, so a caller that
-    undoes its own write knows what is its own even when the write fails.
     """
     if not blocks:
         return Appended("", WrittenSource(judged.source_path, judged.identity))
@@ -490,13 +480,11 @@ def append_blocks(
         handle = _create_judged(judged.source_path)
     with handle:
         info = os.fstat(handle.fileno())
-        identity = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
-        if on_created is not None and not judged.existed:
-            on_created(WrittenSource(judged.source_path, identity))
         if info.st_nlink > 1:
             raise AppendHardLinkedError(hard_linked_source_detail(info.st_nlink))
         _refuse_too_large_append(info.st_size, size)
         handle.write(text)
+    identity = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
     return Appended(text, WrittenSource(judged.source_path, identity))
 
 

@@ -576,6 +576,66 @@ async def test_reverting_one_of_two_edits_brings_the_original_back_beside_the_ot
     assert await _mine(ann) == ["the memory", "the memory\nchanged by bob"]
 
 
+async def test_reverting_one_of_two_deletes_brings_the_memory_back(clones):
+    """The documented limit, after both deletes landed."""
+    ann, bob = await _entry_repo(clones)
+    _git(bob.root, "pull", "-q", str(ann.root), "main")
+    for p in (ann, bob):
+        await _index_all(p)
+        await _change(p, "the memory", "delete")
+    commit = _git(ann.root, "rev-parse", "HEAD").stdout.strip()
+    assert _combine(ann.root, bob.root, "merge")
+    assert await _mine(ann) == []
+    assert _revert(ann.root, commit)
+    assert await _mine(ann) == ["the memory"]
+
+
+PULLS = {
+    "merge": ["merge", "-q", "--no-edit"],
+    "rebase": ["rebase", "-q"],
+    "rebase, keeping picks": ["rebase", "-q", "--reapply-cherry-picks"],
+}
+
+
+@pytest.mark.parametrize("pull", list(PULLS))
+async def test_a_revert_and_its_revert_meet_the_squash_of_the_branch(clones, pull):
+    """The documented limit: a plain rebase skips the commits main has, and keeps the revert."""
+    ann, _bob = await _entry_repo(clones)
+    assert _revert(ann.root)
+    assert _revert(ann.root)
+    _git(ann.root, "branch", "feature")
+    _git(ann.root, "reset", "-q", "--hard", "HEAD~3")
+    _git(ann.root, "merge", "-q", "--squash", "feature")
+    _git(ann.root, "commit", "-qm", "squash")
+    assert await _mine(ann) == ["the memory"]
+    _git(ann.root, "checkout", "-q", "feature")
+    done = _git(ann.root, *PULLS[pull], "main", check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert await _mine(ann) == ([] if pull == "rebase" else ["the memory"])
+
+
+@pytest.mark.parametrize("pull", [*PULLS, "merge, then rebase"])
+@pytest.mark.parametrize("theirs", ["edit", "delete"])
+async def test_a_reverted_change_meets_a_teammates_change(clones, pull, theirs):
+    """The documented limit: any rebase replays the revert over the teammate's change.
+
+    One after a merge does too, because it drops the merge.
+    """
+    ann, bob = await _entry_repo(clones)
+    _git(bob.root, "pull", "-q", str(ann.root), "main")
+    for p in (ann, bob):
+        await _index_all(p)
+    await _change(ann, "the memory", "edit")
+    assert _revert(ann.root)
+    await _change(bob, "the memory", theirs)
+    _git(ann.root, "fetch", "-q", str(bob.root), "+main:bob")
+    for step in pull.split(", then ") if pull not in PULLS else [pull]:
+        done = _git(ann.root, *PULLS[step], "bob", check=False)
+        assert done.returncode == 0, done.stdout + done.stderr
+    kept = ["the memory\nchanged by bob"] if theirs == "edit" else []
+    assert await _mine(ann) == ([] if pull == "merge" else ["the memory"]) + kept
+
+
 # ── a teammate on a version that does not know the layout ────────────────
 
 OLDER = "a03fb638c"

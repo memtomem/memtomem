@@ -57,7 +57,11 @@ Each save creates its own file, such as `.memtomem/memories/2026-12-27/2026-12-2
 and a batch creates one file for each of its entries. Leave out `--file`, `file=` or `file`: a write
 to a named file is refused here.
 
-After `git pull`, index what arrived. A running memtomem server that watches the directory does
+**If your branch holds a `git revert` of a memory change, do not rebase it until it has landed.** Pull with a merge
+(`git pull --no-rebase`). A rebase can [drop a memory or bring old text back](#merge-a-branch-that-holds-a-revert)
+without a conflict.
+
+After a pull, index what arrived. A running memtomem server that watches the directory does
 this itself; otherwise:
 
 ```bash
@@ -67,6 +71,14 @@ mm index .memtomem/memories
 **When the setup itself arrives with a pull**, run that command once even if a server is watching. No
 memory file changed, so the server has nothing to notice, and memories that were replaced before the pull
 can still be found. `mm mem init --scope project_shared` prints the command too.
+
+### Several agents in one checkout
+
+Each agent session starts its own memtomem server, and each of those servers indexes everything a pull brings. For a pull
+of 1,000 files with 10 agents we measured 71.5 s of CPU time with separate servers and 9.2 s with one shared server.
+So when several agents work in one checkout, start them with `--shared`. Read
+[the shared server's guide](shared-daemon.md) first: it is opt-in, does not work on Windows, and searches are slower while
+the shared server runs a long index.
 
 ### Who wrote it
 
@@ -88,7 +100,7 @@ where they are.
 | On two branches | After the merge |
 |---|---|
 | Both add a memory | Both are there |
-| Both edit the same memory | Both edited versions are there. Each has `> replaces: <token>` in its header, with the same token: the last part of the old file's name. Keep the right one and delete the other. |
+| Both edit the same memory | Both edited versions are there. They have the same creation time and author. Keep the right one and delete the other. |
 | One edits, one deletes | The edited version is there |
 | Both delete it | It is gone |
 
@@ -96,17 +108,34 @@ This holds for `git merge`, `git rebase`, `git merge --squash` and `git cherry-p
 every row with each of them. When both branches deleted the same memory, a cherry-picked delete has nothing
 left to change, and Git asks what to do: `git cherry-pick --skip` drops it.
 
-If an edit stops halfway, the message names the file that holds the edited text and the file that
-may still hold the earlier one. The edited text is saved, so do not send the edit again: delete the
-entry you do not want.
+If an edit, or a delete of one part, stops halfway, nothing is undone. The message names the file that holds the new
+text and the file that may still hold the earlier one. Do not send the change again: delete the entry you do
+not want. If the new file could not be written completely, the message says so and the earlier text is unchanged.
 
-A batch that fails is undone as a whole. If its process is killed halfway, what was saved stays. Check what
-is there before you send it again, with or without an `idempotency_key`.
+### Saving several at once
+
+`mem_batch_add` saves its items one by one here, and a failure undoes nothing. The result has a line for each outcome:
+
+| In the result | What to do |
+|---|---|
+| `Saved: [0] <file>` | Nothing. The number is the item's place in the batch, from 0. |
+| `Written, but not confirmed as indexed: [1] <file>` | The text is in that file. Do not send it again; run `mm index` on the file. |
+| `Not saved: [2]: <reason>` | Fix the cause and send this item again. |
+
+If any item is not saved and indexed, the result begins with `Error:`. A batch with a secret, an open code fence or the
+line that marks a replaced file in any item is refused before anything is written.
+
+With an `idempotency_key` you can send the same batch again: what is saved already is not saved twice, for 24 hours. An item
+whose save was interrupted is reported as not saved and is not written again under that key. Look for it with `mm index` and a
+search, and if it is not there, send it alone with a new key. Another batch may use the same key, because an item
+counts as repeated only at the same place with the same content.
+
+Everywhere else (a repository without this setup, and the `user` and `project_local` tiers) a batch is still all or nothing.
 
 ### Undoing with git revert
 
 `git revert` of a commit that saved, edited or deleted a memory works, and so does reverting that revert or a
-merge commit. Index afterwards. Three cases need care:
+merge commit. Index afterwards. Four cases need care:
 
 - **The branch was already squash-merged.** Reverting the commit on that branch and merging it again takes nothing
   back, and Git does not say so. Revert the squash commit on the main branch, or delete the memories with
@@ -115,6 +144,23 @@ merge commit. Index afterwards. Three cases need care:
   edit or delete the memory as it is now.
 - **Two people had edited it, and you revert one edit.** The original comes back beside the other edit. Delete
   the one you do not want.
+- **Two people had deleted it, and you revert one delete.** The memory comes back, although the other delete stands. Delete it again
+  if it should be gone.
+
+### Merge a branch that holds a revert
+
+**Do not rebase a branch that holds a `git revert` of a memory change until it has landed; use merge.** A rebase replays your
+commits one by one, and two things can then go wrong, sometimes without a conflict:
+
+- **The branch holds a commit, its revert and the revert of that, was squash-merged, and you rebase it later.** Git skips
+  the commits whose change is on the main branch already and applies the revert alone, so the memory disappears.
+  `git rebase --reapply-cherry-picks` avoids this, but not the next one.
+- **You changed a memory and reverted your change, and a teammate edited or deleted the same memory.** When you rebase over
+  their commit, your revert brings the original text back. Merging their commit first is not enough if you rebase
+  afterwards, because the rebase drops the merge.
+
+`git pull --no-rebase` and `git merge` avoid both, as long as the branch is not rebased later. `git config pull.rebase false`
+makes `git pull` merge in this repository on your machine.
 
 ## Day files you already have
 

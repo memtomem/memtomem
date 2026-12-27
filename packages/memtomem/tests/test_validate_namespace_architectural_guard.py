@@ -182,9 +182,7 @@ DEFERRED_NS_SURFACES: frozenset[tuple[str, str, str]] = frozenset(
         ("memory_crud.py", "_namespace_mix_refusal", "target"),
         # ADR-0051: ``mem_batch_add``'s own parts, handed the namespace it gated.
         ("memory_crud.py", "_batch_add_entry_files", "namespace"),
-        ("memory_crud.py", "_batch_tokens", "namespace"),
-        ("memory_crud.py", "_save_batch_entry", "namespace"),
-        ("memory_crud.py", "_save_batch_entry", "target"),
+        ("memory_crud.py", "_batch_item_key", "namespace"),
     }
 )
 
