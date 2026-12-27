@@ -149,16 +149,17 @@ Everywhere else (a repository without this setup, and the `user` and `project_lo
 merge commit. Index afterwards. Six cases need care:
 
 - **The branch was already squash-merged.** Reverting the commit on that branch and merging it again takes nothing
-  back, and Git does not say so. Revert the squash commit on the main branch, or delete the memories with
-  memtomem.
+  back, and Git does not say so. Delete the memories with memtomem. Reverting the squash commit on the main branch
+  works too, but only until that branch is squash-merged again.
 - **The memory changed since, or on another branch.** Git stops with a conflict, and nothing is lost. `git revert --abort`, then
   edit or delete the memory as it is now.
 - **Two people had edited it, and you revert one edit.** The original comes back beside the other edit. Delete
   the one you do not want.
 - **Two people had deleted it, and you revert one delete.** The memory comes back, although the other delete stands. Delete it again
   if it should be gone.
-- **Somebody had cherry-picked the commit you revert.** After both branches are merged, the memories of that commit are
-  still there, without a conflict. Revert it on the main branch as well, or delete the memories.
+- **Somebody had cherry-picked the commit you revert.** The memories of that commit can still be there after both
+  branches are merged, or come back when the other branch is squash-merged again. Git reports no conflict. Look for
+  them on the main branch, and delete them with memtomem: that delete stays.
 - **A memory deleted on main, whose branch was squash-merged again afterwards.** The file then holds the text and the line that hides
   it. Reverting the delete raises no conflict, and Git may say there is nothing to commit, but the memory stays hidden. `mm index`
   reports `Still holds text: 1 replaced shared memory`, and `mm mem init --scope project_shared`, run again, lists the

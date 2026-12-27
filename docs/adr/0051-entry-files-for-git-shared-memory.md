@@ -155,10 +155,12 @@ and the append is a commit of its own.
 - **`git revert` on a branch that was already squash-merged takes nothing back.** The revert removes files that the merge base
   never had, so to git the branch has not changed, and merging it again keeps the memories, without a word. This is how git
   treats every file, and memtomem has no part in it. A delete made through memtomem on that branch does stay made (§2), and
-  so does a revert of the squash commit itself.
-- **A revert on one branch does not take back a cherry-pick of the same commit on another.** When both branches are merged or
-  squash-merged, in either order, the memories of that commit stay, without a conflict: the branch with the revert has not changed any
-  file, so to git only the other one did. Measured with plain git 2.54. When the branches land by rebase, the revert wins instead.
+  so does a revert of the squash commit itself, until that branch is squash-merged again: then the memories come back, also when the
+  branch pulled main first.
+- **A revert may not take back a cherry-pick of the same commit on another branch.** The memories of that commit can stay when both
+  branches have landed, or come back when the branch with the pick is squash-merged again, always without a conflict. Measured with
+  plain git 2.54 for each way to land, in both orders: they are gone for certain only when both branches land by rebase, stay when both are
+  merged or squash-merged, and otherwise it depends on the order. A delete made through memtomem on main stays made in all of them.
 - **A reverted delete can stay hidden after a second squash merge.** A branch is squash-merged, its memory is deleted on main,
   and the branch is squash-merged again. The file then holds the line and the text. Reverting the delete raises no conflict,
   because the text is there already, but the line stays and the memory stays hidden. `mm index` counts such a file
