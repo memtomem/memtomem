@@ -82,7 +82,12 @@ def test_an_empty_store_stamped_for_the_model_is_restamped(home: Path) -> None:
 def printed_commands(output: str) -> list[list[str]]:
     """The arguments of each command printed for turning semantic search on."""
     lines = output.split("run these in order", 1)[1].splitlines()[1:]
-    return [shlex.split(line)[1:] for line in lines if line.startswith("    mm ")]
+    # A shell on Windows keeps the backslashes of a path without quotes.
+    return [
+        [part.strip("'") for part in shlex.split(line, posix=os.name != "nt")][1:]
+        for line in lines
+        if line.startswith("    mm ")
+    ]
 
 
 @pytest.mark.parametrize("stop_after", [None, 1, 2, 3])
