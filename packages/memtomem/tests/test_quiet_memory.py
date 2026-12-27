@@ -948,6 +948,25 @@ def test_the_first_line_of_a_prompt_weighs_more_than_the_rest(tmp_path: Path) ->
     assert found[0].memory_id == "commit-0"
 
 
+@pytest.mark.parametrize(
+    ("first_line", "shown"),
+    [
+        ("어제 진행하던 일을 이어서 살펴보고 원인을 자세히 적은 다음 고쳐줘", ["commit-0"]),
+        # Words in English that no note knows still count against a match.
+        ("quokka zebra lantern biscuit walrus pelican trombone gazebo", []),
+    ],
+)
+def test_korean_words_do_not_make_a_match_with_english_notes_harder(
+    tmp_path: Path, first_line: str, shown: list[str]
+) -> None:
+    # The share of unknown words takes effect as the store grows, so there are many notes.
+    others = [{"text": f"Keep the order of part{n}", "created": _day(1)} for n in range(300)]
+    note = {"text": "Make frob_zebu skip empty rows.", "created": _day(9)}
+    store = _notes(tmp_path, note, *others)
+    found = qm.recall(store, prompt=f"{first_line}\nfrob_zebu")
+    assert [item.memory_id for item in found] == shown
+
+
 def test_a_line_counts_for_the_last_change_that_added_it(tmp_path: Path) -> None:
     lines = [f"value_{n} = compute_total(first_{n}, second_{n})" for n in range(4)]
     marks = [qm._fingerprint(line) for line in lines]

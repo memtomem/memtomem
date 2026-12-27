@@ -1297,7 +1297,9 @@ def _match_prompt(index: _Index, prompt: str) -> Tuple[Dict[int, _Tally], List[i
             tally.strong = strong.get(memory, [])
             tally.words = rare.get(memory, [])
     ranked = sorted(tallies, key=lambda memory: (-tallies[memory].order, index.age.get(memory, 0)))
-    telling = [word for word, _ in words if word not in common]
+    # Notes come from commit messages, mostly English ones: a Korean word they do not know says
+    # nothing about the subject, only about the language of the request.
+    telling = [w for w, _ in words if w not in common and not re.match(_HANGUL, w)]
     known = sum(_WORD + word in index.known for word in telling)
     share = (known + 1) / (len(telling) + 2)
     grown = index.total / (index.total + KNOWN_NOTES)
