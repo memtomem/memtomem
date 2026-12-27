@@ -542,8 +542,8 @@ that client's terms; memtomem does not control that step.
 | `MEMTOMEM_EMBEDDING__BASE_URL` | _(empty)_ | API endpoint URL (Ollama defaults to `http://localhost:11434` when unset) |
 | `MEMTOMEM_EMBEDDING__API_KEY` | _(empty)_ | API key (required for OpenAI) |
 | `MEMTOMEM_EMBEDDING__BATCH_SIZE` | `64` | Texts per embedding API call |
-| `MEMTOMEM_EMBEDDING__ONNX_BATCH_SIZE` | `8` (`4` for `multilingual-e5-small` when unset) | Texts per local FastEmbed/ONNX inference batch (runtime-mutable) |
-| `MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS` | `1024` (`multilingual-e5-small` requires `512`) | Actual-token cap per local ONNX input; `0` restores the model limit, except for `multilingual-e5-small`, which rejects it (restart required) |
+| `MEMTOMEM_EMBEDDING__ONNX_BATCH_SIZE` | `8` (`4` for `multilingual-e5-small` when unset; `memtomem-embed-small` always uses 1) | Texts per local FastEmbed/ONNX inference batch (runtime-mutable) |
+| `MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS` | `1024` (`multilingual-e5-small` and `memtomem-embed-small` require `512`) | Actual-token cap per local ONNX input; `0` restores the model limit, except for those two models, which reject it (restart required) |
 | `MEMTOMEM_EMBEDDING__ONNX_CPU_MEM_ARENA` | `false` | Cache CPU allocations for reuse; disabled by default to release peak RSS after local ONNX indexing (restart required) |
 | `MEMTOMEM_EMBEDDING__MAX_CONCURRENT_BATCHES` | `4` | Max parallel embedding requests |
 | `MEMTOMEM_EMBEDDING__THREADS` | `4` (`2` for `multilingual-e5-small` when unset) | ONNX intra-op thread cap for the local `fastembed` provider |
@@ -557,8 +557,8 @@ created before this cap was enabled, force-reindex every memory directory so
 old and new vectors use the same prefix policy. Set
 `MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS=0` before restart to retain the
 model's previous maximum context instead. This paragraph describes models other
-than `multilingual-e5-small`, which does not truncate passages (see
-[CPU ONNX profiles](#cpu-onnx-profiles)).
+than `multilingual-e5-small` and `memtomem-embed-small`, which do not truncate
+passages and reject `0` (see [CPU ONNX profiles](#cpu-onnx-profiles)).
 
 The ONNX CPU memory arena changes allocator reuse only, so toggling it does not
 change the embedding policy fingerprint and does not require re-indexing. It is
@@ -674,7 +674,8 @@ To resolve it, pick **one** of:
   without changing the runtime unless the stored policy records that same
   variant and artifact. A policy with no variant recorded counts as `fp32`.
   For `embeddinggemma-2` the whole recorded policy must match: model revision,
-  tokenizer, prompts and token cap. To
+  tokenizer, prompts and token cap. The same holds for `memtomem-embed-small`,
+  whose policy names the checksums of its files. To
   proceed, set `onnx_variant` (and its artifact path) to what the store was
   built with, or reset with `apply_current` and re-index. An empty database
   instead records the policy the revert runs. Revert also refuses when another
@@ -2226,6 +2227,13 @@ also loaded from a pinned, checksummed revision. Queries get the prefix
 `task: search result | query: ` and documents `title: none | text: `. Input over
 `max_sequence_tokens` is truncated with a warning.
 
+`memtomem-embed-small` is opt-in too (384 dimensions, 512 input tokens). It
+takes the E5 chunk budget and prefixes above, counted with its own tokenizer,
+and refuses an oversized passage the same way. It keeps the default four
+inference threads and always embeds one text per run. Its files load from
+`onnx_artifact_path` with `onnx_variant` left at its default; see
+[Embeddings](embeddings.md#onnx-local-no-server).
+
 ONNX model names are matched without regard to case, and a short alias and its
 full id (`multilingual-e5-small` and `intfloat/multilingual-e5-small`, `bge-m3`
 and `BAAI/bge-m3`) name one model. Changing only the spelling therefore keeps
@@ -2236,8 +2244,8 @@ providers receive them as written.
 | Environment variable | Default | Meaning |
 |---|---|---|
 | `MEMTOMEM_EMBEDDING__ONNX_VARIANT` | `fp32` | `fp32`, `int8-arm64`, `int8-avx2`, `int8-avx512`, or `int8-avx512-vnni`; the quantized variants are accepted for E5-small and BGE-M3 only; restart and explicit index migration required when changed |
-| `MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH` | empty | Local exported quantized artifact directory with checksummed `manifest.json`; no automatic fallback |
-| `MEMTOMEM_INDEXING__CHUNK_INPUT_PREFIX` | empty; E5 `passage: ` | Exact model-role prefix included in final input token accounting; restart required |
+| `MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH` | empty | Local exported quantized artifact directory with checksummed `manifest.json`; no automatic fallback. For `memtomem-embed-small`, the directory with its `model.onnx` and `tokenizer.json`, without a manifest |
+| `MEMTOMEM_INDEXING__CHUNK_INPUT_PREFIX` | empty; E5 and `memtomem-embed-small` `passage: ` | Exact model-role prefix included in final input token accounting; restart required |
 | `MEMTOMEM_INDEXING__INDEX_MASKING_MANIFEST_PATH` | empty (disabled) | Owner-only reviewed masking manifest for exact source paths, content SHA-256, and complete-block line spans. Changed sources or invalid manifests use the normal privacy guard; masked chunks are read-only. Does not enable automatic masking. |
 | `MEMTOMEM_INDEXING__WATCHER_DEBOUNCE_MS` | `5000` | Quiet period before automatic reindexing, 1–30000 ms |
 | `MEMTOMEM_INDEXING__WATCHER_MAX_WAIT_MS` | `30000` | Maximum event collection window, 1–30000 ms, even under continuous edits |

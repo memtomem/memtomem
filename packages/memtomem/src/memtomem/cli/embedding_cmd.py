@@ -72,20 +72,33 @@ def embedding_reset(mode: str, assume_yes: bool) -> None:
 
 
 async def _run(mode: str, *, assume_yes: bool = False) -> None:
+    from pydantic import ValidationError
+
+    from memtomem._runtime_paths import scrub_text
     from memtomem.config import (
-        Mem2MemConfig,
         embedding_policy_fingerprint,
         embedding_reset_refusal,
-        load_config_d,
-        load_config_overrides,
+        validation_error_message,
     )
+    from memtomem.config_signature import build_fresh_config
     from memtomem.storage.sqlite_backend import SqliteBackend
 
-    cfg = Mem2MemConfig()
-    load_config_d(cfg)
+    # The load indexing uses, so a fragment is judged against the selected model's
+    # chunk budget. A reset also needs the profile indexing will insist on; the
+    # reporting modes show a store whatever the profile.
     # Reporting modes must not migrate config.json just to show guidance.
     # Storage initialization is retained; these are not read-only DB queries.
-    load_config_overrides(cfg, migrate=(mode == "apply-current"))
+    try:
+        cfg = build_fresh_config(
+            migrate=(mode == "apply-current"),
+            strict_overrides=False,
+            validate_profile=(mode == "apply-current"),
+        )
+    except ValidationError as exc:
+        raise click.ClickException(scrub_text(validation_error_message(exc, fields=True))) from exc
+    except (RuntimeError, ValueError) as exc:
+        # An unknown ``~user``, or a chunk setting the model's profile refuses.
+        raise click.ClickException(scrub_text(str(exc))) from exc
 
     if mode == "apply-current":
         # Before the store is opened: opening can already record the policy of
@@ -96,6 +109,11 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
         if refusal is not None:
             raise click.ClickException(refusal)
 
+    try:
+        policy_fingerprint = embedding_policy_fingerprint(cfg.embedding)
+    except RuntimeError as exc:
+        raise click.ClickException(scrub_text(str(exc))) from exc
+
     # Relaxed mode: this CLI is explicitly the recovery tool for the
     # dim=0 / real-provider mismatch that ``create_tables`` fails-fast on.
     # Without ``strict_dim_check=False`` the user could not run
@@ -105,7 +123,7 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
         dimension=cfg.embedding.dimension,
         embedding_provider=cfg.embedding.provider,
         embedding_model=cfg.embedding.model,
-        embedding_policy_fingerprint=embedding_policy_fingerprint(cfg.embedding),
+        embedding_policy_fingerprint=policy_fingerprint,
         embedding_max_sequence_tokens=cfg.embedding.max_sequence_tokens,
         strict_dim_check=False,
         fts_tokenizer=cfg.search.tokenizer,
