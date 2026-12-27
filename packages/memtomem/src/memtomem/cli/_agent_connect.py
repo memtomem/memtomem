@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -138,6 +139,18 @@ def _write_object(path: Path, data: dict[str, Any], *, read: bytes | None) -> No
     atomic_write_bytes(path, text.encode("utf-8"), mode=mode, before_replace=unchanged)
 
 
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len(data := dict(pairs)) != len(pairs):
+        raise _UnusableFile("it names a setting twice")
+    return data
+
+
+def _finite(number: str) -> float:
+    if not math.isfinite(value := float(number)):
+        raise _UnusableFile("it holds a number that is too large")
+    return value
+
+
 def _read_object(path: Path) -> tuple[dict[str, Any], bytes | None]:
     """The JSON object in *path* and its bytes; an absent or empty file is ``{}``."""
     try:
@@ -149,7 +162,13 @@ def _read_object(path: Path) -> tuple[dict[str, Any], bytes | None]:
     if not raw.strip():
         return {}, raw
     try:
-        data = json.loads(raw.decode("utf-8"))
+        # Writing the file back must lose nothing.
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_repeats,
+            parse_float=_finite,
+            parse_constant=_finite,
+        )
     except (UnicodeDecodeError, ValueError) as exc:
         raise _UnusableFile("it is not valid JSON") from exc
     if not isinstance(data, dict):
@@ -157,17 +176,24 @@ def _read_object(path: Path) -> tuple[dict[str, Any], bytes | None]:
     return data, raw
 
 
-def _names_memtomem(name: str, entry: object) -> bool:
+def _starts_memtomem(entry: object) -> bool:
     from memtomem.cli._claude_mcp import _candidate
 
-    if name == "memtomem":
-        return True
     if not isinstance(entry, dict):
         return False
     command = entry.get("command")
     if isinstance(command, list):  # OpenCode keeps the whole argv in ``command``.
         entry = {"command": "", "args": [str(token) for token in command]}
-    return _candidate(name, entry)
+    return _candidate("", entry)
+
+
+def _is_something_else(entry: object) -> bool:
+    """Whether an entry named "memtomem" plainly is not this server."""
+    if not isinstance(entry, dict):
+        return True
+    if any(entry.get(key) for key in ("url", "serverUrl")) or _switched_off(entry):
+        return False
+    return "memtomem" not in json.dumps([entry.get("command"), entry.get("args")])
 
 
 def _switched_off(entry: object) -> bool:
@@ -178,7 +204,13 @@ def _switched_off(entry: object) -> bool:
 
 def _state_among(servers: dict[str, Any]) -> Outcome | None:
     """``already``/``failed`` when *servers* register memtomem, ``None`` when they do not."""
-    ours = {name: entry for name, entry in servers.items() if _names_memtomem(name, entry)}
+    if "memtomem" in servers and _is_something_else(servers["memtomem"]):
+        return Outcome(
+            "failed",
+            'its "memtomem" server does not start memtomem. Rename or remove it, '
+            "then run mm setup again",
+        )
+    ours = {n: e for n, e in servers.items() if n == "memtomem" or _starts_memtomem(e)}
     if not ours:
         return None
     if all(_switched_off(entry) for entry in ours.values()):
@@ -437,6 +469,7 @@ def _read_jsonc(path: Path) -> dict[str, Any]:
 
 def _connect_opencode() -> Outcome:
     servers: dict[str, Any] = {}
+    plugin_listed = False
     # OpenCode merges these files, a later one over an earlier one.
     for name in ("config.json", "opencode.json", "opencode.jsonc"):
         path = _opencode_dir() / name
@@ -449,15 +482,18 @@ def _connect_opencode() -> Outcome:
                 "Fix it, then run mm setup again",
             )
         plugins = data.get("plugin")
-        if isinstance(plugins, list) and any(
+        plugin_listed |= isinstance(plugins, list) and any(
             isinstance(plugin, str) and re.fullmatch(r"opencode-memtomem(@.*)?", plugin)
             for plugin in plugins
-        ):
-            return Outcome("already")
+        )
         found = data.get("mcp")
         for key, entry in found.items() if isinstance(found, dict) else ():
             both = isinstance(entry, dict) and isinstance(servers.get(key), dict)
             servers[key] = {**servers[key], **entry} if both else entry
+    if plugin_listed:
+        # The plugin adds its own server unless one named "memtomem" is there.
+        servers = {name: entry for name, entry in servers.items() if name == "memtomem"}
+        return _state_among(servers) or Outcome("already")
     if (state := _state_among(servers)) is not None:
         return state
     command, args, env = server_launch()
@@ -482,25 +518,25 @@ def _hermes_home() -> Path:
     return Path(custom).expanduser() if custom else Path.home() / ".hermes"
 
 
-def _hermes_registered() -> bool:
+def _hermes_state() -> Outcome | None:
     if (_hermes_home() / "plugins/memtomem").exists():
-        return True
+        return Outcome("already")
     import yaml
 
     try:
         config = yaml.safe_load((_hermes_home() / "config.yaml").read_text(encoding="utf-8"))
         servers = config["mcp_servers"]
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
-        return False
-    return isinstance(servers, dict) and any(_names_memtomem(str(k), v) for k, v in servers.items())
+        return None
+    return _state_among(servers) if isinstance(servers, dict) else None
 
 
 def _connect_hermes() -> Outcome:
-    if _hermes_registered():
-        return Outcome("already")
+    if (state := _hermes_state()) is not None:
+        return state
     install = ("hermes", "plugins", "install", "memtomem", "--enable")
     ran = _run(install, timeout=_INSTALL_TIMEOUT_S)
-    if _hermes_registered():
+    if (state := _hermes_state()) is not None and state.status == "already":
         return Outcome("connected", undo={"kind": "hermes-plugin"})
     return Outcome(
         "failed",

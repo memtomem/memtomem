@@ -175,7 +175,17 @@ def test_an_edit_saved_meanwhile_is_not_lost(
     assert path.read_bytes() == theirs
 
 
-@pytest.mark.parametrize("content", ["{broken", "[]", '{"mcpServers": []}'])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{broken",
+        "[]",
+        '{"mcpServers": []}',
+        '{"mcpServers": {"a": {"command": "x"}, "a": {"command": "y"}}}',
+        '{"timeout": 1e400}',
+        '{"timeout": Infinity}',
+    ],
+)
 def test_an_unusable_file_is_reported_and_not_touched(home: Path, content: str) -> None:
     path = home / ".cursor/mcp.json"
     path.parent.mkdir()
@@ -208,6 +218,33 @@ def test_an_existing_registration_is_kept_under_any_name(home: Path, servers: di
     assert path.read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize("entry", [None, {}, {"command": "node", "args": ["other.js"]}])
+def test_another_server_under_our_name_is_kept_but_is_not_a_connection(
+    home: Path, monkeypatch: pytest.MonkeyPatch, entry: object
+) -> None:
+    path = home / "mcp.json"
+    before = json.dumps({"mcpServers": {"memtomem": entry}})
+    path.write_text(before, encoding="utf-8")
+
+    outcome = _agent_connect._add_json_entry(path, "mcpServers", {"command": "new"})
+
+    assert outcome.status == "failed" and "does not start memtomem" in outcome.detail
+    assert path.read_text(encoding="utf-8") == before
+    _record_runs(monkeypatch, _OpenClaw({"memtomem": entry}))
+    assert _agent_connect._connect_openclaw().status == "failed"
+    (home / ".hermes").mkdir()
+    (home / ".hermes/config.yaml").write_text(
+        json.dumps({"mcp_servers": {"memtomem": entry}}), encoding="utf-8"
+    )
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert _agent_connect._connect_hermes().status == "failed"
+
+
+def test_a_server_reached_by_address_is_a_registration(home: Path) -> None:
+    servers = {"memtomem": {"url": "http://127.0.0.1:8765/mcp"}}
+    assert _agent_connect._state_among(servers) == Outcome("already")
+
+
 @pytest.mark.parametrize("switch", [{"enabled": False}, {"disabled": True}])
 def test_a_registration_that_is_switched_off_is_not_a_connection(home: Path, switch: dict) -> None:
     path = home / "mcp.json"
@@ -238,7 +275,10 @@ def test_a_linked_file_is_written_through_the_link(home: Path) -> None:
     ("name", "text"),
     [
         ("opencode.json", '{"plugin": ["opencode-memtomem@0.3.49"]}'),
-        ("opencode.jsonc", '{\n  // mine\n  "mcp": {"memtomem": {"type": "local"}}\n}'),
+        (
+            "opencode.jsonc",
+            '{\n  // mine\n  "mcp": {"memtomem": {"command": ["memtomem-server"]}}\n}',
+        ),
     ],
 )
 def test_opencode_already_connected_by_plugin_or_commented_file(
@@ -261,6 +301,19 @@ def test_an_opencode_server_switched_off_in_a_later_file_is_not_a_connection(hom
     assert _agent_connect._connect_opencode() == Outcome("already")
     (config / "opencode.jsonc").write_text(
         '{"mcp": {"memtomem": {"enabled": false}}}', encoding="utf-8"
+    )
+
+    outcome = _agent_connect._connect_opencode()
+
+    assert outcome.status == "failed" and "switched off" in outcome.detail
+
+
+def test_the_opencode_plugin_keeps_a_server_that_is_switched_off(home: Path) -> None:
+    config = home / ".config/opencode"
+    config.mkdir(parents=True)
+    (config / "opencode.json").write_text(
+        '{"plugin": ["opencode-memtomem"], "mcp": {"memtomem": {"enabled": false}}}',
+        encoding="utf-8",
     )
 
     outcome = _agent_connect._connect_opencode()
