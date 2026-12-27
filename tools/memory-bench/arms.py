@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -249,8 +250,11 @@ class Memtomem(RepoInstructions):
             kept = self.run(ctx, store, str(HERE / "memtomem_prune.py"), str(keep))
             # The model loader may print a warning after the count.
             count = int(next(x for x in reversed(kept.splitlines()) if x.strip().isdigit()))
-            # The redaction guard refuses a few records. More than that is a failed import.
-            if count < 0.98 * len(records):
+            # The redaction guard refuses some notes, as it would for a user. Any other note
+            # that is missing is a failed import.
+            log = (full / "index.log").read_text()
+            refused = re.search(r"(\d+) file\(s\) blocked by redaction guard", log)
+            if count < len(records) - int(refused[1] if refused else 0):
                 raise RuntimeError(f"only {count} of {len(records)} records were indexed")
             (store / "kept.txt").write_text(f"{count}/{len(records)}")
             (store / ".ready").touch()
