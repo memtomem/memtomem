@@ -4,7 +4,7 @@
 
 use crate::json::{Json, Reader};
 use mm_core::paths::Env;
-use mm_core::python::installed;
+use mm_core::python::{installed, is_native};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -245,7 +245,6 @@ pub fn find() -> Option<PathBuf> {
     if let Some(named) = std::env::var_os(SERVER_VARIABLE).filter(|v| !v.is_empty()) {
         return Some(named.into());
     }
-    let own = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
     let names: &[&str] = if cfg!(windows) {
         &[
             "memtomem-server.exe",
@@ -259,17 +258,8 @@ pub fn find() -> Option<PathBuf> {
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
-        .find(|p| is_program(p) && p.canonicalize().ok() != own && !is_native(p))
+        .find(|p| is_program(p) && !is_native(p))
         .or_else(|| installed(&Env::process(), "memtomem-server"))
-}
-
-/// Whether a file is a copy of this program: the installer may link or copy it to this name.
-fn is_native(path: &Path) -> bool {
-    let size = |p: &Path| p.metadata().ok().map(|m| m.len());
-    let own = std::env::current_exe().ok();
-    own.is_some_and(|own| {
-        size(&own) == size(path) && std::fs::read(&own).ok() == std::fs::read(path).ok()
-    })
 }
 
 #[cfg(unix)]

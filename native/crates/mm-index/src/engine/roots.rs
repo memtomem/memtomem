@@ -436,20 +436,7 @@ fn is_worktree(dir: &Path) -> bool {
 
 /// `_identity_match`: the directory at the root's depth is the root itself, whatever its case.
 fn same_directory(spelling: &str, root: &str, known_identity: bool) -> bool {
-    #[cfg(unix)]
-    fn identity(p: &Path) -> Option<(u64, u64)> {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
-    }
-    #[cfg(windows)]
-    fn identity(p: &Path) -> Option<(u64, u64)> {
-        // Stable Rust reads no file index here. The canonical spelling has one case, so its
-        // hash stands for the directory.
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        std::fs::canonicalize(p).ok()?.hash(&mut hasher);
-        Some((1, hasher.finish() | 1))
-    }
+    let identity = |p: &Path| mm_core::files::stat_identity(p).ok();
     let root = Path::new(root);
     let Some(own) = identity(root) else {
         return false;

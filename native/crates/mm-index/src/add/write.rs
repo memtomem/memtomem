@@ -815,10 +815,7 @@ impl Adder<'_> {
             AppendError::Open(e) => Halt::NeedsPython(e.to_string()),
             AppendError::Write(e) => Halt::Fail(Failed::Raised {
                 class: "OSError".into(),
-                message: match e.raw_os_error() {
-                    Some(n) => format!("[Errno {n}] {}", mm_core::error::strerror(&e)),
-                    None => e.to_string(),
-                },
+                message: mm_core::error::io_error_text(&e),
             }),
         }
     }
@@ -913,5 +910,15 @@ pub(super) fn fault(step: &str) {
     if named("_MM_ADD_PAUSE_AT") {
         // SAFETY: stops this process until it is continued; no memory is involved.
         unsafe { libc::raise(libc::SIGSTOP) };
+    }
+    // There is no such signal: this waits for as long as the file it makes is there.
+    #[cfg(windows)]
+    if named("_MM_ADD_PAUSE_AT")
+        && let Some(at) = std::env::var_os("_MM_ADD_PAUSE_FILE")
+    {
+        let _ = std::fs::write(&at, "");
+        while Path::new(&at).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

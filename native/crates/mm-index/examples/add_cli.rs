@@ -1,7 +1,7 @@
 //! `mm add` and `mem_add` with a deterministic embedder, for tests/parity-add/run.py.
 //!
 //! `add ARGS` is the command, and `@add JSON` one tool call. MM_TEST_NOW_US and MM_TEST_UNIQUE
-//! fix the clock and the UUID of an entry. `@edit`, `@delete` and `@batch_add` are the other tools.
+//! fix the clock and the UUID of an entry. `-` reads the JSON from stdin. `@edit`, `@delete` and `@batch_add` are the other tools.
 
 use mm_core::config::Config;
 use mm_core::embed::{Embedder, EmbeddingIdentity};
@@ -232,7 +232,11 @@ fn main() {
             })
         }
         Some((first, rest)) if first.starts_with('@') && rest.len() == 1 => {
-            match call(first, &rest[0]) {
+            let given = match rest[0].as_str() {
+                "-" => std::io::read_to_string(std::io::stdin()).unwrap_or_default(),
+                given => given.to_owned(),
+            };
+            match call(first, &given) {
                 Ok(reply) => {
                     println!("{}", serde_json::json!({ "reply": reply }));
                     0

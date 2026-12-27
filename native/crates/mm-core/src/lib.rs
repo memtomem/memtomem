@@ -2,6 +2,7 @@
 pub mod config;
 pub mod embed;
 pub mod error;
+pub mod files;
 pub mod filter;
 pub mod instance;
 pub mod isotime;
@@ -9,6 +10,7 @@ pub mod labels;
 pub mod masking;
 pub mod model;
 pub mod names;
+pub mod ntpath;
 pub mod paths;
 pub mod project_context;
 pub mod py;

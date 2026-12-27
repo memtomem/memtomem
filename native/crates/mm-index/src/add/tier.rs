@@ -7,6 +7,7 @@ use super::Halt;
 use crate::engine::roots::{tier_is_relinked, unicode};
 use mm_core::config::IndexingConfig;
 use mm_core::error::{CoreError, Result as CoreResult};
+use mm_core::files::identity_at;
 use mm_core::paths::{Env, expanduser_in, py_path, resolve};
 use mm_core::project_context::{classify_scope, resolve_project_memory_dirs};
 use mm_core::py;
@@ -81,20 +82,9 @@ fn has_tier_marker(parts: &[String]) -> bool {
     (3..parts.len()).any(|i| leaf_tier(&parts[i]).is_some() && parts[i - 1] == MARKER)
 }
 
-#[cfg(unix)]
-fn identity(found: &std::fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    (found.ino() != 0).then(|| (found.dev(), found.ino()))
-}
-
-#[cfg(not(unix))]
-fn identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
-    None
-}
-
 /// `_same_directory`: `None` where the filesystem proves neither answer.
 fn same_directory(a: &Path, b: &Path) -> Option<bool> {
-    let look = |p: &Path| match std::fs::metadata(p) {
+    let look = |p: &Path| match identity_at(p, true) {
         Ok(found) => Ok(Some(found)),
         Err(e)
             if matches!(
@@ -108,7 +98,7 @@ fn same_directory(a: &Path, b: &Path) -> Option<bool> {
     };
     match (look(a).ok()?, look(b).ok()?) {
         (None, None) => None,
-        (Some(a), Some(b)) => Some(identity(&a)? == identity(&b)?),
+        (Some(a), Some(b)) => Some(a? == b?),
         _ => Some(false),
     }
 }

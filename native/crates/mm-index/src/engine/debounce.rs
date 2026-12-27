@@ -258,7 +258,7 @@ fn load(path: &Path) -> Res<Entries> {
         Ok(bytes) => bytes,
         Err(e) if mm_core::paths::means_absent(&e) => return Ok(Vec::new()),
         Err(e) => {
-            let text = mm_core::error::os_error_text(&e, path);
+            let text = mm_core::error::open_error_text(&e, path);
             return error(
                 ErrorKind::Unreadable,
                 format!("debounce queue {shown} is unreadable: {text}"),
@@ -348,7 +348,7 @@ fn save(path: &Path, entries: &Entries) -> Res<()> {
     let written = write_private(&temp, &text).and_then(|()| std::fs::rename(&temp, path));
     written.or_else(|e| {
         let _ = std::fs::remove_file(&temp);
-        let text = mm_core::error::os_error_text(&e, path);
+        let text = mm_core::error::open_error_text(&e, path);
         error(
             ErrorKind::Unreadable,
             format!("debounce queue {} not saved: {text}", path.display()),
@@ -383,7 +383,7 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 /// `f` on the entries under the lock; they are saved if it says so.
 fn locked<T>(path: &Path, f: impl FnOnce(&mut Entries) -> Res<(T, bool)>) -> Res<T> {
     let _lock = queue_lock(path).or_else(|e| {
-        let text = mm_core::error::os_error_text(&e, path);
+        let text = mm_core::error::open_error_text(&e, path);
         error(
             ErrorKind::Unreadable,
             format!("debounce queue {} not locked: {text}", path.display()),

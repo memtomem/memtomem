@@ -25,7 +25,7 @@ pub use migrate::{Lock, lock, portable, provider_dirs, write_json};
 pub use profiles::embedding_policy_fingerprint;
 pub use schema::*;
 
-use crate::error::{Class, CoreError, Result, os_error_text, strerror};
+use crate::error::{Class, CoreError, Result, io_strerror, open_error_text};
 use crate::paths::{Env, expanduser_in, means_absent, stat_if_present};
 use crate::py;
 use crate::pyjson::{self, JsonError, Val, get, rule_dict, set};
@@ -289,7 +289,7 @@ impl Snapshot {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                let failed = FileError::Os(strerror(&error), os_error_text(&error, path));
+                let failed = FileError::Os(io_strerror(&error), open_error_text(&error, path));
                 return Ok(Snapshot {
                     path: shown,
                     data: Err(failed),

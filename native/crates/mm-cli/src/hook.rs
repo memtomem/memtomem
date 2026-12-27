@@ -294,7 +294,6 @@ mod tests {
     use super::indexed_path;
 
     #[test]
-    #[cfg(unix)]
     fn a_path_is_judged_by_its_suffix_and_its_directories() {
         for (raw, kept) in [
             ("/a/b.md", Some("/a/b.md")),
@@ -309,7 +308,8 @@ mod tests {
             (" ", None),
             ("rel/x.toml", Some("rel/x.toml")),
         ] {
-            assert_eq!(indexed_path(raw).as_deref(), kept, "{raw}");
+            let kept = kept.map(|kept| kept.replace('/', std::path::MAIN_SEPARATOR_STR));
+            assert_eq!(indexed_path(raw), kept, "{raw}");
         }
     }
 }

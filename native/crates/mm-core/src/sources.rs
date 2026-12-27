@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::isotime::{IsoDateTime, utc_isoformat};
 use crate::paths::{self, expanduser, fold_path_form, is_link_loop, py_path};
+use crate::py;
 
 /// `norm_path(Path(path))`: the key a source is stored under.
 pub fn norm_path(path: &str) -> String {
@@ -22,7 +23,7 @@ fn resolve(path: &str) -> Option<String> {
 }
 
 fn absolute(path: &str) -> Option<String> {
-    std::path::absolute(path).ok().map(text)
+    paths::absolute(path).ok()
 }
 
 fn parts(path: &str) -> impl Iterator<Item = &str> {
@@ -50,7 +51,7 @@ pub fn is_within(path: &str, root: &str) -> bool {
 
 fn same_part(a: &str, b: &str) -> bool {
     if cfg!(windows) {
-        a.to_lowercase() == b.to_lowercase()
+        py::lower(a) == py::lower(b)
     } else {
         a == b
     }
@@ -61,8 +62,8 @@ fn resolve_up_to_loop_once(path: &str) -> String {
     let Some(absolute) = absolute(path) else {
         return path.to_owned();
     };
-    let names: Vec<&str> = parts(&absolute).collect();
-    let mut cur = std::path::MAIN_SEPARATOR_STR.to_owned();
+    let mut cur = paths::anchor(&absolute);
+    let names: Vec<&str> = parts(absolute.get(cur.len()..).unwrap_or_default()).collect();
     for (idx, part) in names.iter().enumerate() {
         let candidate = joined(&cur, &[part]);
         if *part != ".." && is_link_loop(Path::new(&candidate)) {
@@ -92,12 +93,20 @@ fn resolve_up_to_loop_once(path: &str) -> String {
     cur
 }
 
+/// Windows answers for a name below a loop that there is no such file.
+fn leads_through_a_loop(path: &Path) -> bool {
+    is_link_loop(path)
+        || cfg!(windows)
+            && std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && path.ancestors().skip(1).any(is_link_loop)
+}
+
 /// `_comparison_path`: `path` as an exclusion root or a source is compared.
 pub fn comparison_path(path: &str) -> String {
     let path = py_path(path);
     let p = expanduser(Path::new(&path)).map_or(path, text);
     let resolved = match resolve(&p) {
-        Some(resolved) if is_link_loop(Path::new(&resolved)) => resolve_up_to_loop_once(&p),
+        Some(resolved) if leads_through_a_loop(Path::new(&resolved)) => resolve_up_to_loop_once(&p),
         Some(resolved) => resolved,
         None => absolute(&p).unwrap_or(p),
     };
@@ -147,7 +156,7 @@ enum Glob {
 pub fn fnmatch(name: &str, pattern: &str) -> bool {
     let normcase = |s: &str| -> Vec<char> {
         if cfg!(windows) {
-            s.replace('/', "\\").to_lowercase().chars().collect()
+            crate::ntpath::normcase(s).chars().collect()
         } else {
             s.chars().collect()
         }

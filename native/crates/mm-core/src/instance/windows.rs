@@ -1,5 +1,6 @@
 //! Files, locks and process identity on Windows, where a terminating process gets no signal.
 
+use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -12,8 +13,10 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, FILETIME, HANDLE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo,
-    GetFileInformationByHandleEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_INFO, FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -29,19 +32,18 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub fn runtime_dir() -> io::Result<PathBuf> {
     let mut raw = ptr::null_mut();
     // SAFETY: `raw` receives a string that CoTaskMemFree releases, also on failure.
-    let path = unsafe {
+    let (path, code) = unsafe {
         let code = SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut raw);
         let found = (code == 0 && !raw.is_null()).then(|| {
             let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
-            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
-                raw, len,
-            )))
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len)))
         });
         CoTaskMemFree(raw.cast());
-        found
+        (found, code)
     };
+    let failed = || format!("SHGetKnownFolderPath(FOLDERID_LocalAppData) failed: 0x{code:08x}");
     path.map(|p| p.join("Temp").join("memtomem-0"))
-        .ok_or_else(|| io::Error::other("the LocalAppData folder could not be found"))
+        .ok_or_else(|| io::Error::other(failed()))
 }
 
 pub fn legacy_runtime_dirs() -> Vec<PathBuf> {
@@ -92,18 +94,64 @@ pub fn try_lock(file: &File, shared: bool) -> io::Result<bool> {
     }
 }
 
-/// `(st_dev, st_ino)` as `os.stat` reports them.
-pub fn identity(path: &Path, follow: bool) -> io::Result<(u64, u128)> {
+/// Gives up what [`try_lock`] took for itself alone.
+pub fn unlock(file: &File) {
+    let mut overlapped = OVERLAPPED::default();
+    // SAFETY: as in `try_lock`.
+    unsafe { UnlockFileEx(file.as_raw_handle(), 0, 0x1_0000, 0, &mut overlapped) };
+}
+
+fn handle_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut found = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for the call, which fills the structure.
+    match unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(found),
+    }
+}
+
+/// `st_nlink`.
+pub fn names(file: &File) -> io::Result<u64> {
+    Ok(handle_information(file)?.nNumberOfLinks.into())
+}
+
+/// A device, such as the one a reserved name opens, has no metadata to ask for.
+pub fn is_regular(file: &File) -> io::Result<bool> {
+    // SAFETY: the handle is open for the call.
+    let kind = unsafe { GetFileType(file.as_raw_handle()) };
+    Ok(kind == FILE_TYPE_DISK && file.metadata()?.is_file())
+}
+
+/// `GetFinalPathNameByHandleW` with the form of name that `realpath` starts from.
+pub fn final_path(file: &File) -> io::Result<OsString> {
+    let mut text = [0u16; 32768];
+    // SAFETY: the buffer is as long as the length passed with it.
+    let len = unsafe {
+        let size = text.len() as u32;
+        GetFinalPathNameByHandleW(file.as_raw_handle(), text.as_mut_ptr(), size, 0)
+    };
+    match text.get(..len as usize) {
+        Some(text) if len > 0 => Ok(OsString::from_wide(text)),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// What `path` leads to, a directory included, opened to be asked about.
+pub fn open_to_ask(path: &Path, follow: bool) -> io::Result<File> {
     let link = if follow {
         0
     } else {
         FILE_FLAG_OPEN_REPARSE_POINT
     };
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | link)
-        .open(path)?;
-    file_identity(&file)
+        .open(path)
+}
+
+/// `(st_dev, st_ino)` as `os.stat` reports them.
+pub fn identity(path: &Path, follow: bool) -> io::Result<(u64, u128)> {
+    file_identity(&open_to_ask(path, follow)?)
 }
 
 pub fn file_identity(file: &File) -> io::Result<(u64, u128)> {
@@ -118,7 +166,10 @@ pub fn file_identity(file: &File) -> io::Result<(u64, u128)> {
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        // A volume without long numbers.
+        let found = handle_information(file)?;
+        let number = u64::from(found.nFileIndexHigh) << 32 | u64::from(found.nFileIndexLow);
+        return Ok((found.dwVolumeSerialNumber.into(), number.into()));
     }
     Ok((
         info.VolumeSerialNumber,
@@ -189,18 +240,7 @@ pub fn is_running(pid: u32) -> Option<bool> {
 }
 
 pub fn link_count(path: &Path) -> io::Result<u64> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let file = File::open(path)?;
-    // SAFETY: the structure is plain data that the call fills.
-    unsafe {
-        let mut found: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(file.as_raw_handle(), &mut found) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(found.nNumberOfLinks.into())
-    }
+    names(&File::open(path)?)
 }
 
 pub fn process_birth(pid: u32) -> Option<String> {

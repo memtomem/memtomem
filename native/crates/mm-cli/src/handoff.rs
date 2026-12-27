@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mm_core::paths::Env;
-use mm_core::python::installed;
+use mm_core::python::{installed, is_native};
 
 /// Names the Python `mm` to use.
 const CHOICE: &str = "MEMTOMEM_PYTHON_MM";
@@ -39,7 +39,8 @@ pub fn is_program(path: &Path) -> bool {
     found.is_file() && runs
 }
 
-/// The first `mm` or `memtomem` on `PATH` that is not a native program we came through.
+/// The first `mm` or `memtomem` on `PATH` that is neither a copy of this program nor a native one
+/// that we came through.
 fn on_path(passed: &[PathBuf]) -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
         &["mm.exe", "memtomem.exe"]
@@ -49,7 +50,8 @@ fn on_path(passed: &[PathBuf]) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
         .filter(|path| is_program(path))
-        .find(|path| std::fs::canonicalize(path).is_ok_and(|path| !passed.contains(&path)))
+        .filter(|path| std::fs::canonicalize(path).is_ok_and(|path| !passed.contains(&path)))
+        .find(|path| !is_native(path))
 }
 
 /// The Python `mm` of this machine.

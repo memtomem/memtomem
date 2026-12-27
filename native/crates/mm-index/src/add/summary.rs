@@ -6,6 +6,7 @@ use super::tier::Tiers;
 use super::{Adder, Halt};
 use crate::engine::{RunOptions, Written, namespace::Request};
 use crate::privacy::{Decision, enforce_write_guard};
+use mm_core::files::{Identity, identity};
 use mm_core::isotime::utc_isoformat_seconds;
 use mm_core::py;
 use std::io::{self, Write};
@@ -45,7 +46,7 @@ fn render(summary: &Summary, ended_at: &str) -> String {
 }
 
 /// `atomic_write_bytes`: a new file takes the place of whatever is at `path`.
-fn replace(path: &Path, data: &[u8], unique: &str) -> io::Result<Option<(u64, u64)>> {
+fn replace(path: &Path, data: &[u8], unique: &str) -> io::Result<Option<Identity>> {
     let parent = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -57,20 +58,13 @@ fn replace(path: &Path, data: &[u8], unique: &str) -> io::Result<Option<(u64, u6
     let mut file = options.open(&aside)?;
     let written = file.write_all(data).and_then(|()| file.sync_all());
     let placed = written
-        .and_then(|()| file.metadata())
+        .and_then(|()| identity(&file))
         .and_then(|found| std::fs::rename(&aside, path).map(|()| found));
     if placed.is_err() {
         // The first failure is the one to report.
         let _ = std::fs::remove_file(&aside);
     }
-    #[cfg(unix)]
-    let identity = |found: std::fs::Metadata| {
-        use std::os::unix::fs::MetadataExt;
-        Some((found.dev(), found.ino()))
-    };
-    #[cfg(not(unix))]
-    let identity = |_: std::fs::Metadata| None;
-    placed.map(identity)
+    placed
 }
 
 impl Adder<'_> {

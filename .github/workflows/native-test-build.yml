@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: native-test-build
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   mac:
@@ -141,8 +141,10 @@ jobs:
           $bin = "$env:LOCALAPPDATA\Programs\memtomem"; $env:Path = "$bin;$env:Path"
           $ErrorActionPreference = 'Continue'
           mm search 'memtomem installed' --format json; "search exit $LASTEXITCODE"
-          mm add 'The canary window is forty minutes'; "add exit $LASTEXITCODE"
-          mm doctor --claude-mcp; "doctor exit $LASTEXITCODE"
+          mm add 'The canary window is forty minutes'; if ($LASTEXITCODE) { throw "add: $LASTEXITCODE" }
+          $found = mm search 'canary window' --format json; if (-not ("$found" -match 'forty minutes')) { throw 'the added memory was not found' }
+          'added and found'
+          mm doctor --claude-mcp; if ($LASTEXITCODE) { throw "doctor: $LASTEXITCODE" }
           claude mcp list; codex mcp list
           mm setup --undo; "undo exit $LASTEXITCODE"
           & ([scriptblock]::Create((Get-Content -Raw native\install\install.ps1))) --uninstall

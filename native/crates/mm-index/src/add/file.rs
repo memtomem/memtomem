@@ -4,13 +4,13 @@
 //! descriptor and no link is followed, so a path replaced meanwhile is refused, not written
 //! through. The append is one `write` of the whole entry.
 
-// Where the write is left to Python, most of what can go wrong with it has no source.
-#![cfg_attr(not(unix), allow(dead_code))]
-
-use std::path::PathBuf;
-
-/// The device and inode of a file.
-pub type Identity = (u64, u64);
+use crate::engine::locks;
+pub use mm_core::files::Identity;
+use mm_core::paths::resolve;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// `JudgedSource`: what was read before the append, and what the append may write to.
 #[derive(Debug, Clone)]
@@ -157,32 +157,112 @@ pub fn on_disk(text: &str) -> Vec<u8> {
     }
 }
 
-#[cfg(unix)]
-pub use unix::{Locked, append, in_turn, lock, lock_present, read, restore, rewrite};
+/// `_CRUD_SIDECAR_LOCK_BUDGET_S`.
+const BUDGET: Duration = Duration::from_secs(5);
 
-#[cfg(not(unix))]
-pub use elsewhere::{Locked, append, in_turn, lock, lock_present, read, restore, rewrite};
+const UNOPENED: &str = "Could not open the memory file lock safely; nothing was written.";
+const MOVED: &str = "The memory file lock could not be confirmed to be the one in the file's \
+    directory (the directory may have been replaced while waiting for it); nothing was \
+    written. Retry.";
+
+/// Callers in this process take turns without a limit, as Python's do; the time limit below
+/// is for other processes.
+fn turn(path: &Path) -> Arc<Mutex<()>> {
+    static TURNS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let turns = turns.get_or_insert_default();
+    turns.retain(|_, held| Arc::strong_count(held) > 1);
+    Arc::clone(turns.entry(path.to_owned()).or_default())
+}
+
+/// `f` while no other change of these files runs in this process. A change takes one file and
+/// no second, so taking many in their order cannot wait in a circle.
+pub fn in_turn<T>(paths: &BTreeSet<PathBuf>, f: impl FnOnce() -> T) -> T {
+    let turns: Vec<_> = paths.iter().map(|path| turn(path)).collect();
+    let _turns: Vec<_> = turns
+        .iter()
+        .map(|turn| turn.lock().unwrap_or_else(PoisonError::into_inner))
+        .collect();
+    f()
+}
+
+/// Proof that both of the file's locks are held.
+pub struct Locked(());
+
+/// The lock on `file`, once nobody else holds it.
+fn wait_for(mut file: std::fs::File, deadline: Instant) -> Result<locks::Lock, LockFailure> {
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match locks::Lock::try_new(file) {
+            Ok(Ok(held)) => return Ok(held),
+            Ok(Err(free)) => file = free,
+            Err(e) => return Err(LockFailure::Other(e.to_string())),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(LockFailure::Timeout);
+        }
+        std::thread::sleep(delay.min(left));
+        delay = (delay * 2).min(Duration::from_millis(500));
+    }
+}
+
+/// `async_memory_file_lock` around `f`, which is told whether the lock beside the file is
+/// held: there is none once the directory is gone, and none is made then. Without it `f`
+/// may not write to the file.
+pub fn lock_present<T>(path: &Path, f: impl FnOnce(bool) -> T) -> Present<T> {
+    let Ok(source) = resolve(path) else {
+        return Present::Other(format!("could not resolve {}", path.display()));
+    };
+    let turn = turn(&source);
+    let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+    let deadline = Instant::now() + BUDGET;
+    let failed = |e| match e {
+        locks::LockError::Timeout(_) => Present::Busy,
+        locks::LockError::Io(why) => Present::Other(why),
+    };
+    let _runtime = match locks::detached(&source, deadline) {
+        Ok(held) => held,
+        Err(e) => return failed(e),
+    };
+    match locks::sidecar(&locks::sidecar_path(&source), deadline) {
+        Ok(locks::Sidecar::Held(_held)) => Present::Done(f(true)),
+        Ok(_) if source.parent().is_some_and(Path::is_dir) => Present::Other(format!(
+            "the directory of {} was replaced while its lock was taken",
+            source.display()
+        )),
+        Ok(_) => Present::Done(f(false)),
+        Err(e) => failed(e),
+    }
+}
+
+#[cfg(unix)]
+pub use unix::{append, lock, read, read as read_to_rewrite, restore, rewrite};
+#[cfg(windows)]
+pub use windows::{append, lock, read, read_to_rewrite, restore, rewrite};
+
+#[cfg(windows)]
+mod windows;
 
 #[cfg(unix)]
 mod unix {
     use super::{
-        AppendError, Identity, Judged, LockFailure, MAX_BYTES, Present, ReadError, Restored,
-        RewriteError, Rewritten, hard_linked, on_disk, result_too_large, size_refusal,
-        too_large_to_rewrite,
+        AppendError, BUDGET, Identity, Judged, LockFailure, Locked, MAX_BYTES, MOVED, ReadError,
+        Restored, RewriteError, Rewritten, UNOPENED, hard_linked, on_disk, result_too_large,
+        size_refusal, too_large_to_rewrite, turn, wait_for,
     };
     use crate::add::write::fault;
     use crate::engine::locks;
     use mm_core::paths::{fold_path_form, resolve};
-    use std::collections::{BTreeSet, HashMap};
     use std::ffi::{CString, OsStr};
-    use std::fs::{File, Metadata, OpenOptions, TryLockError};
+    use std::fs::{File, Metadata, OpenOptions};
     use std::io::{self, Read, Seek, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::path::{Component, Path, PathBuf};
-    use std::sync::{Arc, Mutex, PoisonError};
-    use std::time::{Duration, Instant};
+    use std::path::{Component, Path};
+    use std::sync::PoisonError;
+    use std::time::Instant;
 
     /// Opened to be walked through, a directory needs search permission only.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -196,14 +276,6 @@ mod unix {
         target_os = "android"
     )))]
     const WALK: i32 = libc::O_RDONLY;
-
-    /// `_CRUD_SIDECAR_LOCK_BUDGET_S`.
-    const BUDGET: Duration = Duration::from_secs(5);
-
-    const UNOPENED: &str = "Could not open the memory file lock safely; nothing was written.";
-    const MOVED: &str = "The memory file lock could not be confirmed to be the one in the file's \
-        directory (the directory may have been replaced while waiting for it); nothing was \
-        written. Retry.";
 
     fn text(name: &OsStr) -> io::Result<CString> {
         CString::new(name.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
@@ -311,7 +383,7 @@ mod unix {
     }
 
     fn identity(found: &Metadata) -> Option<Identity> {
-        (found.ino() != 0).then(|| (found.dev(), found.ino()))
+        (found.ino() != 0).then(|| (found.dev(), u128::from(found.ino())))
     }
 
     /// `read_for_append` where directories can be walked.
@@ -453,30 +525,6 @@ mod unix {
         Ok(identity(&found))
     }
 
-    /// Callers in this process take turns without a limit, as Python's do; the time limit below
-    /// is for other processes.
-    fn turn(path: &Path) -> Arc<Mutex<()>> {
-        static TURNS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);
-        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-        let turns = turns.get_or_insert_default();
-        turns.retain(|_, held| Arc::strong_count(held) > 1);
-        Arc::clone(turns.entry(path.to_owned()).or_default())
-    }
-
-    /// `f` while no other change of these files runs in this process. A change takes one file and
-    /// no second, so taking many in their order cannot wait in a circle.
-    pub fn in_turn<T>(paths: &BTreeSet<PathBuf>, f: impl FnOnce() -> T) -> T {
-        let turns: Vec<_> = paths.iter().map(|path| turn(path)).collect();
-        let _turns: Vec<_> = turns
-            .iter()
-            .map(|turn| turn.lock().unwrap_or_else(PoisonError::into_inner))
-            .collect();
-        f()
-    }
-
-    /// Proof that both of the file's locks are held.
-    pub struct Locked(());
-
     /// `async_writable_memory_file_lock(path, resolved_append=True)` around `f`.
     pub fn lock<T>(path: &Path, f: impl FnOnce(&Locked) -> T) -> Result<T, LockFailure> {
         let turn = turn(path);
@@ -496,20 +544,7 @@ mod unix {
         if !held.is_file() {
             return Err(LockFailure::Refused(UNOPENED));
         }
-        let mut delay = Duration::from_millis(50);
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::Error(e)) => return Err(LockFailure::Other(e.to_string())),
-                Err(TryLockError::WouldBlock) => {}
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(LockFailure::Timeout);
-            }
-            std::thread::sleep(delay.min(left));
-            delay = (delay * 2).min(Duration::from_millis(500));
-        }
+        let _held = wait_for(file, deadline)?;
         // The directory may have been replaced while this waited: another writer would then lock
         // another file.
         let named = std::fs::symlink_metadata(&beside).ok();
@@ -521,35 +556,6 @@ mod unix {
             return Err(LockFailure::Refused(MOVED));
         }
         Ok(f(&Locked(())))
-    }
-
-    /// `async_memory_file_lock` around `f`, which is told whether the lock beside the file is
-    /// held: there is none once the directory is gone, and none is made then. Without it `f`
-    /// may not write to the file.
-    pub fn lock_present<T>(path: &Path, f: impl FnOnce(bool) -> T) -> Present<T> {
-        let Ok(source) = resolve(path) else {
-            return Present::Other(format!("could not resolve {}", path.display()));
-        };
-        let turn = turn(&source);
-        let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let deadline = Instant::now() + BUDGET;
-        let failed = |e| match e {
-            locks::LockError::Timeout(_) => Present::Busy,
-            locks::LockError::Io(why) => Present::Other(why),
-        };
-        let _runtime = match locks::detached(&source, deadline) {
-            Ok(held) => held,
-            Err(e) => return failed(e),
-        };
-        match locks::sidecar(&locks::sidecar_path(&source), deadline) {
-            Ok(locks::Sidecar::Held(_held)) => Present::Done(f(true)),
-            Ok(_) if source.parent().is_some_and(Path::is_dir) => Present::Other(format!(
-                "the directory of {} was replaced while its lock was taken",
-                source.display()
-            )),
-            Ok(_) => Present::Done(f(false)),
-            Err(e) => failed(e),
-        }
     }
 
     /// `_rewrite_in_place`: `edit` gets the text and gives the new one. The file is opened, not
@@ -640,56 +646,7 @@ mod unix {
     }
 }
 
-/// Without directory descriptors the guarantees above need another implementation. There is none
-/// yet, so the lock is refused and the caller hands the write to Python.
-#[cfg(not(unix))]
-mod elsewhere {
-    use super::{
-        AppendError, Identity, Judged, LockFailure, Present, ReadError, Restored, RewriteError,
-        Rewritten,
-    };
-    use std::collections::BTreeSet;
-    use std::path::{Path, PathBuf};
-
-    const WHY: &str = "adding an entry on this platform is not in the native program yet";
-
-    pub struct Locked(());
-
-    /// No file is changed here, so there is nobody to wait for.
-    pub fn in_turn<T>(_: &BTreeSet<PathBuf>, f: impl FnOnce() -> T) -> T {
-        f()
-    }
-
-    pub fn lock<T>(_: &Path, _: impl FnOnce(&Locked) -> T) -> Result<T, LockFailure> {
-        Err(LockFailure::Other(WHY.into()))
-    }
-
-    pub fn read(_: &Path) -> Result<Judged, ReadError> {
-        Err(ReadError::Other(std::io::Error::other(WHY)))
-    }
-
-    pub fn append(_: &Path, _: &str, _: &Judged) -> Result<Option<Identity>, AppendError> {
-        Err(AppendError::Open(std::io::Error::other(WHY)))
-    }
-
-    pub fn lock_present<T>(_: &Path, _: impl FnOnce(bool) -> T) -> Present<T> {
-        Present::Other(WHY.into())
-    }
-
-    pub fn rewrite<E>(
-        _: &Path,
-        _: Option<Identity>,
-        _: impl FnOnce(&str) -> Result<String, E>,
-    ) -> Result<Rewritten, RewriteError<E>> {
-        Err(RewriteError::Open(std::io::Error::other(WHY)))
-    }
-
-    pub fn restore(_: &Path, _: &Judged) -> Restored {
-        Restored::Failed
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod turns {
     use super::in_turn;
     use std::collections::BTreeSet;

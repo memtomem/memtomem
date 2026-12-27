@@ -3,8 +3,6 @@
 #[path = "../../mm-core/tests/common/mod.rs"]
 mod common;
 
-use std::process::Command;
-
 #[test]
 fn command_lines_end_as_python_ends_them() {
     let scratch = concat!(env!("CARGO_TARGET_TMPDIR"), "/cli-parity");
@@ -16,9 +14,9 @@ fn command_lines_end_as_python_ends_them() {
 
 #[cfg(unix)]
 mod handoff {
-    use super::Command;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     /// An empty directory with an `mm` that shows how it was called and exits with 7.
     fn stand_in(name: &str) -> PathBuf {

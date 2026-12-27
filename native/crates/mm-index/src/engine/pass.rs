@@ -13,13 +13,14 @@ use crate::privacy::{enforce_write_guard, exemption};
 use crate::text::{FileName, char_prefix, indexer_text, nfc_forms, sha256_hex};
 use crate::{dates, entities};
 use mm_core::error::{Class, CoreError, os_class_of};
+use mm_core::files::{self, Identity};
 use mm_core::labels::Labels;
 use mm_core::model::{Chunk, ChunkMetadata};
 use mm_core::paths::{means_absent, norm_path};
 use mm_core::project_context::{classify_scope, resolve_project_memory_dirs};
 use mm_core::pyjson::{Val, dumps};
 use mm_store::write::{ChunkWrite, EntityRow, HoldReason, WriteError, Writer, utc_stamp};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -191,21 +192,7 @@ fn is_missing(e: &io::Error) -> bool {
 
 /// `exc.errno` as the hold reasons spell it.
 fn errno(e: &io::Error) -> String {
-    e.raw_os_error()
-        .map_or_else(|| "None".into(), |n| n.to_string())
-}
-
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (a.dev(), a.ino()) == (b.dev(), b.ino())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        (a.creation_time(), a.file_size()) == (b.creation_time(), b.file_size())
-    }
+    mm_core::error::errno(e).map_or_else(|| "None".into(), |n| n.to_string())
 }
 
 enum Read_ {
@@ -216,17 +203,17 @@ enum Read_ {
 }
 
 /// `_read_source_bytes`: never waits on a pipe, and reads at most a byte past the limit.
-fn read_source(path: &Path, expected: Option<&Metadata>) -> io::Result<Read_> {
+fn read_source(path: &Path, expected: Option<Identity>) -> io::Result<Read_> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
     let file: File = options.open(path)?;
-    let info = file.metadata()?;
-    if !info.is_file() {
+    if !files::is_regular(&file)? {
         return Ok(Read_::NotRegular);
     }
-    if expected.is_some_and(|e| !same_file(e, &info)) {
+    let info = file.metadata()?;
+    if expected.is_some() && files::identity(&file)? != expected {
         return Ok(Read_::Relinked);
     }
     if info.len() > MAX_FILE_BYTES {
@@ -600,8 +587,13 @@ impl Engine<'_> {
                 ..FileOutcome::default()
             });
         }
-        let decided = self.decide(job)?;
         let relinked = || retry(RELINKED, "Source path changed after exclusion check; retry");
+        // What the exclusions are asked about. The read below must be of this file.
+        let looked_at = match &opened {
+            None => files::identity_at(path, true).map_err(|_| relinked())?,
+            Some(_) => None,
+        };
+        let decided = self.decide(job)?;
         if job.roots.excludes(path, &decided, job.walk_root)? {
             self.require_same_source(path, &key_of(&decided))?;
             return Ok(FileOutcome {
@@ -613,7 +605,7 @@ impl Engine<'_> {
             return Ok(too_large(&name, found.len()));
         }
         let bytes = match &opened {
-            None => read_source(path, Some(&found)),
+            None => read_source(path, looked_at),
             Some(file) => written::read(file).map(|data| match data.len() as u64 {
                 size if size > MAX_FILE_BYTES => Read_::TooLarge(size),
                 _ => Read_::Bytes(data),

@@ -15,6 +15,7 @@ use crate::engine::roots::{resolves_under, tier_is_relinked, unicode};
 use crate::engine::{RunOptions, RunStats, Written};
 use crate::privacy::{Decision, enforce_write_guard};
 use crate::text::{FileName, indexer_text, is_blank, nfc_forms, sha256_hex};
+use mm_core::error::io_error_text;
 use mm_core::model::Chunk;
 use mm_core::paths::{expanduser_in, fold_path_form, norm_path, py_path, resolve};
 use mm_core::py;
@@ -566,7 +567,7 @@ impl Adder<'_> {
                 return Err(self.undone(change, source, &judged, broken, Restored::Replaced));
             }
             Err(RewriteError::Write(e)) => {
-                let broken = Broken::raised("OSError", os_text(&e));
+                let broken = Broken::raised("OSError", io_error_text(&e));
                 let outcome = file::restore(source, &judged);
                 return Err(self.undone(change, source, &judged, broken, outcome));
             }
@@ -733,17 +734,8 @@ fn twin_of(key: &str, stored: Vec<String>) -> Option<String> {
     alike.into_iter().find(|k| entry_identity(k) == Some(own))
 }
 
-#[cfg(unix)]
 fn entry_identity(key: &str) -> Option<file::Identity> {
-    use std::os::unix::fs::MetadataExt;
-    let found = std::fs::symlink_metadata(key).ok()?;
-    (found.ino() != 0).then(|| (found.dev(), found.ino()))
-}
-
-/// A source is not rewritten there, so nothing asks.
-#[cfg(not(unix))]
-fn entry_identity(_: &str) -> Option<file::Identity> {
-    None
+    mm_core::files::identity_at(Path::new(key), false).ok()?
 }
 
 enum Unread {
@@ -755,7 +747,7 @@ enum Unread {
 
 /// `read_bound_pre_image`.
 fn read_bound(key: &Path) -> Result<Judged, Unread> {
-    let mut judged = file::read(key).map_err(|e| match e {
+    let mut judged = file::read_to_rewrite(key).map_err(|e| match e {
         ReadError::Changed => Unread::Changed,
         ReadError::NotRegular => Unread::Unsupported(NOT_REGULAR.into()),
         ReadError::Other(e) => Unread::Failed(e.to_string()),
@@ -1016,14 +1008,6 @@ fn broken(stats: &RunStats) -> Option<Broken> {
         ));
     }
     Some(broken)
-}
-
-/// `str(OSError)`.
-fn os_text(e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(n) => format!("[Errno {n}] {}", mm_core::error::strerror(e)),
-        None => e.to_string(),
-    }
 }
 
 /// `_rollback_error`, without its prefix.

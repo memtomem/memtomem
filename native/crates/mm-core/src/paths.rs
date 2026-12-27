@@ -8,6 +8,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Class, CoreError, Result};
+#[cfg(windows)]
+use crate::ntpath;
 use crate::py;
 
 /// The environment a program reads: `os.environ`, in its order.
@@ -57,12 +59,36 @@ pub fn py_path(text: &str) -> String {
 /// `str(Path(text))`.
 #[cfg(windows)]
 pub fn py_path(text: &str) -> String {
-    let path: PathBuf = Path::new(&text.replace('/', "\\"))
-        .components()
-        .filter(|part| !matches!(part, std::path::Component::CurDir))
-        .collect();
-    let text = path.to_string_lossy().into_owned();
-    if text.is_empty() { ".".into() } else { text }
+    ntpath::pure_path(text)
+}
+
+/// `Path(text).anchor`, for the text [`py_path`] gives.
+pub fn anchor(text: &str) -> String {
+    #[cfg(unix)]
+    return text[..text.bytes().take_while(|&b| b == b'/').count()].to_owned();
+    #[cfg(windows)]
+    return ntpath::anchor(text);
+}
+
+/// `Path(text).absolute()`, for the text [`py_path`] gives. `..` is kept.
+pub fn absolute(text: &str) -> std::io::Result<String> {
+    #[cfg(unix)]
+    let base = std::env::current_dir;
+    // Each drive has a current directory of its own.
+    #[cfg(windows)]
+    let base = || match ntpath::splitroot(text) {
+        ("", ..) => std::env::current_dir(),
+        (drive, ..) => std::path::absolute(drive),
+    };
+    if Path::new(text).is_absolute() {
+        return Ok(text.to_owned());
+    }
+    let base = base()?;
+    #[cfg(unix)]
+    let joined = base.join(text).to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let joined = ntpath::join(&base.to_string_lossy(), text);
+    Ok(py_path(&joined))
 }
 
 /// `p.parts`.
@@ -89,11 +115,14 @@ pub fn expanduser_in(env: &Env, p: &Path) -> Result<PathBuf> {
     let home = home
         .filter(|home| !home.as_encoded_bytes().starts_with(b"~"))
         .ok_or_else(unknown)?;
+    #[cfg(unix)]
     let mut expanded = if home.is_empty() {
         PathBuf::from("/")
     } else {
         PathBuf::from(home)
     };
+    #[cfg(windows)]
+    let mut expanded = PathBuf::from(py_path(&home.to_string_lossy()));
     expanded.extend(components);
     Ok(expanded)
 }
@@ -133,20 +162,23 @@ fn home_dir(env: &Env) -> Option<OsString> {
     if let Some(profile) = env.get("USERPROFILE") {
         return Some(profile.to_owned());
     }
-    let mut home = env.get("HOMEDRIVE").unwrap_or_default().to_owned();
-    home.push(env.get("HOMEPATH")?);
-    Some(home)
+    let path = env.get("HOMEPATH")?.to_string_lossy();
+    let drive = env.get("HOMEDRIVE").unwrap_or_default().to_string_lossy();
+    Some(ntpath::join(&drive, &path).into())
 }
 
+/// Another user's home is a sibling, when the own one is named after its user. Names are compared
+/// with their case, as `ntpath.expanduser` does.
 #[cfg(windows)]
 fn user_dir(env: &Env, user: &str) -> Option<OsString> {
-    let home = PathBuf::from(home_dir(env)?);
-    let current = env.get("USERNAME")?;
-    if current.eq_ignore_ascii_case(user) {
-        return Some(home.into());
+    let home = home_dir(env)?;
+    let current = env.get("USERNAME");
+    if current.is_some_and(|current| current == user) {
+        return Some(home);
     }
-    // As `ntpath.expanduser`: a sibling, when the profile is named after the user.
-    (home.file_name()? == current).then(|| home.with_file_name(user).into())
+    let home = home.to_string_lossy();
+    let (above, name) = ntpath::split(&home);
+    (current? == name).then(|| ntpath::join(above, user).into())
 }
 
 /// Names that were found not to be links, for resolving many paths of one tree at one moment.
@@ -255,38 +287,153 @@ fn walk(p: &Path, strict: bool, mut plain: Option<&mut NotLinks>) -> std::io::Re
     Ok(path)
 }
 
-/// `os.path.realpath(p, strict=strict)`.
+/// `os.path.realpath(p, strict=strict)`. A name that is not Unicode is not looked up.
 #[cfg(windows)]
 pub fn realpath(p: &Path, strict: bool) -> std::io::Result<PathBuf> {
-    let absolute = std::path::absolute(p)?;
-    let mut missing = Vec::new();
-    let mut known = absolute.as_path();
-    loop {
-        match std::fs::canonicalize(known) {
-            Ok(found) => {
-                let text = found.to_string_lossy();
-                let plain = match text.strip_prefix(r"\\?\UNC\") {
-                    Some(share) => PathBuf::from(format!(r"\\{share}")),
-                    None => PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)),
-                };
-                return Ok(missing
-                    .iter()
-                    .rev()
-                    .fold(plain, |path, name| path.join(name)));
-            }
-            Err(error) if strict => return Err(error),
-            Err(_) => match (known.parent(), known.file_name()) {
-                (Some(parent), Some(name)) => {
-                    missing.push(name.to_owned());
-                    known = parent;
-                }
-                _ => return Ok(absolute),
-            },
-        }
+    match p.to_str() {
+        Some(text) => real::realpath(text, strict).map(PathBuf::from),
+        None => std::path::absolute(p),
     }
 }
 
-/// `p.resolve()`.
+/// `ntpath.realpath`. What does not exist keeps the case it was spelled with; the rest gets the
+/// name the filesystem holds.
+#[cfg(windows)]
+mod real {
+    use super::ntpath::{isabs, join, normcase, normpath, split};
+    use crate::instance::platform;
+    use std::io::{Error, ErrorKind, Result};
+
+    const PREFIX: &str = r"\\?\";
+    const UNC_PREFIX: &str = r"\\?\UNC\";
+
+    /// The errors after which the rest of a path is taken as spelled.
+    const UNRESOLVED: &[i32] = &[1, 2, 3, 5, 21, 32, 50, 53, 65, 67, 87, 123, 161, 1920, 1921];
+    /// The errors that end a chain of links.
+    const LAST_LINK: &[i32] = &[1, 2, 3, 5, 21, 32, 50, 67, 87, 4390, 4392, 4393];
+
+    fn among(error: &Error, codes: &[i32]) -> bool {
+        error
+            .raw_os_error()
+            .is_some_and(|code| codes.contains(&code))
+    }
+
+    fn not_unicode() -> Error {
+        Error::new(ErrorKind::InvalidData, "a name on the path is not Unicode")
+    }
+
+    /// `_getfinalpathname`.
+    fn final_path(path: &str) -> Result<String> {
+        let found = platform::final_path(&platform::open_to_ask(path.as_ref(), true)?)?;
+        found.into_string().map_err(|_| not_unicode())
+    }
+
+    /// `_readlink_deep`.
+    fn read_link_deep(path: &str) -> Result<String> {
+        let mut path = path.to_owned();
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(normcase(&path)) {
+            let target = match std::fs::read_link(&path) {
+                Ok(target) => target.into_os_string(),
+                // A reparse point that is not a link has no code.
+                Err(e) if e.raw_os_error().is_none() || among(&e, LAST_LINK) => break,
+                Err(e) => return Err(e),
+            };
+            let target = target.into_string().map_err(|_| not_unicode())?;
+            if isabs(&target) {
+                path = target;
+                continue;
+            }
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+                break;
+            }
+            path = normpath(&join(split(&path).0, &target));
+        }
+        Ok(path)
+    }
+
+    /// `_getfinalpathname_nonstrict`: as much of the path as exists, and the rest as spelled.
+    fn final_path_of_known(path: &str) -> Result<String> {
+        let mut path = path.to_owned();
+        let mut tail = String::new();
+        let with = |head: String, tail: &str| {
+            if tail.is_empty() {
+                head
+            } else {
+                join(&head, tail)
+            }
+        };
+        while !path.is_empty() {
+            match final_path(&path) {
+                Ok(found) => return Ok(with(found, &tail)),
+                Err(e) if among(&e, UNRESOLVED) => {}
+                Err(e) => return Err(e),
+            }
+            if let Ok(target) = read_link_deep(&path)
+                && target != path
+            {
+                return Ok(with(target, &tail));
+            }
+            let (head, name) = split(&path);
+            if !head.is_empty() && name.is_empty() {
+                return Ok(format!("{head}{tail}"));
+            }
+            tail = with(name.to_owned(), &tail);
+            path = head.to_owned();
+        }
+        Ok(tail)
+    }
+
+    pub fn realpath(path: &str, strict: bool) -> Result<String> {
+        let mut path = normpath(path);
+        if path.eq_ignore_ascii_case("nul") {
+            return Ok(r"\\.\NUL".into());
+        }
+        let prefixed = path.starts_with(PREFIX);
+        if !prefixed && !isabs(&path) {
+            let cwd = std::env::current_dir()?.into_os_string();
+            path = join(&cwd.into_string().map_err(|_| not_unicode())?, &path);
+        }
+        let mut failure = 0;
+        path = match final_path(&path) {
+            Ok(found) => found,
+            Err(error) if strict => return Err(error),
+            // A NUL: Python has the absolute path already.
+            Err(error) if error.kind() == ErrorKind::InvalidInput => return Ok(normpath(&path)),
+            Err(error) => {
+                failure = error.raw_os_error().unwrap_or(0);
+                final_path_of_known(&path)?
+            }
+        };
+        if prefixed || !path.starts_with(PREFIX) {
+            return Ok(path);
+        }
+        let plain = match path.strip_prefix(UNC_PREFIX) {
+            Some(share) => format!(r"\\{share}"),
+            None => path[PREFIX.len()..].to_owned(),
+        };
+        // A name that only the prefixed form can spell, such as one with a dot at its end, keeps
+        // the prefix.
+        let same = match final_path(&plain) {
+            Ok(found) => found == path,
+            Err(error) => error.raw_os_error() == Some(failure),
+        };
+        Ok(if same { plain } else { path })
+    }
+}
+
+/// `resolve_path(p)`.
+#[cfg(windows)]
+pub fn resolve(p: &Path) -> Result<PathBuf> {
+    let found = realpath(p, false).map_err(|error| unresolved(&error, p))?;
+    Ok(match found.to_str() {
+        Some(text) => py_path(text).into(),
+        None => found,
+    })
+}
+
+/// `resolve_path(p)`.
+#[cfg(unix)]
 pub fn resolve(p: &Path) -> Result<PathBuf> {
     realpath(p, false).map_err(|error| unresolved(&error, p))
 }
@@ -294,13 +441,12 @@ pub fn resolve(p: &Path) -> Result<PathBuf> {
 /// [`resolve`] for one of many paths that are resolved together.
 pub fn resolve_among(p: &Path, plain: &mut NotLinks) -> Result<PathBuf> {
     #[cfg(unix)]
-    let resolved = walk(p, false, Some(plain));
+    return walk(p, false, Some(plain)).map_err(|error| unresolved(&error, p));
     #[cfg(windows)]
-    let resolved = {
+    {
         let _ = plain;
-        realpath(p, false)
-    };
-    resolved.map_err(|error| unresolved(&error, p))
+        resolve(p)
+    }
 }
 
 fn unresolved(error: &std::io::Error, p: &Path) -> CoreError {

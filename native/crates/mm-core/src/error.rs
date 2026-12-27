@@ -66,6 +66,8 @@ impl std::error::Error for CoreError {}
 pub fn strerror(error: &io::Error) -> String {
     let text = error.to_string();
     match (error.raw_os_error(), text.rfind(" (os error ")) {
+        // Windows ends its messages with a full stop, which Python takes off.
+        (Some(_), Some(at)) if cfg!(windows) => text[..at].trim_end_matches('.').to_owned(),
         (Some(_), Some(at)) => text[..at].to_owned(),
         _ => text,
     }
@@ -122,6 +124,72 @@ pub fn os_error_text(error: &io::Error, path: &Path) -> String {
         Some(code) => format!("[Errno {code}] {}: {path}", strerror(error)),
         None => format!("{error}: {path}"),
     }
+}
+
+/// `exc.errno`.
+#[cfg(unix)]
+pub fn errno(error: &io::Error) -> Option<i32> {
+    error.raw_os_error()
+}
+
+/// `exc.errno`: what the C runtime makes of a Windows error.
+#[cfg(windows)]
+pub fn errno(error: &io::Error) -> Option<i32> {
+    Some(match error.raw_os_error()? {
+        2 | 3 | 15 | 18 | 53 | 67 | 161 | 206 => 2,
+        10 | 188..=202 => 8,
+        6 | 114 | 130 => 9,
+        128 | 129 => 10,
+        89 | 164 | 215 => 11,
+        7 | 8 | 9 | 1816 => 12,
+        5 | 16 | 19..=36 | 65 | 82 | 83 | 108 | 132 | 158 | 167 | 1920 => 13,
+        80 | 183 => 17,
+        17 => 18,
+        4 => 24,
+        112 => 28,
+        109 | 232 => 32,
+        145 => 41,
+        _ => 22,
+    })
+}
+
+/// `exc.strerror` for the `OSError` that `open()`, a read or a write raises. It comes from the C
+/// runtime, which has words of its own on Windows.
+pub fn io_strerror(error: &io::Error) -> String {
+    let Some(code) = errno(error).filter(|_| cfg!(windows)) else {
+        return strerror(error);
+    };
+    let words = match code {
+        2 => "No such file or directory",
+        8 => "Exec format error",
+        9 => "Bad file descriptor",
+        10 => "No child processes",
+        11 => "Resource temporarily unavailable",
+        12 => "Not enough space",
+        13 => "Permission denied",
+        17 => "File exists",
+        18 => "Improper link",
+        24 => "Too many open files",
+        28 => "No space left on device",
+        32 => "Broken pipe",
+        41 => "Directory not empty",
+        _ => "Invalid argument",
+    };
+    words.to_owned()
+}
+
+/// `str(exc)` for the same.
+pub fn io_error_text(error: &io::Error) -> String {
+    match errno(error) {
+        Some(code) => format!("[Errno {code}] {}", io_strerror(error)),
+        None => error.to_string(),
+    }
+}
+
+/// [`io_error_text`] of an `open(path)`.
+pub fn open_error_text(error: &io::Error, path: &Path) -> String {
+    let path = py::repr_str(&path.to_string_lossy());
+    format!("{}: {path}", io_error_text(error))
 }
 
 #[cfg(all(test, unix))]

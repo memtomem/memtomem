@@ -2,13 +2,11 @@
 //! `indexing/append_attribution.py`).
 
 use super::pass::MAX_FILE_BYTES;
+use mm_core::files::{Identity, identity, is_regular};
 use mm_core::py;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-
-/// `(st_dev, st_ino)`; on Windows the volume's serial number and the file's index.
-pub type FileIdentity = (u64, u64);
 
 /// `WrittenSource`, `append_region=` and `valve_text=`: the file a caller wrote while it holds
 /// that file's locks.
@@ -16,8 +14,8 @@ pub type FileIdentity = (u64, u64);
 pub struct Written {
     /// The resolution the write was judged under. It is opened as given and never resolved again.
     pub source_path: PathBuf,
-    /// Of the descriptor the write went through ([`file_identity`]).
-    pub identity: Option<FileIdentity>,
+    /// Of the descriptor the write went through ([`identity`]).
+    pub identity: Option<Identity>,
     /// The whole text the file should read as after an append, and the character at which the
     /// appended part begins.
     pub append_region: Option<(String, usize)>,
@@ -43,45 +41,6 @@ impl Attribution {
             Self::Unverified => "unverified",
         }
     }
-}
-
-/// The identity of an open file, `None` where the filesystem has none.
-#[cfg(unix)]
-pub fn file_identity(file: &File) -> io::Result<Option<FileIdentity>> {
-    use std::os::unix::fs::MetadataExt;
-    let found = file.metadata()?;
-    Ok((found.ino() != 0).then(|| (found.dev(), found.ino())))
-}
-
-#[cfg(windows)]
-pub fn file_identity(file: &File) -> io::Result<Option<FileIdentity>> {
-    use std::os::windows::io::AsRawHandle;
-
-    /// `BY_HANDLE_FILE_INFORMATION`, whose times are not read here.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Information {
-        attributes: u32,
-        times: [u32; 6],
-        volume: u32,
-        size: [u32; 2],
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(file: *mut std::ffi::c_void, out: *mut Information) -> i32;
-    }
-
-    let mut found = Information::default();
-    // SAFETY: the handle is open for the call, and the struct has the layout the API fills.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let index = u64::from(found.index_high) << 32 | u64::from(found.index_low);
-    Ok((index != 0).then_some((u64::from(found.volume), index)))
 }
 
 /// Why the written file was not opened.
@@ -116,11 +75,10 @@ pub(super) fn open(w: &Written) -> Result<File, NotOpened> {
         Some(_) => plain_open(path).map_err(|e| classify(e, path))?,
         None => open_unlinked(path)?,
     };
-    let regular = file.metadata().map_err(NotOpened::Io)?.is_file();
-    if !regular {
+    if !is_regular(&file).map_err(NotOpened::Io)? {
         return Err(NotOpened::Replaced);
     }
-    if w.identity.is_some() && file_identity(&file).map_err(NotOpened::Io)? != w.identity {
+    if w.identity.is_some() && identity(&file).map_err(NotOpened::Io)? != w.identity {
         return Err(NotOpened::Replaced);
     }
     Ok(file)

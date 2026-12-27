@@ -125,6 +125,20 @@ pub fn identity(path: &Path, follow: bool) -> io::Result<(u64, u128)> {
     Ok(metadata_identity(&found))
 }
 
+/// `st_nlink`.
+pub fn names(file: &File) -> io::Result<u64> {
+    Ok(file.metadata()?.nlink())
+}
+
+pub fn is_regular(file: &File) -> io::Result<bool> {
+    Ok(file.metadata()?.is_file())
+}
+
+pub fn unlock(file: &File) {
+    // SAFETY: as in `try_lock`.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
 pub fn file_identity(file: &File) -> io::Result<(u64, u128)> {
     Ok(metadata_identity(&file.metadata()?))
 }

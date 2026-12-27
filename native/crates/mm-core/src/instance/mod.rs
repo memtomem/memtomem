@@ -6,7 +6,7 @@
 
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
-mod platform;
+pub(crate) mod platform;
 pub mod report;
 
 use crate::py;
@@ -54,7 +54,8 @@ fn test_runtime_dir() -> Option<PathBuf> {
     std::env::var_os("PYTEST_CURRENT_TEST").map(|_| dir.into())
 }
 
-fn runtime_dir() -> io::Result<PathBuf> {
+/// The directory every memtomem process of this user meets in.
+pub fn runtime_dir() -> io::Result<PathBuf> {
     test_runtime_dir().map_or_else(platform::runtime_dir, Ok)
 }
 
@@ -107,7 +108,8 @@ pub fn link_count(path: &Path) -> io::Result<u64> {
     platform::link_count(path)
 }
 
-fn ensure_dir(path: &Path) -> io::Result<()> {
+/// `path` as a directory of this user alone, created when missing.
+pub fn ensure_dir(path: &Path) -> io::Result<()> {
     if validate_dir(path)? {
         return Ok(());
     }
@@ -123,7 +125,7 @@ fn ensure_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-/// The directory every memtomem process of this user meets in, created when missing.
+/// [`runtime_dir`], created when missing.
 pub fn ensure_runtime_dir() -> io::Result<PathBuf> {
     let dir = runtime_dir()?;
     ensure_dir(&dir)?;

@@ -14,13 +14,15 @@ $Mm = (Resolve-Path $Mm).Path
 $Root = Join-Path ([IO.Path]::GetTempPath()) "mm-smoke-$([Guid]::NewGuid())"
 $Notes = Join-Path $Root "notes"
 $Settings = Join-Path $Root ".memtomem"
-New-Item -ItemType Directory $Notes, $Settings | Out-Null
+# Windows finds the local application data below USERPROFILE, and only where it exists.
+$Local = Join-Path $Root "AppData\Local"
+New-Item -ItemType Directory $Notes, $Settings, (Join-Path $Local "Temp") | Out-Null
 
 # Nothing of the caller's memtomem is read or written.
 Get-ChildItem env:MEMTOMEM_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:USERPROFILE = $Root
 $env:HOME = $Root
-$env:LOCALAPPDATA = (Join-Path $Root "local")
+$env:LOCALAPPDATA = $Local
 $env:MEMTOMEM_NATIVE_IDLE_SECONDS = "5"
 Set-Location $Root
 

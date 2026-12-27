@@ -113,7 +113,12 @@ impl Models for Fakes {
 fn index_written(text: &str) -> anyhow::Result<()> {
     let v: serde_json::Value = serde_json::from_str(text)?;
     let string = |key: &str| v[key].as_str().map(str::to_owned);
-    let pair = |key: &str| Some((v[key][0].as_u64()?, v[key][1].as_u64()?));
+    // The number of a Windows file is longer than a JSON number is read here, so it can be a text.
+    let number = |v: &serde_json::Value| match v.as_str() {
+        Some(text) => text.parse().ok(),
+        None => v.as_u64().map(u128::from),
+    };
+    let pair = |key: &str| Some((v[key][0].as_u64()?, number(&v[key][1])?));
     let region = v["region"].as_array().and_then(|r| {
         let start = usize::try_from(r.get(1)?.as_u64()?).ok()?;
         Some((r[0].as_str()?.to_owned(), start))

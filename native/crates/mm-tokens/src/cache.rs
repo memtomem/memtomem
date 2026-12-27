@@ -186,7 +186,7 @@ mod private {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -198,7 +198,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_digest_is_remembered_until_the_file_changes() {
         let dir = scratch("digest");
         let (file, kept) = (dir.join("f"), dir.join("cache"));
@@ -224,7 +223,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_file_that_others_can_write_is_not_read() {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch("mode");

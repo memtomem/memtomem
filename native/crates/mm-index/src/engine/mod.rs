@@ -16,7 +16,7 @@ pub mod roots;
 mod written;
 
 pub use pass::{FileError, FileOutcome};
-pub use written::{Attribution, FileIdentity, Written, file_identity};
+pub use written::{Attribution, Written};
 
 use crate::chunking::bounded::TokenBudget;
 use crate::chunking::{ChunkOptions, Draft};

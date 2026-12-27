@@ -662,9 +662,6 @@ impl Backend for Native {
     }
 
     fn guard_summary(&self, job: &SummaryJob) -> Answer<GuardedSummary> {
-        if !cfg!(unix) {
-            return not_served("a session summary cannot be filed on this system yet");
-        }
         let summary = Summary {
             session: job.session,
             agent: job.agent,

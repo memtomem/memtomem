@@ -37,6 +37,22 @@ fn id(n: usize) -> String {
     format!("00000000-0000-4000-8000-{n:012}")
 }
 
+/// The absolute paths in `text`, as this system stores them: `/n/a.md` is `C:\n\a.md` on Windows.
+fn native(text: &str) -> String {
+    if cfg!(unix) {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '/' if out.ends_with(|c: char| c.is_alphanumeric()) => out.push('\\'),
+            '/' => out.push_str("C:\\"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn store(name: &str, scan: Scan, rows: &[Row], sql: &str) -> Temp {
     let dir = std::env::temp_dir().join(format!("mm-store-{name}-{scan:?}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -63,11 +79,11 @@ fn store(name: &str, scan: Scan, rows: &[Row], sql: &str) -> Temp {
                         id(n),
                         format!("needle {name}"),
                         name,
-                        source,
+                        native(source),
                         n as i64,
                         namespace,
                         scope,
-                        root,
+                        root.map(native),
                         origin
                     ],
                 )?;
@@ -82,7 +98,7 @@ fn store(name: &str, scan: Scan, rows: &[Row], sql: &str) -> Temp {
                     rusqlite::params![rowid, vector],
                 )?;
             }
-            Ok(db.execute_batch(sql)?)
+            Ok(db.execute_batch(&native(sql))?)
         })
         .unwrap();
     Temp { dir, store }
@@ -122,6 +138,11 @@ fn seen(store: &Store, filters: Filters) -> [Vec<String>; 3] {
 }
 
 fn everywhere(name: &str, rows: &[Row], sql: &str, filters: Filters, want: &[&str]) {
+    let root = filters.project_root.map(native);
+    let filters = Filters {
+        project_root: root.as_deref(),
+        ..filters
+    };
     for scan in [Scan::Parallel, Scan::Sql] {
         let t = store(name, scan, rows, sql);
         for (read, got) in ["bm25", "dense", "recall"]
@@ -339,7 +360,7 @@ fn tags_and_sources_are_matched_by_both_retrievers() {
         &rows,
         "",
         Filters {
-            source_filter: Some("/n/"),
+            source_filter: Some(&native("/n/")),
             ..Default::default()
         },
         &["plain"],
@@ -388,7 +409,17 @@ fn window(name: &str, hold: &str) -> (Vec<String>, i64) {
     let anchors = [id(0)];
     let windows = t
         .store
-        .context_windows("/n/file.md", &anchors, 5, None, &[], None, None, None, true)
+        .context_windows(
+            &native("/n/file.md"),
+            &anchors,
+            5,
+            None,
+            &[],
+            None,
+            None,
+            None,
+            true,
+        )
         .unwrap();
     let rows = windows[&anchors[0]].clone().unwrap();
     let after = rows
@@ -406,8 +437,10 @@ fn a_context_window_hides_and_does_not_count_what_a_search_hides() {
         (vec!["summary".into(), "next".into()], 2)
     );
     // The summary is judged by the key cut from its own, whatever that key is.
-    let parent = "/n/file.md".len().saturating_sub(".consolidated.md".len());
-    let cut = &"/n/file.md"[..parent];
+    let parent = native("/n/file.md")
+        .len()
+        .saturating_sub(".consolidated.md".len());
+    let cut = &native("/n/file.md")[..parent];
     for (n, reason) in ["redaction_blocked", "source_missing"].iter().enumerate() {
         let hold = format!("INSERT INTO held_sources VALUES ('{cut}', '', '', '{reason}')");
         assert_eq!(
@@ -425,6 +458,74 @@ fn a_damaged_timestamp_does_not_stop_the_walk_over_chunks_without_entities() {
     let sql = "UPDATE chunks SET created_at = 'soon'; UPDATE chunks SET updated_at = x'00'";
     let kept = store("bare", Scan::Sql, &[PLAIN, PLAIN], sql);
     assert_eq!(kept.store.chunks_missing_entities(0, 10).unwrap().len(), 2);
+}
+
+/// Windows opens one file under many spellings. A caller's spelling must find the file's rows, and
+/// a hold must keep them out, whichever it is.
+#[cfg(windows)]
+#[test]
+fn a_hold_is_kept_for_every_spelling_of_a_windows_path() {
+    let dir = std::env::temp_dir().join(format!("Mm-Holds-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("Notes")).unwrap();
+    std::fs::write(dir.join(r"Notes\Held.md"), "x").unwrap();
+    std::fs::write(dir.join(r"Notes\Open.md"), "x").unwrap();
+    let key = |name: &str| mm_core::sources::norm_path(&format!(r"{}\Notes\{name}", dir.display()));
+    let (held, open) = (key("Held.md"), key("Open.md"));
+    let t = store("spellings", Scan::Parallel, &[PLAIN; 5], "");
+    t.store
+        .write(|db| {
+            for (source, first) in [(&held, 1), (&open, 3)] {
+                db.execute(
+                    "UPDATE chunks SET source_file=? WHERE start_line IN (?, ?)",
+                    rusqlite::params![source, first, first + 1],
+                )?;
+            }
+            db.execute(
+                "INSERT INTO held_sources VALUES (?, '', '', 'redaction_blocked')",
+                [&held],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let window = |source: &str, anchor: usize| {
+        let anchors = [id(anchor)];
+        let windows = t
+            .store
+            .context_windows(source, &anchors, 5, None, &[], None, None, None, true)
+            .unwrap();
+        let found = windows[&anchors[0]].clone();
+        found
+            .unwrap_or_else(|| panic!("{source}"))
+            .visible_total_excluding_anchor
+    };
+    for (stored, anchor, others) in [(&held, 1, 0), (&open, 3, 1)] {
+        for spelled in [
+            stored.clone(),
+            stored.to_uppercase(),
+            stored.to_lowercase(),
+            stored.replace('\\', "/"),
+            stored.replace(r"\Notes\", r"\none\..\notes\"),
+        ] {
+            assert_eq!(window(&spelled, anchor), others, "{spelled}");
+            let meta = SearchMetadataFilter {
+                source_exact: vec![spelled.clone()],
+                ..Default::default()
+            };
+            let filters = Filters {
+                metadata: Some(&meta),
+                ..Default::default()
+            };
+            let want: &[&str] = if others == 0 {
+                &[]
+            } else {
+                &["plain", "plain"]
+            };
+            for (read, got) in seen(&t.store, filters).iter().enumerate() {
+                assert_eq!(got, want, "{read} {spelled}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Each value gets a stand-in, in the words Python logs, and none of them hides the row.
