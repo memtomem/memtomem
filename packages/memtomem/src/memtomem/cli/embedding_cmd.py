@@ -74,6 +74,7 @@ def embedding_reset(mode: str, assume_yes: bool) -> None:
 async def _run(mode: str, *, assume_yes: bool = False) -> None:
     from pydantic import ValidationError
 
+    from memtomem._runtime_paths import scrub_text
     from memtomem.config import (
         embedding_policy_fingerprint,
         embedding_reset_refusal,
@@ -93,12 +94,11 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
             strict_overrides=False,
             validate_profile=(mode == "apply-current"),
         )
-        policy_fingerprint = embedding_policy_fingerprint(cfg.embedding)
     except ValidationError as exc:
-        raise click.ClickException(validation_error_message(exc, fields=True)) from exc
+        raise click.ClickException(scrub_text(validation_error_message(exc, fields=True))) from exc
     except (RuntimeError, ValueError) as exc:
         # An unknown ``~user``, or a chunk setting the model's profile refuses.
-        raise click.ClickException(str(exc)) from exc
+        raise click.ClickException(scrub_text(str(exc))) from exc
 
     if mode == "apply-current":
         # Before the store is opened: opening can already record the policy of
@@ -108,6 +108,11 @@ async def _run(mode: str, *, assume_yes: bool = False) -> None:
         refusal = embedding_reset_refusal(cfg, after_fix="run this command again")
         if refusal is not None:
             raise click.ClickException(refusal)
+
+    try:
+        policy_fingerprint = embedding_policy_fingerprint(cfg.embedding)
+    except RuntimeError as exc:
+        raise click.ClickException(scrub_text(str(exc))) from exc
 
     # Relaxed mode: this CLI is explicitly the recovery tool for the
     # dim=0 / real-provider mismatch that ``create_tables`` fails-fast on.

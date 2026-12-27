@@ -644,10 +644,30 @@ def test_an_unknown_home_in_the_artifact_path_is_a_plain_error(
         return expanduser(self)
 
     monkeypatch.setattr(Path, "expanduser", unknown)
-    store.configure({"provider": "onnx", "onnx_artifact_path": "~nouser/m", **embedding})
+    store.configure({"provider": "onnx", "onnx_artifact_path": "~nouser/m\nx", **embedding})
     before = _contents(store.db)
     result = _reset("--yes")
-    assert result.exit_code == 1 and "Error: embedding.onnx_artifact_path" in result.output
+    assert result.exit_code == 1, result.output
+    # One line, although the configured value holds a line break.
+    [line] = [line for line in result.output.splitlines() if "~nouser" in line]
+    assert line.startswith("Error: embedding.onnx_artifact_path") and "home directory" in line
+    assert _contents(store.db) == before
+
+
+def test_a_rejected_section_is_named_before_a_missing_manifest(store, tmp_path) -> None:
+    """The refusal says how to recover; the fallback's manifest error does not."""
+    import memtomem.config
+
+    fragments = memtomem.config._config_d_path()
+    fragments.mkdir(parents=True)
+    fallback = {"provider": "onnx", "model": "bge-m3", "dimension": 1024}
+    fallback |= {"onnx_variant": "int8-arm64", "onnx_artifact_path": str(tmp_path / "gone")}
+    (fragments / "10-model.json").write_text(json.dumps({"embedding": fallback}), encoding="utf-8")
+    store.configure({"max_sequence_tokens": -1, "dimension": -1})
+    before = _contents(store.db)
+    result = _reset("--yes")
+    assert result.exit_code == 1, result.output
+    assert "run this command again" in result.output and "manifest" not in result.output
     assert _contents(store.db) == before
 
 

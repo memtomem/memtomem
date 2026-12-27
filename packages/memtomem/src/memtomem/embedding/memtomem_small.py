@@ -48,10 +48,6 @@ def is_memtomem_small(model: str) -> bool:
     return model.lower() == MEMTOMEM_SMALL_MODEL
 
 
-def selects_memtomem_small(embedding: EmbeddingConfig) -> bool:
-    return embedding.provider.lower() == "onnx" and is_memtomem_small(embedding.model)
-
-
 def memtomem_small_contract_error(
     model: str, dimension: int, max_sequence_tokens: int, variant: str
 ) -> str | None:
