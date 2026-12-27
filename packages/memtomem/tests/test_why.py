@@ -253,9 +253,15 @@ def test_korean_questions_match_korean_messages(project: Path) -> None:
         ("왜?", "왜?"),
     ],
 )
-def test_korean_particles_are_left_out_of_the_search(question: str, query: str) -> None:
+def test_korean_particles_are_left_out_of_the_search(question: str, query: str, kiwi: Any) -> None:
     assert why.search_query(question, "unicode61") == query
+    kiwi(SimpleNamespace(Kiwi=object))
     assert why.search_query(question, "kiwipiepy") == question
+
+
+def test_particles_are_left_out_without_the_korean_tokenizer(kiwi: Any) -> None:
+    kiwi(None)
+    assert why.search_query("재시도를 왜 세 번으로 제한해?", "kiwipiepy") == "재시도 제한"
 
 
 @pytest.fixture
@@ -414,6 +420,7 @@ def test_commits_that_explain_nothing_are_not_indexed(message: str) -> None:
         "release " + "from 1.0.  to" * 2_000 + " x",
         "release 1" + ".0" * 5_000 + " x",
         "release 1.0" + " " * 5_000 + "x",
+        "fix:" + " " * 50_000 + "x",
     ],
 )
 def test_a_title_made_to_be_slow_is_not(title: str) -> None:

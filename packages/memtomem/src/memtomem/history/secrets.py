@@ -158,10 +158,11 @@ _MAX_VALUE = 4_000
 def _guarded(text: str) -> Iterator[_Span]:
     done = 0
     for start, end in sorted(hit.span for hit in privacy.scan(text)):
-        if end <= done:
-            continue
-        done = _line_end(text, max(end, _last_line(text, start, end)))
-        yield start, done
+        # Before anything is skipped: the value of a label in a masked line may go on below it.
+        end = max(end, _last_line(text, start, end))
+        if end > done:
+            done = _line_end(text, end)
+            yield start, done
 
 
 def _last_line(text: str, start: int, end: int) -> int:
@@ -417,10 +418,15 @@ _GAP = re.compile(
     re.IGNORECASE,
 )
 _LONGEST = 160
+_LONGEST_QUOTED = 300
 _VALUE = re.compile(
     # Up to the same quote. A backslash before the first one means that the last has one too.
     r"[*_]{0,2}(?:(\\{1,3})?(?P<quote>[\"'`])"
-    r"(?P<quoted>(?:(?(1)(?!)|\\[^\n])|(?!\\{0,3}(?P=quote))[^\n]){1,300})|[“‘「『«](?P<curly>[^\n”’」』»]{1,300})"
+    r"(?P<quoted>(?:(?(1)(?!)|\\[^\n])|(?!\\{0,3}(?P=quote))[^\n]){1,"
+    + str(_LONGEST_QUOTED)
+    + r"})|[“‘「『«](?P<curly>[^\n”’」』»]{1,"
+    + str(_LONGEST_QUOTED)
+    + r"})"
     r"|(?P<bare>[^\s\"'`“”‘’<>「」\u3000-\u30ff\u3400-\u9fff\uac00-\ud7a3]{1,"
     + str(_LONGEST)
     + r"}))"
@@ -587,6 +593,9 @@ def _after(text: str, start: int, end: int, word: str, strict: bool) -> Iterator
     first = value.start(group)
     if group == "bare":
         said = _trimmed(said)
+    last = first + len(said)
+    if group != "bare" and len(said) >= _LONGEST_QUOTED:
+        last = _line_end(text, last)
     if not said or _PLACEHOLDER.fullmatch(said):
         return
     if word == "pin":
@@ -603,11 +612,11 @@ def _after(text: str, start: int, end: int, word: str, strict: bool) -> Iterator
             if not (_HEX.fullmatch(said) and len(said) >= 32) and not _UUID.fullmatch(said):
                 return
         if _token_like(said, 16 if word in ("key", "키", "キー", "session", "sig") else 8):
-            yield first, first + len(said)
+            yield first, last
         return
     if group != "bare":
         if how != "gap" and len(said) >= 4 and word != "pass" or _secret_word(said, 5):
-            yield first, first + len(said)
+            yield first, last
     elif _CODE.search(said) and not _random(said, 12):
         return
     elif _secret_word(said, 5, loose=how != "gap") or (

@@ -133,7 +133,8 @@ def searchable(commit: Commit) -> tuple[str, str, str] | None:
     if "\nupdated-dependencies:" in message or _DEPENDENCY_BOT.search(f"{branch} {commit.author}"):
         return None
     text = _without_markup(message)
-    title = text.partition("\n")[0].strip()
+    # One space each: the rules below are slow on a long run of them.
+    title = " ".join(text.partition("\n")[0].split())
     words = _count_words(text)
     if _RELEASE.search(title) or (_BUMP.search(title) and words < 3 * _MIN_WORDS):
         return None
