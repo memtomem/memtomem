@@ -31,7 +31,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -137,7 +137,7 @@ def test_cascade_delete_409_sync_paused(page, mm_web_url: str) -> None:
             }
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _mount_detail_and_delete(page)
 
@@ -163,7 +163,7 @@ def test_cascade_delete_409_sync_not_enrolled(page, mm_web_url: str) -> None:
             }
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _mount_detail_and_delete(page)
 
@@ -188,7 +188,7 @@ def test_cascade_delete_409_unknown_reason_falls_back_to_message(page, mm_web_ur
             }
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _mount_detail_and_delete(page)
 
@@ -213,7 +213,7 @@ def test_cascade_delete_409_sync_paused_ko(page, mm_web_url: str) -> None:
             }
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     # Toast copy is resolved via ``t()`` at error time, so switch locale before
     # triggering the delete. ``setLang`` is async (it fetches ``/locales/ko.json``),
@@ -263,7 +263,7 @@ def _run_canonical_only_delete(page, mm_web_url: str, scope: dict, active_scope_
             body=json.dumps({"scopes": [scope]}),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     page.evaluate("() => { loadCtxDetail('skills', 'demo-skill'); }")
 
