@@ -690,6 +690,21 @@ def resolves_under_any_root(target: str | Path, roots: Iterable[str | Path]) -> 
     return any(_spellings_under_root((resolved,), root, known_identity=True) for root in roots)
 
 
+def roots_overlap(one: str | Path, other: str | Path) -> bool:
+    """Whether one of two configured directories is, or contains, the other.
+
+    True for every pair ``IndexingConfig.check_read_only_roots_disjoint``
+    refuses: the second comparison is the one that check makes.
+    :func:`resolves_under_any_root` alone would miss a path that cannot be
+    resolved, and a directory that does not exist yet whose existing parent is
+    spelled in another case (#2499).
+    """
+    if resolves_under_any_root(one, [other]) or resolves_under_any_root(other, [one]):
+        return True
+    a, b = norm_dir_prefix(one), norm_dir_prefix(other)
+    return root_relative_path(a, b) is not None or root_relative_path(b, a) is not None
+
+
 def project_boundary_key(project_context_root: Path | str | None) -> str:
     """Return the non-reversible key used to isolate project-owned records.
 
