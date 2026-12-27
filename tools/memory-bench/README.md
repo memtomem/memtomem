@@ -40,7 +40,7 @@ layout and the task rules are in `FORMAT.md`; `mine.py` builds the data from a G
 
 Every memory arm also keeps the repository's own agent files. The *records* are the project's pull
 requests, issues and maintainer comments that were public before the task's cutoff. Every tool
-gets the same ones through its own import path. The task's own issue and pull request are left out.
+gets the same ones, one note per discussion (Amendment 4), through its own import path. The task's own issue and pull request are left out.
 
 ## What keeps it honest
 
@@ -108,6 +108,18 @@ the held-out repositories give too few strict `decision` tasks (about 12). The t
 interval rule stay the same. `decision` tasks are still run and reported apart. Every statement of
 the result says that the tasks were selected for depending on the discussion, that the deciding
 record names the same problem, and how many candidates were screened.
+
+### Amendment 4, 2026-12-27, after the first run on seven selected tuning tasks
+
+Until now every comment was a note of its own. In that run the search arm found an issue and its
+first comment but not the last one, which held the deciding part, and no memory tool gained on
+`none`. From bench version 3 on, a discussion is one note: the opening post, then each comment
+under a dated heading, cut at the task's cutoff. This holds for every memory arm. `oracle` still
+gets only the deciding records, so the screening is not touched.
+
+This was changed after seeing a result, on tuning repositories, because notes about one topic
+usually sit in one file. It may favour some tools over others. Results from before it are not
+compared with results from after it.
 
 ## Known limits
 

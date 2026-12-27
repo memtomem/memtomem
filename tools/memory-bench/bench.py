@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -37,7 +38,7 @@ BUILTIN_TOOLS = "Bash,Read,Edit,Write,ToolSearch,Skill"
 TIMEOUT_S = 3600  # a stuck run, not a slow machine; --run-budget is the real limit
 TEST_TIMEOUT_S = 1800
 # Raise this when a change can move a result: runs of different versions are never mixed.
-BENCH_VERSION = 2
+BENCH_VERSION = 3
 PASSED_ENV = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "TERM")
 PASSED_ENV += ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN")
 # Outside HOME, because the agent's sandbox denies all of HOME.
@@ -90,6 +91,41 @@ def drop_project(venv: Path, source: Path) -> None:
     shutil.rmtree(source)
 
 
+def threads(records: list[dict]) -> list[dict]:
+    """One note per discussion: the opening post, then each comment under its own heading.
+
+    The id carries the number of records inside. A discussion that was still open at a task's
+    cutoff is therefore a different note from its later, longer version, and a store that keeps
+    notes by name cannot serve a comment the task may not see.
+    """
+    grouped: dict[int, list[dict]] = {}
+    for record in records:
+        grouped.setdefault(record["number"], []).append(record)
+    notes = []
+    for number, group in grouped.items():
+        # The opening post has no comment suffix. Its date is that of its last edit.
+        group.sort(key=lambda r: (r["id"].count("-") > 1, r["date"]))
+        first = group[0]
+        kind = "issue" if first["id"].startswith("issue") else "pr"
+        parts = [first["text"].strip()]
+        parts += [f"## Comment, {r['date'][:10]}\n\n{r['text'].strip()}" for r in group[1:]]
+        note = first | {"id": f"{kind}-{number}-n{len(group)}", "kind": kind}
+        note |= {"date": max(r["date"] for r in group), "text": "\n\n".join(parts)}
+        note["url"] = first.get("url", "").partition("#")[0]
+        notes.append(note)
+    return sorted(notes, key=lambda n: (n["date"], n["id"]))
+
+
+def versions(views: Iterable[list[dict]]) -> list[dict]:
+    """Every note that some task sees, once: what a store shared by the tasks is built from."""
+    found: dict[str, dict] = {}
+    for view in views:
+        for note in view:
+            if found.setdefault(note["id"], note) != note:
+                raise RuntimeError(f"two different notes are named {note['id']}")
+    return sorted(found.values(), key=lambda n: (n["date"], n["id"]))
+
+
 class Repo:
     def __init__(self, data: Path, name: str) -> None:
         self.dir = data / name
@@ -97,6 +133,7 @@ class Repo:
         self.meta = load_json(self.dir / "repo.json")
         self.corpus = load_jsonl(self.dir / "corpus.jsonl")
         self.tasks = [load_json(p) for p in sorted((self.dir / "tasks").glob("*.json"))]
+        self._notes: list[dict] | None = None
         self.lock = threading.RLock()  # venv() checks out a workspace, which needs mirror()
 
     def answer(self, task_id: str) -> dict:
@@ -105,6 +142,12 @@ class Repo:
     def visible(self, task: dict) -> list[dict]:
         hidden = set(task.get("exclude", []))
         return [r for r in self.corpus if r["date"] < task["cutoff"] and r["id"] not in hidden]
+
+    def notes(self) -> list[dict]:
+        with self.lock:
+            if self._notes is None:
+                self._notes = versions(threads(self.visible(t)) for t in self.tasks)
+        return self._notes
 
     def mirror(self) -> Path:
         """A bare clone holding every base and fix commit, never shown to the agent."""
@@ -565,17 +608,20 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
             arm = ARMS[arm_name]
             start = repo.checkout(task["base_sha"], ws, agent_files=arm.keep_agent_files)
             records = repo.visible(task)
+            notes = threads(records)
+            others = [threads([r for r in foreign if r["date"] < t["cutoff"]]) for t in repo.tasks]
+            mine = [t["id"] for t in repo.tasks].index(task["id"])
             wanted = set(repo.answer(task["id"]).get("evidence", []))
             ctx = Context(
-                records=records,
-                foreign=[r for r in foreign if r["date"] < task["cutoff"]][: len(records)],
-                records_all=repo.corpus,
-                foreign_all=foreign,
+                records=notes,
+                foreign=others[mine][: len(notes)],
+                records_all=repo.notes(),
+                foreign_all=versions(others),
                 evidence=[r for r in records if r["id"] in wanted],
                 workspace=ws,
                 state=state,
                 cache=ROOT / "cache",
-                store_key=f"{repo.name}-{task['id']}-{digest([r['id'] for r in records])}",
+                store_key=f"{repo.name}-{task['id']}-{digest([n['id'] for n in notes])}",
             )
             with STORE_LOCK:
                 began = time.monotonic()

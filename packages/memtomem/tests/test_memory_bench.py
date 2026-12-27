@@ -54,6 +54,33 @@ def test_a_task_sees_only_records_before_its_cutoff_and_not_its_own_issue(repo):
     assert [r["id"] for r in repo.visible(task)] == ["pr-1"]
 
 
+def test_a_discussion_is_one_note_that_ends_at_the_cutoff(bench, repo):
+    def said(ident, day, text):
+        date = f"2026-11-{day:02}T00:00:00Z"
+        record = {"id": ident, "kind": "issue", "number": 7, "date": date, "title": "Seven"}
+        return record | {"text": text, "url": "https://x/7#c" if "-i" in ident else "https://x/7"}
+
+    # The opening post was edited after the first comment, and still comes first.
+    repo.corpus = [
+        said("issue-7-i1", 5, "first"),
+        said("issue-7", 6, "opening"),
+        said("issue-7-i2", 8, "later"),
+        _record("pr-1", "2026-11-01T00:00:00Z"),
+    ]
+    tasks = [{"cutoff": f"2026-11-{day:02}T00:00:00Z", "exclude": []} for day in (7, 9)]
+    early, late = (bench.threads(repo.visible(t)) for t in tasks)
+    assert [n["id"] for n in early] == ["pr-1-n1", "issue-7-n2"]
+    assert early[1]["text"] == "opening\n\n## Comment, 2026-11-05\n\nfirst"
+    assert (early[1]["date"], early[1]["url"]) == ("2026-11-06T00:00:00Z", "https://x/7")
+    assert [n["id"] for n in late] == ["pr-1-n1", "issue-7-n3"]
+    assert late[1]["text"].endswith("later")
+
+    repo.tasks = tasks
+    assert [n["id"] for n in repo.notes()] == ["pr-1-n1", "issue-7-n2", "issue-7-n3"]
+    with pytest.raises(RuntimeError, match="issue-7-n2"):
+        bench.versions([early, [early[1] | {"text": "other"}]])
+
+
 def test_workspace_holds_no_commit_after_the_base(bench, repo, tmp_path, monkeypatch):
     source = tmp_path / "src"
     source.mkdir()

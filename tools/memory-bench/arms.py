@@ -247,7 +247,8 @@ class Memtomem(RepoInstructions):
             keep = store / "keep.json"
             keep.write_text(json.dumps([doc_name(r) for r in records]))
             kept = self.run(ctx, store, str(HERE / "memtomem_prune.py"), str(keep))
-            count = int(kept.strip().splitlines()[-1])
+            # The model loader may print a warning after the count.
+            count = int(next(x for x in reversed(kept.splitlines()) if x.strip().isdigit()))
             # The redaction guard refuses a few records. More than that is a failed import.
             if count < 0.98 * len(records):
                 raise RuntimeError(f"only {count} of {len(records)} records were indexed")
