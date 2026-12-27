@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from memtomem._display import chunk_preview
 from memtomem.errors import StaleQueryEmbeddingError
 from memtomem.generation import hold_app_generation
 from memtomem.server import mcp
@@ -63,7 +64,7 @@ async def mem_conflict_check(
 
     lines = [f"Potential conflicts ({len(conflicts)}):"]
     for c in conflicts:
-        preview = c.existing_chunk.content[:100].replace("\n", " ")
+        preview = chunk_preview(c.existing_chunk.content, 100)
         lines.append(
             f"  - similarity={c.similarity:.0%} overlap={c.text_overlap:.0%} "
             f"score={c.conflict_score:.2f}\n    {preview}..."

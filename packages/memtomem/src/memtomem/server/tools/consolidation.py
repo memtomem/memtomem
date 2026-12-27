@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from memtomem._display import chunk_preview, escaped
 from memtomem._settlement import settle_async_outcome
 from memtomem.config import TargetScope
 from memtomem.server import mcp
@@ -180,7 +181,7 @@ async def mem_consolidate(
         total_tokens = sum(len(c.content.split()) for c in chunks)
         previews = []
         for c in chunks[:5]:
-            preview = c.content[:80].replace("\n", " ")
+            preview = chunk_preview(c.content, 80, quote=True)
             previews.append(f"    - [{str(c.id)[:8]}] {preview}...")
         # Every listed chunk, not just the previewed ones: an apply links the
         # ids it is given, and an unlinked rest would be listed again.
@@ -210,10 +211,10 @@ async def mem_consolidate(
 
     lines = [f"Consolidation candidates: {len(groups)} groups\n"]
     for g in groups:
-        lines.append(f"### Group {g['group_id']}: {Path(g['source']).name}")
+        lines.append(f"### Group {g['group_id']}: {escaped(Path(g['source']).name)}")
         lines.append(f"  Chunks: {g['chunk_count']}, ~{g['total_tokens']} tokens")
         if g["namespace"]:
-            lines.append(f"  Namespace: {g['namespace']}")
+            lines.append(f"  Namespace: {escaped(g['namespace'])}")
         lines.extend(g["previews"])
         lines.append(f"  → Use mem_consolidate_apply(group_id={g['group_id']}, summary='...')")
         lines.append("")
