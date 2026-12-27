@@ -1299,7 +1299,8 @@ def _match_prompt(index: _Index, prompt: str) -> Tuple[Dict[int, _Tally], List[i
     ranked = sorted(tallies, key=lambda memory: (-tallies[memory].order, index.age.get(memory, 0)))
     telling = [word for word, _ in words if word not in common]
     # Notes come from commit messages, mostly English ones. When they know none of the prompt's
-    # Korean words, that tells more about the language than about the subject: leave them out.
+    # Korean words, everyday ones aside, that probably tells about the language and not about the
+    # subject: leave them out.
     korean = {word for word in telling if re.match(_HANGUL, word)}
     if not any(_WORD + word in index.known for word in korean):
         telling = [word for word in telling if word not in korean]

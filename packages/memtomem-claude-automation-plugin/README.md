@@ -77,8 +77,8 @@ or Claude answers: a rule that Claude should always follow belongs in `CLAUDE.md
 
 A note is shown when your prompt shares enough rare words, names or file names with it.
 A prompt made mostly of words that none of the project's notes know needs more. When
-the notes know none of its Korean words, those do not count for this: the notes are
-probably in English. After an
+the notes know none of its Korean words, everyday ones aside, those do not count for
+this: the notes are probably in English. After an
 edit Claude made, three things count together: the note is about that file, the edit
 replaces lines or uses names from that change, and your last request pointed at the
 note. An edit in another project than the session's shows nothing. Among similar notes

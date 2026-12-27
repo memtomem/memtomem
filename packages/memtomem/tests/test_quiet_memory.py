@@ -976,6 +976,27 @@ def test_korean_words_that_notes_know_make_a_match_easier(tmp_path: Path) -> Non
     assert {item.memory_id for item in found} == {f"commit-{n}" for n in range(4)}
 
 
+@pytest.mark.parametrize(
+    ("word", "holders", "shown"),
+    [
+        ("정산", 1, []),
+        ("정산", 300, []),  # in too many notes to score, and still known
+        ("수정", 300, ["commit-0"]),  # an everyday word says nothing either way
+    ],
+)
+def test_one_known_korean_word_is_enough_to_count_the_unknown_ones(
+    tmp_path: Path, word: str, holders: int, shown: list[str]
+) -> None:
+    others = [
+        {"text": f"Keep the order of part{n}" + f" {word}" * (n < holders), "created": _day(1)}
+        for n in range(300)
+    ]
+    note = {"text": "Make frob_zebu skip empty rows.", "created": _day(9)}
+    store = _notes(tmp_path, note, *others)
+    ask = f"{word} 어제 진행하던 일을 이어서 살펴보고 원인을 자세히 적은 다음 고쳐줘\nfrob_zebu"
+    assert [item.memory_id for item in qm.recall(store, prompt=ask)] == shown
+
+
 def test_unknown_korean_words_count_once_a_note_knows_one_of_them(tmp_path: Path) -> None:
     # Else the newer notes, which share only everyday words with the request, take every place.
     bus = {"text": "공항버스 노선별 배차 운행 누락 수정", "created": _day(1)}
