@@ -287,8 +287,8 @@ To change the embedding model of a store that already holds memories:
    start in, or set an absolute path first. Then **run `mm status`**, which also checks that the
    settings work together; `mm config show` does not. A warning that the stored and configured
    embeddings differ is expected here. If it stops with an error instead, fix that first: with E5,
-   for example, an `indexing.chunk_model_tokens` above 512 left from the old model lets the reset
-   delete the vectors, and then `mm index` cannot start. `mm status` does not load
+   for example, an `indexing.chunk_model_tokens` above 512 left from the old model stops the reset
+   below, with nothing deleted, and `mm index` cannot start either. `mm status` does not load
    the model or try the embedding server. For an ONNX model, run `mm warmup`, which loads it; for
    Ollama or OpenAI, make sure that the server, the model and the API key work.
 5. **Reset, then re-embed each path from step 2:**
