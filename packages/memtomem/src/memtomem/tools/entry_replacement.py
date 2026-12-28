@@ -227,7 +227,7 @@ class EntryReplacement:
             raise outcome.cancelled
         if outcome.error is not None:
             raise outcome.error
-        assert outcome.value is not None
+        assert outcome.value is not None  # nosec B101
         return outcome.value
 
     def _current_text(self, pre_image: PreImage) -> str:
@@ -347,7 +347,7 @@ class EntryReplacement:
 
     async def _require_saved(self, written: WrittenSource, text: str) -> None:
         """Raise unless the very file that was written holds ``text``, and the index has it."""
-        assert self.stats is not None
+        assert self.stats is not None  # nosec B101
         if not await entry_confirmed(self._storage, written, text, self.stats):
             raise IndexingError(
                 "; ".join(self.stats.errors) or "the new file changed, or was not indexed"
