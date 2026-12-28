@@ -645,3 +645,18 @@ async def test_an_entry_retired_during_the_wait_is_not_moved(tiers, monkeypatch)
     message, _ = await _run(entry, frm="project_shared", to="user")
     assert "replaced or deleted" in message
     assert entry.read_text(encoding="utf-8") == GONE and not (tiers.user / entry.name).exists()
+
+
+async def test_an_entry_that_cannot_be_read_is_an_ordinary_refusal(tiers, monkeypatch):
+    entry = _entry_file(tiers, "0123456789ab", "## A\n\ntext\n")
+    read = Path.read_bytes
+
+    def _denied(self):
+        if self == entry:
+            raise PermissionError(13, "Permission denied")
+        return read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _denied)
+    message, _ = await _run(entry, frm="project_shared", to="user")
+    assert message.startswith("Cannot read") and entry.name in message
+    assert entry.exists() and not (tiers.user / entry.name).exists()

@@ -413,7 +413,6 @@ class EntryReplacement:
         at = self._chunk.metadata.start_line + self._line_shift
         # The edit can have moved the text down, below a heading of its own.
         rows.sort(key=lambda row: row.metadata.start_line)
-        # The edit can have moved the text down, below a heading of its own.
         after = [row for row in rows if row.metadata.end_line >= at]
         return next(iter(after or rows[-1:]), None)
 

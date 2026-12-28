@@ -2600,7 +2600,11 @@ async def _memory_migrate_run(
                 raise click.ClickException(
                     f"Source {src} is not under --from={from_scope} directory {from_dir}."
                 )
-            if src.is_file() and _retired(src):
+            try:
+                retired = src.is_file() and _retired(src)
+            except OSError as exc:
+                raise click.ClickException(f"Cannot read {src}: {exc}") from exc
+            if retired:
                 # Elsewhere the line means nothing, and what a merge left beside it
                 # would be searched again.
                 _emit_out(f"Skip {src.name}: it was replaced or deleted, and holds no memory.")

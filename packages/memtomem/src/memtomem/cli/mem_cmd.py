@@ -24,7 +24,6 @@ import asyncio
 import errno
 import json
 import os
-import shlex
 import shutil
 import stat
 import subprocess  # nosec B404
@@ -40,6 +39,7 @@ from memtomem.cli._errors import exit_json_failure, raise_cli_error
 
 from memtomem import config as _config
 from memtomem import privacy
+from memtomem._runtime_paths import _hint_quote
 from memtomem.cli.context_cmd import (
     GITIGNORE_IS_LINK,
     _append_gitignore_marker,
@@ -729,7 +729,7 @@ def _echo_entries_to_index(tier_dir: Path, *, newly_registered: bool) -> None:
             if newly_registered
             else "  If the setup came with a pull, index the shared memories again, once:"
         )
-        click.echo(f"{lead}\n    mm index {shlex.quote(str(tier_dir))}")
+        click.echo(f"{lead}\n    mm index {_hint_quote(tier_dir)}")
 
 
 @dataclass
@@ -1008,7 +1008,7 @@ def _run_init_dry_run(
     help=(
         "With --scope=project_shared, set the repository up to keep one file per "
         "shared memory, so that memories two people save merge without a conflict: "
-        "writes .memtomem/shared-memory.json and one rule each in .gitignore and "
+        "writes .memtomem/shared-memory.json and rules in .gitignore and "
         ".gitattributes, all to be committed."
     ),
 )
