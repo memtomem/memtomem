@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 from uuid import uuid4
 
 
@@ -467,11 +467,20 @@ def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSourc
     write is not seen. This includes a file this call created, which another
     process can link before the ``fstat``; it stays, holding none of this
     append's bytes, as it does after a size refusal on that descriptor.
+
+    An entry file of a repository that keeps one file per shared memory gets LF
+    line breaks on every platform, whatever the caller's text has (ADR-0051).
     """
+    # Imported here: ``memory_scope`` reaches this module through the config.
+    from memtomem.memory_scope import keeps_entry_file
+
     if not blocks:
         return Appended("", WrittenSource(judged.source_path, judged.identity))
     text = "".join(blocks)
-    size = _written_size(text, crlf=os.name == "nt")
+    lf_only = keeps_entry_file(judged.source_path, "project_shared")
+    if lf_only:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    size = _written_size(text, crlf=os.name == "nt" and not lf_only)
     if judged.existed:
         handle = _open_judged_existing(file_path, judged)
     else:
@@ -483,6 +492,8 @@ def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSourc
         if info.st_nlink > 1:
             raise AppendHardLinkedError(hard_linked_source_detail(info.st_nlink))
         _refuse_too_large_append(info.st_size, size)
+        if lf_only:
+            _keep_lf(handle)
         handle.write(text)
     identity = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
     return Appended(text, WrittenSource(judged.source_path, identity))
@@ -1023,6 +1034,11 @@ def _text_appender(fd: int) -> IO[str]:
         raise
 
 
+def _keep_lf(handle: IO[str]) -> None:
+    """Have the text ``handle`` write LF as it is, where the platform's line break is CRLF."""
+    cast(io.TextIOWrapper, handle).reconfigure(newline="\n")
+
+
 def _find_body_start_index(chunk_lines: list[str]) -> int:
     """Return the index in *chunk_lines* where the entry body starts.
 
@@ -1081,6 +1097,8 @@ def _rewrite_in_place(
     file_path: Path,
     expected_identity: tuple[int, int] | None,
     edit: Callable[[str], str],
+    *,
+    lf_only: bool = False,
 ) -> Rewrite:
     """Read *file_path*, hand its text to *edit*, and write the result back — but
     only while the path still holds the file the caller was editing (#2367).
@@ -1128,7 +1146,7 @@ def _rewrite_in_place(
 
     Text mode, unlike the byte-level restore: these helpers have always read
     with universal newlines and written with the platform's, and this is a
-    refusal fix, not a newline change.
+    refusal fix, not a newline change. ``lf_only`` writes LF on every platform.
 
     **Both ends are held to the size the indexer reads** (#3843). The re-index
     after a rewrite skips a file past ``_MAX_INDEX_FILE_BYTES`` and reports
@@ -1155,6 +1173,8 @@ def _rewrite_in_place(
     handle = _open_existing(file_path, "r+", refusal=_EDIT)
 
     with handle:
+        if lf_only:
+            _keep_lf(handle)
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or (
             expected_identity is not None and (info.st_dev, info.st_ino) != expected_identity
@@ -1175,7 +1195,7 @@ def _rewrite_in_place(
         except UnicodeDecodeError as exc:
             raise StaleSourceProvenanceError("Source is no longer readable UTF-8") from exc
         result = edit(text)
-        if _written_size(result, crlf=os.name == "nt") > limit:
+        if _written_size(result, crlf=os.name == "nt" and not lf_only) > limit:
             raise RewriteTooLargeError(rewrite_too_large_detail(limit))
         handle.seek(0)
         handle.truncate()
@@ -1616,8 +1636,8 @@ def chunk_body_edit(
 def rewrite_whole_file(
     file_path: Path, expected_identity: tuple[int, int] | None, edit: Callable[[str], str]
 ) -> Rewrite:
-    """Replace a file's whole text under :func:`_rewrite_in_place`'s checks."""
-    return _rewrite_in_place(file_path, expected_identity, edit)
+    """Replace a file's whole text, with LF, under :func:`_rewrite_in_place`'s checks."""
+    return _rewrite_in_place(file_path, expected_identity, edit, lf_only=True)
 
 
 def _validate_source_span(

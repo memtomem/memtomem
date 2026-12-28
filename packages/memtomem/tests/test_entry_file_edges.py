@@ -614,8 +614,8 @@ async def test_nothing_is_rolled_back_over_another_writer(opted_in, surface):
     async def _index(target, **kw):
         if Path(target) != path:
             return await index_file(target, **kw)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write("added by an editor\n")
+        with open(path, "ab") as f:
+            f.write(b"added by an editor\n")
         raise RuntimeError("no index")
 
     opted_in.monkeypatch.setattr(opted_in.comp.index_engine, "index_file", _index)
@@ -1081,6 +1081,44 @@ async def test_a_text_with_carriage_returns_can_be_edited_and_deleted(opted_in, 
     (chunk,) = await opted_in.comp.storage.list_chunks_by_source(new)
     ok, answer = await _delete(opted_in, chunk, surface)
     assert ok and new.read_bytes() == RETIRED, answer
+
+
+@surfaces
+async def test_entry_files_have_lf_where_the_platform_writes_crlf(opted_in, surface):
+    """What Windows' text mode does, so that a checkout on any system holds the same bytes."""
+    real_append, real_open = memory_writer._text_appender, memory_writer._open_existing
+
+    def _appender(fd):
+        handle = real_append(fd)
+        handle.reconfigure(newline="\r\n")
+        return handle
+
+    def _open(path, mode, **kw):
+        handle = real_open(path, mode, **kw)
+        if "b" not in mode:
+            handle.reconfigure(newline="\r\n")
+        return handle
+
+    opted_in.monkeypatch.setattr(memory_writer, "_text_appender", _appender)
+    opted_in.monkeypatch.setattr(memory_writer, "_open_existing", _open)
+    path, chunk = await _added(opted_in, "first\r\nsecond\rthird")
+    assert b"first\nsecond\nthird" in path.read_bytes() and b"\r" not in path.read_bytes()
+    ok, answer = await _edit(opted_in, chunk, chunk.content + "\r\nfourth", surface)
+    assert ok, answer
+    (new,) = set(_memories(opted_in.tier)) - {path}
+    assert path.read_bytes() == RETIRED
+    assert b"third\nfourth" in new.read_bytes() and b"\r" not in new.read_bytes()
+    (chunk,) = await opted_in.comp.storage.list_chunks_by_source(new)
+    ok, answer = await _delete(opted_in, chunk, surface)
+    assert ok and new.read_bytes() == RETIRED, answer
+
+
+async def test_a_day_file_keeps_the_platforms_line_breaks(opted_in):
+    """Only entry files changed: a tier that did not opt in is written as before."""
+    day = opted_in.tier.parent.parent / "2026-01-02.md"
+    judged = memory_writer.read_for_append(day)
+    appended = memory_writer.append_blocks(day, ["\n## A\n\na\r\nb\n"], judged=judged)
+    assert "\r\n" in appended.text and b"a\r" in day.read_bytes()
 
 
 async def test_a_delete_answers_in_the_released_words(opted_in):

@@ -47,6 +47,8 @@ key, the project, the namespace argument, the item's place and its content. So a
 another batch under the same key is another write, also after a batch elsewhere used that key. An earlier design undid a failed batch and let a repeat adopt the files of an
 interrupted one. Reviews kept finding cases where it removed or adopted a file that was not its own, so it was dropped.
 
+Entry files hold LF line breaks on every platform; CR and CRLF in the saved text become LF.
+
 An explicit `file=` for `project_shared` is refused: two writers naming one file is the conflict this layout removes.
 
 ### 2. A change retires the old file

@@ -35,6 +35,11 @@ EDITED = BODY.replace("Line 3 ", "Line three, corrected, ")
 RETIRED = b"<!-- memtomem: replaced -->\n"
 
 
+def _said(resp) -> str:
+    """The answer as a person reads it: JSON doubles the backslashes of a Windows path."""
+    return resp.text if resp.status_code == 200 else str(resp.json()["detail"])
+
+
 async def _edit(p, chunk, text: str, surface: str = "mcp") -> tuple[bool, str]:
     if surface == "web":
         async with _web_client(p.comp) as client:
@@ -42,7 +47,7 @@ async def _edit(p, chunk, text: str, surface: str = "mcp") -> tuple[bool, str]:
                 f"/api/chunks/{chunk.id}",
                 json={"new_content": text, "confirm_project_shared": True},
             )
-        return resp.status_code == 200, resp.text
+        return resp.status_code == 200, _said(resp)
     from memtomem.server.tools.memory_crud import mem_edit
 
     ctx = StubCtx(AppContext.from_components(p.comp))
@@ -56,7 +61,7 @@ async def _delete(p, chunk, surface: str = "mcp") -> tuple[bool, str]:
     if surface == "web":
         async with _web_client(p.comp) as client:
             resp = await client.delete(f"/api/chunks/{chunk.id}?confirm_project_shared=true")
-        return resp.status_code == 200, resp.text
+        return resp.status_code == 200, _said(resp)
     from memtomem.server.tools.memory_crud import mem_delete
 
     ctx = StubCtx(AppContext.from_components(p.comp))
