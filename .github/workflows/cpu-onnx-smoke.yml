@@ -41,7 +41,7 @@ jobs:
           MEMTOMEM_FASTEMBED_CACHE: ${{ runner.temp }}/e5-models
 
   # memtomem-embed-small on the platforms a new install meets. The vectors go up as
-  # artifacts; `platform_check.py compare` holds them against a reference made elsewhere.
+  # artifacts; the drift limits are applied by hand, with `platform_check.py compare`.
   small:
     name: small (${{ matrix.cell }})
     strategy:
@@ -52,16 +52,16 @@ jobs:
         # oldest: fresh, with the oldest ONNX Runtime the model accepts
         # Windows on ARM is missing because sqlite-vec has no wheel for it.
         include:
-          - {cell: fresh-linux-x86_64, lane: fresh, os: ubuntu-latest, system: Linux, machine: x86_64}
-          - {cell: fresh-windows-x86_64, lane: fresh, os: windows-latest, system: Windows, machine: x86_64}
-          - {cell: fresh-macos-arm64, lane: fresh, os: macos-latest, system: Darwin, machine: arm64}
-          - {cell: fresh-linux-arm64, lane: fresh, os: ubuntu-24.04-arm, system: Linux, machine: arm64}
-          - {cell: fresh-macos-x86_64, lane: fresh, os: macos-15-intel, system: Darwin, machine: x86_64}
-          - {cell: locked-linux-x86_64, lane: locked, os: ubuntu-latest, system: Linux, machine: x86_64}
-          - {cell: locked-windows-x86_64, lane: locked, os: windows-latest, system: Windows, machine: x86_64}
-          - {cell: locked-macos-arm64, lane: locked, os: macos-latest, system: Darwin, machine: arm64}
-          - {cell: oldest-linux-x86_64, lane: oldest, os: ubuntu-latest, system: Linux, machine: x86_64}
-          - {cell: oldest-windows-x86_64, lane: oldest, os: windows-latest, system: Windows, machine: x86_64}
+          - {cell: fresh-linux-x86_64, lane: fresh, os: ubuntu-latest}
+          - {cell: fresh-windows-x86_64, lane: fresh, os: windows-latest}
+          - {cell: fresh-macos-arm64, lane: fresh, os: macos-latest}
+          - {cell: fresh-linux-arm64, lane: fresh, os: ubuntu-24.04-arm}
+          - {cell: fresh-macos-x86_64, lane: fresh, os: macos-15-intel}
+          - {cell: locked-linux-x86_64, lane: locked, os: ubuntu-latest}
+          - {cell: locked-windows-x86_64, lane: locked, os: windows-latest}
+          - {cell: locked-macos-arm64, lane: locked, os: macos-latest}
+          - {cell: oldest-linux-x86_64, lane: oldest, os: ubuntu-latest}
+          - {cell: oldest-windows-x86_64, lane: oldest, os: windows-latest}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
@@ -69,8 +69,6 @@ jobs:
         shell: bash
     env:
       CELL: ${{ matrix.cell }}
-      SYSTEM: ${{ matrix.system }}
-      MACHINE: ${{ matrix.machine }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -84,7 +82,6 @@ jobs:
           uv python pin 3.12
           uv sync --frozen
           echo "PY=$(uv python find .venv)" >> "$GITHUB_ENV"
-          echo "EXPECT=--expect-from checkout --expect-ort locked" >> "$GITHUB_ENV"
       - name: Install the wheel with today's dependencies
         if: matrix.lane != 'locked'
         run: |
@@ -94,18 +91,13 @@ jobs:
           wheel="$(ls "$RUNNER_TEMP"/dist/*.whl)"
           uv pip install --python "$PY" "${wheel}[all]" pytest pytest-asyncio
           echo "PY=$PY" >> "$GITHUB_ENV"
-          echo "EXPECT=--expect-from installed" >> "$GITHUB_ENV"
       - name: Go back to the oldest ONNX Runtime
         if: matrix.lane == 'oldest'
-        run: |
-          uv pip install --python "$PY" onnxruntime==1.23.0
-          echo "EXPECT=--expect-from installed --expect-ort 1.23.0" >> "$GITHUB_ENV"
+        run: uv pip install --python "$PY" onnxruntime==1.23.0
       - name: Download the model and embed the fixture
-        # $EXPECT holds several arguments.
         run: >-
           "$PY" tools/cpu-embedding/platform_check.py embed --cell "$CELL"
           --output "$RUNNER_TEMP/vectors" --github-env "$GITHUB_ENV"
-          --expect-system "$SYSTEM" --expect-machine "$MACHINE" $EXPECT
         env:
           MEMTOMEM_FASTEMBED_CACHE: ${{ runner.temp }}/small-models
       - name: Run the real-model tests

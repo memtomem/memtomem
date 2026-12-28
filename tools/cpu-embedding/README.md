@@ -38,15 +38,19 @@ inference on macOS, Ubuntu and Windows; a workflow file is not a passing CI run.
 
 `platform_check.py` compares this model's vectors between platforms. The `small` jobs of
 the `CPU ONNX smoke` workflow run its `embed` command on Linux, Windows and macOS and
-upload one `.npz` per cell. Make the reference on one machine with the same command, then:
+upload one `.npz` per cell. The jobs do not apply the drift limits: they have no reference.
+Make the reference in the locked environment of an Apple silicon Mac, download every
+artifact of one run, and compare:
 
 ```
-python tools/cpu-embedding/platform_check.py compare --reference ref/mac-ref.npz --results artifacts --required fresh-linux-x86_64 fresh-windows-x86_64 --optional fresh-macos-x86_64
+python tools/cpu-embedding/platform_check.py embed --cell reference-macos-arm64 --output ref
+gh run download <run-id> --dir artifacts
+python tools/cpu-embedding/platform_check.py compare --reference ref/reference-macos-arm64.npz --results artifacts --commit <full commit id of the run>
 ```
 
-A cell fails above 0.002 cosine distance for any text, above 0.001 on average, or with
-fewer than 118 of 120 queries finding the same note in the reference index. The fixture
-holds notes written for this check. It measures drift, not search quality.
+The comparison fails above 0.002 cosine distance for any text, above 0.001 on average, or
+with fewer than 118 of 120 queries finding the same note in the reference index. The
+fixture holds notes written for this check. It measures drift, not search quality.
 
 Query latency on a laptop, on mains power with other programs closed (the wheel comes from
 `uv build --package memtomem --wheel`; set `MEMTOMEM_FASTEMBED_CACHE` to a temporary
