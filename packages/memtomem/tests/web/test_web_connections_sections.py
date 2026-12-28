@@ -447,7 +447,13 @@ def test_count_chip_shows_its_kind_without_the_icon_script(page: Page, mm_web_ur
     _show(page, "ctx-projects")
     chip = page.locator(".ctx-portal-count").first
     assert chip.locator("svg").count() == 0
-    assert chip.locator("span").evaluate("el => el.getBoundingClientRect().width") > 20
+    # The list replaces its rows while it opens, and a replaced span measures 0,
+    # so each try looks the span up again.
+    page.wait_for_function(
+        """() => document.querySelector('.ctx-portal-count span')
+              ?.getBoundingClientRect().width > 20""",
+        timeout=5_000,
+    )
 
 
 @pytest.mark.parametrize("section", CONNECTIONS)
