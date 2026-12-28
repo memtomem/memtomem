@@ -75,6 +75,7 @@ _NOT_BY_ID = {
     ("web/routes/system_indexing.py", "upload_files"): "the upload directory",
     ("web/upload_quarantine.py", "promote_no_overwrite"): "an upload's destination",
     ("web/routes/scratch.py", "promote_scratch"): "the file a promoted scratch entry lands in",
+    ("tools/entry_replacement.py", "run"): "the new file an edit of an entry file writes",
     ("tools/header_migration.py", "discover_migration_candidates"): (
         "files discovered under writable configured roots or an explicit caller path"
     ),

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 from uuid import uuid4
 
 
@@ -396,11 +396,16 @@ def entry_open_fence(
     :func:`append_entry`, and call this before their privacy guard.
     """
     from memtomem.chunking.markdown import resolve_wikilinks, unclosed_fence
+
+    return unclosed_fence(resolve_wikilinks(entry_block_view(content, title, tags)))
+
+
+def entry_block_view(content: str, title: str | None, tags: list[str] | None) -> str:
+    """The block ``append_entry`` writes for these arguments, as the indexer will read it."""
     from memtomem.indexing.redaction_exemption import indexer_text
 
     block = _fixed_entry_block(content, title, tags)
-    view = indexer_text(block.encode("utf-8", errors="replace"), errors="replace")
-    return unclosed_fence(resolve_wikilinks(view))
+    return indexer_text(block.encode("utf-8", errors="replace"), errors="replace")
 
 
 def open_fence_refusal(run: str) -> str:
@@ -462,11 +467,20 @@ def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSourc
     write is not seen. This includes a file this call created, which another
     process can link before the ``fstat``; it stays, holding none of this
     append's bytes, as it does after a size refusal on that descriptor.
+
+    An entry file of a repository that keeps one file per shared memory gets LF
+    line breaks on every platform, whatever the caller's text has (ADR-0051).
     """
+    # Imported here: ``memory_scope`` reaches this module through the config.
+    from memtomem.memory_scope import keeps_entry_file
+
     if not blocks:
         return Appended("", WrittenSource(judged.source_path, judged.identity))
     text = "".join(blocks)
-    size = _written_size(text, crlf=os.name == "nt")
+    lf_only = keeps_entry_file(judged.source_path, "project_shared")
+    if lf_only:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    size = _written_size(text, crlf=os.name == "nt" and not lf_only)
     if judged.existed:
         handle = _open_judged_existing(file_path, judged)
     else:
@@ -478,6 +492,8 @@ def append_blocks(file_path: Path, blocks: Sequence[str], *, judged: JudgedSourc
         if info.st_nlink > 1:
             raise AppendHardLinkedError(hard_linked_source_detail(info.st_nlink))
         _refuse_too_large_append(info.st_size, size)
+        if lf_only:
+            _keep_lf(handle)
         handle.write(text)
     identity = None if info.st_ino == 0 else (info.st_dev, info.st_ino)
     return Appended(text, WrittenSource(judged.source_path, identity))
@@ -1018,6 +1034,11 @@ def _text_appender(fd: int) -> IO[str]:
         raise
 
 
+def _keep_lf(handle: IO[str]) -> None:
+    """Have the text ``handle`` write LF as it is, where the platform's line break is CRLF."""
+    cast(io.TextIOWrapper, handle).reconfigure(newline="\n")
+
+
 def _find_body_start_index(chunk_lines: list[str]) -> int:
     """Return the index in *chunk_lines* where the entry body starts.
 
@@ -1123,7 +1144,8 @@ def _rewrite_in_place(
 
     Text mode, unlike the byte-level restore: these helpers have always read
     with universal newlines and written with the platform's, and this is a
-    refusal fix, not a newline change.
+    refusal fix, not a newline change. An entry file gets LF on every platform,
+    as in :func:`append_blocks`.
 
     **Both ends are held to the size the indexer reads** (#3843). The re-index
     after a rewrite skips a file past ``_MAX_INDEX_FILE_BYTES`` and reports
@@ -1146,10 +1168,15 @@ def _rewrite_in_place(
     from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
     from memtomem.indexing.redaction_exemption import indexer_text
 
+    from memtomem.memory_scope import keeps_entry_file
+
     limit = _MAX_INDEX_FILE_BYTES
+    lf_only = keeps_entry_file(file_path, "project_shared")
     handle = _open_existing(file_path, "r+", refusal=_EDIT)
 
     with handle:
+        if lf_only:
+            _keep_lf(handle)
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or (
             expected_identity is not None and (info.st_dev, info.st_ino) != expected_identity
@@ -1170,7 +1197,7 @@ def _rewrite_in_place(
         except UnicodeDecodeError as exc:
             raise StaleSourceProvenanceError("Source is no longer readable UTF-8") from exc
         result = edit(text)
-        if _written_size(result, crlf=os.name == "nt") > limit:
+        if _written_size(result, crlf=os.name == "nt" and not lf_only) > limit:
             raise RewriteTooLargeError(rewrite_too_large_detail(limit))
         handle.seek(0)
         handle.truncate()
@@ -1550,6 +1577,34 @@ def replace_chunk_body(
     :class:`SourceReplacedError`, in both cases having written nothing. See
     :func:`_rewrite_in_place`.
     """
+    return _rewrite_in_place(
+        file_path,
+        expected_identity,
+        chunk_body_edit(
+            file_path,
+            start_line,
+            end_line,
+            new_content,
+            base=base,
+            expected_source_span_hash=expected_source_span_hash,
+        ),
+    )
+
+
+def chunk_body_edit(
+    file_path: Path,
+    start_line: int,
+    end_line: int,
+    new_content: str,
+    *,
+    base: EditBase,
+    expected_source_span_hash: str | None,
+) -> Callable[[str], str]:
+    """The edit :func:`replace_chunk_body` makes, from the file's text to the edited text.
+
+    Apart from the write, for an edit whose result goes to another file
+    (ADR-0051). Raises the same refusals when it is called.
+    """
 
     def edit(text: str) -> str:
         trailing_newline = text.endswith("\n")
@@ -1577,6 +1632,13 @@ def replace_chunk_body(
         _edit_open_fence(file_path, text, result, len(lines) - end_line)
         return result
 
+    return edit
+
+
+def rewrite_whole_file(
+    file_path: Path, expected_identity: tuple[int, int] | None, edit: Callable[[str], str]
+) -> Rewrite:
+    """Replace a file's whole text under :func:`_rewrite_in_place`'s checks."""
     return _rewrite_in_place(file_path, expected_identity, edit)
 
 
@@ -1665,6 +1727,19 @@ def remove_lines(
     and a source whose ``splitlines()`` rows are not its LF rows raises
     :class:`NonLfLineBreakError`, both having written nothing.
     """
+    return _rewrite_in_place(
+        file_path,
+        expected_identity,
+        line_removal_edit(
+            file_path, start_line, end_line, expected_source_span_hash=expected_source_span_hash
+        ),
+    )
+
+
+def line_removal_edit(
+    file_path: Path, start_line: int, end_line: int, *, expected_source_span_hash: str | None
+) -> Callable[[str], str]:
+    """The edit :func:`remove_lines` makes, apart from the write, as :func:`chunk_body_edit` is."""
 
     def edit(text: str) -> str:
         lines = text.splitlines()
@@ -1674,7 +1749,7 @@ def remove_lines(
         _edit_open_fence(file_path, text, result, len(lines) - end_line)
         return result
 
-    return _rewrite_in_place(file_path, expected_identity, edit)
+    return edit
 
 
 def read_pre_image(file_path: Path, *, bounded: bool = True) -> PreImage:

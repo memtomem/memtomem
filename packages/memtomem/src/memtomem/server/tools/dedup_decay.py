@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
+from memtomem._display import chunk_preview, escaped
+from memtomem._display import quoted as _quoted
 from memtomem.errors import IndexingError, RetryableError, StorageError
 from memtomem.indexing.engine import StoredSourceRead, read_stored_source
 from memtomem.models import ORIGIN_CONSOLIDATION_POLICY
@@ -114,10 +116,8 @@ def _scan_member(label: str, chunk: Chunk) -> str:
     characters escaped: neither value can end the line or start another.
     """
     meta = chunk.metadata
-    preview = _quoted(chunk.content[:80].replace("\n", " "))
-    return (
-        f"  {label} ({chunk.id}): {_escaped(str(meta.source_file))}:{meta.start_line} — {preview}"
-    )
+    preview = chunk_preview(chunk.content, 80, quote=True)
+    return f"  {label} ({chunk.id}): {escaped(str(meta.source_file))}:{meta.start_line} — {preview}"
 
 
 def _dedup_coverage_line(coverage: DedupCoverage, limit: int | None = None, offset: int = 0) -> str:
@@ -266,7 +266,7 @@ def _duplicate_brief(
 
 def _brief_member(label: str, chunk: Chunk, topology: ChunkTopology) -> str:
     meta = chunk.metadata
-    preview = _quoted(chunk.content[:80].replace("\n", " "))
+    preview = chunk_preview(chunk.content, 80, quote=True)
     scope = _quoted(meta.scope)
     if meta.project_root:
         scope += f" ({_quoted(str(meta.project_root))})"
@@ -319,31 +319,6 @@ def _brief_member(label: str, chunk: Chunk, topology: ChunkTopology) -> str:
 
 def _count(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
-
-
-def _quoted(text: str) -> str:
-    """*text* in double quotes, on one line.
-
-    Headings, tags, namespaces, paths and bodies are whatever a file or a
-    caller stored. Quoted, with the quote, the backslash and every
-    non-printable character escaped, such a value cannot end its own field,
-    pass for the next one, or start a line that reads as evidence.
-    ``str.isprintable`` is false for the line breaks ``splitlines`` honours
-    beyond ``\\n`` (U+0085, U+2028) as well as for control characters.
-    """
-    return f'"{_escaped(text, chr(34) + chr(92))}"'
-
-
-def _escaped(text: str, specials: str = "") -> str:
-    """*text* with every non-printable character, and each of *specials*, escaped."""
-    return "".join(
-        "\\" + ch
-        if ch in specials
-        else ch
-        if ch.isprintable()
-        else ch.encode("unicode_escape").decode("ascii")
-        for ch in text
-    )
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -579,6 +554,10 @@ async def _check_pair(
         keeper = await app.storage.get_chunk(keep_uuid, exclude_withheld=True, read_writer=True)
     if keeper is None or not in_boundary(keeper, boundary):
         return f"Error: chunk {keep_id} not found."
+    for role, member in (("removed", removed), ("kept", keeper)):
+        refusal = await asyncio.to_thread(_entry_files_refusal, role, member)
+        if refusal is not None:
+            return refusal
     if await asyncio.to_thread(_one_file, removed, keeper):
         return _same_file_refusal(removed, keeper)
     kept_key = str(keeper.metadata.source_file)
@@ -678,6 +657,28 @@ async def _check_pair(
     return recheck
 
 
+def _entry_files_refusal(role: str, member: Chunk) -> str | None:
+    """Why a shared memory of a repository on entry files cannot be a member (ADR-0051).
+
+    Two people who each remove the other's keeper change two files there, so Git
+    merges it and both copies are gone without a word.
+    """
+    from memtomem.memory_scope import MemoryScopeError, uses_entry_files
+
+    source_file = member.metadata.source_file
+    try:
+        if not uses_entry_files(source_file, member.metadata.scope or "user"):
+            return None
+    except MemoryScopeError as exc:
+        return f"Error: {exc}"
+    return _refusal(
+        role,
+        str(source_file),
+        "is a shared memory of a repository that keeps one file per memory",
+        "Read both members and delete the one you do not want with mem_delete.",
+    )
+
+
 def _one_file(a: Chunk, b: Chunk) -> bool:
     """One stored key, or two spellings of one file judged by its identity (#3408).
 
@@ -722,7 +723,8 @@ async def mem_dedup_remove(
     validity, namespace, scope, project root, retrieval context and frontmatter.
     Refuses if either file contains ]: (a possible reference definition) or if
     a preview changes another chunk. Read both files first: these checks cannot
-    prove equivalent meaning. The kept member is checked again just after the
+    prove equivalent meaning. Shared memories of a repository that keeps one file
+    per memory are refused: use mem_delete. The kept member is checked again just after the
     write, and a failed recheck triggers rollback. The kept file is unlocked and
     can change after the recheck.
 
