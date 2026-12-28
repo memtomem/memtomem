@@ -1169,6 +1169,9 @@ _ChunkDoctorState = tuple[
     str,
     str,
     str,
+    int,
+    int,
+    str,
 ]
 
 
@@ -1196,9 +1199,14 @@ def _read_chunk_states(
         return None
     prefix = norm_dir_prefix(Path(dir_key))
     try:
+        col_names = {r[1] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+        ob_expr = "overlap_before" if "overlap_before" in col_names else "0"
+        oa_expr = "overlap_after" if "overlap_after" in col_names else "0"
+        of_expr = "open_code_fence" if "open_code_fence" in col_names else "''"
         rows = conn.execute(
             "SELECT source_file, id, content_hash, heading_hierarchy, start_line, end_line,"
-            " tags, valid_from_unix, valid_to_unix, chunk_type, language, retrieval_context"
+            f" tags, valid_from_unix, valid_to_unix, chunk_type, language, retrieval_context,"
+            f" {ob_expr}, {oa_expr}, {of_expr}"
             " FROM chunks WHERE substr(source_file, 1, ?) = ?",
             (len(prefix), prefix),
         ).fetchall()
@@ -1221,6 +1229,9 @@ def _read_chunk_states(
         chunk_type,
         language,
         retrieval_context,
+        overlap_before,
+        overlap_after,
+        open_code_fence,
     ) in rows:
         try:
             hierarchy = tuple(json.loads(heading_json))
@@ -1235,6 +1246,8 @@ def _read_chunk_states(
             tags = ()
         try:
             span = (int(start_line or 0), int(end_line or 0))
+            ob_val = int(overlap_before or 0)
+            oa_val = int(overlap_after or 0)
         except (TypeError, ValueError):
             # A structurally valid row can still hold junk in a numeric column.
             # Drop the whole source rather than half of it: a missing row reads
@@ -1252,6 +1265,9 @@ def _read_chunk_states(
             str(chunk_type or ""),
             str(language or ""),
             str(retrieval_context or ""),
+            ob_val,
+            oa_val,
+            str(open_code_fence or ""),
         )
     for source_file in unreadable:
         states.pop(source_file, None)
@@ -1302,9 +1318,14 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
     if conn is None:
         return None
     try:
+        col_names = {r[1] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+        ob_expr = "overlap_before" if "overlap_before" in col_names else "0"
+        oa_expr = "overlap_after" if "overlap_after" in col_names else "0"
+        of_expr = "open_code_fence" if "open_code_fence" in col_names else "''"
         rows = conn.execute(
             "SELECT id, content_hash, heading_hierarchy, start_line, end_line, tags,"
-            " valid_from_unix, valid_to_unix, chunk_type, language, retrieval_context"
+            f" valid_from_unix, valid_to_unix, chunk_type, language, retrieval_context,"
+            f" {ob_expr}, {oa_expr}, {of_expr}"
             " FROM chunks WHERE source_file = ?",
             (norm_path(Path(source_file)),),
         ).fetchall()
@@ -1325,6 +1346,9 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
         chunk_type,
         language,
         retrieval_context,
+        overlap_before,
+        overlap_after,
+        open_code_fence,
     ) in rows:
         try:
             hierarchy = tuple(json.loads(heading_json))
@@ -1332,6 +1356,8 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
             hierarchy = ()
         try:
             span = (int(start_line or 0), int(end_line or 0))
+            ob_val = int(overlap_before or 0)
+            oa_val = int(overlap_after or 0)
         except (TypeError, ValueError):
             return None
         try:
@@ -1347,6 +1373,9 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
             str(chunk_type or ""),
             str(language or ""),
             str(retrieval_context or ""),
+            ob_val,
+            oa_val,
+            str(open_code_fence or ""),
         )
     return state
 
@@ -1495,6 +1524,16 @@ def _confirm_stale(
         if len(persisted) >= 8 and (persisted[6], persisted[7]) != (
             chunk.metadata.chunk_type.value,
             chunk.metadata.language,
+        ):
+            return "stale"
+        if len(persisted) >= 12 and (
+            persisted[9],
+            persisted[10],
+            persisted[11],
+        ) != (
+            chunk.metadata.overlap_before,
+            chunk.metadata.overlap_after,
+            chunk.metadata.open_code_fence,
         ):
             return "stale"
     return "fresh"

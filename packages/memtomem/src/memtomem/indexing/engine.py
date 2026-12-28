@@ -1428,8 +1428,20 @@ class IndexEngine:
                 furthest_end, furthest_index = end, index
         for index, chunk in enumerate(chunks):
             span = (chunk.metadata.start_line, chunk.metadata.end_line)
+            omits_nonblank = False
+            if (
+                _is_code_chunk(chunk)
+                and chunk.line_map is not None
+                and 1 <= span[0] <= span[1] <= len(source_lines)
+            ):
+                owned_lines = {ln for ln in chunk.line_map if ln > 0}
+                omits_nonblank = any(
+                    ln not in owned_lines and bool(source_lines[ln - 1].strip())
+                    for ln in range(span[0], span[1] + 1)
+                )
             read_only = (
                 chunk.metadata.source_read_only
+                or omits_nonblank
                 or bool(chunk.metadata.redaction_count)
                 or index in shared_lines
                 or incompatible_lines
@@ -1472,6 +1484,8 @@ class IndexEngine:
             return chunk_json(
                 file_path, content, self._config, source_labels=self._chunk_source_labels
             )
+        from memtomem.chunking.base import split_source_lines
+
         chunks = self._registry.chunk_file(file_path, content)
         # Post-processing: merge short chunks + add overlap
         chunks = _merge_short_chunks(
@@ -1479,6 +1493,7 @@ class IndexEngine:
             self._config.min_chunk_tokens,
             self._config.max_chunk_tokens,
             self._config.target_chunk_tokens,
+            source_lines=split_source_lines(content),
         )
         if self._config.chunk_overlap_tokens > 0:
             chunks = _add_overlap(chunks, self._config.chunk_overlap_tokens)
@@ -5179,17 +5194,109 @@ def _prepend_dropped_headings(content: str, dropped: tuple[str, ...]) -> str:
     return f"{header}\n\n{content}"
 
 
+def _strip_chunk_overlap_sides(
+    chunk: Chunk,
+    *,
+    strip_before: bool,
+    strip_after: bool,
+) -> tuple[str, tuple[int, ...]]:
+    """Strip borrowed ``overlap_before`` / ``overlap_after`` text and rebuild ``line_map``."""
+    content = chunk.content
+    src_map = chunk.source_line_map()
+    ob = chunk.metadata.overlap_before if strip_before else 0
+    oa = chunk.metadata.overlap_after if strip_after else 0
+    if ob <= 0 and oa <= 0:
+        return content, src_map
+    total = len(content)
+    start = max(0, min(ob, total))
+    end = max(start, total - max(0, oa))
+    if ob > 0:
+        while start < end and content[start] in ("\r", "\n"):
+            start += 1
+    if oa > 0:
+        while end > start and content[end - 1] in ("\r", "\n"):
+            end -= 1
+    stripped = content[start:end]
+    if not stripped:
+        return "", (0,)
+    first_line_idx = content.count("\n", 0, start)
+    kept_line_count = stripped.count("\n") + 1
+    rebuilt_map = src_map[first_line_idx : first_line_idx + kept_line_count]
+    if len(rebuilt_map) < kept_line_count:
+        rebuilt_map = rebuilt_map + (0,) * (kept_line_count - len(rebuilt_map))
+    return stripped, rebuilt_map
+
+
+def _build_merged_non_code_parts(
+    current: Chunk,
+    nxt: Chunk,
+    merged_hierarchy: tuple[str, ...],
+) -> tuple[str, tuple[int, ...], int, int, str]:
+    """Merge two non-code chunks while stripping interior or heading-displaced borrowed overlap.
+
+    Returns ``(content, line_map, overlap_before, overlap_after, open_code_fence)``.
+    Whenever a dropped heading is restored in front of ``current``, ``current``'s
+    borrowed ``overlap_before`` prefix is stripped before prepending the heading so
+    borrowed text (such as a trailing closing fence from a prior sub-chunk) never
+    becomes owned body content with ``overlap_before=0``. Interior ``current.overlap_after``
+    and ``nxt.overlap_before`` are likewise stripped at the merge seam.
+    """
+    ch = current.metadata.heading_hierarchy
+    nh = nxt.metadata.heading_hierarchy
+    dropped_cur = ch[len(merged_hierarchy) :]
+    dropped_nxt = nh[len(merged_hierarchy) :]
+
+    cur_body, cur_map = _strip_chunk_overlap_sides(
+        current,
+        strip_before=bool(dropped_cur),
+        strip_after=True,
+    )
+    if dropped_cur and current.metadata.open_code_fence:
+        if cur_body:
+            cur_body = f"{current.metadata.open_code_fence}\n{cur_body}"
+            cur_map = (0,) + cur_map
+        else:
+            cur_body = current.metadata.open_code_fence
+            cur_map = (0,)
+
+    left = _prepend_dropped_headings(cur_body, dropped_cur)
+    inherited_open_fence = "" if dropped_cur else current.metadata.open_code_fence
+
+    nxt_body, nxt_map = _strip_chunk_overlap_sides(
+        nxt,
+        strip_before=True,
+        strip_after=False,
+    )
+    if nxt.metadata.open_code_fence:
+        from memtomem.chunking.markdown import unclosed_fence
+
+        probe_left = f"{inherited_open_fence}\n{left}" if inherited_open_fence else left
+        if dropped_nxt or unclosed_fence(probe_left) is None:
+            if nxt_body:
+                nxt_body = f"{nxt.metadata.open_code_fence}\n{nxt_body}"
+                nxt_map = (0,) + nxt_map
+            else:
+                nxt_body = nxt.metadata.open_code_fence
+                nxt_map = (0,)
+
+    right = _prepend_dropped_headings(nxt_body, dropped_nxt)
+    content = f"{left}\n\n{right}"
+    labels = [
+        (0,) * ("\n".join(dropped).count("\n") + 2) if dropped else ()
+        for dropped in (dropped_cur, dropped_nxt)
+    ]
+    line_map = labels[0] + cur_map + (0,) + labels[1] + nxt_map
+    kept_ob = 0 if dropped_cur else current.metadata.overlap_before
+    kept_oa = nxt.metadata.overlap_after
+    return content, line_map, kept_ob, kept_oa, inherited_open_fence
+
+
 def _build_merged_content(current: Chunk, nxt: Chunk, merged_hierarchy: tuple[str, ...]) -> str:
     """Concatenate two chunks' bodies, restoring any headings dropped by
     hierarchy resolution so retrieval keeps the breadcrumb signal.
     """
-    ch = current.metadata.heading_hierarchy
-    nh = nxt.metadata.heading_hierarchy
-    dropped_ch = ch[len(merged_hierarchy) :]
-    dropped_nh = nh[len(merged_hierarchy) :]
-    left = _prepend_dropped_headings(current.content, dropped_ch)
-    right = _prepend_dropped_headings(nxt.content, dropped_nh)
-    return f"{left}\n\n{right}"
+    content, _, _, _, _ = _build_merged_non_code_parts(current, nxt, merged_hierarchy)
+    return content
 
 
 def _merge_code_retrieval_context(
@@ -5260,13 +5367,19 @@ def _merge_non_code_retrieval_context(
     nxt: Chunk,
     hierarchy: tuple[str, ...],
     merged_content: str,
+    *,
+    overlap_before: int = 0,
+    overlap_after: int = 0,
+    open_code_fence: str = "",
 ) -> str:
     """Merge ``retrieval_context`` across two non-code chunks while refreshing breadcrumbs.
 
     Returns ``""`` when neither chunk carries ``retrieval_context`` (default).
     When Markdown code-fence enrichment populated either side, recomputes fence
-    cues over *merged_content* under *hierarchy* so line 1 always reflects the
-    merged breadcrumb and both chunks' fence cues survive.
+    cues directly over *merged_content* (with its retained outer *overlap_before* /
+    *overlap_after* stripped and *open_code_fence* honored) so enrichment always
+    matches the stored merged body, including synthesized fence openers inserted
+    when restoring dropped sibling headings.
     """
     cur_ctx = current.metadata.retrieval_context
     nxt_ctx = nxt.metadata.retrieval_context
@@ -5276,6 +5389,7 @@ def _merge_non_code_retrieval_context(
     from memtomem.chunking.markdown import (
         build_markdown_fence_retrieval_context,
         is_markdown_fence_cue_line,
+        locate_markdown_fences_with_continuation,
     )
 
     old_breadcrumbs = {
@@ -5297,9 +5411,27 @@ def _merge_non_code_retrieval_context(
             elif stripped not in custom_lines:
                 custom_lines.append(stripped)
 
-    fence_ctx = (
-        build_markdown_fence_retrieval_context(merged_content, hierarchy) if had_fence_cue else ""
-    )
+    fence_ctx = ""
+    if had_fence_cue:
+        total = len(merged_content)
+        own_s = max(0, min(overlap_before, total))
+        own_e = max(own_s, total - max(0, overlap_after))
+        if overlap_before > 0:
+            while own_s < own_e and merged_content[own_s] in ("\r", "\n"):
+                own_s += 1
+        if overlap_after > 0:
+            while own_e > own_s and merged_content[own_e - 1] in ("\r", "\n"):
+                own_e -= 1
+        owned_merged = merged_content[own_s:own_e]
+        merged_fences = locate_markdown_fences_with_continuation(
+            owned_merged,
+            inherited_fence=open_code_fence,
+        )
+        fence_ctx = build_markdown_fence_retrieval_context(
+            owned_merged,
+            hierarchy,
+            precomputed_fences=merged_fences,
+        )
     if fence_ctx and not custom_lines:
         return fence_ctx
     if not fence_ctx and not custom_lines:
@@ -5322,6 +5454,7 @@ def _merge_pair(
     nxt: Chunk,
     *,
     symbol_store: dict[int, tuple[str, ...]] | None = None,
+    source_lines: Sequence[str] | None = None,
 ) -> Chunk:
     """Produce a single Chunk by merging ``current`` and ``nxt``.
 
@@ -5349,13 +5482,26 @@ def _merge_pair(
             cur_symbols=cur_syms,
             nxt_symbols=nxt_syms,
         )
+        omits_nonblank_gap = False
+        if (
+            source_lines is not None
+            and 1 <= current.metadata.end_line < nxt.metadata.start_line - 1
+        ):
+            gap = source_lines[
+                current.metadata.end_line : min(len(source_lines), nxt.metadata.start_line - 1)
+            ]
+            omits_nonblank_gap = any(line.strip() for line in gap)
         new_meta = dataclasses.replace(
             current.metadata,
             heading_hierarchy=hierarchy,
             end_line=nxt.metadata.end_line,
             retrieval_context=merged_ctx,
             tags=tuple(set(current.metadata.tags) | set(nxt.metadata.tags)),
-            source_read_only=current.metadata.source_read_only or nxt.metadata.source_read_only,
+            source_read_only=(
+                current.metadata.source_read_only
+                or nxt.metadata.source_read_only
+                or omits_nonblank_gap
+            ),
             entry_created_at=min(entry_times) if entry_times else None,
         )
         line_map = current.source_line_map() + (0,) + nxt.source_line_map()
@@ -5364,28 +5510,30 @@ def _merge_pair(
             symbol_store[id(merged_chunk)] = merged_syms
         return merged_chunk
 
-    content = _build_merged_content(current, nxt, hierarchy)
-    merged_non_code_ctx = _merge_non_code_retrieval_context(current, nxt, hierarchy, content)
+    content, line_map, kept_ob, kept_oa, kept_open_fence = _build_merged_non_code_parts(
+        current, nxt, hierarchy
+    )
+    merged_non_code_ctx = _merge_non_code_retrieval_context(
+        current,
+        nxt,
+        hierarchy,
+        content,
+        overlap_before=kept_ob,
+        overlap_after=kept_oa,
+        open_code_fence=kept_open_fence,
+    )
     new_meta = dataclasses.replace(
         current.metadata,
         heading_hierarchy=hierarchy,
         end_line=nxt.metadata.end_line,
         retrieval_context=merged_non_code_ctx,
         tags=tuple(set(current.metadata.tags) | set(nxt.metadata.tags)),
+        overlap_before=kept_ob,
+        overlap_after=kept_oa,
+        open_code_fence=kept_open_fence,
         # A merged chunk was written when its earliest entry was (ADR-0043 §5).
         entry_created_at=min(entry_times) if entry_times else None,
     )
-    # Mirrors ``_build_merged_content``: a restored heading block is its lines
-    # plus one blank, and the two bodies are joined by one blank line. Count
-    # the rendered newlines: a decoded YAML key can span several lines.
-    labels = [
-        (0,) * ("\n".join(dropped).count("\n") + 2) if dropped else ()
-        for dropped in (
-            current.metadata.heading_hierarchy[len(hierarchy) :],
-            nxt.metadata.heading_hierarchy[len(hierarchy) :],
-        )
-    ]
-    line_map = labels[0] + current.source_line_map() + (0,) + labels[1] + nxt.source_line_map()
     return Chunk(content=content, metadata=new_meta, line_map=line_map)
 
 
@@ -5413,6 +5561,8 @@ def _merge_short_chunks(
     min_tokens: int,
     max_tokens: int = 0,
     target_tokens: int = 0,
+    *,
+    source_lines: Sequence[str] | None = None,
 ) -> list[Chunk]:
     """Merge consecutive same-source chunks into semantically coherent groups.
 
@@ -5458,7 +5608,7 @@ def _merge_short_chunks(
             # worsen the chunk size, and preserves the orphan's context.
             if merged_tokens > max_tokens and nxt_tokens <= max_tokens:
                 break
-            c = _merge_pair(c, nxt, symbol_store=symbol_store)
+            c = _merge_pair(c, nxt, symbol_store=symbol_store, source_lines=source_lines)
             cur_tokens = _estimate_tokens(c.content)
             i += 1
         pass1.append(c)
@@ -5476,7 +5626,7 @@ def _merge_short_chunks(
                 merged_tokens = cur_tokens + _estimate_tokens(nxt.content) + 1
                 if merged_tokens > max_tokens:
                     break
-                c = _merge_pair(c, nxt, symbol_store=symbol_store)
+                c = _merge_pair(c, nxt, symbol_store=symbol_store, source_lines=source_lines)
                 cur_tokens = _estimate_tokens(c.content)
                 i += 1
             pass2.append(c)
@@ -5496,7 +5646,9 @@ def _merge_short_chunks(
             # already above max, absorbing the tail orphan is fine.
             within_ceiling = combined <= max_tokens or prev_tokens > max_tokens
             if within_ceiling and _can_merge(prev, last, current_is_short=True):
-                pass2[-2] = _merge_pair(prev, last, symbol_store=symbol_store)
+                pass2[-2] = _merge_pair(
+                    prev, last, symbol_store=symbol_store, source_lines=source_lines
+                )
                 pass2.pop()
 
     return pass2
@@ -5558,12 +5710,34 @@ def _add_overlap(chunks: list[Chunk], overlap_tokens: int) -> list[Chunk]:
             parts.append(suffix)
 
         new_content = "\n".join(parts)
+        body_len = len(c.content)
+        prev_ob = max(0, min(c.metadata.overlap_before, body_len))
+        prev_oa = max(0, min(c.metadata.overlap_after, body_len - prev_ob))
+        if prev_ob > 0:
+            inner_sep = 0
+            while prev_ob + inner_sep < body_len - prev_oa and c.content[prev_ob + inner_sep] in (
+                "\r",
+                "\n",
+            ):
+                inner_sep += 1
+            total_ob = (ob + 1 + prev_ob + inner_sep) if ob > 0 else prev_ob
+        else:
+            total_ob = ob
+        if prev_oa > 0:
+            inner_tail_sep = 0
+            while body_len - prev_oa - inner_tail_sep > prev_ob and c.content[
+                body_len - prev_oa - inner_tail_sep - 1
+            ] in ("\r", "\n"):
+                inner_tail_sep += 1
+            total_oa = (oa + 1 + prev_oa + inner_tail_sep) if oa > 0 else prev_oa
+        else:
+            total_oa = oa
         # ``dataclasses.replace`` so future ``ChunkMetadata`` fields
         # (scope / project_root / valid_from_unix / valid_to_unix /
         # next-RFC additions) carry through automatically. Explicit
         # constructor args would silently drop fields the merger
         # doesn't know about — same rationale as :meth:`_merge_pair`.
-        new_meta = dataclasses.replace(c.metadata, overlap_before=ob, overlap_after=oa)
+        new_meta = dataclasses.replace(c.metadata, overlap_before=total_ob, overlap_after=total_oa)
         # Borrowed lines keep the source lines they came from, negated.
         line_map = prefix_map + c.source_line_map() + suffix_map
         result.append(Chunk(content=new_content, metadata=new_meta, line_map=line_map))

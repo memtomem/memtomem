@@ -336,6 +336,112 @@ class TestMcpCliValidationAndFormatters:
         assert err_ask.startswith("Error: chunk_type 'bogus_type'")
         boom.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_positional_filter_and_mcp_tool_signatures_remain_backward_compatible(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from datetime import UTC, datetime
+        from memtomem.config import IndexingConfig, SearchConfig
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.search.pipeline import SearchPipeline
+        from memtomem.server.tools import ask as ask_mod
+        from memtomem.server.tools import search as search_mod
+
+        start_dt = datetime(2026, 1, 1, tzinfo=UTC)
+        end_dt = datetime(2026, 12, 31, tzinfo=UTC)
+        pos_filter = SearchMetadataFilter(("/a.py",), ("python_function",), start_dt, end_dt)
+        assert pos_filter.source_exact == ("/a.py",)
+        assert pos_filter.chunk_types == ("python_function",)
+        assert pos_filter.created_from == start_dt
+        assert pos_filter.created_before == end_dt
+        assert pos_filter.tags_any == ()
+        assert pos_filter.languages == ()
+
+        pos_filter_5 = SearchMetadataFilter(
+            ("/a.py",), ("python_function",), start_dt, end_dt, ("ops",)
+        )
+        assert pos_filter_5.tags_any == ("ops",)
+        assert pos_filter_5.languages == ()
+
+        backend = SqliteBackend(StorageConfig(sqlite_path=tmp_path / "pos_compat.db"), dimension=0)
+        await backend.initialize()
+        try:
+            prose_in_code_ns = Chunk(
+                content="retry policy prose note stored under namespace code",
+                metadata=ChunkMetadata(
+                    source_file=tmp_path / "notes" / "retry.md",
+                    chunk_type=ChunkType.MARKDOWN_SECTION,
+                    namespace="code",
+                    language="en",
+                ),
+            )
+            prose_in_default_ns = Chunk(
+                content="retry policy prose note stored under default namespace",
+                metadata=ChunkMetadata(
+                    source_file=tmp_path / "notes" / "default_retry.md",
+                    chunk_type=ChunkType.MARKDOWN_SECTION,
+                    namespace="default",
+                    language="en",
+                ),
+            )
+            await backend.upsert_chunks([prose_in_code_ns, prose_in_default_ns])
+            # Positional SearchMetadataFilter compiles cleanly in SQLite BM25 search
+            sql_hits = await backend.bm25_search(
+                "retry",
+                top_k=5,
+                metadata_filter=SearchMetadataFilter((), (), start_dt, None),
+            )
+            assert len(sql_hits) >= 1
+
+            pipe = SearchPipeline(backend, NoopEmbedder(), SearchConfig(enable_dense=False))
+            try:
+                fake_app = SimpleNamespace(
+                    search_pipeline=pipe,
+                    storage=backend,
+                    current_namespace="default",
+                    webhook_manager=None,
+                    dim_mismatch_announced=True,
+                    config=SimpleNamespace(
+                        indexing=IndexingConfig(memory_dirs=[str(tmp_path)]),
+                        search=SearchConfig(enable_dense=False),
+                    ),
+                )
+                monkeypatch.setattr(
+                    search_mod, "_get_app_initialized", AsyncMock(return_value=fake_app)
+                )
+                monkeypatch.setattr(
+                    ask_mod, "_get_app_initialized", AsyncMock(return_value=fake_app)
+                )
+                monkeypatch.setattr(
+                    search_mod, "_announce_dim_mismatch_once", AsyncMock(return_value=None)
+                )
+                monkeypatch.setattr(
+                    ask_mod, "_announce_dim_mismatch_once", AsyncMock(return_value=None)
+                )
+                monkeypatch.setattr(
+                    search_mod, "_resolve_project_context_root", lambda *_a, **_k: None
+                )
+                monkeypatch.setattr(
+                    ask_mod, "_resolve_project_context_root", lambda *_a, **_k: None
+                )
+
+                # Positional 5th arg to mem_search is ``namespace="code"`` (NOT ``chunk_type``):
+                # the Markdown prose note in namespace "code" must be returned, and default excluded.
+                out_search = await search_mod.mem_search("retry", 10, None, None, "code")
+                assert "retry.md" in out_search
+                assert "default_retry.md" not in out_search
+
+                # Positional 6th and 7th args to mem_ask remain ``as_of`` and ``scope``.
+                out_ask = await ask_mod.mem_ask(
+                    "retry?", 5, "code", None, None, "2026-06-01", "user"
+                )
+                assert "retry.md" in out_ask
+                assert "default_retry.md" not in out_ask
+            finally:
+                await pipe.close()
+        finally:
+            await backend.close()
+
     def test_cli_mm_search_rejects_invalid_chunk_type_cleanly(self) -> None:
         runner = CliRunner()
         res = runner.invoke(cli, ["search", "hello", "--chunk-type", "bogus_type"])

@@ -2283,6 +2283,9 @@ class SqliteBackend(
                 source: norm_path(source) if source_key is None else source_key
                 for source in {c.metadata.source_file for c in chunks}
             }
+            from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
+            norm_stems = {source: cited_source_stem_key(ns) for source, ns in norm_sources.items()}
             to_update = [
                 (c, existing_rowid_map[str(c.id)])
                 for c in chunks
@@ -2292,17 +2295,18 @@ class SqliteBackend(
 
             if to_update:
                 db.executemany(
-                    """UPDATE chunks SET content=?, content_hash=?, source_file=?,
+                    """UPDATE chunks SET content=?, content_hash=?, source_file=?, source_stem_cf=?,
                        heading_hierarchy=?, chunk_type=?, start_line=?, end_line=?,
                        language=?, tags=?, namespace=?, updated_at=?,
                        valid_from_unix=?, valid_to_unix=?,
-                       scope=?, project_root=?, origin=?, source_span_hash=?, retrieval_context=?, redaction_count=?, overlap_before=?, overlap_after=?, source_read_only=?
+                       scope=?, project_root=?, origin=?, source_span_hash=?, retrieval_context=?, redaction_count=?, overlap_before=?, overlap_after=?, source_read_only=?, open_code_fence=?
                        WHERE id=?""",
                     [
                         (
                             c.content,
                             c.content_hash,
                             norm_sources[c.metadata.source_file],
+                            norm_stems[c.metadata.source_file],
                             json.dumps(list(c.metadata.heading_hierarchy)),
                             c.metadata.chunk_type.value,
                             c.metadata.start_line,
@@ -2322,6 +2326,7 @@ class SqliteBackend(
                             c.metadata.overlap_before,
                             c.metadata.overlap_after,
                             int(c.metadata.source_read_only),
+                            c.metadata.open_code_fence,
                             str(c.id),
                         )
                         for c, _ in to_update
@@ -2376,19 +2381,20 @@ class SqliteBackend(
                 # are created for race losers.
                 db.executemany(
                     """INSERT OR IGNORE INTO chunks
-                       (id, content, content_hash, source_file, heading_hierarchy,
+                       (id, content, content_hash, source_file, source_stem_cf, heading_hierarchy,
                         chunk_type, start_line, end_line, language, tags,
                         namespace, created_at, updated_at,
                         overlap_before, overlap_after,
                         valid_from_unix, valid_to_unix,
-                        scope, project_root, origin, source_span_hash, retrieval_context, redaction_count, source_read_only)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        scope, project_root, origin, source_span_hash, retrieval_context, redaction_count, source_read_only, open_code_fence)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     [
                         (
                             str(c.id),
                             c.content,
                             c.content_hash,
                             norm_sources[c.metadata.source_file],
+                            norm_stems[c.metadata.source_file],
                             json.dumps(list(c.metadata.heading_hierarchy)),
                             c.metadata.chunk_type.value,
                             c.metadata.start_line,
@@ -2409,6 +2415,7 @@ class SqliteBackend(
                             c.metadata.retrieval_context,
                             c.metadata.redaction_count,
                             int(c.metadata.source_read_only),
+                            c.metadata.open_code_fence,
                         )
                         for c in to_insert
                     ],
@@ -2530,8 +2537,9 @@ class SqliteBackend(
                 rows.extend(
                     db.execute(
                         f"SELECT id, rowid, start_line, end_line, source_span_hash, "
-                        f"source_read_only, chunk_type, language FROM chunks "
-                        f"WHERE id IN ({placeholders(len(id_batch))})",
+                        f"source_read_only, chunk_type, language, open_code_fence, "
+                        f"overlap_before, overlap_after "
+                        f"FROM chunks WHERE id IN ({placeholders(len(id_batch))})",
                         id_batch,
                     ).fetchall()
                 )
@@ -2545,6 +2553,9 @@ class SqliteBackend(
                     or bool(row[5]) != chunk_by_id[row[0]].metadata.source_read_only
                     or row[6] != str(chunk_by_id[row[0]].metadata.chunk_type)
                     or row[7] != chunk_by_id[row[0]].metadata.language
+                    or (row[8] or "") != chunk_by_id[row[0]].metadata.open_code_fence
+                    or int(row[9] or 0) != chunk_by_id[row[0]].metadata.overlap_before
+                    or int(row[10] or 0) != chunk_by_id[row[0]].metadata.overlap_after
                 )
             ]
             if not changed:
@@ -2556,7 +2567,8 @@ class SqliteBackend(
             )
             db.executemany(
                 "UPDATE chunks SET start_line=?, end_line=?, source_span_hash=?, "
-                "source_read_only=?, chunk_type=?, language=? WHERE id=?",
+                "source_read_only=?, chunk_type=?, language=?, open_code_fence=?, "
+                "overlap_before=?, overlap_after=? WHERE id=?",
                 [
                     (
                         chunk.metadata.start_line,
@@ -2565,6 +2577,9 @@ class SqliteBackend(
                         int(chunk.metadata.source_read_only),
                         str(chunk.metadata.chunk_type),
                         chunk.metadata.language,
+                        chunk.metadata.open_code_fence,
+                        chunk.metadata.overlap_before,
+                        chunk.metadata.overlap_after,
                         str(chunk.id),
                     )
                     for chunk, _ in changed
@@ -3272,11 +3287,20 @@ class SqliteBackend(
             # A bound parameter, not CURRENT_TIMESTAMP: SQLite renders that as
             # a space-separated, offset-less string, which sorts before every
             # canonical ISO row and skews lexical MAX(updated_at) orderings.
+            from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
             stamp = utc_stamp(datetime.now(timezone.utc))
             db.execute(
-                "UPDATE chunks SET source_file=?, scope=?, project_root=?, "
+                "UPDATE chunks SET source_file=?, source_stem_cf=?, scope=?, project_root=?, "
                 "updated_at=? WHERE source_file=?",
-                (new_norm, new_scope, project_root, stamp, old_norm),
+                (
+                    new_norm,
+                    cited_source_stem_key(new_norm),
+                    new_scope,
+                    project_root,
+                    stamp,
+                    old_norm,
+                ),
             )
             # Batched (#2265): ``rowids`` is the file's whole row set. The
             # extra ``new_norm`` parameter rides along in each batch, so the
@@ -3370,10 +3394,19 @@ class SqliteBackend(
         if reason is not None:
             logger.info("Not moving the policy summary of %s with it: %s", old_norm, reason)
             return
+        from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
         db.execute(
-            "UPDATE chunks SET source_file=?, scope=?, project_root=?, updated_at=? "
+            "UPDATE chunks SET source_file=?, source_stem_cf=?, scope=?, project_root=?, updated_at=? "
             "WHERE source_file=?",
-            (new_summary, new_scope, project_root, stamp, old_summary),
+            (
+                new_summary,
+                cited_source_stem_key(new_summary),
+                new_scope,
+                project_root,
+                stamp,
+                old_summary,
+            ),
         )
         for rowid_batch in _param_batches([row[0] for row in rows]):
             db.execute(
@@ -4768,6 +4801,7 @@ class SqliteBackend(
             retrieval_context=extra.get("retrieval_context") or "",
             redaction_count=int(extra.get("redaction_count") or 0),
             source_read_only=bool(extra.get("source_read_only")),
+            open_code_fence=str(extra.get("open_code_fence") or ""),
         )
 
         # --- timestamps (always timezone-aware) ---

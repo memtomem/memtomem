@@ -2498,3 +2498,268 @@ class TestTokenizerIndependentResumableSubtokenMigration:
             assert hits[0].chunk.metadata.start_line == 10
         finally:
             await backend.close()
+
+    @pytest.mark.asyncio
+    async def test_single_line_range_pin_with_all_matching_rows_rescores_monotonically(
+        self, tmp_path: Path
+    ) -> None:
+        backend = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "line_pin_monotonic.db"),
+            dimension=0,
+            fts_tokenizer="unicode61",
+        )
+        await backend.initialize()
+        try:
+            src = tmp_path / "src" / "pipeline.py"
+            weak_early = Chunk(
+                content=(
+                    "def prepare_stage(payload: dict) -> dict:\n"
+                    "    # Single retry check in lengthy prologue.\n"
+                    "    alpha = payload.get('a', 0)\n"
+                    "    beta = payload.get('b', 0)\n"
+                    "    return {'alpha': alpha, 'beta': beta}\n"
+                ),
+                metadata=ChunkMetadata(
+                    source_file=src,
+                    heading_hierarchy=("pipeline", "prepare_stage"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=1,
+                    end_line=20,
+                    language="python",
+                ),
+            )
+            strong_later = Chunk(
+                content=(
+                    "def retry_dispatch() -> int:\n"
+                    "    # retry retry retry retry retry\n"
+                    "    return 1\n"
+                ),
+                metadata=ChunkMetadata(
+                    source_file=src,
+                    heading_hierarchy=("pipeline", "retry_dispatch"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=21,
+                    end_line=40,
+                    language="python",
+                ),
+            )
+            await backend.upsert_chunks([weak_early, strong_later])
+
+            # Confirm native unpinned BM25 ranks strong_later strictly higher than weak_early.
+            unpinned = await backend.bm25_search("retry", top_k=5)
+            assert [h.chunk.id for h in unpinned] == [strong_later.id, weak_early.id]
+            strong_native = unpinned[0].score
+            weak_native = unpinned[1].score
+            assert strong_native > weak_native > 0.0
+
+            # With a single line-range pin covering both matching chunks and zero external
+            # content hits, source-line order overrides native BM25 order; output scores must
+            # stay strictly monotonic while preserving pre-rescoring raw_score magnitudes.
+            pinned = await backend.bm25_search("pipeline.py#L1-L100 retry", top_k=5)
+            assert [h.chunk.id for h in pinned] == [weak_early.id, strong_later.id]
+            assert pinned[0].score > pinned[1].score > 0.0
+            assert pinned[0].raw_score == pytest.approx(weak_native)
+            assert pinned[1].raw_score == pytest.approx(strong_native)
+        finally:
+            await backend.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fts_tokenizer", ["unicode61", "kiwipiepy"])
+    async def test_unicode_casefold_citations_resolve_across_tokenizers(
+        self, tmp_path: Path, fts_tokenizer: str
+    ) -> None:
+        if fts_tokenizer == "kiwipiepy":
+            pytest.importorskip("kiwipiepy")
+        backend = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / f"unicode_cite_{fts_tokenizer}.db"),
+            dimension=0,
+            fts_tokenizer=fts_tokenizer,
+        )
+        await backend.initialize()
+        try:
+            strasse_src = tmp_path / "src" / "Straße.py"
+            upper_src = tmp_path / "src" / "KONFIGSTRASSE.py"
+            kelvin_src = tmp_path / "src" / "\u212aelvin.py"
+
+            c_strasse_early = Chunk(
+                content="def init_route() -> None:\n    pass\n",
+                metadata=ChunkMetadata(
+                    source_file=strasse_src,
+                    heading_hierarchy=("Straße", "init_route"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=1,
+                    end_line=5,
+                    language="python",
+                ),
+            )
+            c_strasse_line10 = Chunk(
+                content="def normalize_address() -> str:\n    return 'haupt'\n",
+                metadata=ChunkMetadata(
+                    source_file=strasse_src,
+                    heading_hierarchy=("Straße", "normalize_address"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=8,
+                    end_line=15,
+                    language="python",
+                ),
+            )
+            c_upper_line10 = Chunk(
+                content="def load_konfig() -> int:\n    return 42\n",
+                metadata=ChunkMetadata(
+                    source_file=upper_src,
+                    heading_hierarchy=("KONFIGSTRASSE", "load_konfig"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=8,
+                    end_line=15,
+                    language="python",
+                ),
+            )
+            c_kelvin_line10 = Chunk(
+                content="def to_celsius() -> float:\n    return 273.15\n",
+                metadata=ChunkMetadata(
+                    source_file=kelvin_src,
+                    heading_hierarchy=("\u212aelvin", "to_celsius"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=8,
+                    end_line=15,
+                    language="python",
+                ),
+            )
+            await backend.upsert_chunks(
+                [c_strasse_early, c_strasse_line10, c_upper_line10, c_kelvin_line10]
+            )
+
+            # ASCII "STRASSE.py:10" must match stored "Straße.py" via Unicode casefold (ß -> ss).
+            hits_eszet = await backend.bm25_search("STRASSE.py:10", top_k=5)
+            assert hits_eszet
+            assert hits_eszet[0].chunk.id == c_strasse_line10.id
+
+            # Reverse direction: "konfigstraße.py:10" matches stored ASCII "KONFIGSTRASSE.py".
+            hits_rev = await backend.bm25_search("konfigstraße.py:10", top_k=5)
+            assert hits_rev
+            assert hits_rev[0].chunk.id == c_upper_line10.id
+
+            # Cross-ASCII Unicode casefold: "KELVIN.py:10" matches stored "\u212aelvin.py".
+            hits_kelvin = await backend.bm25_search("KELVIN.py:10", top_k=5)
+            assert hits_kelvin
+            assert hits_kelvin[0].chunk.id == c_kelvin_line10.id
+
+            # Out-of-scope non-ASCII source under another project root is excluded in SQL.
+            other_proj_chunk = Chunk(
+                content="def foreign_only() -> int:\n    return 99\n",
+                metadata=ChunkMetadata(
+                    source_file=tmp_path / "other_proj" / "Straße.py",
+                    heading_hierarchy=("Straße", "foreign_only"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=8,
+                    end_line=15,
+                    language="python",
+                    scope="project_shared",
+                    project_root=tmp_path / "other_proj",
+                ),
+            )
+            await backend.upsert_chunks([other_proj_chunk])
+            scoped_hits = await backend.bm25_search("STRASSE.py:10", top_k=5)
+            assert all(h.chunk.id != other_proj_chunk.id for h in scoped_hits)
+        finally:
+            await backend.close()
+
+    @pytest.mark.asyncio
+    async def test_korean_parent_dir_stem_index_and_nfd_decomposed_citations(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import unicodedata as _ud
+        from memtomem.storage import sqlite_helpers, sqlite_schema
+        from memtomem.storage.sqlite_helpers import norm_path, parse_query_citations
+        from memtomem.storage.sqlite_search_ops import _query_cited_candidate_sources
+
+        # 1) Decomposed NFD citation grammar: combining acute accent (U+0301) in filename & range.
+        nfd_query = "inspect " + _ud.normalize("NFD", "café.py") + ":10-12 for regressions"
+        parsed = parse_query_citations(nfd_query)
+        assert len(parsed.paths) == 1
+        assert _ud.normalize("NFC", parsed.paths[0]) == "café.py"
+        assert parsed.line_ranges == ((parsed.paths[0], 10, 12),)
+        assert parsed.remaining_query == "inspect for regressions"
+
+        # 2) Every file lives under a Korean parent directory so every source_file is non-ASCII.
+        ko_root = tmp_path / "내 드라이브" / "프로젝트"
+        ko_root.mkdir(parents=True)
+
+        backend = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "ko_stem.db"),
+            dimension=0,
+        )
+        await backend.initialize()
+        try:
+            distractors = [
+                Chunk(
+                    content=f"def distractor_{i}() -> int:\n    return {i}\n",
+                    metadata=ChunkMetadata(
+                        source_file=ko_root / f"module_{i:02d}.py",
+                        heading_hierarchy=(f"module_{i:02d}", f"distractor_{i}"),
+                        chunk_type=ChunkType.PYTHON_FUNCTION,
+                        start_line=1,
+                        end_line=5,
+                        language="python",
+                    ),
+                )
+                for i in range(40)
+            ]
+            pipeline_chunk = Chunk(
+                content="def run_pipeline() -> int:\n    return 1\n",
+                metadata=ChunkMetadata(
+                    source_file=ko_root / "src" / "pipeline.py",
+                    heading_hierarchy=("pipeline", "run_pipeline"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=8,
+                    end_line=14,
+                    language="python",
+                ),
+            )
+            cafe_nfc_path = ko_root / _ud.normalize("NFC", "café.py")
+            cafe_chunk = Chunk(
+                content="def brew_espresso() -> str:\n    return 'crema'\n",
+                metadata=ChunkMetadata(
+                    source_file=cafe_nfc_path,
+                    heading_hierarchy=("café", "brew_espresso"),
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=8,
+                    end_line=14,
+                    language="python",
+                ),
+            )
+            await backend.upsert_chunks([*distractors, pipeline_chunk, cafe_chunk])
+
+            db = backend._get_db()
+            # ASCII citation under Korean parent dir selects ONLY pipeline.py, never all 42 files!
+            cands = _query_cited_candidate_sources(
+                db,
+                ["pipeline.py"],
+                filter_clauses="",
+                filter_params=[],
+            )
+            assert cands == [norm_path(ko_root / "src" / "pipeline.py")]
+
+            plan_rows = db.execute(
+                "EXPLAIN QUERY PLAN SELECT DISTINCT c.source_file FROM chunks c "
+                "WHERE c.source_stem_cf IN (?)",
+                ("pipeline",),
+            ).fetchall()
+            assert any("idx_chunks_source_stem_cf" in str(r) for r in plan_rows)
+
+            # Simulate Linux (FOLDS_UNICODE_FORMS=False) and query with NFD "cafe\u0301.py:10".
+            monkeypatch.setattr(sqlite_helpers, "FOLDS_UNICODE_FORMS", False)
+            nfd_hits = await backend.bm25_search(_ud.normalize("NFD", "café.py") + ":10", top_k=5)
+            assert nfd_hits
+            assert nfd_hits[0].chunk.id == cafe_chunk.id
+
+            # Verify startup backfill populates NULL source_stem_cf rows cleanly.
+            db.execute("UPDATE chunks SET source_stem_cf = NULL")
+            db.commit()
+            assert sqlite_schema._backfill_source_stem_cf(db) > 0
+            null_count = db.execute(
+                "SELECT COUNT(*) FROM chunks WHERE source_stem_cf IS NULL"
+            ).fetchone()[0]
+            assert null_count == 0
+        finally:
+            await backend.close()

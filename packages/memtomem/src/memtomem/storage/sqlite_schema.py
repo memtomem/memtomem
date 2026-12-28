@@ -425,6 +425,18 @@ def create_tables(
         if "duplicate column" not in str(e).lower():
             raise
 
+    try:
+        db.execute("ALTER TABLE chunks ADD COLUMN open_code_fence TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e).lower():
+            raise
+
+    try:
+        db.execute("ALTER TABLE chunks ADD COLUMN source_stem_cf TEXT")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e).lower():
+            raise
+
     db.execute(CREATE_CHUNKS_FTS_SQL)
 
     # Determine effective dimension: stored meta > config
@@ -585,6 +597,20 @@ def create_tables(
         CREATE INDEX IF NOT EXISTS idx_chunks_source
         ON chunks(source_file)
     """)
+    db.execute("DROP INDEX IF EXISTS idx_chunks_nonascii_source")
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chunks_source_stem_cf
+        ON chunks(source_stem_cf)
+    """)
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS clear_source_stem_cf_on_source_update
+        AFTER UPDATE OF source_file ON chunks
+        WHEN NEW.source_file IS NOT OLD.source_file AND NEW.source_stem_cf IS OLD.source_stem_cf
+        BEGIN
+            UPDATE chunks SET source_stem_cf = NULL WHERE rowid = NEW.rowid;
+        END
+    """)
+    _backfill_source_stem_cf(db)
     # Context-window expansion (#2237) seeks the rows adjacent to an anchor by
     # ``(source_file, start_line, rowid)`` and counts a file's rows in that
     # order. The single-column index above answers the equality but leaves
@@ -1883,6 +1909,46 @@ def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
             if not in_caller_txn:
                 db.rollback()
             raise
+
+
+def _backfill_source_stem_cf(db: sqlite3.Connection) -> int:
+    """Populate ``chunks.source_stem_cf`` for any rows still holding ``NULL``.
+
+    Queries ``WHERE source_stem_cf IS NULL`` after ``idx_chunks_source_stem_cf``
+    exists, so already-populated stores finish in a single $O(\\log N)$ B-tree
+    probe touching zero rows.
+    """
+    from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
+    missing_sources = [
+        row[0]
+        for row in db.execute(
+            "SELECT DISTINCT source_file FROM chunks WHERE source_stem_cf IS NULL"
+        ).fetchall()
+        if row[0] is not None
+    ]
+    if not missing_sources:
+        return 0
+    in_caller_txn = db.in_transaction
+    updated = 0
+    for i in range(0, len(missing_sources), 500):
+        batch = missing_sources[i : i + 500]
+        if not in_caller_txn:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            cur = db.executemany(
+                "UPDATE chunks SET source_stem_cf = ? "
+                "WHERE source_file = ? AND source_stem_cf IS NULL",
+                [(cited_source_stem_key(sf), sf) for sf in batch],
+            )
+            updated += max(0, cur.rowcount)
+            if not in_caller_txn:
+                db.execute("COMMIT")
+        except Exception:
+            if not in_caller_txn:
+                db.rollback()
+            raise
+    return updated
 
 
 def _canonical_utc_or_none(value: str) -> str | None:

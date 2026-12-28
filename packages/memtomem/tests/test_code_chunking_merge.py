@@ -939,3 +939,46 @@ async def test_memory_doctor_detects_chunk_type_drift_under_receipt_and_clears_a
         assert stored[0].metadata.chunk_type == ChunkType.CODE_CLASS
     finally:
         await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_merged_code_chunks_with_omitted_comment_lines_refuse_mem_delete(
+    bm25_only_components,
+) -> None:
+    from helpers import StubCtx
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools import memory_crud
+
+    comp, directory = bm25_only_components
+    comp.config.indexing.supported_extensions = frozenset({".md", ".py"})
+    comp.config.indexing.min_chunk_tokens = 64
+    comp.config.indexing.target_chunk_tokens = 128
+    comp.config.indexing.max_chunk_tokens = 256
+    comp.index_engine = IndexEngine(comp.storage, comp.embedder, comp.config.indexing)
+
+    commented = directory / "commented.py"
+    original_text = '"""module"""\n# preserve this\nX = 1\n'
+    commented.write_text(original_text, encoding="utf-8")
+
+    blank_gap = directory / "blank_gap.py"
+    blank_gap.write_text('"""module"""\n\nX = 1\n', encoding="utf-8")
+
+    assert not (await comp.index_engine.index_file(commented)).errors
+    assert not (await comp.index_engine.index_file(blank_gap)).errors
+
+    (commented_chunk,) = await comp.storage.list_chunks_by_source(commented, limit=None)
+    assert (commented_chunk.metadata.start_line, commented_chunk.metadata.end_line) == (1, 3)
+    assert "# preserve this" not in commented_chunk.content
+    assert commented_chunk.metadata.source_read_only is True
+    assert commented_chunk.metadata.source_span_hash is None
+
+    (blank_chunk,) = await comp.storage.list_chunks_by_source(blank_gap, limit=None)
+    assert (blank_chunk.metadata.start_line, blank_chunk.metadata.end_line) == (1, 3)
+    assert blank_chunk.metadata.source_read_only is False
+    assert blank_chunk.metadata.source_span_hash is not None
+
+    ctx = StubCtx(AppContext.from_components(comp))
+    delete_out = await memory_crud.mem_delete(chunk_id=str(commented_chunk.id), ctx=ctx)
+    assert "read_only" in delete_out or "read-only" in delete_out
+    assert commented.read_text(encoding="utf-8") == original_text
+    assert "# preserve this" in commented.read_text(encoding="utf-8")

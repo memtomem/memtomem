@@ -158,6 +158,103 @@ def foo():
             assert fn_chunk.metadata.heading_hierarchy == ("mod", "clean")
             assert fn_chunk.metadata.source_read_only is False
 
+    def test_parenthesized_multiline_decorators_include_physical_opener_on_fn_class_and_method(
+        self, tmp_path
+    ):
+        tokenizers = pytest.importorskip("tokenizers")
+        from memtomem.chunking.bounded import chunk_code
+        from memtomem.chunking.python_code import PythonChunker
+        from memtomem.config import IndexingConfig
+
+        method_filler = "\n".join(f"        step_{i} = {i}" for i in range(45))
+        code = (
+            "@(\n"
+            "    top_decorator\n"
+            ")\n"
+            "def run():\n"
+            "    return 1\n\n"
+            "@(\n"
+            "    class_decorator\n"
+            ")\n"
+            "class Service:\n"
+            "    @(\n"
+            "        method_decorator\n"
+            "    )\n"
+            "    def execute(self):\n"
+            f"{method_filler}\n"
+            "        return step_0\n"
+        )
+        small_chunker = PythonChunker(max_chunk_tokens=40)
+        for chunks in (
+            small_chunker.chunk_file(Path("/dec.py"), code),
+            small_chunker._stdlib_ast_chunk(Path("/dec.py"), code),
+        ):
+            by_h = {c.metadata.heading_hierarchy: c for c in chunks}
+            run_chunk = by_h[("dec", "run")]
+            assert (run_chunk.metadata.start_line, run_chunk.metadata.end_line) == (1, 5)
+            assert run_chunk.content.startswith("@(\n    top_decorator\n)\ndef run():")
+            assert run_chunk.metadata.source_read_only is False
+
+            # Class header starts on line 7 ("@(") and method starts on line 11 ("    @(")
+            cls_header = by_h[("dec", "Service")]
+            assert cls_header.metadata.start_line == 7
+            assert cls_header.content.startswith("@(\n    class_decorator\n)\nclass Service:")
+
+            exec_chunks = [
+                c for c in chunks if c.metadata.heading_hierarchy == ("dec", "Service", "execute")
+            ]
+            assert exec_chunks
+            assert exec_chunks[0].metadata.start_line == 11
+            assert exec_chunks[0].content.lstrip().startswith("@(\n        method_decorator")
+
+        # Bounded chunk_code (_python_structure) must also start symbols at physical "@(" line.
+        alphabet = sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet())
+        tokenizer = tokenizers.Tokenizer(
+            tokenizers.models.BPE(
+                vocab={char: index for index, char in enumerate(alphabet)},
+                merges=[],
+            )
+        )
+        tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok_path = tmp_path / "tokenizer.json"
+        tokenizer.save(str(tok_path))
+
+        short_code = (
+            "@(\n"
+            "    top_decorator\n"
+            ")\n"
+            "def run():\n"
+            "    return 1\n\n"
+            "@(\n"
+            "    class_decorator\n"
+            ")\n"
+            "class CompactService:\n"
+            "    @(\n"
+            "        method_decorator\n"
+            "    )\n"
+            "    def execute(self):\n"
+            "        return 2\n"
+        )
+        b_cfg = IndexingConfig(
+            min_chunk_tokens=0,
+            target_chunk_tokens=0,
+            max_chunk_tokens=80,
+            hard_max_chunk_tokens=80,
+            chunk_tokenizer_path=str(tok_path),
+            chunk_context_tokens=128,
+            chunk_model_tokens=512,
+        )
+        bounded_chunks = chunk_code(Path("/dec_bounded.py"), short_code, b_cfg)
+        assert bounded_chunks[0].metadata.chunk_type == ChunkType.PYTHON_FUNCTION
+        assert bounded_chunks[0].metadata.start_line == 1
+        assert bounded_chunks[0].content.startswith("@(\n    top_decorator\n)")
+        cls_bounded = [
+            c for c in bounded_chunks if "CompactService" in c.metadata.heading_hierarchy
+        ]
+        assert cls_bounded
+        assert cls_bounded[0].metadata.start_line == 7
+        assert cls_bounded[0].content.startswith("@(\n    class_decorator\n)")
+
 
 # ===================================================================
 # JavaScriptChunker
@@ -431,6 +528,141 @@ class TestJavaScriptChunker:
         assert cont_chunk.metadata.source_read_only is True
         assert clean_chunk.metadata.heading_hierarchy == ("mod", "clean")
         assert clean_chunk.metadata.source_read_only is False
+
+    @needs_ts_js
+    def test_js_same_line_statement_before_decl_leaves_next_line_function_writable(self, chunker):
+        code = "run(); function f() {}\nfunction clean() {\n  return 1;\n}\n"
+        chunks = chunker.chunk_file(Path("/mod.js"), code)
+        assert len(chunks) == 2
+        shared_chunk, clean_chunk = chunks
+        assert (shared_chunk.metadata.start_line, shared_chunk.metadata.end_line) == (1, 1)
+        assert shared_chunk.metadata.source_read_only is True
+        assert clean_chunk.metadata.heading_hierarchy == ("mod", "clean")
+        assert (clean_chunk.metadata.start_line, clean_chunk.metadata.end_line) == (2, 4)
+        assert clean_chunk.metadata.source_read_only is False
+
+    @needs_ts_js
+    def test_js_multiline_comment_spanning_declarations_marks_both_read_only(self, chunker):
+        code = (
+            "function a() {} /* comment\n"
+            "continued */ function b() {}\n"
+            "/* whole doc\n"
+            " * owned by clean */\n"
+            "function clean() {\n"
+            "  return 1;\n"
+            "}\n"
+        )
+        chunks = chunker.chunk_file(Path("/mod.js"), code)
+        by_hierarchy = {c.metadata.heading_hierarchy: c for c in chunks}
+        assert by_hierarchy[("mod", "a")].metadata.source_read_only is True
+        assert by_hierarchy[("mod", "b")].metadata.source_read_only is True
+        assert by_hierarchy[("mod", "clean")].metadata.source_read_only is False
+        assert (
+            by_hierarchy[("mod", "clean")].metadata.start_line,
+            by_hierarchy[("mod", "clean")].metadata.end_line,
+        ) == (3, 7)
+
+    @needs_ts_js
+    def test_large_file_with_many_multiline_doc_comments_uses_logarithmic_boundary_lookup(
+        self, chunker, monkeypatch
+    ):
+        from memtomem.chunking import code_ast
+
+        bisect_calls = 0
+        real_left = code_ast.bisect_left
+        real_right = code_ast.bisect_right
+
+        def counting_left(a, x):
+            nonlocal bisect_calls
+            bisect_calls += 1
+            return real_left(a, x)
+
+        def counting_right(a, x):
+            nonlocal bisect_calls
+            bisect_calls += 1
+            return real_right(a, x)
+
+        monkeypatch.setattr(code_ast, "bisect_left", counting_left)
+        monkeypatch.setattr(code_ast, "bisect_right", counting_right)
+
+        documented = [
+            f"/* doc {i}\n * details */\nfunction fn_{i}() {{\n  return {i};\n}}"
+            for i in range(2500)
+        ]
+        code = (
+            "function splitA() {} /* straddling\ncontinued */ function splitB() {}\n"
+            + "\n".join(documented)
+            + "\n"
+        )
+        chunks = chunker.chunk_file(Path("/large.js"), code)
+        by_hierarchy = {c.metadata.heading_hierarchy: c for c in chunks}
+        assert len(chunks) == 2502
+        assert by_hierarchy[("large", "splitA")].metadata.source_read_only is True
+        assert by_hierarchy[("large", "splitB")].metadata.source_read_only is True
+        assert all(
+            by_hierarchy[("large", f"fn_{i}")].metadata.source_read_only is False
+            for i in range(2500)
+        )
+        # Exactly at most 2 binary searches per chunk (never O(C * K) = 6,250,000 checks).
+        assert 0 < bisect_calls <= 2 * len(chunks)
+
+    @needs_ts_ts
+    def test_typescript_angle_bracket_assertions_and_commented_parens_classify_as_functions(
+        self, chunker
+    ):
+        code = (
+            "const f = <Handler>(() => 1);\n"
+            "const g = (/* lead */ () => 2);\n"
+            "const h = ((/* inner */ () => 3) as Handler)!;\n"
+            "const memoized = React.memo(/* wrap */ () => 4);\n"
+            "const nonCallable = <Config>({ retries: 3 });\n"
+        )
+        chunks = chunker.chunk_file(Path("/handlers.ts"), code)
+        by_hierarchy = {c.metadata.heading_hierarchy: c.metadata.chunk_type for c in chunks}
+        assert by_hierarchy[("handlers", "f")] == ChunkType.JS_FUNCTION
+        assert by_hierarchy[("handlers", "g")] == ChunkType.JS_FUNCTION
+        assert by_hierarchy[("handlers", "h")] == ChunkType.JS_FUNCTION
+        assert by_hierarchy[("handlers", "memoized")] == ChunkType.JS_FUNCTION
+        assert by_hierarchy[("handlers", "nonCallable")] == ChunkType.CODE_BLOCK
+
+    @pytest.mark.parametrize(
+        ("grammar_pkg", "filename", "code"),
+        [
+            (
+                "tree_sitter_c",
+                "/mod.c",
+                (
+                    "int a(void) { return 1; } /* comment\n"
+                    "continued */ int b(void) { return 2; }\n"
+                    "/* doc\n"
+                    " * for clean */\n"
+                    "int clean(void) { return 3; }\n"
+                ),
+            ),
+            (
+                "tree_sitter_rust",
+                "/mod.rs",
+                (
+                    "fn a() -> i32 { 1 } /* comment\n"
+                    "continued */ fn b() -> i32 { 2 }\n"
+                    "/* doc\n"
+                    " * for clean */\n"
+                    "fn clean() -> i32 { 3 }\n"
+                ),
+            ),
+        ],
+    )
+    def test_treesitter_multiline_comment_spanning_declarations_marks_both_read_only(
+        self, grammar_pkg, filename, code
+    ):
+        pytest.importorskip(grammar_pkg)
+        from memtomem.chunking.treesitter_code import TreeSitterCodeChunker
+
+        chunks = TreeSitterCodeChunker().chunk_file(Path(filename), code)
+        by_hierarchy = {c.metadata.heading_hierarchy: c for c in chunks}
+        assert by_hierarchy[("mod", "a")].metadata.source_read_only is True
+        assert by_hierarchy[("mod", "b")].metadata.source_read_only is True
+        assert by_hierarchy[("mod", "clean")].metadata.source_read_only is False
 
     @pytest.mark.parametrize(
         ("grammar_pkg", "filename", "order1", "order2", "multi_order1", "multi_order2"),

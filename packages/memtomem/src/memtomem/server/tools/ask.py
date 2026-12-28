@@ -33,11 +33,12 @@ async def mem_ask(
     namespace: str | None = None,
     source_filter: str | None = None,
     tag_filter: str | None = None,
-    chunk_type: str | None = None,
-    language: str | None = None,
     as_of: str | None = None,
     scope: str | None = None,
     ctx: CtxType = None,
+    *,
+    chunk_type: str | None = None,
+    language: str | None = None,
 ) -> str:
     """Ask a question and get an answer grounded in your memories.
 
@@ -54,10 +55,6 @@ async def mem_ask(
         namespace: Scope to a specific namespace.
         source_filter: Filter by source file path.
         tag_filter: Filter by tags (comma-separated, OR logic).
-        chunk_type: Filter by chunk types or aliases (``code``, ``doc``,
-            ``class``, ``function``).
-        language: Filter by programming/natural languages or extensions
-            (``python``, ``.ts``, ``rust``, ``code``).
         as_of: Temporal bound for retroactive search — ``YYYY-MM-DD`` or
             ``YYYY-QN``, default now. Chunks whose ``valid_from`` /
             ``valid_to`` frontmatter excludes that point drop out; chunks
@@ -68,6 +65,10 @@ async def mem_ask(
             applies: inside a project ``user`` + that project's tiers, outside
             one ``user`` only. Pass ``project_shared`` from outside a project to
             search across projects.
+        chunk_type: Filter by chunk types or aliases (``code``, ``doc``,
+            ``class``, ``function``).
+        language: Filter by programming/natural languages or extensions
+            (``python``, ``.ts``, ``rust``, ``code``).
     """
     if not question.strip():
         return "Error: question cannot be empty."

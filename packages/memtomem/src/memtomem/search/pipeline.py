@@ -1721,7 +1721,6 @@ class SearchPipeline:
         project_context_root: Path | None = None,
         source_exact: list[str] | tuple[str, ...] | None = None,
         chunk_types: list[str] | tuple[str, ...] | None = None,
-        languages: list[str] | tuple[str, ...] | None = None,
         created_from: datetime | None = None,
         created_before: datetime | None = None,
         exclude_source_roots: tuple[Path, ...] | None = None,
@@ -1729,6 +1728,7 @@ class SearchPipeline:
         origin: SearchOrigin = "internal",
         record: bool = True,
         *,
+        languages: list[str] | tuple[str, ...] | None = None,
         exhaustive: bool = False,
         deadline_ms: int | None = None,
     ) -> tuple[list[SearchResult], RetrievalStats]:

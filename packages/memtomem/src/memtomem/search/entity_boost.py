@@ -492,86 +492,46 @@ def _owned_chunk_content(chunk: Chunk) -> str:
 def _extract_markdown_fenced_bodies(
     owned_content: str,
     *,
-    retrieval_context: str,
-    source_read_only: bool,
-    has_fence_cue: bool,
+    open_code_fence: str = "",
 ) -> list[str]:
     """Extract fenced code bodies from a ``MARKDOWN_SECTION`` chunk's owned text.
 
-    Handles ``bound_chunks`` continuation fragments that begin *inside* an
-    already-open code fence and close it mid-fragment before trailing prose
-    (with or without ``enrich_markdown_code_fences`` enabled): when the first
-    fence delimiter in a continuation fragment has no info string and no
-    matching bare closer of its own in the remainder of the fragment, the lines
-    before that delimiter are treated as fenced code and the lines after it are
-    parsed normally so trailing prose stays untouched.
+    Uses explicit ``ChunkMetadata.open_code_fence`` provenance (set by
+    ``MarkdownChunker._split_section`` and ``bound_chunks`` from parent fence
+    offsets and delimiter runs) rather than inferring continuation state from
+    ``source_read_only`` or fragment numbers, so intact read-only or masked
+    Markdown sections remain unaffected while mid-fence and closing-fence
+    continuation fragments boost only fenced code.
     """
     if not owned_content:
         return []
-    if "```" not in owned_content and "~~~" not in owned_content:
-        return [owned_content] if has_fence_cue else []
+    from memtomem.chunking.markdown import locate_markdown_fences_with_continuation
 
-    from memtomem.chunking.base import split_source_lines
-    from memtomem.chunking.markdown import _FENCE_OPEN_RE, _fence_spans
-
-    ctx_lines = [ln.strip() for ln in retrieval_context.splitlines()] if retrieval_context else []
-    frag_lines = [ln for ln in ctx_lines if ln.startswith("Fragment ")]
-    if frag_lines:
-        is_continuation = not any(ln.startswith("Fragment 1/") for ln in frag_lines)
-    else:
-        is_continuation = source_read_only
-
-    lines = split_source_lines(owned_content)
-    if is_continuation:
-        first_fence_idx = next(
-            (idx for idx, ln in enumerate(lines) if _FENCE_OPEN_RE.match(ln) is not None),
-            -1,
-        )
-        if first_fence_idx >= 0:
-            first_m = _FENCE_OPEN_RE.match(lines[first_fence_idx])
-            if first_m is not None and not first_m.group(2).strip():
-                tail_lines = lines[first_fence_idx + 1 :]
-                tail_spans = _fence_spans(tail_lines)
-                has_unpaired_bare_tail = any(
-                    not sp.closed
-                    and (
-                        (tm := _FENCE_OPEN_RE.match(tail_lines[sp.start])) is None
-                        or not tm.group(2).strip()
-                    )
-                    for sp in tail_spans
-                )
-                if not has_unpaired_bare_tail:
-                    bodies: list[str] = []
-                    if first_fence_idx > 0:
-                        head_code = "\n".join(lines[:first_fence_idx])
-                        if head_code.strip():
-                            bodies.append(head_code)
-                    for sp in tail_spans:
-                        inner_end = sp.end if sp.closed else sp.end + 1
-                        if sp.start + 1 < inner_end:
-                            bodies.append("\n".join(tail_lines[sp.start + 1 : inner_end]))
-                    return bodies
-
-    bodies = []
-    for span in _fence_spans(lines):
-        inner_end = span.end if span.closed else span.end + 1
-        if span.start + 1 < inner_end:
-            bodies.append("\n".join(lines[span.start + 1 : inner_end]))
-    return bodies
+    fences = locate_markdown_fences_with_continuation(
+        owned_content,
+        inherited_fence=open_code_fence,
+    )
+    return [
+        owned_content[f.inner_char_start : f.inner_char_end]
+        for f in fences
+        if f.inner_char_start < f.inner_char_end
+        and owned_content[f.inner_char_start : f.inner_char_end].strip()
+    ]
 
 
 def _chunk_code_symbol_weights(chunk: Chunk) -> tuple[frozenset[str], frozenset[str]]:
     """Return ``(defined_symbols, referenced_symbols)`` lowercased for *chunk*.
 
     - ``defined_symbols`` (weight 1.0): symbol names owned by a code chunk's
-      ``heading_hierarchy[1:]``, ``Symbols:`` metadata lines (homogeneous code
-      merges and declared Markdown fence symbols), or declaration headers inside
-      code / fenced code blocks.
-    - ``referenced_symbols`` (weight 0.5): ``Identifiers:`` metadata lines from
-      Markdown fence enrichment plus identifier tokens inside a code chunk's
-      body or inside Markdown fenced code blocks. Plain prose outside code
-      fences contributes 0.0 so casual prose mentions never receive a
-      code-symbol boost.
+      ``heading_hierarchy[1:]``, homogeneous merged code ``Symbols:`` lines, or
+      declaration headers inside code / fenced code blocks.
+    - ``referenced_symbols`` (weight 0.5): identifier tokens inside a code
+      chunk's body or inside Markdown fenced code blocks.
+
+    Non-code ``retrieval_context`` (Markdown headings/breadcrumbs, bounded
+    ``File:``/``Fragment`` descriptions, or prose enrichment) is never parsed as
+    symbol provenance so plain prose headings containing ``Symbols:`` or
+    ``Identifiers:`` receive 0.0 boost.
     """
     from memtomem.chunking.code_languages import ALL_CODE_EXTENSIONS
 
@@ -582,31 +542,21 @@ def _chunk_code_symbol_weights(chunk: Chunk) -> tuple[frozenset[str], frozenset[
     )
     defined: set[str] = set()
     referenced: set[str] = set()
-    has_fence_cue = False
 
     if is_code and len(meta.heading_hierarchy) >= 2:
         for entry in meta.heading_hierarchy[1:]:
             for sub in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", entry):
                 defined.add(sub.lower())
 
-    if meta.retrieval_context:
-        for raw_line in meta.retrieval_context.splitlines():
-            for segment in raw_line.split("|"):
-                stripped = segment.strip()
-                if stripped.startswith("Code fences:"):
-                    has_fence_cue = True
-                elif stripped.startswith("Symbols:"):
-                    has_fence_cue = True
-                    for sub in re.findall(
-                        r"[A-Za-z_][A-Za-z0-9_]*", stripped.removeprefix("Symbols:")
-                    ):
-                        defined.add(sub.lower())
-                elif stripped.startswith("Identifiers:"):
-                    has_fence_cue = True
-                    for sub in re.findall(
-                        r"[A-Za-z_][A-Za-z0-9_]*", stripped.removeprefix("Identifiers:")
-                    ):
-                        referenced.add(sub.lower())
+    if is_code and meta.retrieval_context:
+        breadcrumb = " > ".join(meta.heading_hierarchy)
+        ctx_lines = [ln.strip() for ln in meta.retrieval_context.splitlines() if ln.strip()]
+        cue_idx = 1 if (ctx_lines and breadcrumb and ctx_lines[0] == breadcrumb) else 0
+        if cue_idx < len(ctx_lines) and ctx_lines[cue_idx].startswith("Symbols:"):
+            for sub in re.findall(
+                r"[A-Za-z_][A-Za-z0-9_]*", ctx_lines[cue_idx].removeprefix("Symbols:")
+            ):
+                defined.add(sub.lower())
 
     from memtomem.chunking.markdown import extract_sql_declared_symbols
 
@@ -618,9 +568,7 @@ def _chunk_code_symbol_weights(chunk: Chunk) -> tuple[frozenset[str], frozenset[
         code_bodies.extend(
             _extract_markdown_fenced_bodies(
                 owned_content,
-                retrieval_context=meta.retrieval_context,
-                source_read_only=meta.source_read_only,
-                has_fence_cue=has_fence_cue,
+                open_code_fence=meta.open_code_fence,
             )
         )
 

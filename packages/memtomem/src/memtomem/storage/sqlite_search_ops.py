@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import sqlite3
-import unicodedata
 from dataclasses import replace as dataclass_replace
 from datetime import datetime
 from pathlib import Path
@@ -39,7 +38,6 @@ from memtomem.storage.sqlite_helpers import (
     CitedOccurrence,
     cited_path_matches_source,
     escape_like,
-    fts_source_text,
     match_source_filter_value,
     matched_spaced_cited_path,
     namespace_sql,
@@ -254,11 +252,13 @@ class _ResolvedCitedSources(NamedTuple):
 
 def _spaced_prefix_words(matched_sfx: str, cited_path: str) -> list[str]:
     """Return alphanumeric tokens in *matched_sfx* preceding *cited_path*."""
+    from memtomem.storage.sqlite_helpers import canonical_caseless_path
+
     if matched_sfx.endswith(cited_path):
         prefix_part = matched_sfx[: -len(cited_path)]
     else:
-        cf_sfx = matched_sfx.casefold()
-        cf_p = cited_path.casefold()
+        cf_sfx = canonical_caseless_path(matched_sfx)
+        cf_p = canonical_caseless_path(cited_path)
         prefix_part = cf_sfx[: -len(cf_p)] if cf_sfx.endswith(cf_p) else ""
     if not prefix_part:
         return []
@@ -659,6 +659,13 @@ def _merge_cited_queues(
     return merged
 
 
+def _has_score_inversion(rows: Sequence) -> bool:
+    """True when adjacent rows carry strictly increasing score magnitudes."""
+    return any(
+        abs(float(rows[idx][-1])) < abs(float(rows[idx + 1][-1])) for idx in range(len(rows) - 1)
+    )
+
+
 def _combine_cited_legs(
     file_rows: Sequence,
     content_rows: Sequence,
@@ -705,9 +712,17 @@ def _combine_cited_legs(
                 ci += 1
         return _rescore_monotonic(merged)
     if file_rows:
-        return _rescore_monotonic(file_rows) if rescore_file_only else list(file_rows)
+        return (
+            _rescore_monotonic(file_rows)
+            if (rescore_file_only or _has_score_inversion(file_rows))
+            else list(file_rows)
+        )
     if content_rows:
-        return _rescore_monotonic(content_rows) if rescore_content_only else list(content_rows)
+        return (
+            _rescore_monotonic(content_rows)
+            if (rescore_content_only or _has_score_inversion(content_rows))
+            else list(content_rows)
+        )
     return []
 
 
@@ -729,27 +744,31 @@ def _query_cited_candidate_sources(
     filter_clauses: str,
     filter_params: list[object],
 ) -> list[str]:
-    """Fetch distinct visible ``source_file`` strings matching *cited_paths* stems."""
-    stems = [fts_source_text(p) for p in cited_paths]
-    if stems and all(any(ch.isalnum() for ch in s) for s in stems):
-        quoted_stems = dict.fromkeys(
-            '"' + form.replace('"', '""') + '"'
-            for s in stems
-            for form in (
-                unicodedata.normalize("NFC", s),
-                unicodedata.normalize("NFD", s),
-            )
-        )
-        fts_sources_sql = f"""SELECT DISTINCT c.source_file
-               FROM chunks_fts fts
-               JOIN chunks c ON c.rowid = fts.rowid
-               WHERE chunks_fts MATCH ? {filter_clauses}"""
+    """Fetch distinct visible ``source_file`` strings matching *cited_paths*.
+
+    Probes ``idx_chunks_source_stem_cf`` using Unicode D145 canonical caseless
+    filename stems (unioned with ``source_stem_cf IS NULL`` for mixed-version
+    rows) so non-ASCII parent directories (e.g. Korean workspace paths) never
+    widen candidate selection while ``Straße.py`` <-> ``STRASSE.py`` and NFC/NFD
+    stems resolve in $O(\\log N)$.
+    """
+    from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
+    stem_keys = list(dict.fromkeys(s for p in cited_paths if (s := cited_source_stem_key(p))))
+    if stem_keys:
+        ph = placeholders(len(stem_keys))
+        stem_sql = f"""SELECT DISTINCT c.source_file
+               FROM chunks c
+               WHERE c.source_stem_cf IN ({ph}) {filter_clauses}
+               UNION
+               SELECT DISTINCT c.source_file
+               FROM chunks c
+               WHERE c.source_stem_cf IS NULL {filter_clauses}"""
         return [
             r[0]
             for r in conn.execute(
-                fts_sources_sql,
-                [_restrict_to_column(_FTS_SOURCE_COLUMN, " OR ".join(quoted_stems))]
-                + filter_params,
+                stem_sql,
+                stem_keys + filter_params + filter_params,
             ).fetchall()
         ]
     all_sources_sql = f"""SELECT DISTINCT c.source_file
@@ -1077,6 +1096,7 @@ def _query_cited_file_queues(
                 if len(pin_subqueues) == 1
                 else _merge_cited_queues(pin_subqueues, id_pos=id_pos, limit=top_k)
             )
+            any_line_pin_reordered = False
             if best_fts_neg_by_id:
                 merged_pins = [
                     (*prow[:-1], best_fts_neg_by_id[prow[id_pos]])
@@ -1084,9 +1104,24 @@ def _query_cited_file_queues(
                     else prow
                     for prow in merged_pins
                 ]
+                if p_line_entries and len(merged_pins) > 1:
+                    native_bm25_order = sorted(
+                        merged_pins,
+                        key=lambda r: (
+                            float(r[-1]),
+                            scope_sort_priority(r[scope_pos]),
+                            r[id_pos],
+                        ),
+                    )
+                    if [r[id_pos] for r in merged_pins] != [r[id_pos] for r in native_bm25_order]:
+                        any_line_pin_reordered = True
             if _append_unique_rows(p_queue, p_seen, merged_pins, id_pos=id_pos, limit=top_k):
                 has_pin_or_fts = True
-                p_sources_used += 2 if (any_sym_reordered or len(pin_subqueues) > 1) else 1
+                p_sources_used += (
+                    2
+                    if (any_sym_reordered or any_line_pin_reordered or len(pin_subqueues) > 1)
+                    else 1
+                )
 
         if _append_unique_rows(p_queue, p_seen, fts_by_cited[p], id_pos=id_pos, limit=top_k):
             has_pin_or_fts = True

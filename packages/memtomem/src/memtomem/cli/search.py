@@ -215,10 +215,11 @@ async def _search(
     scope: str | None,
     as_of: str | None,
     fmt: str,
-    chunk_type: str | None = None,
-    language: str | None = None,
     rerank: bool | None = None,
     translate_to: str | None = None,
+    *,
+    chunk_type: str | None = None,
+    language: str | None = None,
 ) -> None:
     from memtomem.cli._bootstrap import cli_components
     from memtomem.models import (

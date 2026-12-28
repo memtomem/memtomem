@@ -256,6 +256,28 @@ def fts_source_text(stored_source: str) -> str:
     return name[:dot] if dot > 0 else name
 
 
+def canonical_caseless_path(text: str) -> str:
+    """Return *text* in Unicode D145 canonical caseless form (NFC/NFD-invariant)."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", text).casefold())
+
+
+def cited_source_stem_key(stored_or_cited_path: str) -> str:
+    """Normalized, casefolded trailing filename stem for indexed cited-path lookup.
+
+    Extracts the trailing whitespace-delimited filename word (without leading
+    ``@`` or final extension) and applies Unicode D145 canonical caseless
+    folding so ``Straße.py`` <-> ``STRASSE.py``, ``café.py`` <-> ``cafe\\u0301.py``,
+    and spaced leaves like ``My Notes/Update plan.md`` share one B-tree key
+    without scanning non-ASCII parent directories.
+    """
+    leaf = stored_or_cited_path.replace("\\", "/").strip("/").rsplit("/", 1)[-1]
+    words = [w for w in leaf.split(" ") if w]
+    tail = (words[-1] if words else leaf).lstrip("@")
+    dot = tail.rfind(".")
+    stem = tail[:dot] if dot > 0 else tail
+    return canonical_caseless_path(stem)
+
+
 def stored_key_moved(key: str) -> bool:
     """True when the stored source key ``key`` no longer resolves to itself.
 
@@ -662,13 +684,31 @@ QUERY_CITATION_EXTENSIONS: frozenset[str] = frozenset(
     "scala scss sh sql svelte svg swift tf toml ts tsx txt vue xml yaml yml zig zsh".split()
 )
 
-_QUERY_CITATION_SEGMENT = r"(?:[\w.@+-]{1,255}|\[{1,2}[\w.-]{1,255}\]{1,2}|\([\w.-]{1,255}\))"
-_QUERY_CITATION_LEAF = r"(?:[\w.+-]{1,255}?|\[{1,2}[\w.-]{1,255}\]{1,2}|\([\w.-]{1,255}\))"
+
+def _build_combining_mark_ranges() -> str:
+    cps = [cp for cp in range(0x110000) if unicodedata.category(chr(cp)).startswith("M")]
+    ranges: list[str] = []
+    start = end = cps[0]
+    for cp in cps[1:]:
+        if cp == end + 1:
+            end = cp
+        else:
+            ranges.append(f"{chr(start)}-{chr(end)}" if start < end else chr(start))
+            start = end = cp
+    ranges.append(f"{chr(start)}-{chr(end)}" if start < end else chr(start))
+    return "".join(ranges)
+
+
+_UNICODE_COMBINING_MARKS = _build_combining_mark_ranges()
+_W_MARK = rf"\w{_UNICODE_COMBINING_MARKS}"
+
+_QUERY_CITATION_SEGMENT = rf"(?:[{_W_MARK}.@+-]{{1,255}}|\[{{1,2}}[{_W_MARK}.-]{{1,255}}\]{{1,2}}|\([{_W_MARK}.-]{{1,255}}\))"
+_QUERY_CITATION_LEAF = rf"(?:[{_W_MARK}.+-]{{1,255}}?|\[{{1,2}}[{_W_MARK}.-]{{1,255}}\]{{1,2}}|\([{_W_MARK}.-]{{1,255}}\))"
 _QUERY_CITATION_RE = re.compile(
     rf"""
-    (?<![\w/\\.:@~$}}%>*+-])
+    (?<![{_W_MARK}/\\.:@~$}}%>*+-])
     @?(?P<path>(?:~[/\\]|\\\\|[A-Za-z]:[/\\]|/)?(?:{_QUERY_CITATION_SEGMENT}[/\\]){{0,64}}{_QUERY_CITATION_LEAF}\.(?P<ext>[A-Za-z][A-Za-z0-9]{{0,9}}))
-    (?![A-Za-z0-9_/\\-]|\.[A-Za-z0-9])
+    (?![A-Za-z0-9_/\\{_UNICODE_COMBINING_MARKS}-]|\.[A-Za-z0-9])
     (?:
         ::(?P<symbol>[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*)
       | :(?P<line>[1-9]\d{{0,6}})(?:-(?P<end>[1-9]\d{{0,6}})|:(?P<col>[1-9]\d{{0,4}}))?(?!\d)
@@ -678,16 +718,18 @@ _QUERY_CITATION_RE = re.compile(
     re.VERBOSE,
 )
 _QUERY_URL_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s<>\"'`]+")
-_QUERY_MD_EMPH_RE = re.compile(r"(?<![\w/\\*])(\*{1,2})([^\s*]+)\1(?![\w*])")
-_QUERY_FILE_PREFIX_RE = re.compile(r"(?i)(?<![\w/\\.:@~$}%>*+-])file:(?=[\w@~./\\])")
+_QUERY_MD_EMPH_RE = re.compile(rf"(?<![{_W_MARK}/\\*])(\*{{1,2}})([^\s*]+)\1(?![{_W_MARK}*])")
+_QUERY_FILE_PREFIX_RE = re.compile(
+    rf"(?i)(?<![{_W_MARK}/\\.:@~$}}%>*+-])file:(?=[{_W_MARK}@~./\\])"
+)
 _QUERY_KO_POSTPOSITION_RE = re.compile(
     r"(?:으로부터|로부터|에게서|한테서|에서는|에서도|에서만|에서의|으로는|으로도|으로만|으로의"
     r"|까지는|까지도|까지만|부터는|부터도|에는|에도|에만|로는|로도|로만|로의"
     r"|에서|에게|한테|으로|부터|까지|처럼|보다|마다|조차|마저|이나|이란|이며|이랑|하고"
     r"|을|를|이|가|은|는|에|의|와|과|로|도|만|랑|나|란|며|께)"
-    r"(?![\w\u1100-\u11ff\u3130-\u318f])"
+    rf"(?![{_W_MARK}\u1100-\u11ff\u3130-\u318f])"
 )
-_QUERY_RIGHT_PATH_TAIL_RE = re.compile(r"[A-Za-z0-9_/\\-]|\.[A-Za-z0-9]")
+_QUERY_RIGHT_PATH_TAIL_RE = re.compile(rf"[A-Za-z0-9_/\\{_UNICODE_COMBINING_MARKS}-]|\.[A-Za-z0-9]")
 
 # Upper bounds on distinct cited file paths and distinct line/symbol pins
 # resolved per BM25 query so a pasted multi-frame stack trace or repeated
@@ -947,8 +989,8 @@ def cited_path_matches_source(
     if not norm_source:
         return False
     if casefold:
-        folded_source = norm_source.casefold()
-        folded_cited = norm_cited.casefold()
+        folded_source = canonical_caseless_path(norm_source)
+        folded_cited = canonical_caseless_path(norm_cited)
         return (
             folded_source == folded_cited
             or folded_source.endswith("/" + folded_cited)
@@ -984,14 +1026,14 @@ def matched_spaced_cited_path(
     norm_query = fold_path_form(raw_query).replace("\\", "/")
     while "//" in norm_query:
         norm_query = norm_query.replace("//", "/")
-    haystack = norm_query.casefold() if casefold else norm_query
-    target_cited = norm_cited.casefold() if casefold else norm_cited
+    haystack = canonical_caseless_path(norm_query) if casefold else norm_query
+    target_cited = canonical_caseless_path(norm_cited) if casefold else norm_cited
     parts = norm_source.split("/")
     for idx in range(len(parts)):
         sfx_orig = "/".join(parts[idx:])
         if " " not in sfx_orig:
             break
-        sfx = sfx_orig.casefold() if casefold else sfx_orig
+        sfx = canonical_caseless_path(sfx_orig) if casefold else sfx_orig
         if not (
             sfx == target_cited
             or sfx.endswith(" " + target_cited)

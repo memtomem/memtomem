@@ -15,6 +15,7 @@ from memtomem.chunking.code_ast import (
     attach_leading_prefix_start_line,
     estimate_code_tokens,
     extract_treesitter_node_name,
+    mark_partial_comment_spans_read_only,
     node_line_span,
     parse_with_spec,
 )
@@ -172,7 +173,11 @@ class TreeSitterCodeChunker:
             fallback_chunks = self._fallback.chunk_file(
                 file_path, content, language=active_spec.name, chunk_type=ChunkType.CODE_BLOCK
             )
-            return self._mark_shared_lines_read_only(fallback_chunks, shared_physical_lines)
+            return mark_partial_comment_spans_read_only(
+                tree.root_node,
+                self._mark_shared_lines_read_only(fallback_chunks, shared_physical_lines),
+                total_lines,
+            )
 
         chunks: list[Chunk] = []
         cursor = 1
@@ -235,7 +240,11 @@ class TreeSitterCodeChunker:
                 )
             )
 
-        return self._mark_shared_lines_read_only(chunks, shared_physical_lines)
+        return mark_partial_comment_spans_read_only(
+            tree.root_node,
+            self._mark_shared_lines_read_only(chunks, shared_physical_lines),
+            total_lines,
+        )
 
     @staticmethod
     def _mark_shared_lines_read_only(

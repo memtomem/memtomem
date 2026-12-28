@@ -270,6 +270,47 @@ def bound_chunks(
         # newlines cannot be counted from ``start_line``; read the line map
         # the step that rewrote it left behind.
         line_map = chunk.source_line_map()
+        breadcrumb = " > ".join(chunk.metadata.heading_hierarchy)
+        own_start = 0
+        own_end = len(chunk.content)
+        owned_body = ""
+        parent_fences: list = []
+        parent_has_fence_cues = False
+        parent_custom_lines: list[str] = []
+        if len(spans) > 1 and chunk.metadata.chunk_type == ChunkType.MARKDOWN_SECTION:
+            from memtomem.chunking.markdown import (
+                build_markdown_fence_retrieval_context,
+                inherited_fence_at_offset,
+                is_markdown_fence_cue_line,
+                locate_markdown_fences_with_continuation,
+            )
+
+            full_len = len(chunk.content)
+            own_start = max(0, min(chunk.metadata.overlap_before, full_len))
+            own_end = max(own_start, full_len - max(0, chunk.metadata.overlap_after))
+            if chunk.metadata.overlap_before > 0:
+                while own_start < own_end and chunk.content[own_start] in ("\r", "\n"):
+                    own_start += 1
+            if chunk.metadata.overlap_after > 0:
+                while own_end > own_start and chunk.content[own_end - 1] in ("\r", "\n"):
+                    own_end -= 1
+            owned_body = chunk.content[own_start:own_end]
+            if chunk.metadata.retrieval_context:
+                raw_lines = [
+                    ln.strip() for ln in chunk.metadata.retrieval_context.splitlines() if ln.strip()
+                ]
+                parent_has_fence_cues = any(is_markdown_fence_cue_line(ln) for ln in raw_lines)
+                if parent_has_fence_cues:
+                    parent_custom_lines = [
+                        ln
+                        for ln in raw_lines
+                        if ln != breadcrumb and not is_markdown_fence_cue_line(ln)
+                    ]
+            parent_fences = locate_markdown_fences_with_continuation(
+                owned_body,
+                inherited_fence=chunk.metadata.open_code_fence,
+            )
+
         for index, (start, end) in enumerate(spans):
             body = chunk.content[start:end]
             offset = chunk.content.count("\n", 0, start)
@@ -283,6 +324,16 @@ def bound_chunks(
                 and not any(n > 0 for n in line_map[offset : last_line + 1])
             )
             line, line_end = lines or (first + offset, first + offset + body[:-1].count("\n"))
+            frag_open_fence = chunk.metadata.open_code_fence
+            if len(spans) > 1 and chunk.metadata.chunk_type == ChunkType.MARKDOWN_SECTION:
+                eff_s = max(start, own_start)
+                eff_e = min(end, own_end)
+                frag_open_fence = inherited_fence_at_offset(
+                    owned_body,
+                    parent_fences,
+                    eff_s - own_start,
+                    eff_e - own_start,
+                )
             meta = replace(
                 chunk.metadata,
                 source_read_only=chunk.metadata.source_read_only
@@ -295,6 +346,7 @@ def bound_chunks(
                 overlap_after=max(
                     0, end - max(start, len(chunk.content) - chunk.metadata.overlap_after)
                 ),
+                open_code_fence=frag_open_fence,
             )
             part = chunk if len(spans) == 1 else Chunk(content=body, metadata=meta)
             part.metadata = meta
@@ -313,46 +365,21 @@ def bound_chunks(
                 if source_labels
                 else ()
             )
-            breadcrumb = " > ".join(chunk.metadata.heading_hierarchy)
             frag_ctx = chunk.metadata.retrieval_context
-            if (
-                len(spans) > 1
-                and frag_ctx
-                and chunk.metadata.chunk_type == ChunkType.MARKDOWN_SECTION
-            ):
-                from memtomem.chunking.markdown import (
-                    build_markdown_fence_retrieval_context,
-                    is_markdown_fence_cue_line,
-                )
-
-                raw_lines = [ln.strip() for ln in frag_ctx.splitlines() if ln.strip()]
-                if any(is_markdown_fence_cue_line(ln) for ln in raw_lines):
-                    custom = [
-                        ln
-                        for ln in raw_lines
-                        if ln != breadcrumb and not is_markdown_fence_cue_line(ln)
-                    ]
-                    full_len = len(chunk.content)
-                    own_start = max(0, min(chunk.metadata.overlap_before, full_len))
-                    own_end = max(own_start, full_len - max(0, chunk.metadata.overlap_after))
-                    if chunk.metadata.overlap_before > 0:
-                        while own_start < own_end and chunk.content[own_start] in ("\r", "\n"):
-                            own_start += 1
-                    if chunk.metadata.overlap_after > 0:
-                        while own_end > own_start and chunk.content[own_end - 1] in ("\r", "\n"):
-                            own_end -= 1
-                    eff_start = max(start, own_start)
-                    eff_end = min(end, own_end)
-                    recomputed = (
-                        build_markdown_fence_retrieval_context(
-                            chunk.content[own_start:own_end],
-                            chunk.metadata.heading_hierarchy,
-                            slice_span=(eff_start - own_start, eff_end - own_start),
-                        )
-                        if eff_start < eff_end
-                        else ""
+            if len(spans) > 1 and parent_has_fence_cues:
+                eff_start = max(start, own_start)
+                eff_end = min(end, own_end)
+                recomputed = (
+                    build_markdown_fence_retrieval_context(
+                        owned_body,
+                        chunk.metadata.heading_hierarchy,
+                        slice_span=(eff_start - own_start, eff_end - own_start),
+                        precomputed_fences=parent_fences,
                     )
-                    frag_ctx = "\n".join(filter(None, (recomputed, *custom)))
+                    if eff_start < eff_end and parent_fences
+                    else ""
+                )
+                frag_ctx = "\n".join(filter(None, (recomputed, *parent_custom_lines)))
             ctx_lines = (
                 [ln.strip() for ln in frag_ctx.splitlines() if ln.strip()] if frag_ctx else []
             )
@@ -412,16 +439,18 @@ def _python_structure(text: str, lines: list[int]) -> tuple[list[_Symbol], set[i
     def offset(lineno: int) -> int:
         return lines[lineno] if 0 <= lineno < len(lines) else len(text)
 
+    from memtomem.chunking.code_ast import python_decorator_at_lines, python_node_first_line
+
     tree = ast.parse(text)
+    decorator_at_lines = python_decorator_at_lines(text)
     symbols: list[_Symbol] = []
     statements: set[int] = set()
     source_lines = split_source_lines(text)
     for node in ast.walk(tree):
-        if isinstance(node, ast.stmt):
-            statements.add(offset(node.lineno - 1))
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            first = python_node_first_line(node, decorator_at_lines)
             start = offset(first - 1)
+            statements.add(start)
             end = offset(node.end_lineno) if node.end_lineno else len(text)
             signature_end = node.body[0].lineno - 1 if node.body else node.lineno
             signature = "\n".join(source_lines[node.lineno - 1 : max(node.lineno, signature_end)])
@@ -448,6 +477,8 @@ def _python_structure(text: str, lines: list[int]) -> tuple[list[_Symbol], set[i
                     "class" if isinstance(node, ast.ClassDef) else "function",
                 )
             )
+        elif isinstance(node, ast.stmt):
+            statements.add(offset(node.lineno - 1))
     return symbols, statements
 
 

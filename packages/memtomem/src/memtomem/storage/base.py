@@ -193,13 +193,13 @@ class SearchMetadataFilter:
 
     source_exact: tuple[str, ...] = ()
     chunk_types: tuple[str, ...] = ()
-    languages: tuple[str, ...] = ()
     created_from: datetime | None = None
     created_before: datetime | None = None
     # OR semantics: a chunk passes when it carries ANY of these tags.
     # Byte-exact, case-sensitive — SQLite compares json_each values under
     # BINARY collation, matching Python's set intersection.
     tags_any: tuple[str, ...] = ()
+    languages: tuple[str, ...] = ()
 
 
 def _chunk_type_aliases() -> dict[str, tuple[str, ...]]:

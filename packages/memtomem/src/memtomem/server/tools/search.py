@@ -59,8 +59,6 @@ async def mem_search(
     top_k: int = 10,
     source_filter: str | None = None,
     tag_filter: str | None = None,
-    chunk_type: str | None = None,
-    language: str | None = None,
     namespace: str | None = None,
     as_of: str | None = None,
     bm25_weight: float | None = None,
@@ -73,6 +71,9 @@ async def mem_search(
     record: bool = True,
     deadline_ms: int | None = None,
     ctx: CtxType = None,
+    *,
+    chunk_type: str | None = None,
+    language: str | None = None,
 ) -> str:
     """Search across indexed memory files using hybrid BM25 + semantic search.
 
@@ -81,8 +82,6 @@ async def mem_search(
         top_k: Number of results to return (default 10)
         source_filter: Source path filter — substring, or glob with *, ?, []
         tag_filter: Comma-separated tags; matches chunks carrying ANY of them
-        chunk_type: Chunk types/aliases (``code``, ``doc``, ``class``, ``function``)
-        language: Languages/code extensions (``python``, ``.ts``, ``code``)
         namespace: Namespace scope — value, comma list (``work,personal``) or
             glob (``proj:*``), not both. Omitted, system namespaces are hidden;
             naming one includes it.
@@ -110,6 +109,8 @@ async def mem_search(
             access-count increments, no query history, caches neither read
             nor filled — so results can differ from a cached answer.
         deadline_ms: Server processing budget in ms; past it, retryable error.
+        chunk_type: Chunk types/aliases (``code``, ``doc``, ``class``, ``function``)
+        language: Languages/code extensions (``python``, ``.ts``, ``code``)
 
     A count below ``top_k`` means filters or index size capped hits; raising
     ``top_k`` widens the request and does not promise more results.

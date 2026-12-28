@@ -380,12 +380,16 @@ def _export_chunk_record(chunk: Chunk) -> dict:
 def _chunk_to_dict(chunk: Chunk) -> dict:
     meta = chunk.metadata
     origin: dict[str, str] = {"origin": meta.origin} if meta.origin else {}
+    open_fence: dict[str, str] = (
+        {"open_code_fence": meta.open_code_fence} if meta.open_code_fence else {}
+    )
     return {
         # Writer provenance (#2161), emitted only when set. A summary that
         # round-trips without it would come back unowned, and the policy would
         # then fail every regeneration of that source closed. Import admits it
         # only from a verified self-export — see ``_dict_to_chunk``.
         **origin,
+        **open_fence,
         # v2 additions: chunk_id + content_hash survive the roundtrip so
         # importers can dedup / preserve identity across instances.
         "chunk_id": str(chunk.id),
@@ -1084,12 +1088,21 @@ def _dict_to_chunk(
             "Unknown chunk_type '%s' during import, falling back to raw_text", raw_chunk_type
         )
         parsed_chunk_type = ChunkType.RAW_TEXT
+    from memtomem.chunking.markdown import normalize_inherited_fence
+
+    raw_open_fence = record.get("open_code_fence", "")
+    if not isinstance(raw_open_fence, str):
+        raise TypeError("open_code_fence must be a string")
+    open_code_fence = normalize_inherited_fence(raw_open_fence)
+    if raw_open_fence and not open_code_fence:
+        raise ValueError("Invalid open_code_fence in chunk record")
     meta = ChunkMetadata(
         source_file=Path(record["source_file"]),
         heading_hierarchy=tuple(record.get("heading_hierarchy", [])),
         retrieval_context=str(record.get("retrieval_context", "")),
         redaction_count=max(0, int(record.get("redaction_count", 0))),
         source_read_only=bool(record.get("source_read_only", False)),
+        open_code_fence=open_code_fence,
         chunk_type=parsed_chunk_type,
         start_line=int(record.get("start_line", 0)),
         end_line=int(record.get("end_line", 0)),

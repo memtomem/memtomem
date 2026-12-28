@@ -474,6 +474,29 @@ def _is_compound_fence_identifier(ident: str) -> bool:
     return bool(extract_camel_subtokens(ident))
 
 
+_INHERITED_FENCE_RE = re.compile(r"^(`{3,}|~{3,})([a-z0-9_+#.-]*)$")
+
+
+def normalize_inherited_fence(spec: object) -> str:
+    """Validate and canonicalize an inherited Markdown fence spec (or return ``""``)."""
+    if not isinstance(spec, str) or not spec:
+        return ""
+    cleaned = spec.strip()
+    if not cleaned or _INHERITED_FENCE_RE.fullmatch(cleaned) is None:
+        return ""
+    return cleaned
+
+
+def parse_inherited_fence(spec: str) -> tuple[str, str]:
+    """Split a canonical inherited fence spec into ``(delimiter_run, language)``."""
+    if not spec:
+        return ("", "")
+    m = _INHERITED_FENCE_RE.fullmatch(spec.strip())
+    if m is None:
+        return ("", "")
+    return m.group(1), m.group(2)
+
+
 @dataclass(frozen=True)
 class _LocatedFence:
     lang: str
@@ -481,6 +504,12 @@ class _LocatedFence:
     opener_char_end: int
     inner_char_start: int
     inner_char_end: int
+    closer_char_end: int = 0
+    run: str = "```"
+
+    @property
+    def inherited_spec(self) -> str:
+        return f"{self.run}{self.lang}"
 
 
 def _locate_fences(text: str) -> list[_LocatedFence]:
@@ -501,12 +530,14 @@ def _locate_fences(text: str) -> list[_LocatedFence]:
     total_lines = len(plain_lines)
     for span in spans:
         opener_match = _FENCE_OPEN_RE.match(plain_lines[span.start])
+        run = opener_match.group(1) if opener_match else span.run
         lang = _normalize_fence_language(opener_match.group(2)) if opener_match else ""
         opener_char_start = line_offsets[span.start]
         opener_char_end = line_offsets[min(span.start + 1, total_lines)]
         inner_end_line = span.end if span.closed else span.end + 1
         inner_char_start = line_offsets[min(span.start + 1, total_lines)]
         inner_char_end = line_offsets[min(inner_end_line, total_lines)]
+        closer_char_end = line_offsets[min(span.end + 1, total_lines)]
         located.append(
             _LocatedFence(
                 lang=lang,
@@ -514,9 +545,97 @@ def _locate_fences(text: str) -> list[_LocatedFence]:
                 opener_char_end=opener_char_end,
                 inner_char_start=inner_char_start,
                 inner_char_end=inner_char_end,
+                closer_char_end=closer_char_end,
+                run=run,
             )
         )
     return located
+
+
+def inherited_fence_at_offset(
+    text: str,
+    fences: Sequence[_LocatedFence],
+    start: int,
+    end: int,
+) -> str:
+    """Return the inherited fence spec active at ``text[start:end]``, or ``""``.
+
+    Preserves the opener's exact delimiter character/length and normalized
+    language inside fenced bodies, and emits a bare closing run when ``start``
+    lands right on (or inside) a closing fence line so downstream parsing closes
+    the fence immediately at offset 0 rather than misreading the closer as an
+    opener for trailing prose.
+    """
+    if start >= end:
+        return ""
+    for f in fences:
+        if end <= f.opener_char_start:
+            break
+        closer_end = (
+            f.closer_char_end if f.closer_char_end >= f.inner_char_end else f.inner_char_end
+        )
+        if start >= closer_end:
+            continue
+        if f.opener_char_start < f.opener_char_end and start <= f.opener_char_start:
+            return ""
+        if f.opener_char_start < start < f.opener_char_end:
+            opener_tail = text[start : min(end, f.opener_char_end)].rstrip("\r\n")
+            m = _FENCE_OPEN_RE.match(opener_tail)
+            if m is not None and m.group(1) == f.run:
+                return ""
+            return f.inherited_spec
+        if f.inner_char_start <= start < f.inner_char_end:
+            return f.inherited_spec
+        if f.inner_char_end <= start < closer_end:
+            closer_tail = text[start : min(end, closer_end)].rstrip("\r\n")
+            m = _FENCE_OPEN_RE.match(closer_tail)
+            if m is not None and not m.group(2).strip():
+                return m.group(1)
+            return ""
+    return ""
+
+
+def locate_markdown_fences_with_continuation(
+    text: str,
+    *,
+    inherited_fence: str = "",
+) -> list[_LocatedFence]:
+    """Locate fenced code blocks in *text*, honoring an inherited open fence spec at offset 0."""
+    if not text:
+        return []
+    run, lang = parse_inherited_fence(inherited_fence)
+    if not run:
+        return _locate_fences(text)
+    if "```" not in text and "~~~" not in text:
+        return [
+            _LocatedFence(
+                lang=lang,
+                opener_char_start=0,
+                opener_char_end=0,
+                inner_char_start=0,
+                inner_char_end=len(text),
+                closer_char_end=len(text),
+                run=run,
+            )
+        ]
+
+    prefix = f"{run}{lang}\n"
+    prefix_len = len(prefix)
+    shifted: list[_LocatedFence] = []
+    for idx, tf in enumerate(_locate_fences(prefix + text)):
+        is_inherited = idx == 0 and tf.opener_char_start == 0
+        shifted.append(
+            _LocatedFence(
+                lang=lang if is_inherited else tf.lang,
+                opener_char_start=max(0, tf.opener_char_start - prefix_len),
+                opener_char_end=max(0, tf.opener_char_end - prefix_len),
+                inner_char_start=max(0, tf.inner_char_start - prefix_len),
+                inner_char_end=max(0, tf.inner_char_end - prefix_len),
+                closer_char_end=max(0, tf.closer_char_end - prefix_len),
+                run=run if is_inherited else tf.run,
+            )
+        )
+    return shifted
 
 
 def is_markdown_fence_cue_line(line: str) -> bool:
@@ -535,6 +654,7 @@ def build_markdown_fence_retrieval_context(
     *,
     max_symbols: int = 12,
     slice_span: tuple[int, int] | None = None,
+    precomputed_fences: Sequence[_LocatedFence] | None = None,
 ) -> str:
     """Build breadcrumb-preserving ``retrieval_context`` for Markdown code fences.
 
@@ -544,11 +664,12 @@ def build_markdown_fence_retrieval_context(
     provenance) while compound identifier references are emitted under
     ``Identifiers:`` (reference provenance), so downstream symbol boosting
     preserves full vs half weights. When *slice_span* ``(start, end)`` is
-    provided, fence spans are parsed once on the full *text* and intersected
-    with ``[start, end)`` so continuation fragments retain their enclosing fence
-    language and closing delimiters never masquerade as openers for trailing prose.
+    provided, fence spans are parsed once on the full *text* (or reused via
+    *precomputed_fences*) and intersected with ``[start, end)`` so continuation
+    fragments retain their enclosing fence language and closing delimiters never
+    masquerade as openers for trailing prose.
     """
-    fences = _locate_fences(text)
+    fences = list(precomputed_fences) if precomputed_fences is not None else _locate_fences(text)
     if not fences:
         return ""
 
@@ -872,18 +993,22 @@ class MarkdownChunker:
                 # ``_split_section`` uses the body offset to seed its internal
                 # line counter so sub-chunk boundaries map back to file lines.
                 sub_chunks = self._split_section(text, section, body_offset=body_offset)
+                section_fences = _locate_fences(text)
                 for sc in sub_chunks:
                     sc_text = sc["text"]
+                    span_start = sc.get("span_start", 0)
+                    span_end = sc.get("span_end", len(text))
+                    open_fence = inherited_fence_at_offset(
+                        text, section_fences, span_start, span_end
+                    )
                     retrieval_ctx = (
                         build_markdown_fence_retrieval_context(
                             text,
                             hierarchy,
-                            slice_span=(
-                                sc.get("span_start", 0),
-                                sc.get("span_end", len(text)),
-                            ),
+                            slice_span=(span_start, span_end),
+                            precomputed_fences=section_fences,
                         )
-                        if self._enrich_code_fences
+                        if self._enrich_code_fences and section_fences
                         else ""
                     )
                     chunks.append(
@@ -905,6 +1030,7 @@ class MarkdownChunker:
                                 valid_to_unix=valid_to_unix,
                                 file_context=file_ctx,
                                 entry_created_at=entry_created,
+                                open_code_fence=open_fence,
                             ),
                         )
                     )

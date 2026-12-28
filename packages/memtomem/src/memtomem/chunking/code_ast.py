@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import ast
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace as dataclass_replace
+from typing import TYPE_CHECKING, Any
 
 from memtomem.chunking.code_languages import SPECS_BY_NAME, TreeSitterLanguageSpec
 from memtomem.models import ChunkType
+
+if TYPE_CHECKING:
+    from memtomem.models import Chunk
 
 _TOKEN_CHAR_RATIO = 3
 
@@ -213,6 +217,63 @@ def attach_leading_prefix_start_line(
     return attached
 
 
+def mark_partial_comment_spans_read_only(
+    root_node: Any,
+    chunks: list[Chunk],
+    total_lines: int,
+) -> list[Chunk]:
+    """Mark any chunk whose line span partially intersects a multiline AST comment read-only.
+
+    When a multiline block comment (such as ``/* ...\\n... */`` or Ruby
+    ``=begin ... =end``) starts on a preceding declaration's closing line or
+    crosses a chunk boundary, neither chunk owns a complete syntactic comment
+    span: deleting or replacing either chunk alone would leave an unterminated
+    comment delimiter in the source file.
+    """
+    if not chunks:
+        return chunks
+    comment_spans: list[tuple[int, int]] = []
+    stack = [root_node]
+    while stack:
+        node = stack.pop()
+        if "comment" in node.type:
+            c_start, c_end = node_line_span(node, total_lines)
+            if c_end > c_start:
+                comment_spans.append((c_start, c_end))
+            continue
+        if node.child_count:
+            stack.extend(node.children)
+    if not comment_spans:
+        return chunks
+    comment_spans.sort()
+    starts = [span[0] for span in comment_spans]
+    prefix_max_end: list[int] = []
+    running_max = 0
+    for _, c_end in comment_spans:
+        if c_end > running_max:
+            running_max = c_end
+        prefix_max_end.append(running_max)
+
+    for chunk in chunks:
+        if chunk.metadata.source_read_only:
+            continue
+        s_line = chunk.metadata.start_line
+        e_line = chunk.metadata.end_line
+        if s_line <= 0 or e_line < s_line:
+            continue
+        # A comment (c_start, c_end) partially intersects [s_line, e_line] iff
+        # either c_start < s_line <= c_end (crosses s_line) or
+        # c_start <= e_line < c_end (crosses e_line).
+        before_s = bisect_left(starts, s_line)
+        if before_s > 0 and prefix_max_end[before_s - 1] >= s_line:
+            chunk.metadata = dataclass_replace(chunk.metadata, source_read_only=True)
+            continue
+        at_or_before_e = bisect_right(starts, e_line)
+        if at_or_before_e > 0 and prefix_max_end[at_or_before_e - 1] > e_line:
+            chunk.metadata = dataclass_replace(chunk.metadata, source_read_only=True)
+    return chunks
+
+
 # ---------------------------------------------------------------------------
 # Shared JavaScript / TypeScript AST declaration helpers
 # ---------------------------------------------------------------------------
@@ -371,6 +432,20 @@ def _is_known_js_callable_wrapper(call_node: Any) -> bool:
     return False
 
 
+def _unwrap_js_transparent_child(node: Any) -> Any | None:
+    """Return the inner expression of a transparent JS/TS expression wrapper."""
+    non_comment = [c for c in node.named_children if "comment" not in c.type]
+    if not non_comment:
+        return None
+    if node.type == "type_assertion":
+        # TypeScript ``<Type>expr`` places ``type_arguments`` before the expression.
+        return next((c for c in non_comment if c.type != "type_arguments"), None)
+    # ``parenthesized_expression``, ``as_expression``, ``satisfies_expression``,
+    # and ``non_null_expression`` all place the wrapped expression before any
+    # trailing type node or postfix ``!``.
+    return non_comment[0]
+
+
 def _unwrap_js_callable_value(node: Any | None) -> Any | None:
     """Return the underlying callable AST node if *node* is or wraps a function.
 
@@ -385,16 +460,18 @@ def _unwrap_js_callable_value(node: Any | None) -> Any | None:
         if cur.type in JS_CALLABLE_VALUE_TYPES:
             return cur
         if cur.type in _JS_TRANSPARENT_EXPR_WRAPPERS:
-            named = cur.named_children
-            cur = named[0] if named else None
+            cur = _unwrap_js_transparent_child(cur)
             continue
         if cur.type == "call_expression":
             if not _is_known_js_callable_wrapper(cur):
                 return None
             args = cur.child_by_field_name("arguments")
-            if args is None or not args.named_children:
+            if args is None:
                 return None
-            cur = args.named_children[0]
+            arg_exprs = [c for c in args.named_children if "comment" not in c.type]
+            if not arg_exprs:
+                return None
+            cur = arg_exprs[0]
             continue
         return None
     return None
@@ -501,22 +578,88 @@ class PythonAstItem:
     members: tuple[PythonAstItem, ...] = ()
 
 
+def python_decorator_at_lines(content: str) -> tuple[int, ...]:
+    """Return sorted 1-based physical line numbers of decorator ``@`` openers in *content*."""
+    if "@" not in content:
+        return ()
+    import io
+    import tokenize
+
+    at_lines: list[int] = []
+    at_stmt_start = True
+    paren_depth = 0
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(content, newline=None).readline)
+        for tok in tokens:
+            ttype = tok.type
+            if ttype in (tokenize.ENCODING, tokenize.COMMENT, tokenize.NL):
+                continue
+            if ttype in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
+                if paren_depth == 0:
+                    at_stmt_start = True
+                continue
+            if ttype == tokenize.OP:
+                tstr = tok.string
+                if tstr == "@" and at_stmt_start and paren_depth == 0:
+                    at_lines.append(tok.start[0])
+                    at_stmt_start = False
+                    continue
+                if tstr in ("(", "[", "{"):
+                    paren_depth += 1
+                elif tstr in (")", "]", "}"):
+                    paren_depth = max(0, paren_depth - 1)
+                elif tstr == ";" and paren_depth == 0:
+                    at_stmt_start = True
+                    continue
+            at_stmt_start = False
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return tuple(sorted(set(at_lines)))
+
+
+def python_node_first_line(node: ast.AST, decorator_at_lines: Sequence[int] = ()) -> int:
+    """Return 1-based physical first line of *node*, including parenthesized ``@(...)`` decorators."""
+    node_line = int(getattr(node, "lineno", 1))
+    decorators = getattr(node, "decorator_list", ())
+    if not decorators:
+        return node_line
+    first_expr_line = min(int(getattr(d, "lineno", node_line)) for d in decorators)
+    first_line = min(node_line, first_expr_line)
+    if decorator_at_lines:
+        idx = bisect_right(decorator_at_lines, first_expr_line) - 1
+        if idx >= 0:
+            first_line = min(first_line, decorator_at_lines[idx])
+    return first_line
+
+
+def _extract_python_class_members(
+    cls_node: ast.ClassDef,
+    total_lines: int,
+    decorator_at_lines: Sequence[int],
+) -> tuple[PythonAstItem, ...]:
+    members: list[PythonAstItem] = []
+    for child in cls_node.body:
+        c_first = python_node_first_line(child, decorator_at_lines)
+        c_end = min(total_lines, getattr(child, "end_lineno", None) or child.lineno)
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            members.append(PythonAstItem("function", child.name, c_first, c_end))
+        elif isinstance(child, ast.ClassDef):
+            nested = _extract_python_class_members(child, total_lines, decorator_at_lines)
+            members.append(PythonAstItem("class", child.name, c_first, c_end, nested))
+        else:
+            members.append(PythonAstItem("statement", "", c_first, c_end))
+    return tuple(members)
+
+
 def extract_python_stdlib_items(content: str, total_lines: int) -> list[PythonAstItem]:
     """Parse Python source with stdlib ``ast`` into ordered top-level items."""
     from memtomem.chunking.base import split_source_lines
 
     source_lines = split_source_lines(content)
     tree = ast.parse(content)
+    decorator_at_lines = python_decorator_at_lines(content)
     body_stmts = list(tree.body)
-    first_lines = [
-        min(
-            [
-                s.lineno,
-                *(getattr(d, "lineno", s.lineno) for d in getattr(s, "decorator_list", ())),
-            ]
-        )
-        for s in body_stmts
-    ]
+    first_lines = [python_node_first_line(s, decorator_at_lines) for s in body_stmts]
     items: list[PythonAstItem] = []
     for idx, stmt in enumerate(body_stmts):
         first_line = first_lines[idx]
@@ -549,25 +692,8 @@ def extract_python_stdlib_items(content: str, total_lines: int) -> list[PythonAs
             items.append(PythonAstItem("function", stmt.name, first_line, end_line))
             continue
         if isinstance(stmt, ast.ClassDef):
-            members: list[PythonAstItem] = []
-            for child in stmt.body:
-                c_first = min(
-                    [
-                        child.lineno,
-                        *(
-                            getattr(d, "lineno", child.lineno)
-                            for d in getattr(child, "decorator_list", ())
-                        ),
-                    ]
-                )
-                c_end = min(total_lines, getattr(child, "end_lineno", None) or child.lineno)
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    members.append(PythonAstItem("function", child.name, c_first, c_end))
-                elif isinstance(child, ast.ClassDef):
-                    members.append(PythonAstItem("class", child.name, c_first, c_end))
-                else:
-                    members.append(PythonAstItem("statement", "", c_first, c_end))
-            items.append(PythonAstItem("class", stmt.name, first_line, end_line, tuple(members)))
+            members = _extract_python_class_members(stmt, total_lines, decorator_at_lines)
+            items.append(PythonAstItem("class", stmt.name, first_line, end_line, members))
             continue
         items.append(PythonAstItem("statement", "", first_line, end_line))
     return items

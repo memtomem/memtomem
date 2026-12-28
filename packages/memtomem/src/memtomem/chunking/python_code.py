@@ -170,7 +170,7 @@ class PythonChunker:
 
             if item.kind == "statement":
                 s_start = max(item.start_line, last_emitted_line + 1)
-                if s_start > item.start_line:
+                if s_start > item.start_line and s_start <= item.end_line:
                     shared_physical_lines.add(s_start)
                 if stmt_start is None:
                     stmt_start, stmt_end = s_start, item.end_line
@@ -180,10 +180,10 @@ class PythonChunker:
 
             flush_statements()
             item_start = max(item.start_line, last_emitted_line + 1)
-            if item_start > item.start_line:
-                shared_physical_lines.add(item_start)
             if item_start > item.end_line:
                 continue
+            if item_start > item.start_line:
+                shared_physical_lines.add(item_start)
             body = "\n".join(lines[item_start - 1 : item.end_line])
             if not body.strip():
                 continue

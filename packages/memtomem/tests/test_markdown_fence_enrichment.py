@@ -532,3 +532,835 @@ class TestMarkdownFenceEnrichmentBoundedAndSearch:
             assert stored_off[0].metadata.retrieval_context == ""
         finally:
             await storage.close()
+
+    @pytest.mark.asyncio
+    async def test_engine_to_sqlite_double_overlap_strips_full_borrowed_extent(
+        self, tmp_path
+    ) -> None:
+        from memtomem.config import StorageConfig
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.indexing.engine import IndexEngine
+        from memtomem.search.entity_boost import _owned_chunk_content, apply_symbol_boost
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        mem_dir = tmp_path / "notes"
+        mem_dir.mkdir()
+        note = mem_dir / "overlap_engine.md"
+        code_lines = [f"val_{i} = compute_step({i})" for i in range(64)]
+        prose_paras = [
+            f"Prose para {i} discussing prose_only_name_{i} in plain narrative text. " * 3
+            for i in range(6)
+        ]
+        note.write_text(
+            "# Operations\n\n## Rollout\n\n```py\n"
+            + "\n".join(code_lines)
+            + "\n```\n\n"
+            + "\n\n".join(prose_paras)
+            + "\n",
+            encoding="utf-8",
+        )
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "double_overlap.db"),
+            dimension=0,
+            embedding_provider="none",
+            embedding_model="",
+        )
+        await storage.initialize()
+        try:
+            idx_cfg = IndexingConfig(
+                memory_dirs=[str(mem_dir)],
+                enrich_markdown_code_fences=True,
+                min_chunk_tokens=100,
+                target_chunk_tokens=200,
+                max_chunk_tokens=300,
+                paragraph_split_threshold=100,
+                chunk_overlap_tokens=40,
+            )
+            engine = IndexEngine(storage, NoopEmbedder(), idx_cfg)
+            assert not (await engine.index_file(note)).errors
+
+            stored = await storage.list_chunks_by_source(note, limit=None)
+            assert len(stored) >= 2
+            second = stored[1]
+            # SQLite round-trip drops line_map; cumulative overlap_before must cover both
+            # MarkdownChunker's section overlap and IndexEngine._add_overlap's prefix.
+            assert second.line_map is None
+            assert second.metadata.overlap_before > 0
+            owned = _owned_chunk_content(second)
+            assert "```" not in owned
+            assert "prose_only_name_0" in owned
+
+            scored = apply_symbol_boost(
+                [SearchResult(chunk=second, score=0.5, rank=1, source="bm25")],
+                ["prose_only_name_0"],
+                max_boost=1.35,
+            )
+            assert scored[0].score == pytest.approx(0.5)
+        finally:
+            await storage.close()
+
+    @pytest.mark.asyncio
+    async def test_read_only_root_intact_markdown_with_unclosed_bare_fence_boosts_only_code(
+        self, tmp_path
+    ) -> None:
+        from memtomem.config import StorageConfig
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.indexing.engine import IndexEngine
+        from memtomem.search.entity_boost import apply_symbol_boost
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        writable_dir = tmp_path / "writable_notes"
+        writable_dir.mkdir()
+        ro_dir = tmp_path / "ro_notes"
+        ro_dir.mkdir()
+        note = ro_dir / "unclosed.md"
+        note.write_text(
+            "# Incident\n\n"
+            "Prose narrative mentioning retry_request before an unclosed bare fence.\n\n"
+            "```\n"
+            "def actual_fenced_fn():\n"
+            "    return retry_budget()\n",
+            encoding="utf-8",
+        )
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "ro_fence.db"),
+            dimension=0,
+            embedding_provider="none",
+            embedding_model="",
+        )
+        await storage.initialize()
+        try:
+            idx_cfg = IndexingConfig(
+                memory_dirs=[str(writable_dir)],
+                read_only_memory_dirs=[str(ro_dir)],
+                min_chunk_tokens=0,
+            )
+            engine = IndexEngine(storage, NoopEmbedder(), idx_cfg)
+            assert not (await engine.index_file(note)).errors
+
+            (stored_chunk,) = await storage.list_chunks_by_source(note, limit=None)
+            assert stored_chunk.metadata.source_read_only is True
+            assert stored_chunk.metadata.open_code_fence == ""
+
+            # Prose identifier before the unclosed bare fence must receive 0 boost.
+            prose_scored = apply_symbol_boost(
+                [SearchResult(chunk=stored_chunk, score=0.5, rank=1, source="bm25")],
+                ["retry_request"],
+                max_boost=1.5,
+            )
+            assert prose_scored[0].score == pytest.approx(0.5)
+
+            # Declared function inside the unclosed bare fence receives full 1.0 weight.
+            def_scored = apply_symbol_boost(
+                [SearchResult(chunk=stored_chunk, score=0.5, rank=1, source="bm25")],
+                ["actual_fenced_fn"],
+                max_boost=1.5,
+            )
+            assert def_scored[0].score == pytest.approx(0.5 * 1.5)
+
+            # Referenced identifier inside the unclosed bare fence receives half 0.5 weight.
+            ref_scored = apply_symbol_boost(
+                [SearchResult(chunk=stored_chunk, score=0.5, rank=1, source="bm25")],
+                ["retry_budget"],
+                max_boost=1.5,
+            )
+            assert ref_scored[0].score == pytest.approx(0.5 * 1.25)
+        finally:
+            await storage.close()
+
+    def test_fence_location_runs_once_per_parent_section_and_bounded_chunk(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        tokenizers = pytest.importorskip("tokenizers")
+        import memtomem.chunking.markdown as md_mod
+        from memtomem.chunking.bounded import bound_chunks
+
+        alphabet = sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet())
+        tokenizer = tokenizers.Tokenizer(
+            tokenizers.models.BPE(
+                vocab={char: index for index, char in enumerate(alphabet)},
+                merges=[],
+            )
+        )
+        tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok_path = tmp_path / "tokenizer.json"
+        tokenizer.save(str(tok_path))
+
+        locate_calls = 0
+        real_locate = md_mod._locate_fences
+
+        def counting_locate(text: str):
+            nonlocal locate_calls
+            locate_calls += 1
+            return real_locate(text)
+
+        monkeypatch.setattr(md_mod, "_locate_fences", counting_locate)
+
+        # 1) MarkdownChunker splitting a long prose-only section and a fenced section
+        prose_paras = [f"Narrative paragraph {i} without any code blocks. " * 6 for i in range(18)]
+        fenced_paras = [
+            f"```py\ndef stage_{i}():\n    return {i}\n```\n\n" + ("Explanation prose. " * 6)
+            for i in range(10)
+        ]
+        md_doc = (
+            "# Long Prose\n\n"
+            + "\n\n".join(prose_paras)
+            + "\n\n# Fenced Steps\n\n"
+            + "\n\n".join(fenced_paras)
+            + "\n"
+        )
+        split_cfg = IndexingConfig(
+            enrich_markdown_code_fences=True,
+            min_chunk_tokens=40,
+            target_chunk_tokens=80,
+            max_chunk_tokens=110,
+            paragraph_split_threshold=40,
+        )
+        locate_calls = 0
+        sub_chunks = MarkdownChunker(split_cfg).chunk_file(Path("/notes/long.md"), md_doc)
+        assert len(sub_chunks) >= 12
+        # Only 2 sections in the document -> exactly 2 _locate_fences calls total.
+        assert locate_calls == 2
+
+        # 2) bound_chunks splitting one large parent MARKDOWN_SECTION into many fragments
+        bound_cfg = IndexingConfig(
+            enrich_markdown_code_fences=True,
+            max_chunk_tokens=8192,
+            hard_max_chunk_tokens=140,
+            chunk_tokenizer_path=str(tok_path),
+            chunk_context_tokens=256,
+            chunk_model_tokens=512,
+        )
+        one_section = "# Single Section\n\n" + "\n\n".join(fenced_paras) + "\n"
+        raw_parent = MarkdownChunker(bound_cfg).chunk_file(Path("/notes/parent.md"), one_section)
+        assert len(raw_parent) == 1
+
+        locate_calls = 0
+        fragments = bound_chunks(raw_parent, bound_cfg, source_labels=True)
+        assert len(fragments) >= 8
+        # Locate fences runs once on the parent chunk, never once per fragment.
+        assert locate_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_bounded_fragment_starting_on_closing_fence_does_not_boost_trailing_prose(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        tokenizers = pytest.importorskip("tokenizers")
+        import memtomem.chunking.bounded as bounded_mod
+        from memtomem.config import StorageConfig
+        from memtomem.search.entity_boost import apply_symbol_boost
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        alphabet = sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet())
+        tokenizer = tokenizers.Tokenizer(
+            tokenizers.models.BPE(
+                vocab={char: index for index, char in enumerate(alphabet)},
+                merges=[],
+            )
+        )
+        tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok_path = tmp_path / "tokenizer.json"
+        tokenizer.save(str(tok_path))
+
+        cfg = IndexingConfig(
+            enrich_markdown_code_fences=True,
+            max_chunk_tokens=8192,
+            hard_max_chunk_tokens=200,
+            chunk_tokenizer_path=str(tok_path),
+            chunk_context_tokens=128,
+            chunk_model_tokens=512,
+        )
+        md = (
+            "# Handler\n\n"
+            "```python\n"
+            "def actual_code_fn():\n"
+            "    return compute_budget()\n"
+            "```\n"
+            "Trailing prose mentioning leak_symbol and casual narrative after closer.\n"
+        )
+        (parent_chunk,) = MarkdownChunker(cfg).chunk_file(tmp_path / "closer_split.md", md)
+        closer_idx = parent_chunk.content.rindex("```")
+
+        monkeypatch.setattr(
+            bounded_mod.TokenBudget,
+            "spans",
+            lambda self, text: [(0, closer_idx), (closer_idx, len(text))],
+        )
+        frag_code, frag_closer = bounded_mod.bound_chunks([parent_chunk], cfg, source_labels=False)
+        assert frag_closer.content.startswith("```\nTrailing prose")
+        assert frag_closer.metadata.open_code_fence == "```"
+        assert "Code fences:" not in frag_closer.metadata.retrieval_context
+        assert "Symbols:" not in frag_closer.metadata.retrieval_context
+        assert "Identifiers:" not in frag_closer.metadata.retrieval_context
+
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "closer.db"),
+            dimension=0,
+            embedding_provider="none",
+            embedding_model="",
+        )
+        await storage.initialize()
+        try:
+            await storage.upsert_chunks([frag_code, frag_closer])
+            stored = await storage.list_chunks_by_source(tmp_path / "closer_split.md", limit=None)
+            stored_by_line = sorted(stored, key=lambda c: c.metadata.start_line)
+            stored_code, stored_closer = stored_by_line[0], stored_by_line[1]
+            assert stored_closer.metadata.open_code_fence == "```"
+
+            prose_scored = apply_symbol_boost(
+                [SearchResult(chunk=stored_closer, score=0.5, rank=1, source="bm25")],
+                ["leak_symbol"],
+                max_boost=1.5,
+            )
+            assert prose_scored[0].score == pytest.approx(0.5)
+
+            code_scored = apply_symbol_boost(
+                [SearchResult(chunk=stored_code, score=0.5, rank=1, source="bm25")],
+                ["actual_code_fn"],
+                max_boost=1.5,
+            )
+            assert code_scored[0].score == pytest.approx(0.5 * 1.5)
+        finally:
+            await storage.close()
+
+    @pytest.mark.parametrize(
+        "outer_open,outer_close", [("````python", "````"), ("~~~python", "~~~")]
+    )
+    @pytest.mark.asyncio
+    async def test_four_backtick_and_tilde_fence_continuations_ignore_inner_triple_backticks(
+        self, tmp_path, outer_open: str, outer_close: str
+    ) -> None:
+        tokenizers = pytest.importorskip("tokenizers")
+        from dataclasses import replace as _dc_replace
+        from memtomem.config import StorageConfig
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.indexing.engine import IndexEngine
+        from memtomem.search.entity_boost import _owned_chunk_content, apply_symbol_boost
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        alphabet = sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet())
+        tokenizer = tokenizers.Tokenizer(
+            tokenizers.models.BPE(
+                vocab={char: index for index, char in enumerate(alphabet)},
+                merges=[],
+            )
+        )
+        tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok_path = tmp_path / "tokenizer.json"
+        tokenizer.save(str(tok_path))
+
+        mem_dir = tmp_path / "notes"
+        mem_dir.mkdir()
+        note = mem_dir / "nested_fence.md"
+        first_half = "\n".join(
+            f"def warmup_stage_{i}():\n    return helper_step_{i}()" for i in range(10)
+        )
+        note.write_text(
+            "# Nested Fence\n\n"
+            f"{outer_open}\n"
+            f"{first_half}\n\n"
+            "```\n"
+            "inner literal triple backtick block\n"
+            "```\n"
+            "def survived_after_inner_ticks():\n"
+            "    return post_inner_helper()\n"
+            f"{outer_close}\n"
+            "Trailing prose after outer closer mentioning outside_prose_token.\n",
+            encoding="utf-8",
+        )
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "nested.db"),
+            dimension=0,
+            embedding_provider="none",
+            embedding_model="",
+        )
+        await storage.initialize()
+        try:
+            idx_cfg = IndexingConfig(
+                memory_dirs=[str(mem_dir)],
+                enrich_markdown_code_fences=True,
+                min_chunk_tokens=0,
+                max_chunk_tokens=8192,
+                hard_max_chunk_tokens=360,
+                chunk_tokenizer_path=str(tok_path),
+                chunk_context_tokens=128,
+                chunk_model_tokens=512,
+                chunk_overlap_tokens=0,
+            )
+            engine = IndexEngine(storage, NoopEmbedder(), idx_cfg)
+            assert not (await engine.index_file(note)).errors
+
+            stored = sorted(
+                await storage.list_chunks_by_source(note, limit=None),
+                key=lambda c: c.metadata.start_line,
+            )
+            assert len(stored) >= 2
+            continuation = next(
+                c for c in stored if "survived_after_inner_ticks" in _owned_chunk_content(c)
+            )
+            assert "```\ninner literal triple backtick block\n```" in _owned_chunk_content(
+                continuation
+            )
+            assert continuation.metadata.open_code_fence == outer_open
+            assert "Code fences: python" in continuation.metadata.retrieval_context
+            assert "survived_after_inner_ticks" in continuation.metadata.retrieval_context
+
+            raw_cont = _dc_replace(
+                continuation,
+                metadata=_dc_replace(continuation.metadata, retrieval_context=""),
+            )
+            boosted_def = apply_symbol_boost(
+                [SearchResult(chunk=raw_cont, score=0.5, rank=1, source="bm25")],
+                ["survived_after_inner_ticks"],
+                max_boost=1.5,
+            )
+            assert boosted_def[0].score == pytest.approx(0.5 * 1.5)
+
+            for ch in stored:
+                if "outside_prose_token" in _owned_chunk_content(ch):
+                    raw_ch = _dc_replace(
+                        ch,
+                        metadata=_dc_replace(ch.metadata, retrieval_context=""),
+                    )
+                    prose_res = apply_symbol_boost(
+                        [SearchResult(chunk=raw_ch, score=0.5, rank=1, source="bm25")],
+                        ["outside_prose_token"],
+                        max_boost=1.5,
+                    )
+                    assert prose_res[0].score == pytest.approx(0.5)
+        finally:
+            await storage.close()
+
+    @pytest.mark.asyncio
+    async def test_hash_matched_reindex_upgrades_legacy_overlap_and_fence_and_receipt(
+        self, tmp_path
+    ) -> None:
+        from memtomem.config import StorageConfig
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.indexing import source_receipt
+        from memtomem.indexing.engine import IndexEngine
+        from memtomem.search.entity_boost import apply_symbol_boost
+        from memtomem.storage.sqlite_backend import SqliteBackend
+        from memtomem.storage.sqlite_helpers import norm_path
+
+        class _CountingNoopEmbedder(NoopEmbedder):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed_calls = 0
+
+            async def embed_texts(self, texts):
+                self.embed_calls += 1
+                return await super().embed_texts(texts)
+
+        mem_dir = tmp_path / "notes"
+        mem_dir.mkdir()
+        note = mem_dir / "upgrade.md"
+        code_block = "\n".join(
+            f"def legacy_code_fn_{i}():\n    return legacy_ref_{i}()" for i in range(14)
+        )
+        prose_tail = " ".join(
+            f"Prose explanation sentence {i} without code symbols." for i in range(35)
+        )
+        note.write_text(
+            f"# Upgrade\n\n````python\n{code_block}\n````\n\n{prose_tail}\n",
+            encoding="utf-8",
+        )
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "upgrade.db"),
+            dimension=0,
+            embedding_provider="none",
+            embedding_model="",
+        )
+        await storage.initialize()
+        try:
+            idx_cfg = IndexingConfig(
+                memory_dirs=[str(mem_dir)],
+                enrich_markdown_code_fences=False,
+                min_chunk_tokens=0,
+                target_chunk_tokens=60,
+                max_chunk_tokens=100,
+                chunk_overlap_tokens=16,
+                paragraph_split_threshold=30,
+            )
+            embedder = _CountingNoopEmbedder()
+            engine = IndexEngine(storage, embedder, idx_cfg)
+            assert not (await engine.index_file(note)).errors
+
+            key = norm_path(note)
+            db = storage._get_db()
+            src_hash, policy = db.execute(
+                "SELECT source_hash, policy FROM source_index_receipts WHERE source_file=?",
+                (key,),
+            ).fetchone()
+            initial_chunks = sorted(
+                await storage.list_chunks_by_source(note, limit=None),
+                key=lambda c: c.metadata.start_line,
+            )
+            assert len(initial_chunks) >= 2
+            assert source_receipt.reusable(db, key, src_hash, policy, 0) == len(initial_chunks)
+
+            expected_meta = {
+                str(c.id): (
+                    c.metadata.overlap_before,
+                    c.metadata.overlap_after,
+                    c.metadata.open_code_fence,
+                )
+                for c in initial_chunks
+            }
+            assert any(v[0] > 0 for v in expected_meta.values())
+
+            # Simulate pre-upgrade rows holding truncated non-cumulative overlap and blank fence spec
+            db.execute(
+                "UPDATE chunks SET overlap_before = CASE WHEN overlap_before > 4 THEN 4 ELSE 0 END, "
+                "overlap_after = 0, open_code_fence = '' WHERE source_file = ?",
+                (key,),
+            )
+            db.commit()
+
+            # Receipt digest now covers overlap_before/overlap_after/open_code_fence -> invalidates!
+            assert source_receipt.reusable(db, key, src_hash, policy, 0) is None
+
+            embedder.embed_calls = 0
+            assert not (await engine.index_file(note)).errors
+            # Hash-matched path refreshes columns in place without re-embedding!
+            assert embedder.embed_calls == 0
+
+            refreshed_chunks = sorted(
+                await storage.list_chunks_by_source(note, limit=None),
+                key=lambda c: c.metadata.start_line,
+            )
+            for c in refreshed_chunks:
+                assert (
+                    c.metadata.overlap_before,
+                    c.metadata.overlap_after,
+                    c.metadata.open_code_fence,
+                ) == expected_meta[str(c.id)]
+            assert source_receipt.reusable(db, key, src_hash, policy, 0) == len(refreshed_chunks)
+
+            prose_chunk = refreshed_chunks[-1]
+            scored = apply_symbol_boost(
+                [SearchResult(chunk=prose_chunk, score=0.5, rank=1, source="bm25")],
+                ["legacy_code_fn_13", "legacy_ref_13"],
+                max_boost=1.5,
+            )
+            assert scored[0].score == pytest.approx(0.5)
+        finally:
+            await storage.close()
+
+    @pytest.mark.asyncio
+    async def test_export_import_preserves_open_code_fence_and_rejects_malformed_spec(
+        self, tmp_path
+    ) -> None:
+        import json as _json
+        from memtomem.config import StorageConfig
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.models import Chunk, ChunkMetadata
+        from memtomem.search.entity_boost import apply_symbol_boost
+        from memtomem.storage.sqlite_backend import SqliteBackend
+        from memtomem.tools.bundle_format import BundleValidationError, validate_records
+        from memtomem.tools.export_import import (
+            _chunk_to_dict,
+            _dict_to_chunk,
+            export_chunks,
+            import_chunks,
+        )
+
+        note_path = tmp_path / "exported_fence.md"
+        cont_chunk = Chunk(
+            content=(
+                "```\ninner literal fence\n```\n"
+                "def imported_after_inner_fn():\n"
+                "    return imported_helper()\n"
+                "````\n"
+                "Trailing prose mentioning unboosted_prose_ident.\n"
+            ),
+            metadata=ChunkMetadata(
+                source_file=note_path,
+                heading_hierarchy=("# Exported",),
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+                start_line=10,
+                end_line=17,
+                open_code_fence="````python",
+            ),
+        )
+        plain_chunk = Chunk(
+            content="Plain prose note.",
+            metadata=ChunkMetadata(
+                source_file=note_path,
+                heading_hierarchy=("# Plain",),
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+                start_line=1,
+                end_line=3,
+            ),
+        )
+
+        # Ordinary chunks omit open_code_fence from wire dict; continuation chunks include it.
+        assert "open_code_fence" not in _chunk_to_dict(plain_chunk)
+        cont_dict = _chunk_to_dict(cont_chunk)
+        assert cont_dict["open_code_fence"] == "````python"
+
+        # Malformed open_code_fence is rejected by both validate_records and _dict_to_chunk.
+        bad_record = dict(cont_dict, open_code_fence="``invalid")
+        with pytest.raises(BundleValidationError):
+            validate_records([bad_record], [], "4")
+        with pytest.raises(ValueError, match="Invalid open_code_fence"):
+            _dict_to_chunk(bad_record)
+
+        # Legacy v4 record without open_code_fence still validates and defaults to "".
+        legacy_record = dict(cont_dict)
+        legacy_record.pop("open_code_fence")
+        validate_records([legacy_record], [], "4")
+        assert _dict_to_chunk(legacy_record)[0].metadata.open_code_fence == ""
+
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "exp_imp.db"),
+            dimension=0,
+            embedding_provider="none",
+            embedding_model="",
+        )
+        await storage.initialize()
+        try:
+            await storage.upsert_chunks([plain_chunk, cont_chunk])
+            bundle_path = tmp_path / "bundle.json"
+            await export_chunks(storage, output_path=bundle_path)
+            raw_payload = _json.loads(bundle_path.read_text(encoding="utf-8"))
+            assert any(r.get("open_code_fence") == "````python" for r in raw_payload["chunks"])
+
+            await storage.delete_by_source(note_path)
+            assert await storage.list_chunks_by_source(note_path) == []
+
+            stats = await import_chunks(
+                storage,
+                NoopEmbedder(),
+                bundle_path,
+                preserve_ids=True,
+                extract_entities=False,
+            )
+            assert stats.imported_chunks == 2
+            restored = {
+                c.metadata.start_line: c
+                for c in await storage.list_chunks_by_source(note_path, limit=None)
+            }
+            restored_cont = restored[10]
+            assert restored_cont.metadata.open_code_fence == "````python"
+
+            code_scored = apply_symbol_boost(
+                [SearchResult(chunk=restored_cont, score=0.5, rank=1, source="bm25")],
+                ["imported_after_inner_fn"],
+                max_boost=1.5,
+            )
+            assert code_scored[0].score == pytest.approx(0.5 * 1.5)
+
+            prose_scored = apply_symbol_boost(
+                [SearchResult(chunk=restored_cont, score=0.5, rank=1, source="bm25")],
+                ["unboosted_prose_ident"],
+                max_boost=1.5,
+            )
+            assert prose_scored[0].score == pytest.approx(0.5)
+        finally:
+            await storage.close()
+
+    @pytest.mark.asyncio
+    async def test_sibling_merge_strips_borrowed_closing_fence_before_restoring_heading(
+        self, tmp_path
+    ) -> None:
+        from memtomem.config import StorageConfig
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.indexing.engine import IndexEngine
+        from memtomem.search.entity_boost import _owned_chunk_content, apply_symbol_boost
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        mem_dir = tmp_path / "notes"
+        mem_dir.mkdir()
+        note = mem_dir / "sibling_merge.md"
+        sec_a_intro = ("Intro context words. " * 12).strip()
+        note.write_text(
+            "# Runbook\n\n"
+            "## Section A\n\n"
+            f"{sec_a_intro}\n\n"
+            "```python\n"
+            "def only_in_sec_a_fence():\n"
+            "    return helper_in_fence()\n"
+            "```\n\n"
+            "Short tail note after fence.\n\n"
+            "## Section B\n\n"
+            "Ordinary prose mentioning sibling_prose_symbol after merge.\n",
+            encoding="utf-8",
+        )
+
+        idx_cfg = IndexingConfig(
+            memory_dirs=[str(mem_dir)],
+            enrich_markdown_code_fences=True,
+            min_chunk_tokens=30,
+            target_chunk_tokens=60,
+            max_chunk_tokens=85,
+            chunk_overlap_tokens=15,
+            paragraph_split_threshold=20,
+        )
+
+        # Verify raw MarkdownChunker produces a short continuation sub-chunk carrying
+        # a borrowed closing fence in overlap_before before IndexEngine merges it with Section B.
+        raw_chunks = MarkdownChunker(idx_cfg).chunk_file(note, note.read_text(encoding="utf-8"))
+        sec_a_tail = next(c for c in raw_chunks if "Short tail note after fence." in c.content)
+        assert sec_a_tail.metadata.overlap_before > 0
+        assert "```" in sec_a_tail.content[: sec_a_tail.metadata.overlap_before]
+
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "sibling.db"),
+            dimension=0,
+            embedding_provider="none",
+            embedding_model="",
+        )
+        await storage.initialize()
+        try:
+            engine = IndexEngine(storage, NoopEmbedder(), idx_cfg)
+            in_mem_chunks = engine.chunk_content(note, note.read_text(encoding="utf-8"))
+            merged_mem = next(c for c in in_mem_chunks if "sibling_prose_symbol" in c.content)
+            # Line-map length invariant holds after stripping borrowed prefix and restoring headings.
+            assert len(merged_mem.source_line_map()) == merged_mem.content.count("\n") + 1
+            assert "```" not in _owned_chunk_content(merged_mem)
+
+            assert not (await engine.index_file(note)).errors
+            stored = await storage.list_chunks_by_source(note, limit=None)
+            merged_stored = next(
+                c for c in stored if "sibling_prose_symbol" in _owned_chunk_content(c)
+            )
+            assert "## Section A" in _owned_chunk_content(merged_stored)
+            assert "## Section B" in _owned_chunk_content(merged_stored)
+            assert "```" not in _owned_chunk_content(merged_stored)
+
+            # After SQLite reload (line_map=None), prose in Section B must receive 0 symbol boost.
+            prose_scored = apply_symbol_boost(
+                [SearchResult(chunk=merged_stored, score=0.5, rank=1, source="bm25")],
+                ["sibling_prose_symbol"],
+                max_boost=1.5,
+            )
+            assert prose_scored[0].score == pytest.approx(0.5)
+        finally:
+            await storage.close()
+
+    def test_plain_markdown_headings_with_symbols_or_identifiers_labels_receive_zero_boost(
+        self, tmp_path
+    ) -> None:
+        tokenizers = pytest.importorskip("tokenizers")
+        from memtomem.chunking.bounded import bound_chunks
+        from memtomem.search.entity_boost import apply_symbol_boost
+
+        alphabet = sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet())
+        tokenizer = tokenizers.Tokenizer(
+            tokenizers.models.BPE(
+                vocab={char: index for index, char in enumerate(alphabet)},
+                merges=[],
+            )
+        )
+        tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok_path = tmp_path / "tokenizer.json"
+        tokenizer.save(str(tok_path))
+
+        md = (
+            "# Migration | Symbols: target_function\n\n"
+            "Plain prose body discussing migration steps without any fenced code.\n\n"
+            "## Symbols: heading_defined_fn\n\n"
+            "More prose without code fences.\n\n"
+            "### Identifiers: heading_referenced_fn\n\n"
+            "Still only prose narrative.\n"
+        )
+        cfg = IndexingConfig(
+            enrich_markdown_code_fences=True,
+            min_chunk_tokens=0,
+            max_chunk_tokens=4096,
+            hard_max_chunk_tokens=200,
+            chunk_tokenizer_path=str(tok_path),
+            chunk_context_tokens=256,
+            chunk_model_tokens=512,
+        )
+        raw_chunks = MarkdownChunker(cfg).chunk_file(Path("/notes/migration.md"), md)
+        bounded_chunks = bound_chunks(raw_chunks, cfg, source_labels=True)
+        assert any(
+            "Symbols: target_function" in c.metadata.retrieval_context for c in bounded_chunks
+        )
+        assert any(
+            "Identifiers: heading_referenced_fn" in c.metadata.retrieval_context
+            for c in bounded_chunks
+        )
+
+        for pool in (raw_chunks, bounded_chunks):
+            for ch in pool:
+                scored = apply_symbol_boost(
+                    [SearchResult(chunk=ch, score=0.5, rank=1, source="bm25")],
+                    ["target_function", "heading_defined_fn", "heading_referenced_fn"],
+                    max_boost=1.5,
+                )
+                assert scored[0].score == pytest.approx(0.5)
+
+    @pytest.mark.asyncio
+    async def test_continuation_merged_across_sibling_headings_preserves_synthesized_fence_cues(
+        self, tmp_path
+    ) -> None:
+        from memtomem.config import StorageConfig
+        from memtomem.indexing.engine import _merge_pair
+        from memtomem.models import Chunk, ChunkMetadata
+        from memtomem.search.entity_boost import apply_symbol_boost
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        note_path = tmp_path / "cont_sibling.md"
+        cont_sec_a = Chunk(
+            content="def cont_merged_fn():\n    return cont_merged_ref()\n```\nShort tail.",
+            metadata=ChunkMetadata(
+                source_file=note_path,
+                heading_hierarchy=("# Runbook", "## Section A"),
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+                start_line=5,
+                end_line=9,
+                open_code_fence="```python",
+                retrieval_context=(
+                    "# Runbook > ## Section A\n"
+                    "Code fences: python | Symbols: cont_merged_fn | Identifiers: cont_merged_ref"
+                ),
+            ),
+        )
+        sec_b = Chunk(
+            content="Ordinary sibling prose mentioning unboosted_sibling_word.",
+            metadata=ChunkMetadata(
+                source_file=note_path,
+                heading_hierarchy=("# Runbook", "## Section B"),
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+                start_line=11,
+                end_line=13,
+            ),
+        )
+
+        merged = _merge_pair(cont_sec_a, sec_b)
+        assert merged.metadata.open_code_fence == ""
+        assert len(merged.source_line_map()) == merged.content.count("\n") + 1
+        assert "Code fences: python" in merged.metadata.retrieval_context
+        assert "Symbols: cont_merged_fn" in merged.metadata.retrieval_context
+        assert "Identifiers: cont_merged_ref" in merged.metadata.retrieval_context
+        assert "unboosted_sibling_word" not in merged.metadata.retrieval_context
+
+        storage = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "cont_sib.db"),
+            dimension=0,
+            embedding_provider="none",
+            embedding_model="",
+        )
+        await storage.initialize()
+        try:
+            await storage.upsert_chunks([merged])
+            (reloaded,) = await storage.list_chunks_by_source(note_path, limit=None)
+
+            def_scored = apply_symbol_boost(
+                [SearchResult(chunk=reloaded, score=0.5, rank=1, source="bm25")],
+                ["cont_merged_fn"],
+                max_boost=1.5,
+            )
+            assert def_scored[0].score == pytest.approx(0.5 * 1.5)
+
+            prose_scored = apply_symbol_boost(
+                [SearchResult(chunk=reloaded, score=0.5, rank=1, source="bm25")],
+                ["unboosted_sibling_word"],
+                max_boost=1.5,
+            )
+            assert prose_scored[0].score == pytest.approx(0.5)
+        finally:
+            await storage.close()

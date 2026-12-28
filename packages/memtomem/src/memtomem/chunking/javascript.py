@@ -18,6 +18,7 @@ from memtomem.chunking.code_ast import (
     estimate_code_tokens,
     extract_js_declaration_name,
     is_js_namespace_statement,
+    mark_partial_comment_spans_read_only,
     node_line_span,
     unwrap_js_declaration,
 )
@@ -176,7 +177,7 @@ class JavaScriptChunker:
 
             if not is_named_decl:
                 s_start = max(raw_start, last_emitted_line + 1)
-                if s_start > raw_start:
+                if s_start > raw_start and s_start <= end_line:
                     shared_physical_lines.add(s_start)
                 if stmt_start is None:
                     stmt_start, stmt_end = s_start, end_line
@@ -189,7 +190,7 @@ class JavaScriptChunker:
                 (stmt_end + 1) if stmt_end is not None else 1,
             )
             clamped_start = max(raw_start, prefix_floor)
-            if clamped_start > raw_start:
+            if clamped_start > raw_start and clamped_start <= end_line:
                 shared_physical_lines.add(clamped_start)
             start_line = attach_leading_prefix_start_line(
                 top_nodes,
@@ -242,6 +243,8 @@ class JavaScriptChunker:
             last_emitted_line = max(last_emitted_line, end_line)
 
         flush_statements()
+        if not chunks:
+            chunks = self._code_block_fallback(file_path, content, language=lang_name)
         if shared_physical_lines:
             for chunk in chunks:
                 if any(
@@ -249,9 +252,7 @@ class JavaScriptChunker:
                     for ln in shared_physical_lines
                 ):
                     chunk.metadata = dataclass_replace(chunk.metadata, source_read_only=True)
-        return (
-            chunks if chunks else self._code_block_fallback(file_path, content, language=lang_name)
-        )
+        return mark_partial_comment_spans_read_only(tree.root_node, chunks, total_lines)
 
     def _subdivide_container(
         self,

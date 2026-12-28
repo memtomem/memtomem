@@ -957,6 +957,9 @@ def _insert_chunk(
     chunk_type: str = "raw_text",
     language: str = "en",
     retrieval_context: str = "",
+    overlap_before: int = 0,
+    overlap_after: int = 0,
+    open_code_fence: str = "",
 ) -> None:
     """Insert one ``chunks`` row (read-only doctor never touches FTS).
 
@@ -971,8 +974,8 @@ def _insert_chunk(
         "INSERT INTO chunks (id, content, content_hash, source_file, heading_hierarchy, "
         "start_line, end_line, created_at, updated_at, access_count, last_accessed_at, "
         "importance_score, tags, valid_from_unix, valid_to_unix, chunk_type, language, "
-        "retrieval_context) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "retrieval_context, overlap_before, overlap_after, open_code_fence) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             chunk_id,
             content if content is not None else f"content of {chunk_id}",
@@ -992,6 +995,9 @@ def _insert_chunk(
             chunk_type,
             language,
             retrieval_context,
+            overlap_before,
+            overlap_after,
+            open_code_fence,
         ),
     )
     db.commit()
@@ -1796,6 +1802,9 @@ def _insert_real_chunks(backend, config, path: Path, *, updated_at=_FIXTURE_INDE
             chunk_type=c.metadata.chunk_type.value,
             language=c.metadata.language,
             retrieval_context=c.metadata.retrieval_context,
+            overlap_before=c.metadata.overlap_before,
+            overlap_after=c.metadata.overlap_after,
+            open_code_fence=c.metadata.open_code_fence,
         )
     return len(chunks)
 
