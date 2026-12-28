@@ -1934,6 +1934,39 @@ async def test_db_coverage_leaves_out_retired_entry_files(tmp_path, monkeypatch,
     assert report.disk_indexable == len(expected)
 
 
+@pytest.mark.requires_symlinks
+async def test_a_retired_entry_beside_a_looping_project_dir_does_not_end_the_report(
+    tmp_path, monkeypatch
+):
+    """Which tier the file is in cannot be told, so it stays in the count."""
+    from helpers import isolate_memtomem_env
+
+    from memtomem.memory_scope import RETIRED_ENTRY_LINE
+
+    isolate_memtomem_env(monkeypatch)
+    tier = tmp_path / "proj" / ".memtomem" / "memories"
+    retired = tier / "2026-12-28" / "2026-12-28-012345abcdef.md"
+    retired.parent.mkdir(parents=True)
+    retired.write_text(f"{RETIRED_ENTRY_LINE}\n", encoding="utf-8")
+    loop = tmp_path / "other" / ".memtomem" / "memories"
+    loop.parent.mkdir(parents=True)
+    loop.symlink_to(loop)
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "doctor.db"
+    config.indexing.project_memory_dirs = [tier, loop]
+    backend = SqliteBackend(
+        config.storage, dimension=0, embedding_provider="none", embedding_model=""
+    )
+    await backend.initialize()
+    await backend.close()
+
+    (report,) = [
+        r for r in _gather_reports(config=config, inspect_dirs=[tier]) if not r.path.startswith("(")
+    ]
+    assert _findings_by_check(report)["db_coverage"].items == [retired.name]
+
+
 async def test_db_coverage_separates_files_refused_by_indexer(tmp_path, monkeypatch):
     """#4435: ``db_coverage`` must not advise ``mm index <dir>`` for files it skips."""
     from helpers import isolate_memtomem_env

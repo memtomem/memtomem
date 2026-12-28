@@ -1387,15 +1387,22 @@ def _read_source_or_refusal(path: Path) -> tuple[str | None, str | None, str | N
 
 
 def _is_retired(path: Path, content: str, config: Mem2MemConfig) -> bool:
-    """Whether the index leaves ``path`` out as a replaced or deleted entry file."""
+    """Whether the index leaves ``path`` out as a replaced or deleted entry file.
+
+    Not when its tier cannot be told: ``mm index`` then refuses the file and names the cause.
+    """
     from memtomem.config import classify_scope
+    from memtomem.errors import ProjectDirUnavailable
     from memtomem.memory_scope import holds_retired_line, is_retired_entry
     from memtomem.storage.sqlite_helpers import resolve_path
 
     if not holds_retired_line(content):
         return False
     source = resolve_path(path)
-    scope, _ = classify_scope(source, config.indexing.project_memory_dirs)
+    try:
+        scope, _ = classify_scope(source, config.indexing.project_memory_dirs, resolved=True)
+    except ProjectDirUnavailable:
+        return False
     return is_retired_entry(source, scope, content)
 
 
