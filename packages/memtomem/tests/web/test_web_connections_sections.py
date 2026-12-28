@@ -450,7 +450,7 @@ def test_count_chip_shows_its_kind_without_the_icon_script(page: Page, mm_web_ur
     # The list replaces its rows while it opens, and a replaced span measures 0,
     # so each try looks the span up again.
     page.wait_for_function(
-        """() => document.querySelector('.ctx-portal-count span')
+        """() => document.querySelector('.ctx-portal-count')?.querySelector('span')
               ?.getBoundingClientRect().width > 20""",
         timeout=5_000,
     )
