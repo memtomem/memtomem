@@ -105,9 +105,22 @@ jobs:
           "$PY" -m pytest packages/memtomem/tests/test_memtomem_small.py -k test_real_model \
             --junit-xml "$RUNNER_TEMP/junit.xml"
           "$PY" tools/cpu-embedding/platform_check.py junit "$RUNNER_TEMP/junit.xml"
-      # Last, so a cell with a failed step has no result to compare.
+      # After the checks, so a cell that failed one has no result to compare.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vectors-${{ matrix.cell }}
           path: ${{ runner.temp }}/vectors/*.npz
           if-no-files-found: error
+      # For information: the 8-bit weights may be slower than E5 on some x86 processors.
+      # A shared runner is often too uneven to time, which the command reports as an error.
+      - name: Time queries of both models
+        if: matrix.lane == 'fresh' && endsWith(matrix.cell, 'x86_64')
+        continue-on-error: true
+        run: |
+          status=0
+          for model in memtomem-embed-small multilingual-e5-small; do
+            "$PY" tools/cpu-embedding/platform_check.py latency --model "$model" || status=1
+          done
+          exit "$status"
+        env:
+          MEMTOMEM_FASTEMBED_CACHE: ${{ runner.temp }}/small-models

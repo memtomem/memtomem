@@ -32,11 +32,12 @@ def _unit(rows):
 
 def _facts(tool: ModuleType, cell: str) -> dict[str, str]:
     lane, system, machine = cell.split("-")
+    runtime = {"fresh": "9.9.9", "oldest": "1.23.0"}.get(lane) or tool.locked_onnxruntime()
     return {
         "system": {"linux": "Linux", "windows": "Windows", "macos": "Darwin"}[system],
         "machine": machine,
         "memtomem_from": "installed" if lane in ("fresh", "oldest") else "checkout",
-        "onnxruntime": {"fresh": "9.9.9", "oldest": "1.23.0"}.get(lane, tool.locked_onnxruntime()),
+        "onnxruntime": runtime,
     }
 
 
@@ -110,7 +111,7 @@ def test_the_workflow_runs_exactly_the_cells_the_comparison_knows(tool: ModuleTy
 
 def test_equal_vectors_pass_and_a_missing_optional_cell_is_named(tool, compare, capsys) -> None:
     assert compare() == ""
-    assert f"NOT TESTED {tool.OPTIONAL[0]}" in capsys.readouterr().out
+    assert f"PASS, not tested: {', '.join(tool.OPTIONAL)}\n" in capsys.readouterr().out
 
 
 def test_missing_unknown_and_repeated_cells_fail(write, compare, tmp_path: Path) -> None:

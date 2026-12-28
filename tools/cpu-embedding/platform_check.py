@@ -202,9 +202,8 @@ async def embed(args: argparse.Namespace) -> None:
 def check_junit(args: argparse.Namespace) -> None:
     """Pytest exits 0 when the opt-in tests are skipped, so read what really ran."""
     cases = list(ET.parse(args.file).getroot().iter("testcase"))
-    passed = [case.get("name") for case in cases if len(case) == 0 or not any(
-        child.tag in ("skipped", "failure", "error") for child in case
-    )]  # fmt: skip
+    bad = ("skipped", "failure", "error")
+    passed = [case.get("name") for case in cases if not any(child.tag in bad for child in case)]
     if len(cases) != len(REAL_TESTS) or set(passed) != REAL_TESTS:
         raise SystemExit(
             f"FAIL: expected {sorted(REAL_TESTS)} to pass, got {passed} of {len(cases)}"
@@ -293,12 +292,10 @@ def compare(args: argparse.Namespace) -> None:
         )
     if len(runs) > 1:
         failures.append(f"results of several runs: {sorted(runs)}")
-    for cell in OPTIONAL:
-        if cell not in cells:
-            print(f"NOT TESTED {cell}")
     if failures:
         raise SystemExit("\n".join(f"FAIL {failure}" for failure in sorted(failures)))
-    print("PASS")
+    untested = [cell for cell in OPTIONAL if cell not in cells]
+    print("PASS" + (f", not tested: {', '.join(untested)}" if untested else ""))
 
 
 async def latency(args: argparse.Namespace) -> None:

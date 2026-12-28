@@ -43,14 +43,15 @@ Make the reference in the locked environment of an Apple silicon Mac, download e
 artifact of one run, and compare:
 
 ```
-python tools/cpu-embedding/platform_check.py embed --cell reference-macos-arm64 --output ref
-gh run download <run-id> --dir artifacts
-python tools/cpu-embedding/platform_check.py compare --reference ref/reference-macos-arm64.npz --results artifacts --commit <full commit id of the run>
+python tools/cpu-embedding/platform_check.py embed --cell reference-macos-arm64 --output /tmp/ref
+gh run download <run-id> --dir /tmp/artifacts
+python tools/cpu-embedding/platform_check.py compare --reference /tmp/ref/reference-macos-arm64.npz --results /tmp/artifacts --commit <full commit id of the run>
 ```
 
 The comparison fails above 0.002 cosine distance for any text, above 0.001 on average, or
 with fewer than 118 of 120 queries finding the same note in the reference index. The
-fixture holds notes written for this check. It measures drift, not search quality.
+fixture holds notes written for this check. It measures drift, not search quality. A cell
+listed as not tested has no artifact: look at the run to see whether its job failed.
 
 Query latency on a laptop, on mains power with other programs closed (the wheel comes from
 `uv build --package memtomem --wheel`; set `MEMTOMEM_FASTEMBED_CACHE` to a temporary
