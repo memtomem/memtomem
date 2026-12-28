@@ -105,6 +105,18 @@ def _get_kiwi():
     return _kiwi_instance
 
 
+def usable_tokenizer(name: str) -> str:
+    """The backend a call naming *name* tokenizes with here, settled by loading it.
+
+    :func:`effective_tokenizer` reports what is known so far and never imports.
+    This one tries the Kiwi import first, so its answer holds before any text
+    was tokenized, and also for a package that is installed but fails to import.
+    """
+    if name == "kiwipiepy" and _get_kiwi() is None:
+        return "unicode61"
+    return name
+
+
 def _kiwi_tokenize(text: str) -> list[str]:
     """Tokenize text using kiwipiepy morphological analysis (whitespace split without it)."""
     kiwi = _get_kiwi()

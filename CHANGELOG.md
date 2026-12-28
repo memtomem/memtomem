@@ -66,12 +66,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   another checkout. A worktree with a registered tier of its own keeps its own project, and
   records already saved under `shared:<worktree-name>` stay there.
 
+- **Status says when a store's keyword index was written with another tokenizer (#3404).** Two
+  processes that use one store with different `search.tokenizer` settings write two kinds of
+  keyword rows, and each can miss the other's notes without any warning. The store now records which
+  tokenizers have written to its keyword index since it was last empty or rebuilt, and `mem_status`
+  and `mm status` report `keyword_index_tokenizer_mismatch` when they are not exactly the one the
+  process uses. It is not shown beside `tokenizer_fallback`, whose remedy already ends in a
+  rebuild. Nothing is refused or rebuilt on its own; the warning points to
+  [the rebuild steps](docs/guides/configuration.md#rebuild-the-keyword-index). A store that already
+  holds notes has no record until its index is rebuilt, or is emptied and written again, and
+  earlier releases do not update the record.
+
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
   and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more
   that still has the keyword table from before the prefix index, and point to the rebuild steps
   in [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
-  It is not shown beside a `tokenizer_fallback` or `tokenizer_switch_pending` warning, whose
-  remedies rebuild the index anyway.
+  It is not shown beside a `tokenizer_fallback`, `tokenizer_switch_pending` or
+  `keyword_index_tokenizer_mismatch` warning, whose remedies rebuild the index anyway.
 
 - **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
   there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
@@ -203,6 +214,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **`mm memory doctor --fix --apply` no longer removes a pointer after reading its target as another
+  path (#4537).** A file target with whitespace at either end, such as `[a](<live.md >)`, was
+  checked without it, and one that starts with `~` was looked up in the home directory, so the line
+  of an existing file could be removed. The report now lists both as `ambiguous_index_line` and
+  `--fix` leaves them alone, also when the link is dead or the path without the whitespace exists;
+  that file can then appear as an `index_orphan`. Write a file name that starts with `~` as
+  `./~draft.md`. A link such as `[a](~draft.md)` also ended the command with a traceback when no
+  such user exists, as a `[[~draft]]` wikilink did for the report. A leading `~` in a wikilink is
+  now part of the name, relative to the memory directory.
+
 - **`mm embedding-reset` reads the settings the way indexing does.** A `config.d` fragment that
   fits only the selected model's chunk budget was dropped, so a reset could delete the vectors
   under settings that indexing then refused, or write folders into `config.json` that the
@@ -286,6 +307,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   variable, also for a directory that is already listed; index such a directory with its Index or
   Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
   entry is refused too, because a configuration with both can keep memtomem from starting.
+
+- **`mm mem init` refuses a project inside a protected directory (#4525).** When the project's
+  memory directory overlapped an `indexing.read_only_memory_dirs` entry, it created that directory,
+  registered it and reported success. memtomem then did not start, or did not use the registration.
+  The command now stops before it writes anything and names the protected entry, and `--dry-run`
+  reports the refusal `tier_protected`. Saved entries that
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaces count
+  too. So does any other project directory that registering would copy into `config.json`. Both
+  forms now load the whole configuration, also when `config.json` holds a `project_memory_dirs`
+  list, and exit 1 when it does not load. So a repeated run in a tier that is registered and
+  protected is refused instead of "Already initialized". A `config.json` that an earlier run already
+  changed is not repaired: remove the writable directory that the error names from its
+  `project_memory_dirs`.
 
 - **The `auto_discover` migration leaves out protected directories (#4524).** The first start with a
   `config.json` that did not set `indexing.auto_discover` added every provider directory it found to

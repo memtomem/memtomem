@@ -421,10 +421,11 @@ uptime probes and dashboards can pattern-match on the keys:
 
 | Key | Description |
 |-----|-------------|
-| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`), `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to) and `keyword_index_no_prefix_index` (a store of 10,000 chunks or more whose keyword index has no [prefix index](../configuration.md#prefix-index-of-the-keyword-table)). Consumers must tolerate unknown kinds. |
+| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`), `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to), `keyword_index_tokenizer_mismatch` (the store's keyword index was [written with a tokenizer](../configuration.md#rebuild-the-keyword-index) other than the one this process uses; not shown beside `tokenizer_fallback`) and `keyword_index_no_prefix_index` (a store of 10,000 chunks or more whose keyword index has no [prefix index](../configuration.md#prefix-index-of-the-keyword-table)). Consumers must tolerate unknown kinds. |
 | `stored` / `configured` | Present for embedding-mismatch entries; echoes the DB vs runtime provider/model/dimension. |
 | `chunks` | Present for embedding-mismatch and `keyword_index_no_prefix_index` entries; chunk rows in the store. |
 | `configured` / `active` | On tokenizer entries: `search.tokenizer`, and the backend's effective tokenizer when the report was collected — the tokenizer it is set to, except `unicode61` once a `kiwipiepy` backend has fallen back in that process. |
+| `recorded` | On `keyword_index_tokenizer_mismatch` only: the tokenizers that have written to the keyword index since it was last empty or rebuilt. |
 | `live` | On `tokenizer_switch_pending` only: the tokenizer the backend is set to; the warning is emitted when it differs from `configured`. |
 | `vectors` | Present for embedding-mismatch entries; raw `chunks_vec` rows the reset drops, orphans included (`0` when the table is absent, `null` when the count is unavailable). |
 | `detail` | Optional human-readable context; for embedding-mismatch entries, what the reset destroys and whether `mm index --force <path>` must follow. |
@@ -832,7 +833,7 @@ mm web --dev                           # Web UI with opt-in maintainer pages
 
 `mm mem init --dry-run` reports the state it finds. It does not predict a later run, which checks
 everything again. It exits 0 whenever it prints a report, including one with a `refusal`, and 1 when
-the configuration cannot be read (`--json` then prints `{"error": ...}`). A script that asks before
+the configuration cannot be read or does not load (`--json` then prints `{"error": ...}`). A script that asks before
 running the command should:
 
 1. Run `mm mem init --dry-run --json --scope <scope>`. Stop on a non-zero exit, output that is not
@@ -843,6 +844,12 @@ running the command should:
    `--confirm-project-shared` only if the answer authorized it. Stop on anything step 1 stops on, on
    `needs_confirmation`, or if `scope`, `project_root`, `tier_dir` or `config_dir_resolved` changed.
 4. Run the same command without `--dry-run --json`.
+
+The `tier_protected` refusal means that the tier, registered already or not, or another directory
+that registering would newly save overlaps an
+[`indexing.read_only_memory_dirs`](../configuration.md#read_only_memory_dirs--index-it-never-write-it)
+entry. Its message names both. An overlap with an entry in use is reported first, so a configuration
+that would not load without an environment variable can show up only after that overlap is gone.
 
 A field that was not looked at because of a `refusal` is `null`. `registered` is the membership a
 run decides on: the list saved in `config.json`, or, when none is saved there, the list `config.d`
