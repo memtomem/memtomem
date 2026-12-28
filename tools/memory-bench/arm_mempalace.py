@@ -17,7 +17,15 @@ import urllib.request
 from pathlib import Path
 
 from arm_claude_mem import SECRETS, kill_under, wrap_hooks
-from arms import Context, RepoInstructions, Setup, doc_name, store_digest, write_docs
+from arms import (
+    Context,
+    RepoInstructions,
+    Setup,
+    doc_name,
+    managed_python,
+    store_digest,
+    write_docs,
+)
 
 VERSION = "3.12.1"
 SDIST = (
@@ -56,7 +64,8 @@ class MemPalace(RepoInstructions):
             return tool
         shutil.rmtree(tool, ignore_errors=True)
         tool.mkdir(parents=True)
-        subprocess.run(["uv", "venv", "-q", "-p", "3.12", str(tool / "venv")], check=True)
+        create = ["uv", "venv", "-q", "-p", "3.12", str(tool / "venv")]
+        subprocess.run(create, check=True, env=managed_python(ctx.cache))
         cmd = ["uv", "pip", "install", "-q", "--cache-dir", str(tool / "uv-cache")]
         cmd += ["--python", str(tool / "venv" / "bin" / "python"), f"mempalace=={VERSION}"]
         subprocess.run(cmd, check=True)

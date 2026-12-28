@@ -23,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from bench import confined
+from bench import confined, drop_project
 
 MAINTAINER = {"OWNER", "MEMBER", "COLLABORATOR"}
 DOC_SUFFIXES = {".md", ".rst", ".txt"}
@@ -264,6 +264,10 @@ def is_test_module(path: str) -> bool:
     return is_test(path) and re.fullmatch(r"test_.*\.py|.*_test\.py|tests\.py", name) is not None
 
 
+def same(slug: str, other: str) -> bool:
+    return slug.lower() == other.lower()  # GitHub takes either spelling and answers with its own
+
+
 def candidate(repo: Repo, pr: dict, issues: dict[int, dict], args: argparse.Namespace) -> dict:
     row = {"pr": pr["number"], "title": pr["title"], "fix_date": pr["mergedAt"]}
     if is_bot(pr) or not pr["mergeCommit"] or pr["baseRefName"] != args.branch:
@@ -286,7 +290,7 @@ def candidate(repo: Repo, pr: dict, issues: dict[int, dict], args: argparse.Name
     if not args.min_lines <= size <= args.max_lines:
         return row | {"skip": "diff size out of range"}
     linked = pr["closingIssuesReferences"]["nodes"]
-    numbers = [n["number"] for n in linked if n["repository"]["nameWithOwner"] == repo.slug]
+    numbers = [n["number"] for n in linked if same(n["repository"]["nameWithOwner"], repo.slug)]
     named = re.findall(r"#(\d+)", pr["title"])
     named += re.findall(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?) #(\d+)", pr["body"])
     numbers += [int(n) for n in named if int(n) in issues]
@@ -356,6 +360,7 @@ def make_venv_from_setup(repo: Repo, args: argparse.Namespace) -> None:
     env["PATH"] = f"{repo.venv}/bin:{env['PATH']}"
     for command in repo.meta["setup"]:
         subprocess.run(command, shell=True, check=True, cwd=source, env=env)
+    drop_project(repo.venv, source)
     (repo.venv / ".ready").touch()
 
 
@@ -703,6 +708,16 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
     print(f"wrote {len(built)} tasks: {counts}")
 
 
+def import_path(repo: Repo, ref: str) -> str:
+    """PYTHONPATH of the project's packages in a workspace: bench.py leaves none installed."""
+    roots = []
+    for package in repo.packages:
+        has_src = repo.paths("ls-tree", "-d", "-z", "--name-only", ref, f"{package}/src")
+        if has_src or repo.paths("ls-tree", "-d", "-z", "--name-only", ref, package):
+            roots.append(f"{{ws}}/{package}/src" if has_src else f"{{ws}}/{package}")
+    return os.pathsep.join(roots)
+
+
 def write_repo_json(repo: Repo, args: argparse.Namespace) -> None:
     if repo.meta:
         return
@@ -714,13 +729,14 @@ def write_repo_json(repo: Repo, args: argparse.Namespace) -> None:
         "license": lic.get("spdx_id"),
         "python": args.python,
         "setup": [f"uv sync --frozen --python {args.python}"],
-        "test_cmd": ".venv/bin/python -m pytest -q -p no:cacheprovider",
+        "env": {"PYTHONPATH": import_path(repo, f"origin/{args.branch}")},
         "era": args.era,
         "validated_with_lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
     }
     path = repo.dir / "repo.json"
     if path.exists():  # keep keys that were added by hand
-        info = json.loads(path.read_text("utf-8")) | info
+        old = json.loads(path.read_text("utf-8"))
+        info = old | info | {"env": info["env"] | old.get("env", {})}
     path.write_text(json.dumps(info, indent=2) + "\n", "utf-8")
 
 

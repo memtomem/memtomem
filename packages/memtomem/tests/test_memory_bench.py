@@ -115,7 +115,9 @@ def test_agent_settings_deny_home_data_and_network(bench, tmp_path):
 
     data = tmp_path / "data"
     venv = tmp_path / "venv"
-    settings = bench.agent_settings(Setup(), tmp_path / "ws", tmp_path / "scratch", data, venv)
+    notes, plugin = tmp_path / "notes", tmp_path / "plugin"
+    setup = Setup(readable=[notes], plugin_dirs=[plugin])
+    settings = bench.agent_settings(setup, tmp_path / "ws", tmp_path / "scratch", data, venv)
     sandbox = settings["sandbox"]
     assert sandbox["enabled"] is True
     assert sandbox["network"]["allowedDomains"] == []
@@ -124,7 +126,15 @@ def test_agent_settings_deny_home_data_and_network(bench, tmp_path):
     assert {str(Path.home()), str(data.resolve())} <= set(sandbox["filesystem"]["denyRead"])
     assert str(data) not in sandbox["filesystem"]["allowRead"]
     reads = {f"Read(/{Path.home()}/**)", f"Read(/{data.resolve()}/**)"}
+    reads |= {f"Read(/{bench.ROOT}/{name}/**)" for name in ("mirrors", "cache")}
     assert {"WebFetch", "WebSearch"} | reads <= set(settings["permissions"]["deny"])
+    # The file tools are not in the shell's sandbox. A bare "Read" would open the other runs.
+    ws, scratch = tmp_path / "ws", tmp_path / "scratch"
+    own = [ws, scratch, venv, bench.ROOT / "python", notes, plugin]
+    files = {
+        rule for rule in settings["permissions"]["allow"] if rule not in ("Bash", "ToolSearch")
+    }
+    assert files == {f"Read(/{p}/**)" for p in own} | {f"Edit(/{p}/**)" for p in (ws, scratch)}
 
 
 @pytest.mark.skipif(
@@ -153,6 +163,35 @@ def test_a_confined_step_cannot_reach_a_host_socket(bench, tmp_path, step):
     finally:
         shutil.rmtree(host)
         shutil.rmtree(own)
+
+
+def test_a_server_is_never_shown_a_folder_that_holds_hidden_ones(bench, tmp_path):
+    """The folder of a system interpreter is "/", which would undo every rule before it."""
+    data = tmp_path / "data"
+    for path in (Path("/"), Path.home(), Path.home().parent, bench.ROOT, data):
+        with pytest.raises(RuntimeError, match="may not be shown"):
+            bench.confined_server(["x"], [tmp_path / "ws", path], data)
+
+
+@pytest.mark.parametrize("name", ["memtomem-bm25", "mempalace"])
+def test_the_interpreter_of_an_arm_is_a_managed_one(bench, tmp_path, monkeypatch, name):
+    import arms
+
+    class Seen(Exception):
+        pass
+
+    def run(cmd, **kwargs):
+        assert cmd[:2] == ["uv", "venv"]
+        assert kwargs["env"]["UV_PYTHON_PREFERENCE"] == "only-managed"
+        assert kwargs["env"]["UV_PYTHON_INSTALL_DIR"] == str(tmp_path / "python")
+        raise Seen
+
+    monkeypatch.setattr(subprocess, "run", run)
+    paths = {"workspace": tmp_path, "state": tmp_path, "cache": tmp_path / "cache"}
+    ctx = arms.Context(records=[], records_all=[], evidence=[], store_key="t", **paths)
+    arm = bench.ARMS[name]
+    with pytest.raises(Seen):
+        (arm.python if name == "memtomem-bm25" else arm.tool)(ctx)
 
 
 def test_servers_do_not_inherit_the_workspace_import_path(bench, tmp_path):
@@ -337,6 +376,11 @@ def test_the_runner_plans_every_cell_before_the_first_run(bench, graded, repo, m
     (repo.dir / "tasks" / "t.json").write_text(
         json.dumps({"id": "t", "class": "thread", "cutoff": "2026-11-03T00:00:00Z"})
     )
+    # A repository without tasks lies beside it, as one of the held-out ones did.
+    empty = repo.dir.parent / "empty"
+    (empty / "tasks").mkdir(parents=True)
+    for name in ("repo.json", "corpus.jsonl"):
+        shutil.copy2(repo.dir / name, empty / name)
     out = repo.dir.parent.parent / "out"
     planned = []
 
@@ -345,7 +389,7 @@ def test_the_runner_plans_every_cell_before_the_first_run(bench, graded, repo, m
         return {"grade": {"passed": arm == "fix"}}
 
     monkeypatch.setattr(bench, "one_run", one_run)
-    monkeypatch.setattr(bench.Repo, "venv", lambda self: Path(sys.prefix))
+    monkeypatch.setattr(bench.Repo, "venv", lambda self: self.newest())
     argv = ["bench.py", "run", "--data", str(repo.dir.parent), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", [*argv, "--arms", "fix,noop", "--claude", "true"])
     monkeypatch.setattr(bench.subprocess, "run", _version(bench.subprocess.run))
@@ -354,6 +398,43 @@ def test_the_runner_plans_every_cell_before_the_first_run(bench, graded, repo, m
     with pytest.raises(SystemExit, match="named twice"):
         bench.main()
     assert planned == [["demo/t/fix/1", "demo/t/noop/1"]] * 2
+
+
+@pytest.mark.parametrize(
+    ("budget", "cost", "ran"),
+    [(3, 0.1, 6), (3, 1.0, 3), (0.5, 0.1, 0), (3, None, 3)],
+    ids=["cheap runs all fit", "runs at the cap", "not even one fits", "unknown costs"],
+)
+def test_the_budget_stops_neither_early_nor_late(
+    bench, repo, monkeypatch, capsys, budget, cost, ran
+):
+    """Budget 3 at 1 a run with four at a time: a reserve for idle workers would start none."""
+    import time
+
+    (repo.dir / "tasks" / "t.json").write_text(
+        json.dumps({"id": "t", "class": "thread", "cutoff": "2026-11-03T00:00:00Z"})
+    )
+    (repo.dir / "answers" / "t").mkdir(parents=True)
+    (repo.dir / "answers" / "t" / "answer.json").write_text("{}")
+    now, most = [], []
+
+    def one_run(repo, task, arm, trial, opt):
+        now.append(trial)
+        most.append(len(now))
+        time.sleep(0.02)
+        now.remove(trial)
+        return {"grade": {"passed": False}, "cost_usd": cost}
+
+    monkeypatch.setattr(bench, "one_run", one_run)
+    monkeypatch.setattr(bench.Repo, "venv", lambda self: None)
+    monkeypatch.setattr(bench.subprocess, "run", _version(bench.subprocess.run))
+    argv = ["bench.py", "run", "--data", str(repo.dir.parent), "--out", str(repo.dir / "out")]
+    argv += ["--arms", "none", "--trials", "6", "--jobs", "4", "--run-budget", "1"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--budget", str(budget), "--claude", "true"])
+    assert bench.main() == (0 if ran == 6 else 1)
+    assert len(most) == ran
+    assert max(most, default=0) <= 3
+    assert f'"not run": {6 - ran}' in capsys.readouterr().out
 
 
 def _version(real):
@@ -375,6 +456,58 @@ def test_the_cap_takes_the_first_tasks_by_hash(bench):
     assert set(kept) == set(screen.capped(ids[::-1]))
     rank = {i: hashlib.sha256(i.encode()).hexdigest() for i in ids}
     assert max(rank[i] for i in kept) < min(rank[i] for i in set(ids) - set(kept))
+
+
+@pytest.fixture
+def mined(bench, tmp_path, monkeypatch):
+    """A mined repository with a src package and a flat one, cloned from a local source."""
+    from types import SimpleNamespace
+
+    mine = importlib.import_module("mine")
+    source = tmp_path / "source"
+    for name in ("lib/src/lib", "flat/flat"):
+        (source / name).mkdir(parents=True)
+        (source / name / "__init__.py").write_text("")
+    bench.git("init", "-q", "-b", "main", cwd=source)
+    bench.git("add", "-A", cwd=source)
+    bench.git("commit", "-q", "-m", "c", cwd=source)
+    args = SimpleNamespace(repo="Owner/demo", data=str(tmp_path / "data"), branch="main")
+    args.packages, args.python, args.era = ["lib", "flat", "gone"], "3.12", "recent"
+    repo = mine.Repo(args)
+    bench.git("clone", "-q", str(source), str(repo.clone), cwd=tmp_path)
+    return mine, repo, args
+
+
+def test_an_exported_repository_can_be_imported_by_the_runner(mined, monkeypatch):
+    mine, repo, args = mined
+    (repo.work / "lock").mkdir()
+    (repo.work / "lock" / "uv.lock").write_text("")
+    monkeypatch.setattr(mine, "run", lambda *a, **k: "{}")
+    mine.write_repo_json(repo, args)
+    path = repo.dir / "repo.json"
+    assert json.loads(path.read_text())["env"] == {"PYTHONPATH": "{ws}/lib/src:{ws}/flat"}
+    # What was put there by hand stays.
+    path.write_text(json.dumps({"env": {"PYTHONPATH": "{ws}/mine", "X": "1"}}))
+    mine.write_repo_json(repo, args)
+    assert json.loads(path.read_text())["env"] == {"PYTHONPATH": "{ws}/mine", "X": "1"}
+
+
+def test_the_miner_leaves_no_project_source_in_its_environment(mined, monkeypatch):
+    mine, repo, args = mined
+    repo.meta = {"python": "3.12", "setup": []}
+    dropped = []
+    monkeypatch.setattr(mine, "drop_project", lambda venv, src: dropped.append((venv, src)))
+    monkeypatch.setattr(
+        mine, "run", lambda cmd, **k: subprocess.run(cmd, check=True) if cmd[0] == "git" else ""
+    )
+    mine.make_venv_from_setup(repo, args)
+    assert dropped == [(repo.venv, repo.venv / "src")]
+
+
+def test_a_repository_name_matches_in_any_case(bench):
+    mine = importlib.import_module("mine")
+    assert mine.same("Textualize/rich", "textualize/Rich")
+    assert not mine.same("Textualize/rich", "Textualize/textual")
 
 
 def test_build_applies_the_cap(bench, tmp_path):

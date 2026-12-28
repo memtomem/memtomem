@@ -2,7 +2,7 @@
 
 An arm's ``prepare`` gets the records a task may see and returns what to add to ``claude -p``.
 Every arm starts from the same workspace, model, tools, limits and prompt. To plug in another
-tool, subclass ``Arm``, load ``ctx.docs`` by the tool's own import path, and add it to ``ARMS``.
+tool, subclass ``Arm``, load ``ctx.records`` by the tool's own import path, and add it to ``ARMS``.
 """
 
 from __future__ import annotations
@@ -21,6 +21,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 AGENT_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".claude", ".cursor", ".mcp.json")
+
+
+def managed_python(cache: Path) -> dict[str, str]:
+    """uv's environment for an arm's venv: the interpreters under the bench root, never a system one.
+
+    A server is shown the folder of its interpreter. For /usr/bin/python3 that would be the disk.
+    """
+    ours = {"UV_PYTHON_INSTALL_DIR": str(cache.parent / "python")}
+    return os.environ | ours | {"UV_PYTHON_PREFERENCE": "only-managed"}
 
 
 @dataclass
@@ -196,7 +205,8 @@ class Memtomem(RepoInstructions):
         venv = ctx.cache / "tools" / f"memtomem-{tag}"
         python = venv / "bin" / "python"
         if not (venv / ".ready").exists():
-            subprocess.run(["uv", "venv", "-q", "--clear", "-p", "3.12", str(venv)], check=True)
+            create = ["uv", "venv", "-q", "--clear", "-p", "3.12", str(venv)]
+            subprocess.run(create, check=True, env=managed_python(ctx.cache))
             target = f"{self.checkout / 'packages' / 'memtomem'}[onnx]"
             cmd = ["uv", "pip", "install", "-q", "--python", str(python), "-e", target]
             subprocess.run(cmd, check=True)

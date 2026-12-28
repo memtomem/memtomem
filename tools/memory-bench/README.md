@@ -22,7 +22,7 @@ python3.12 tools/memory-bench/bench.py run --data <data> --out runs/a \
 python3.12 tools/memory-bench/report.py runs/a
 ```
 
-`--budget` stops new runs before the total could pass it. It counts the runs of one command: a
+`--budget` starts no run that could take the total past it. It counts the runs of one command: a
 command that resumes starts again at zero. `--run-budget` caps one run. The data layout and the
 task rules are in `FORMAT.md`; `mine.py` builds the data from a GitHub repository.
 
@@ -72,8 +72,10 @@ refuses some notes, as it would for a user; those stay missing.
 
 - The workspace holds the base commit and its ancestors only. The git history stays, because a
   real agent has it; a decision that a commit message already records helps every arm.
-- The agent's shell has no network, and cannot read HOME, the task data or other runs. Web tools
-  are off. The user's own settings, memory and connectors are not loaded.
+- The agent's shell has no network, and cannot read HOME, the task data or other runs. Its file
+  tools may read its own workspace, the test environment and what its arm gives it, and write only
+  in the workspace and its own temporary folder. Web tools are off. The user's own settings, memory
+  and connectors are not loaded.
 - Hidden tests are added after the agent has finished, in a separate copy, and run without network.
 - What the agent changed in test folders, `test_*.py`, `*_test.py`, `conftest.py` and the files that
   hold pytest's options is put back before grading, for the real fix too. A fixture kept anywhere
@@ -203,6 +205,12 @@ One more gap was found while the guard ran. Where `.gitattributes` does not fit 
 checking the file out is enough for git to call it changed. Version 4 put that change into every
 patch, which then could not be applied, so no arm could pass. None of the 24 selected tasks is
 concerned, and 1 of the 100 guard tasks is. Without it the guard is +1.5 [-2.0, +5.1].
+
+A third review found that version 4 let the agent's Read tool, which runs outside the shell's
+sandbox, open other runs, the stores and the mirrors. An agent told to do so could. All 2,370
+traces of the screening, the final run and the guard were searched for it: no Read went to any of
+them, no shell command named them and none of their paths was shown, and one edit aimed at another
+run's path was refused.
 
 Two steps of Amendments 6 and 7 are done by hand, not by this code: not starting with fewer than 20
 selected tasks, and drawing the 100 tasks of the guard.

@@ -249,6 +249,10 @@ def agent_settings(setup: Setup, workspace: Path, scratch: Path, data: Path, ven
     if sys.platform != "darwin":
         deny |= set(SOCKET_DIRS)
     allow = [workspace, scratch, venv, ROOT / "python", *setup.readable]
+    # The file tools run outside the shell's sandbox: these rules are all that holds them.
+    reads = [f"Read(/{path}/**)" for path in (*allow, *setup.plugin_dirs)]
+    edits = [f"Edit(/{path}/**)" for path in (workspace, scratch)]
+    closed = [home, data.resolve(), ROOT / "mirrors", ROOT / "cache"]
     settings = {
         "autoMemoryEnabled": False,
         "sandbox": {
@@ -264,8 +268,8 @@ def agent_settings(setup: Setup, workspace: Path, scratch: Path, data: Path, ven
             },
         },
         "permissions": {
-            "deny": [f"Read(/{home}/**)", f"Read(/{data.resolve()}/**)", "WebFetch", "WebSearch"],
-            "allow": ["Read", "Edit", "Write", "Bash", "ToolSearch", *setup.allowed],
+            "deny": [*(f"Read(/{path}/**)" for path in closed), "WebFetch", "WebSearch"],
+            "allow": [*reads, *edits, "Bash", "ToolSearch", *setup.allowed],
         },
     }
     for key, value in setup.settings.items():
@@ -476,6 +480,9 @@ def confined_server(cmd: list[str], visible: list[Path], data: Path) -> list[str
     would otherwise reach records after the task's cutoff.
     """
     hidden = [Path.home(), data.resolve(), ROOT]
+    for path in visible:
+        if any(kept.is_relative_to(path.resolve()) for kept in hidden):
+            raise RuntimeError(f"a server may not be shown {path}: it holds what is hidden from it")
     shown = [*visible, ROOT / "cache" / "tools", ROOT / "python"]
     if sys.platform == "darwin":
         rules = "(version 1)(allow default)(deny network-outbound (remote ip))"
@@ -733,7 +740,9 @@ def one_run(repo: Repo, task: dict, arm_name: str, trial: int, opt) -> dict:
         log = box / "tests.log"
         if log.exists():
             shutil.copy2(log, out / "tests.log")
-        done.write_text(json.dumps(record, indent=1))
+        part = done.with_suffix(".partial")
+        part.write_text(json.dumps(record, indent=1))
+        part.replace(done)  # a killed runner leaves no half-written result
     except Exception as exc:  # an infrastructure failure is retried on the next call, not scored
         record["error"] = f"{type(exc).__name__}: {exc}"
         (out / "error.json").write_text(json.dumps(record, indent=1))
@@ -805,24 +814,39 @@ def cmd_run(opt) -> int:
     order = sorted({job[1]["id"] for job in jobs})
     rng.shuffle(order)
     jobs.sort(key=lambda job: (job[3], order.index(job[1]["id"])))
-    for repo in repos.values():
+    for repo in dict.fromkeys(job[0] for job in jobs):
         repo.venv()
-    spent = 0.0
+    spent, running = 0.0, 0
     counts = {"passed": 0, "failed": 0, "error": 0, "not run": 0}
     broken: set[str] = set()
-    lock = threading.Lock()
+    lock = threading.Condition()
 
     def work(job) -> None:
-        nonlocal spent
+        nonlocal spent, running
         repo, task, arm, trial = job
         cached = (opt.out / repo.name / task["id"] / arm / str(trial) / "result.json").exists()
+        paid = not cached and arm in ARMS
         with lock:
-            # Runs in flight can each still cost up to --run-budget.
-            stop = not cached and arm in ARMS and spent + opt.run_budget * opt.jobs > opt.budget
-            if stop:
+            # A run in flight can still cost up to --run-budget, and usually costs far less: wait
+            # for it to end before giving up on this one.
+            full = lambda: spent + opt.run_budget * (running + 1) > opt.budget  # noqa: E731
+            while paid and running and full():
+                lock.wait()
+            if paid and full():
                 counts["not run"] += 1
                 return
-        record = one_run(repo, task, arm, trial, opt)
+            running += paid
+        record = {}
+        try:
+            record = one_run(repo, task, arm, trial, opt)
+        finally:
+            with lock:
+                if paid:
+                    running -= 1
+                    # An unknown cost is charged in full, so the total cannot pass the budget unseen.
+                    cost = record.get("cost_usd")
+                    spent += opt.run_budget if cost is None else cost
+                lock.notify_all()
         verdict = "error" if "error" in record else "failed"
         if verdict == "failed" and record["grade"]["passed"]:
             verdict = "passed"
@@ -830,10 +854,6 @@ def cmd_run(opt) -> int:
             counts[verdict] += 1
             if (arm, verdict) in (("fix", "failed"), ("noop", "passed")):
                 broken.add(task["id"])
-            if not cached and arm in ARMS:
-                # An unknown cost is charged in full, so the total cannot pass the budget unseen.
-                cost = record.get("cost_usd")
-                spent += opt.run_budget if cost is None else cost
             cost = record.get("cost_usd") or 0
             note = record.get("error", "")[:200]
             print(f"{verdict:7}{arm:18}{task['id']:28}#{trial} ${cost:.3f} {note}", flush=True)
