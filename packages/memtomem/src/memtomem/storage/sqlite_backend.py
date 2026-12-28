@@ -60,6 +60,12 @@ from memtomem.models import (
     ScopeFilter,
 )
 from memtomem.storage import fts_tokenizer as _fts
+from memtomem.storage.fts_tokenizer_record import (
+    fts_index_is_empty,
+    note_fts_rows_written,
+    read_fts_tokenizers,
+    replace_fts_tokenizers,
+)
 from memtomem.storage.sqlite_helpers import (
     decode_tags_column,
     deserialize_f32,
@@ -2398,7 +2404,7 @@ class SqliteBackend(
                         for c, _ in to_update
                     ],
                 )
-                db.executemany(
+                fts_updates = db.executemany(
                     "UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?",
                     [
                         (
@@ -2409,6 +2415,13 @@ class SqliteBackend(
                         for c, rowid in to_update
                     ],
                 )
+                # Recorded before anything else can fail: inside a borrowed
+                # transaction the caller may catch a later error and commit
+                # these rows. A chunk without its sidecar row matched nothing.
+                if fts_updates.rowcount > 0:
+                    note_fts_rows_written(
+                        db, _fts.usable_tokenizer(tokenizer), index_was_empty=False
+                    )
                 vec_updates = [(c, rowid) for c, rowid in to_update if c.embedding]
                 if vec_updates and self._has_vec_table:
                     self._fence_vector_write(db)
@@ -2529,6 +2542,8 @@ class SqliteBackend(
                                 rowid_batch,
                             )
 
+                    # After the scrub above, which can remove the last row.
+                    fts_was_empty = fts_index_is_empty(db)
                     db.executemany(
                         "INSERT INTO chunks_fts(rowid, content, source_file) VALUES (?,?,?)",
                         [
@@ -2540,6 +2555,10 @@ class SqliteBackend(
                             for c in to_insert
                             if str(c.id) in new_rowid_map
                         ],
+                    )
+                    # Before the vectors, for the reason given at the update.
+                    note_fts_rows_written(
+                        db, _fts.usable_tokenizer(tokenizer), index_was_empty=fts_was_empty
                     )
                     if vec_inserts and self._has_vec_table:
                         db.executemany(
@@ -3570,6 +3589,9 @@ class SqliteBackend(
                     finally:
                         cursor.close()
                     if tokenizer == self._fts_tokenizer:
+                        replace_fts_tokenizers(
+                            conn, _fts.usable_tokenizer(tokenizer) if total else None
+                        )
                         conn.commit()
                         return total
                     conn.rollback()
@@ -3729,6 +3751,15 @@ class SqliteBackend(
         async with self._lease_read_db() as db:
             stored = await self._run_read_in_thread(db, _stored_statement)
         return stored is not None and " ".join(stored.split()) == LEGACY_CHUNKS_FTS_STORED_SQL
+
+    async def keyword_index_tokenizers(self) -> frozenset[str] | None:
+        """The tokenizers known to have written the keyword index, or ``None`` (#3404).
+
+        See :func:`read_fts_tokenizers`. Read from the store on every call:
+        another process can change it.
+        """
+        async with self._lease_read_db() as db:
+            return await self._run_read_in_thread(db, read_fts_tokenizers)
 
     async def get_dense_coverage(self, project_context_root: Path | None = None) -> dict[str, int]:
         """Return dense-vector coverage: ``{"total": N, "with_dense": M}``.

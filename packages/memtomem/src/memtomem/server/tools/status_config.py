@@ -342,10 +342,10 @@ def _tokenizer_warning(configured: str, storage: SqliteBackend) -> dict | None:
 def _tokenizer_switch_pending_warning(configured: str, live: str, storage: SqliteBackend) -> dict:
     """``search.tokenizer`` names *configured* but the backend still runs *live* (#3936).
 
-    It states the runtime drift only: status cannot tell which tokenizer built
-    the keyword index (#3404), and another process may have rebuilt it. The
-    ``fix`` names the target and what it needs, not a rebuild command — the
-    retry belongs to the switch path (#3193).
+    It states the runtime drift only. What wrote the keyword index is a separate
+    question, answered by ``keyword_index_tokenizer_mismatch`` beside this one
+    (#3404). The ``fix`` names the target and what it needs, not a rebuild
+    command — the retry belongs to the switch path (#3193).
     """
     active = storage.fts_tokenizer_effective
     backend = live if active == live else f"{live} (it tokenizes with {active})"
@@ -420,8 +420,8 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
         # without the extra, or configured with another tokenizer, writes
         # unicode61 rows into the rebuilt index, so the restart is stated as a
         # rule; the writers named are examples, not a list. Only MCP servers can
-        # be checked from here: the store does not record which tokenizer built
-        # its keyword index.
+        # be checked from here: the store records which tokenizers wrote to its
+        # keyword index, not which processes did.
         # The status check comes before the rebuild: the rebuild's reply names
         # the tokenizer it used, but only after it has rewritten the whole index
         # with it. The check asks for the tokenizer as well as a clean warning:
@@ -443,6 +443,39 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
         "`mm config set search.tokenizer kiwipiepy` does the same only where that "
         "`mm` has the korean extra and opens the same store (same config, environment "
         "and working directory)",
+    }
+
+
+def _keyword_index_tokenizer_warning(
+    configured: str, storage: SqliteBackend, recorded: frozenset[str] | None
+) -> dict | None:
+    """The store's record names a tokenizer other than this backend's (#3404).
+
+    Compared with what the backend tokenizes with, not with *configured*: while
+    a switch is pending those differ, and keyword search follows the backend.
+    A kiwipiepy backend whose module cannot be found counts as ``unicode61``,
+    which its first keyword call will make it. An unknown record is not a
+    mismatch. The ``fix`` names the guide and no command, because every process
+    that uses the store has to agree before one of them rebuilds.
+    """
+    active = storage.fts_tokenizer_effective
+    tokenizes_with = active
+    if active == "kiwipiepy" and not _dependency_state("kiwipiepy")["available"]:
+        tokenizes_with = "unicode61"
+    if recorded is None or recorded == {tokenizes_with}:
+        return None
+    names = sorted(recorded)
+    return {
+        "kind": "keyword_index_tokenizer_mismatch",
+        "configured": configured,
+        "active": active,
+        "recorded": names,
+        "detail": f"This process's keyword search tokenizes with {tokenizes_with}, but the "
+        f"store's keyword index has been written with {' and '.join(names)} since it was last "
+        "empty or rebuilt. Keyword search can miss notes written with another tokenizer.",
+        "fix": "give every process that uses this store the same tokenizer, then rebuild the "
+        "keyword index once, following the steps in the guide",
+        "doc": "docs/guides/configuration.md#rebuild-the-keyword-index",
     }
 
 
@@ -738,14 +771,31 @@ async def collect_status_report(app: AppContext) -> dict:
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
         )
+    # Awaited before the backend's tokenizer is looked at, so no switch on this
+    # event loop lands between the two warnings below. An advisory: a failed read reports nothing.
+    recorded_tokenizers = None
+    try:
+        recorded_tokenizers = await app.storage.keyword_index_tokenizers()
+    except Exception:
+        logger.debug("keyword index tokenizer read failed", exc_info=True)
     # Read once: the report shows this value below, after awaits a config
     # edit could land in, and the warning must describe the same setting.
     configured_tokenizer = config.search.tokenizer
     tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
-    else:
-        # Not beside a tokenizer warning: both of those remedies end in a
+    # Not beside a fallback, whose fix already covers every process and ends in
+    # a rebuild. Beside a pending switch it is shown: that fix is about this
+    # server only.
+    index_warning = None
+    if tokenizer_warning is None or tokenizer_warning["kind"] == "tokenizer_switch_pending":
+        index_warning = _keyword_index_tokenizer_warning(
+            configured_tokenizer, app.storage, recorded_tokenizers
+        )
+    if index_warning is not None:
+        warnings.append(index_warning)
+    if tokenizer_warning is None and index_warning is None:
+        # Not beside a tokenizer warning: all of those remedies end in a
         # rebuild of the keyword index, and every rebuild creates the table
         # with the prefix index. A store still without it shows this in the
         # next report. An advisory, so a failed read reports nothing.

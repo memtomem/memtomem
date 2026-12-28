@@ -29,6 +29,29 @@ _FTS5_SPECIAL_RE = re.compile(r"[^\w]", re.UNICODE)
 # by a stray ``*`` and fails the whole MATCH (#2576), so they are quoted.
 _FTS5_KEYWORDS = frozenset({"AND", "OR", "NOT"})
 
+# Han and kana, which Chinese and Japanese write without spaces. ``unicode61``
+# reads a whole run of them as one word. Only characters it counts as letters
+# are listed: the middle dot and the combining voice marks split words there.
+_HAN_KANA = (
+    "\u3005-\u3007\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af"
+)
+_HAN_KANA_RUN_RE = re.compile(f"[{_HAN_KANA}]+")
+# How many terms the Han and kana of one query add. Each costs a scan of its
+# matches: with no limit, a pasted 10,000-character page took over a minute on
+# 4,000 paragraphs. No question comes near this; what is past it matches as typed.
+_MAX_HAN_KANA_TERMS = 256
+_HANGUL_RE = re.compile("[\u1100-\u11ff\u3131-\u318e\uac00-\ud7a3]")
+
+# Words that mark an English query as a question or a sentence about someone.
+# Prepositions and articles alone do not: ``retry with backoff`` is keywords.
+_QUESTION_MARKERS = frozenset(
+    "what which who whom whose when where why how do does did is are was were can could should "
+    "would have has had i me my we us our you your".split()
+)
+# From the first word character to the last, in one pass each way.
+_WITHOUT_EDGES_RE = re.compile(r"\w(?:.*\w)?")
+
 TOKENIZERS = ("unicode61", "kiwipiepy")
 
 # The loaded analyser, shared by every backend that tokenizes with kiwipiepy:
@@ -82,6 +105,18 @@ def _get_kiwi():
     return _kiwi_instance
 
 
+def usable_tokenizer(name: str) -> str:
+    """The backend a call naming *name* tokenizes with here, settled by loading it.
+
+    :func:`effective_tokenizer` reports what is known so far and never imports.
+    This one tries the Kiwi import first, so its answer holds before any text
+    was tokenized, and also for a package that is installed but fails to import.
+    """
+    if name == "kiwipiepy" and _get_kiwi() is None:
+        return "unicode61"
+    return name
+
+
 def _kiwi_tokenize(text: str) -> list[str]:
     """Tokenize text using kiwipiepy morphological analysis (whitespace split without it)."""
     kiwi = _get_kiwi()
@@ -106,11 +141,13 @@ def tokenize_for_fts(
     for_query: bool = False,
     use_or: bool = False,
     tokenizer: str = "unicode61",
+    split_han_kana: bool = True,
 ) -> str:
     """Tokenize *text* for FTS5 insertion or query.
 
-    - ``unicode61`` backend: returns text unchanged (insertion) or with
-      prefix wildcards (query).
+    - ``unicode61`` backend: returns text with its Han and kana runs written
+      as character pairs (insertion, see ``_index_han_kana``) or with prefix
+      wildcards (query). Text without Han or kana is returned unchanged.
     - ``kiwipiepy`` backend: morphological analysis for both insertion
       and query. Produces space-separated token sequence.
 
@@ -121,7 +158,11 @@ def tokenize_for_fts(
     *tokenizer* names the backend; production callers always pass it (a
     guard in ``test_fts_tokenizer_instance.py`` pins that), so the default
     only serves direct calls in tests and notebooks. A ``kiwipiepy`` call in
-    a process where kiwipiepy cannot be imported tokenizes as ``unicode61``.
+    a process where kiwipiepy cannot be imported tokenizes as ``unicode61``,
+    without the pairs: they belong to stores set to ``unicode61``.
+
+    *split_han_kana* is False for a table whose rows are not written by this
+    function (``hybrid_store``).
     """
     if not text:
         return text
@@ -135,23 +176,106 @@ def tokenize_for_fts(
             return joiner.join(parts)
         return " ".join(tokens)
 
-    # unicode61: pass-through for insertion, prefix-wildcard for query
+    # unicode61: near pass-through for insertion, prefix-wildcard for query
+    split = split_han_kana and tokenizer == "unicode61"
     if for_query:
-        return _apply_prefix_wildcard(text, use_or=use_or)
-    return text
+        return _apply_prefix_wildcard(text, use_or=use_or, split_han_kana=split)
+    return _index_han_kana(text) if split else text
 
 
-def _apply_prefix_wildcard(text: str, *, use_or: bool = False) -> str:
+def holds_han_kana(text: str) -> bool:
+    """Whether *text* holds a run that ``unicode61`` stores index as pairs."""
+    return _HAN_KANA_RUN_RE.search(text) is not None
+
+
+def _character_pairs(run: str) -> list[str]:
+    """``東京都`` as ``東京 京都``; a single character as itself."""
+    if len(run) == 1:
+        return [run]
+    return [run[i : i + 2] for i in range(len(run) - 1)]
+
+
+def _index_han_kana(text: str) -> str:
+    """Write each run of Han or kana as overlapping character pairs.
+
+    ``unicode61`` reads ``東京都の人口`` as one word, so only a query starting
+    the way the run starts would find it. Pairs make any part of two characters
+    or more findable, and set the run apart from Latin next to it
+    (``Redis設定``). The last character is written once more alone, so that
+    every character starts a term and a one-character query finds it.
+
+    Text with at least as much Hangul as Han and kana is returned as it is:
+    Korean separates words with spaces, and splitting the Han it quotes would
+    change the scores of its other words.
+    """
+    han_kana = sum(len(run) for run in _HAN_KANA_RUN_RE.findall(text))
+    if len(_HANGUL_RE.findall(text)) >= han_kana:
+        return text
+
+    def split(match: re.Match[str]) -> str:
+        run = match[0]
+        terms = _character_pairs(run)
+        if len(run) > 1:
+            terms.append(run[-1])
+        return f" {' '.join(terms)} "
+
+    return _HAN_KANA_RUN_RE.sub(split, text)
+
+
+def _han_kana_query_terms(word: str) -> list[str]:
+    """The distinct FTS5 terms matching *word* in rows written by ``_index_han_kana``."""
+    terms: list[str] = []
+    for piece in re.split(f"([{_HAN_KANA}]+)", word):
+        if not holds_han_kana(piece):
+            if piece:
+                terms.append(_format_query_token(piece))
+            continue
+        pairs = _character_pairs(piece)
+        # One or two characters keep the prefix match every plain word gets;
+        # it also reaches a longer run in a row that was not split.
+        terms.extend([f"{piece}*"] if len(pairs) == 1 else pairs)
+    return list(dict.fromkeys(terms))
+
+
+def _apply_prefix_wildcard(text: str, *, use_or: bool = False, split_han_kana: bool = False) -> str:
     """Append ``*`` to each word for FTS5 prefix matching.
 
     Words containing FTS5 special characters (like hyphens) are wrapped
     in double-quotes to prevent FTS5 from interpreting them as operators.
+
+    With *split_han_kana*, a word holding Han or kana matches either as typed,
+    which is how it reads in Korean text and in rows written before runs were
+    split, or by its character pairs.
     """
     parts: list[str] = []
+    plain: list[str] = []
+    symbols = ""
+    groups: list[tuple[str, list[str]]] = []
+    budget = _MAX_HAN_KANA_TERMS if split_han_kana else 0
     for word in text.split():
-        parts.append(_format_query_token(word))
-    joiner = " OR " if use_or else " "
-    return joiner.join(parts)
+        typed = _format_query_token(word)
+        terms = [typed]
+        if budget and holds_han_kana(word):
+            terms = _han_kana_query_terms(word)[:budget]
+            budget -= len(terms)
+        parts.extend(dict.fromkeys([typed, *terms]))
+        if terms != [typed]:
+            groups.append((typed, terms))
+        elif any(char.isalnum() for char in word):
+            plain.append(typed)
+        else:
+            symbols += f" {typed}"
+    if use_or:
+        return " OR ".join(parts)
+    if not groups:
+        return " ".join(parts)
+    # A parenthesis needs a written AND, which a word without a token (``*``)
+    # makes unmatchable. Beside a term FTS5 skips such a word and still
+    # requires one it indexes, like an emoji, so both alternatives carry them.
+    for typed, terms in groups:
+        plain.append(f"({typed}{symbols} OR ({' '.join(terms)}{symbols}))")
+        symbols = ""
+    return " AND ".join(plain)
 
 
 def _format_query_token(word: str) -> str:
@@ -164,3 +288,24 @@ def _format_query_token(word: str) -> str:
         # same prefix match its lowercase spelling gets.
         return f'"{word}"*'
     return word + "*"
+
+
+def is_question(query: str) -> bool:
+    """Whether *query* reads as a question or a sentence rather than keywords.
+
+    True when it ends in a question mark, in any language, or holds an English
+    word only such a query has. A query holding ``"`` asks for a phrase, so it
+    is not one. A word in capitals does not count: ``US`` is an acronym.
+    """
+    if '"' in query:
+        return False
+    if query.rstrip().endswith(("?", "\uff1f")):
+        return True
+    for word in query.split():
+        match = _WITHOUT_EDGES_RE.search(word)
+        bare = match[0] if match else ""
+        if len(bare) > 1 and bare.isupper():
+            continue
+        if bare.lower().replace("\u2019", "'").split("'", 1)[0] in _QUESTION_MARKERS:
+            return True
+    return False

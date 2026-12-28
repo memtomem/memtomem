@@ -77,8 +77,9 @@ deletion **iff both** hold:
     — the line meant a pointer the grammar could not read;
   - a target the doctor will not resolve on a guess — a destination that is
     not a plain relative path (it carries a `?` query, a `%` escape, a `:`
-    scheme, or whitespace) may name a file other than its literal text does,
-    so its pointer is never *provably* dead;
+    scheme, or whitespace, at its edges too, or starts with `~`) may name a
+    file other than its literal text does, so its pointer is never *provably*
+    dead (edges and `~`: amended 2026-12-27, #4537);
   - a link whose wholly bracketed label the raw source cannot attribute — a
     genuine `[[memo]](note)` wikilink and an escaped `[\[memo\]](file.md)`
     pointer sharing a line decode to the same label, and the parse cannot say
