@@ -1826,6 +1826,7 @@ def test_a_secret_in_the_front_matter_of_a_note_is_not_listed(saved: Sandbox) ->
     note.write_text(f'---\nsource: "{secret}"\n---\nA plain note.\n', encoding="utf-8")
     listed = saved.run("list")
     assert "looks like a secret" in listed and "Example123" not in listed
+    assert "source: hidden" in listed and "added by hand" not in listed
     assert "Example123" not in saved.run("undo", "mine")
     assert not note.exists()
 
@@ -2075,7 +2076,9 @@ def test_a_stuck_git_is_given_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert time.monotonic() - start < 10
 
 
-def test_a_partial_clone_is_not_completed_over_the_network(box: Sandbox, tmp_path: Path) -> None:
+def test_a_partial_clone_is_not_completed_over_the_network(
+    box: Sandbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     for value in ("first", "second"):
         box.commit("a.py", f"{value}_value = 1\n", f"fix: the cause was {value}_value")
     box.git("config", "uploadpack.allowFilter", "true")
@@ -2092,6 +2095,9 @@ def test_a_partial_clone_is_not_completed_over_the_network(box: Sandbox, tmp_pat
         pytest.skip("this git does not know GIT_NO_LAZY_FETCH")
     before = missing()
     sha = box.git("rev-parse", "HEAD", cwd=clone)
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    assert qm.read_commit(str(box.repo), sha, time.monotonic() + 60)
     # The message alone could be read, but not whether a changed line holds a secret.
     assert qm.read_commit(str(clone), sha, time.monotonic() + 60) is None
     assert missing() == before
@@ -2109,16 +2115,26 @@ def test_git_that_fails_after_printing_gives_nothing(tmp_path: Path) -> None:
 def test_a_payload_is_utf8_whatever_the_console_encoding_is(
     box: Sandbox, switch: str, encoding: str
 ) -> None:
+    text = "한글_이름 broke the à_table lookup"
+    code = f"""
+import sys
+sys.path.insert(0, {str(_PLUGIN / "bin")!r})
+import hook_dispatch
+read = hook_dispatch._read_payload
+hook_dispatch._read_payload = lambda: seen.append(read()) or seen[0]
+seen = []
+sys.argv = ["hook", "PostToolUse"]
+print(hook_dispatch.main(), ascii(seen[0] and seen[0]["text"]))
+"""
     box.env.update(
         CLAUDE_PLUGIN_OPTION_QUIET_MEMORY=switch, PYTHONUTF8="0", PYTHONIOENCODING=encoding
     )
-    box.commit("a.py", "a = 1\n", "fix: 한글_이름 broke the à_table lookup")
     payload = {"hook_event_name": "PostToolUse", "session_id": "s1", "cwd": str(box.repo)}
-    call = {"tool_name": "Bash", "tool_input": {"command": "git commit"}, "duration_ms": 9000}
-    text = json.dumps({**payload, **call, "tool_response": _reply("한글 à")}, ensure_ascii=False)
-    for raw, saved in ((b"\xff\xfe{", 0), (text.encode(), int(switch == "true"))):
+    call = {"tool_name": "Bash", "tool_input": {"command": "git status"}, "text": text}
+    whole = json.dumps({**payload, **call}, ensure_ascii=False).encode()
+    for raw, seen in ((b"\xff\xfe{", None), (whole, text)):
         done = subprocess.run(
-            [sys.executable, "-c", _LAUNCH, "PostToolUse"],
+            [sys.executable, "-c", code],
             input=raw,
             env=box.env,
             cwd=box.repo,
@@ -2127,10 +2143,12 @@ def test_a_payload_is_utf8_whatever_the_console_encoding_is(
             timeout=120,
         )
         assert (done.returncode, done.stderr) == (0, b"")
-        assert len(box.files()) == saved
+        assert done.stdout.decode("ascii").strip() == f"0 {ascii(seen)}"
 
 
-@pytest.mark.parametrize("name", [".", "..", "owner", "../x", "a/b/c", ""])
+@pytest.mark.parametrize(
+    "name", [".", "..", "owner", "../x", "a/b/c", "a/.", "a/..", "a__b/c", "a-__b/c", "a_/b", ""]
+)
 def test_the_evaluation_deletes_only_folders_of_one_repository(tmp_path: Path, name: str) -> None:
     build = _load(_ROOT / "tools/quiet-memory-eval/build.py")
     kept = [tmp_path / part / "other__repo/data" for part in ("mined", "clones")]
@@ -2141,6 +2159,21 @@ def test_the_evaluation_deletes_only_folders_of_one_repository(tmp_path: Path, n
     with pytest.raises(ValueError, match="OWNER/NAME"):
         build.build_repo({"repo": name}, tmp_path)
     assert all(path.exists() for path in kept)
+
+
+def test_the_evaluation_takes_the_names_that_github_allows(tmp_path: Path) -> None:
+    build = _load(_ROOT / "tools/quiet-memory-eval/build.py")
+
+    class Reached(Exception):
+        pass
+
+    def clone(*_: object) -> None:
+        raise Reached
+
+    build.clone = clone
+    for name in ("acme/foo__bar", "org/.github", "a-b/c.d", "someone_corp/x", "a/_b"):
+        with pytest.raises(Reached):
+            build.build_repo({"repo": name}, tmp_path)
 
 
 def test_every_shown_field_is_free_of_tags(saved: Sandbox) -> None:

@@ -517,7 +517,8 @@ def scrub(text: str, titles: list[str]) -> str:
 def build_repo(meta: dict, work: Path, asof: str = ASOF, head: str | None = None) -> dict:
     """Mine one repository into work/mined/<owner>__<name>/{events,labels}.jsonl."""
     repo = meta["repo"]
-    if not re.fullmatch(r"[\w-]+/[\w.-]+", repo):  # its folders are deleted below
+    # Its folders are deleted below. Without "__" in the owner no two names share one.
+    if not re.fullmatch(r"[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*/(?!\.{1,2}$)[\w.-]+", repo):
         raise ValueError(f"not OWNER/NAME: {repo!r}")
     key = repo.replace("/", "__")
     dest = work / "mined" / key

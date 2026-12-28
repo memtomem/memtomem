@@ -2274,6 +2274,7 @@ def _load(folders: Iterable[str]) -> List[Tuple[str, str, Dict[str, Any], str]]:
             if _unsafe(raw, text):
                 text = "(not shown: it contains something that looks like a secret)"
                 meta = {key: meta[key] for key in ("saved", "event", "session") if key in meta}
+                meta["source"] = "hidden"
             when = str(meta.get("saved") or ""), str(meta.get("event") or ""), stamp
             rows.append((*when, folder, name, meta, _safe(text)))
     rows.sort(key=lambda row: row[:3], reverse=True)
