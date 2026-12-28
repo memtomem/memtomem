@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from .conftest import goto_after_i18n_init
 from .test_sessions_panel_e2e import _dev_web_server
 from .test_ui_smoke_matrix import _api_payload
 
@@ -92,7 +93,7 @@ def test_scratch_fields_render_as_text_and_actions_toast(page) -> None:
     _install_stubs(page, seen)
 
     with _dev_web_server() as base_url:
-        page.goto(base_url, wait_until="domcontentloaded")
+        goto_after_i18n_init(page, base_url, lang="en")
         page.wait_for_selector(".tab-nav .tab-btn", timeout=5_000)
         _open_settings_section(page, "harness-scratch")
         page.wait_for_selector("#scratch-list table", timeout=5_000)
@@ -130,7 +131,7 @@ def test_hostile_namespace_color_renders_as_the_fallback(page) -> None:
     _install_stubs(page, [])
 
     with _dev_web_server() as base_url:
-        page.goto(base_url, wait_until="domcontentloaded")
+        goto_after_i18n_init(page, base_url, lang="en")
         page.wait_for_selector(".tab-nav .tab-btn", timeout=5_000)
 
         # Home bar chart (app.js ``_renderNsChart``).

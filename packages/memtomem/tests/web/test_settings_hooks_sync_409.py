@@ -21,7 +21,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -126,7 +126,7 @@ def test_hooks_sync_409_sync_paused(page, mm_web_url: str) -> None:
     copy (via the ``toast.sync_failed`` wrapper), never ``[object Object]``."""
     install_default_stubs(page)
     state = _stub_settings_sync_409(page, "sync_paused")
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     page.locator("#hooks-sync-btn").click()
@@ -140,7 +140,7 @@ def test_hooks_sync_409_sync_not_enrolled(page, mm_web_url: str) -> None:
     """sync_not_enrolled 409 → localized not-enrolled copy."""
     install_default_stubs(page)
     _stub_settings_sync_409(page, "sync_not_enrolled")
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     page.locator("#hooks-sync-btn").click()
@@ -179,7 +179,7 @@ def test_hooks_sync_button_disabled_when_scope_paused(page, mm_web_url: str) -> 
             body=json.dumps({"scopes": [_paused_scope()]}),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     # The button must be disabled with the eligibility marker + matrix tooltip.
@@ -233,7 +233,7 @@ def test_hooks_sync_button_enabled_on_user_tier_despite_paused_project(
             body=json.dumps({"scopes": [_paused_scope()]}),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     # Switch the active tier to user BEFORE the section loads so loadHooksSync
     # reads target_scope='user'.
     page.evaluate("() => { _ctxTargetScope = 'user'; }")
