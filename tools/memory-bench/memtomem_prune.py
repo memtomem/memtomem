@@ -27,7 +27,7 @@ async def main() -> None:
         await close_components(components)
     if extra := left - keep:
         raise SystemExit(f"{len(extra)} notes outside the task's cutoff are still stored")
-    print(len(left))
+    print("KEPT " + json.dumps(sorted(left)))
 
 
 asyncio.run(main())

@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shlex
@@ -22,7 +21,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from arms import Context, RepoInstructions, Setup, doc_text
+from arms import Context, RepoInstructions, Setup, doc_text, store_digest
 
 VERSION = "17.20.8"
 SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
@@ -320,8 +319,7 @@ class ClaudeMem(RepoInstructions):
     def full_store(self, ctx: Context, tool: Path) -> Path:
         """Every record of the repository, embedded once; a task's store is cut down from it."""
         project = ctx.workspace.name
-        names = "\n".join([project, *(f"{r['id']} {r['date']}" for r in ctx.records_all)])
-        key = hashlib.sha256(names.encode()).hexdigest()[:10]
+        key = store_digest(ctx.records_all, project, VERSION)
         store = ctx.cache / "stores" / f"claude-mem-{key}"
         if not (store / ".ready").exists():
             shutil.rmtree(store, ignore_errors=True)

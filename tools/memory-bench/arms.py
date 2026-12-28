@@ -60,6 +60,12 @@ def doc_text(record: dict) -> str:
     return f"{head}, {record.get('url', '')}\n\n{record['text'].strip()}\n"
 
 
+def store_digest(records: list[dict], *more: str) -> str:
+    """Names a store by all that goes into it, so that changed notes are never served from it."""
+    text = "\n".join([*more, *(doc_name(r) + "\n" + doc_text(r) for r in records)])
+    return hashlib.sha256(text.encode()).hexdigest()[:10]
+
+
 def write_docs(records: list[dict], target: Path) -> None:
     target.mkdir(parents=True)
     for record in records:
@@ -142,6 +148,17 @@ class NotesFolder(RepoInstructions):
         return Setup(system_append=line, readable=[notes], allowed=[f"Read(/{notes}/**)"])
 
 
+def refused_notes(log: str) -> set[str]:
+    """The notes that ``mm index`` lists as blocked by the redaction guard."""
+    found: set[str] = set()
+    for block in re.split(r"(?m)^  \d+ file\(s\) blocked by redaction guard:\n", log)[1:]:
+        for line in block.split("\n"):
+            if not (path := re.fullmatch(r"    (\S.*\.md)", line)):
+                break
+            found.add(path[1].rsplit("/", 1)[-1])
+    return found
+
+
 class Memtomem(RepoInstructions):
     """memtomem's Claude Code plugin with this checkout's server, over the past records."""
 
@@ -214,7 +231,8 @@ class Memtomem(RepoInstructions):
         done = subprocess.run(
             cmd, env=self.env(home), cwd=home, capture_output=True, text=True, check=False
         )
-        # ``mm index`` also exits 1 when the redaction guard refuses some notes; those stay out.
+        # ``mm index`` also exits 1 when the redaction guard refuses some notes; those stay out,
+        # and task_store() fails on any other note that is missing.
         if done.returncode and not (done.returncode == 1 and "index" in args):
             raise RuntimeError(f"{args[-3:]}: {done.stdout[-800:]}{done.stderr[-800:]}")
         return done.stdout + done.stderr
@@ -223,8 +241,7 @@ class Memtomem(RepoInstructions):
         """Every record of the repository, indexed once; a task's store is pruned from it."""
         kind = "dense" if self.dense else "bm25"
         records = ctx.foreign_all if self.source == "foreign" else ctx.records_all
-        names = "\n".join(f"{r['id']} {r['date']}" for r in records)
-        key = hashlib.sha256(names.encode()).hexdigest()[:10]
+        key = store_digest(records, self.revision())
         store = ctx.cache / "stores" / f"{kind}-{key}"
         if not (store / ".ready").exists():
             shutil.rmtree(store, ignore_errors=True)
@@ -246,17 +263,18 @@ class Memtomem(RepoInstructions):
             self.copy_store(full, store)
             records = ctx.foreign if self.source == "foreign" else ctx.records
             keep = store / "keep.json"
-            keep.write_text(json.dumps([doc_name(r) for r in records]))
+            wanted = {doc_name(r) for r in records}
+            keep.write_text(json.dumps(sorted(wanted)))
             kept = self.run(ctx, store, str(HERE / "memtomem_prune.py"), str(keep))
-            # The model loader may print a warning after the count.
-            count = int(next(x for x in reversed(kept.splitlines()) if x.strip().isdigit()))
+            # The model loader may print a warning around this line.
+            line = next(x for x in kept.splitlines() if x.startswith("KEPT "))
+            have = set(json.loads(line.removeprefix("KEPT ")))
             # The redaction guard refuses some notes, as it would for a user. Any other note
             # that is missing is a failed import.
-            log = (full / "index.log").read_text()
-            refused = re.search(r"(\d+) file\(s\) blocked by redaction guard", log)
-            if count < len(records) - int(refused[1] if refused else 0):
-                raise RuntimeError(f"only {count} of {len(records)} records were indexed")
-            (store / "kept.txt").write_text(f"{count}/{len(records)}")
+            lost = wanted - have - refused_notes((full / "index.log").read_text())
+            if lost:
+                raise RuntimeError(f"{len(lost)} of {len(wanted)} records were not indexed")
+            (store / "kept.txt").write_text(f"{len(have)}/{len(wanted)}")
             (store / ".ready").touch()
         return store
 
@@ -327,7 +345,7 @@ ARMS: dict[str, Arm] = {
 def add_variant(spec: str) -> None:
     """``label=<checkout>``: memtomem from another checkout, as arms ``memtomem@label`` etc.
 
-    Stores are shared with the plain arms, so a variant that changes indexing needs its own cache.
+    A store is named by the version that built it, so two versions never share one.
     """
     label, _, path = spec.partition("=")
     checkout = Path(path).resolve()

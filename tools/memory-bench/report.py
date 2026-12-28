@@ -12,6 +12,7 @@ import json
 import random
 import sys
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 
 DRAWS = 10_000
@@ -23,6 +24,34 @@ def load(root: Path) -> list[dict]:
 
 def total_tokens(row: dict) -> int:
     return sum(row.get("tokens", {}).values())
+
+
+def problems(rows: list[dict], arms: Iterable[str] = (), trials: int = 0) -> list[str]:
+    """What keeps these rows from being one complete experiment.
+
+    ``arms`` and ``trials`` are what was planned; without them an arm or a last trial that is
+    missing everywhere cannot be noticed.
+    """
+    found = []
+    seen: dict[tuple, set] = defaultdict(set)
+    cells: dict[tuple, list] = defaultdict(list)
+    for row in rows:
+        task, print_ = f"{row['repo']}/{row['task']}", row.get("fingerprint", {})
+        cells[task, row["arm"]].append(row["trial"])
+        for key in ("bench", "model", "claude", "run_budget", "timeout", "screening"):
+            seen[(key,)].add(json.dumps(print_.get(key)))
+        seen["version of arm", row["arm"]].add(print_.get("arm"))
+        seen["data of task", task].add(print_.get("task"))
+    for key, values in seen.items():
+        if len(values) > 1:
+            found.append(f"mixed {' '.join(key)}: {sorted(map(str, values))}")
+    names = sorted({arm for _, arm in cells} | set(arms))
+    want = list(range(1, (trials or max(max(c) for c in cells.values())) + 1))
+    for arm in names:
+        lost = [t for t in {t for t, _ in cells} if sorted(cells.get((t, arm), [])) != want]
+        if lost:
+            found.append(f"{arm}: {len(lost)} tasks without exactly {len(want)} trials")
+    return found
 
 
 METRICS = {
@@ -79,10 +108,17 @@ def main() -> int:
     parser.add_argument("runs", type=Path)
     parser.add_argument("--baseline", nargs="+", default=["none", "claude-md"])
     parser.add_argument("--json", type=Path)
+    parser.add_argument("--arms", default="", help="the planned arms: a missing one is an error")
+    parser.add_argument("--trials", type=int, default=0, help="the planned trials of a task")
+    parser.add_argument("--partial", action="store_true", help="show an unfinished experiment")
     opt = parser.parse_args()
     rows = load(opt.runs)
     if not rows:
         raise SystemExit(f"no results under {opt.runs}")
+    if found := problems(rows, [a for a in opt.arms.split(",") if a], opt.trials):
+        print("NOT ONE COMPLETE EXPERIMENT:\n  " + "\n  ".join(found), file=sys.stderr)
+        if not opt.partial or any(line.startswith("mixed") for line in found):
+            return 1
     groups = {"all": rows}
     for split in sorted({r.get("split", "tuning") for r in rows}):
         for cls in ("decision", "thread", "plain"):
@@ -91,14 +127,6 @@ def main() -> int:
             ]
     for era in sorted({r.get("era") or "unknown" for r in rows}):
         groups[f"era:{era}"] = [r for r in rows if (r.get("era") or "unknown") == era]
-    prints = {
-        json.dumps(r["fingerprint"].get(k))
-        for r in rows
-        for k in ("model", "claude")
-        if k in r.get("fingerprint", {})
-    }
-    if len(prints) > 2:
-        raise SystemExit(f"runs of different models or Claude Code versions: {sorted(prints)}")
     result = {}
     for baseline in opt.baseline:
         for name, part in groups.items():

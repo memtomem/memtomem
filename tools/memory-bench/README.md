@@ -9,20 +9,37 @@ uses memtomem's tools correctly; this checks whether having them changes the out
 
 ## Run
 
-Needs `git`, `uv` and a signed-in `claude`; on Linux also `bubblewrap`. Standard library only.
+Needs Python 3.12 or later, `git`, `uv` and a signed-in `claude`; on Linux also `bubblewrap`.
+Standard library only.
 
 ```bash
 # no model: the real fix must pass every task and an empty patch must fail it
-python3 tools/memory-bench/bench.py run --data <data> --out runs/check --arms fix,noop
+python3.12 tools/memory-bench/bench.py run --data <data> --out runs/check --arms fix,noop
 
-# the comparison; finished runs are kept, so the same command resumes
-python3 tools/memory-bench/bench.py run --data <data> --out runs/a \
+# a first look; finished runs are kept, so the same command resumes
+python3.12 tools/memory-bench/bench.py run --data <data> --out runs/a \
   --arms none,claude-md,auto-memory,memtomem --trials 3 --budget 20
-python3 tools/memory-bench/report.py runs/a
+python3.12 tools/memory-bench/report.py runs/a
 ```
 
-`--budget` stops new runs before the total could pass it; `--run-budget` caps one run. The data
-layout and the task rules are in `FORMAT.md`; `mine.py` builds the data from a GitHub repository.
+`--budget` stops new runs before the total could pass it. It counts the runs of one command: a
+command that resumes starts again at zero. `--run-budget` caps one run. The data layout and the
+task rules are in `FORMAT.md`; `mine.py` builds the data from a GitHub repository.
+
+The held-out run of Amendment 6 was made this way, with bench version 4. Screening goes to a
+directory of its own, and `screen.py pick` takes only runs made with `--screening`:
+
+```bash
+python3.12 tools/memory-bench/bench.py run --data <capped> --out runs/screen \
+  --arms none,oracle --screening --run-budget 0.3 --budget 22
+# pick names the tasks of round two: the same command with --trials 3 --tasks <those>
+python3.12 tools/memory-bench/screen.py pick --repo <owner/name> --data <capped> \
+  --runs runs/screen --into <selected>
+A=none,memtomem-bm25@final,claude-md,notes-folder,auto-memory,claude-mem,mempalace,oracle
+python3.12 tools/memory-bench/bench.py run --data <selected> --out runs/final --arms $A \
+  --variant final=<checkout of 5cd160680> --trials 5 --run-budget 0.3 --budget 30
+python3.12 tools/memory-bench/report.py runs/final --baseline none --arms $A --trials 5
+```
 
 ## Arms
 
@@ -40,7 +57,9 @@ layout and the task rules are in `FORMAT.md`; `mine.py` builds the data from a G
 
 Every memory arm also keeps the repository's own agent files. The *records* are the project's pull
 requests, issues and maintainer comments that were public before the task's cutoff. Every tool
-gets the same ones, one note per discussion (Amendment 4), through its own import path. The task's own issue and pull request are left out.
+gets the same ones, one note per discussion (Amendment 4), through its own import path. The task's
+own pull request is always left out. Its own issue is left out too, except for `thread` tasks,
+whose point is what was said there before the cutoff (Amendment 1).
 
 ## What keeps it honest
 
@@ -49,11 +68,16 @@ gets the same ones, one note per discussion (Amendment 4), through its own impor
 - The agent's shell has no network, and cannot read HOME, the task data or other runs. Web tools
   are off. The user's own settings, memory and connectors are not loaded.
 - Hidden tests are added after the agent has finished, in a separate copy, and run without network.
-- Test files, fixtures and `conftest.py` that the agent wrote are put back before grading.
+- Test files, fixtures, `conftest.py` and the files that hold pytest's options are put back before
+  grading, for the real fix too. Every grading attempt gets a fresh tree.
 - An arm's MCP server cannot read HOME, the answers or the unpruned stores either.
-- Neither the tests nor an arm's server can reach a Unix socket of the host, such as Docker's.
+- Neither the tests nor an arm's MCP server can reach a Unix socket in the host's usual places,
+  such as Docker's. "Known limits" says what is still open to them.
+- A run that used up its budget or its time is graded on what it left. Any other bad end is run
+  again, by the same rule for every arm.
 - Each result records the bench version, model, Claude Code version, arm revision and task hash. A
-  run directory made with other settings is refused, not mixed in.
+  run directory made with other settings is refused, not mixed in. The report refuses results that
+  are mixed or incomplete.
 - An arm whose server did not connect is an error and is run again. It never counts as a failure.
 - One task's arms run next to each other in random order, so a slow hour does not fall on one arm.
 
@@ -152,8 +176,23 @@ the SHA-256 of the task id, `none` and `memtomem-bm25@final`, 2 trials each, onc
 if the whole 95% interval of the difference lies below zero. The result is published either way,
 and it does not change the primary comparison.
 
+### Bench version 5, 2026-12-28, after the held-out run
+
+A review of the code found gaps that version 4 left open: an unfinished screening or experiment was
+not refused, the cap of Amendment 5 was applied outside this code, pytest options written by the
+agent stayed in place, a second grading attempt reused the first one's tree, and stores were named
+without their text. Version 5 closes them. The held-out numbers are those of version 4 and were not
+run again. Its files were checked for each gap: all 960 runs and all 437 screened tasks are there,
+the cap held in all 25 repositories, no run was graded twice or repeated after an error, and
+counting every pass with changed pytest options as a failure gives 35 of 120 against 10 of 120.
+
 ## Known limits
 
+- The confinement keeps an honest agent's tools and tests from the answers by accident; it does not
+  hold against code that attacks it. On Linux an arm's MCP server shares the host's network and can
+  write outside its own folders. On macOS the tests and servers can reach services on localhost,
+  tests can read files outside HOME, other runs included, and servers can write anywhere. The
+  background worker of claude-mem is not confined at all.
 - The memory is made of project records, not of an agent's own past sessions.
 - A `decision` task is underspecified on purpose for an arm without memory. `oracle` shows how much
   of the missing part the records can supply.

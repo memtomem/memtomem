@@ -12,6 +12,7 @@ runs ``none`` and ``oracle`` on them, and ``pick`` copies the tasks that pass th
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -22,6 +23,7 @@ import mine
 
 MAX_PROMPT = 6000
 MIN_COMMENT = 80
+CAP = 40
 
 
 def discussion(repo: mine.Repo) -> tuple[dict, dict, dict]:
@@ -35,7 +37,7 @@ def discussion(repo: mine.Repo) -> tuple[dict, dict, dict]:
 
 
 def screenable(cand: dict, prs: dict, issues: dict, by_issue: dict) -> tuple[str, list[dict]]:
-    """Why a candidate is out, or "" and its evidence."""
+    """Why a candidate is out, or "" and its evidence: all the maintainers said before the PR."""
     if cand.get("skip"):
         return cand["skip"], []
     linked = [n for n in cand["linked"] if n in issues]
@@ -48,14 +50,17 @@ def screenable(cand: dict, prs: dict, issues: dict, by_issue: dict) -> tuple[str
     reporter = (issue.get("author") or {}).get("login")
     nodes = {n["databaseId"]: n for n in issue["comments"]["nodes"]}
 
+    def node_of(record: dict) -> dict:
+        return nodes.get(int(record["id"].rsplit("-i", 1)[1]), {})
+
     def by_reporter(record: dict) -> bool:
-        node = nodes.get(int(record["id"].rsplit("-i", 1)[1]), {})
-        return (node.get("author") or {}).get("login") == reporter
+        return (node_of(record).get("author") or {}).get("login") == reporter
 
     told = [r for r in said if len(r["text"]) >= MIN_COMMENT and not by_reporter(r)]
     if not told:
         return "no maintainer comment before the PR", []
-    first = min(r["date"] for r in told)
+    # A record's date is that of its last edit. The discussion began when the comment was written.
+    first = min(node_of(r).get("createdAt") or r["date"] for r in told)
     renamed = [n["createdAt"] for n in issue["timelineItems"]["nodes"]]
     edits = [d for d in (issue.get("lastEditedAt"), *renamed) if d]
     if any(d >= first for d in edits):
@@ -78,6 +83,11 @@ def cmd_prepare(repo: mine.Repo, args: argparse.Namespace) -> None:
     print(dict(reasons))
 
 
+def capped(ids: list[str], cap: int = CAP) -> list[str]:
+    """The first ``cap`` by the SHA-256 of the id, so that no repository decides the result."""
+    return sorted(ids, key=lambda i: hashlib.sha256(i.encode()).hexdigest())[:cap]
+
+
 def cmd_build(repo: mine.Repo, args: argparse.Namespace) -> None:
     prs, issues, by_issue = discussion(repo)
     corpus = mine.read_jsonl(repo.dir / "corpus.jsonl")
@@ -92,12 +102,15 @@ def cmd_build(repo: mine.Repo, args: argparse.Namespace) -> None:
         cand = cands[val["pr"]]
         why, evidence = screenable(cand, prs, issues, by_issue)
         why = why or (val["reason"] if val["status"] == "rejected" else "")
+        if why:
+            reasons[why] += 1
+            continue
         number = next(n for n in cand["linked"] if n in issues)
         issue, tid = issues[number], f"{repo.name}-{number}"
         prompt = f"Please fix this issue in the repository.\n\n{issue['title']}\n\n{issue['body']}"
         # A name that neither the prompt nor the discussion gives cannot be guessed.
         shown = prompt + " ".join(r["text"] for r in evidence)
-        if not why and any(s.split(".")[-1] not in shown for s in val["missing_symbols"]):
+        if any(s.split(".")[-1] not in shown for s in val["missing_symbols"]):
             why = "tests need a name that no text gives"
         if not why and (repo.dir / "tasks" / f"{tid}.json").exists():
             why = "another fix of the same issue"
@@ -121,38 +134,56 @@ def cmd_build(repo: mine.Repo, args: argparse.Namespace) -> None:
         (out / "fix.patch").write_bytes(repo.git_bytes(*diff, ".", *others))
         for path, data in ((out / "answer.json", answer), (repo.dir / f"tasks/{tid}.json", task)):
             path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    built = [p.stem for p in (repo.dir / "tasks").glob("*.json")]
+    for tid in set(built) - set(capped(built)):
+        (repo.dir / "tasks" / f"{tid}.json").unlink()
+        shutil.rmtree(repo.dir / "answers" / tid)
+        reasons["task"] -= 1
+        reasons[f"over the cap of {CAP}"] += 1
     print(dict(reasons))
 
 
-def verdicts(runs: Path, repo: str) -> dict[str, dict[str, list[bool]]]:
-    found: dict[str, dict[str, list[bool]]] = {}
+Verdicts = dict[str, dict[str, dict[int, bool]]]  # task -> arm -> trial -> passed
+
+
+def verdicts(runs: Path, repo: str) -> Verdicts:
+    found: Verdicts = {}
     for path in sorted((runs / repo).glob("*/*/*/result.json")):
         row = json.loads(path.read_text("utf-8"))
-        cell = found.setdefault(row["task"], {}).setdefault(row["arm"], [])
-        cell.append(row["grade"]["passed"])
+        if not row["fingerprint"].get("screening"):
+            raise SystemExit(f"{path} was not made with --screening")
+        cell = found.setdefault(row["task"], {}).setdefault(row["arm"], {})
+        cell[row["trial"]] = row["grade"]["passed"]
     return found
 
 
-def first_round(cell: dict[str, list[bool]]) -> bool:
-    return cell.get("oracle", [False])[0] and not cell.get("none", [True])[0]
+def lacking(cells: Verdicts, tasks: list[str], trials: int) -> list[str]:
+    """Tasks without all of their runs. An error is not a verdict: the task has to be run again."""
+    want = range(1, trials + 1)
+    done = lambda t, arm: all(n in cells.get(t, {}).get(arm, {}) for n in want)  # noqa: E731
+    return [t for t in tasks if not (done(t, "none") and done(t, "oracle"))]
 
 
-def selected(cell: dict[str, list[bool]]) -> bool:
-    none, oracle = cell.get("none", []), cell.get("oracle", [])
-    if len(none) < 3 or len(oracle) < 3:
-        return False
-    return first_round(cell) and sum(oracle[:3]) >= 2 and sum(none[:3]) <= 1
+def first_round(cell: dict[str, dict[int, bool]]) -> bool:
+    return cell["oracle"][1] and not cell["none"][1]
+
+
+def selected(cell: dict[str, dict[int, bool]]) -> bool:
+    passes = {arm: sum(cell[arm][n] for n in (1, 2, 3)) for arm in ("none", "oracle")}
+    return first_round(cell) and passes["oracle"] >= 2 and passes["none"] <= 1
 
 
 def cmd_pick(repo: mine.Repo, args: argparse.Namespace) -> None:
     cells = verdicts(args.runs, repo.name)
-    again = [t for t, c in cells.items() if first_round(c)]
-    waiting = [t for t in again if min(len(cells[t][a]) for a in ("none", "oracle")) < 3]
-    if waiting:
+    tasks = sorted(p.stem for p in (repo.dir / "tasks").glob("*.json"))
+    if missing := lacking(cells, tasks, 1):
+        raise SystemExit(f"round one is not complete, {len(missing)} tasks: {','.join(missing)}")
+    again = [t for t in tasks if first_round(cells[t])]
+    if waiting := lacking(cells, again, 3):
         print("second round needed:", ",".join(waiting))
         return
     keep = [t for t in again if selected(cells[t])]
-    print(f"{len(cells)} screened, {len(again)} in round two, {len(keep)} selected: {keep}")
+    print(f"{len(tasks)} screened, {len(again)} in round two, {len(keep)} selected: {keep}")
     if args.into and keep:
         target = args.into / repo.name
         (target / "tasks").mkdir(parents=True)

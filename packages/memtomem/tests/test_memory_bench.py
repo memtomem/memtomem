@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the bench is PO
 def bench(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(TOOL))
     monkeypatch.setenv("MEMBENCH_ROOT", str(tmp_path / "root"))
-    names = ("arms", "bench", "report")
+    names = ("arms", "arm_claude_mem", "arm_mempalace", "bench", "mine", "report", "screen")
     for name in names:
         sys.modules.pop(name, None)
     yield importlib.import_module("bench")
@@ -188,8 +188,10 @@ def test_junit_ids_match_pytest_node_ids(bench, tmp_path):
     }
 
 
-def _row(arm: str, task: str, passed: bool) -> dict:
-    return {"arm": arm, "task": task, "repo": "r", "grade": {"passed": passed}, "tool_calls": {}}
+def _row(arm: str, task: str, passed: bool, trial: int = 1) -> dict:
+    row = {"arm": arm, "task": task, "repo": "r", "grade": {"passed": passed}, "tool_calls": {}}
+    prints = {"bench": 5, "arm": arm, "task": task, "screening": True}
+    return row | {"trial": trial, "fingerprint": prints}
 
 
 def test_report_pairs_arms_by_task_and_names_missing_cells(bench):
@@ -209,6 +211,212 @@ def test_report_weighs_tasks_equally_when_trials_differ(bench):
     report = importlib.import_module("report")
     rows = [_row("none", "a", True)] * 3 + [_row("none", "b", False)]
     assert report.summarize(rows, "none")["arms"]["none"]["pass_rate"] == 0.5
+
+
+def test_the_interval_of_a_difference_is_paired_by_task(bench):
+    """Every task gains the same, so the difference is certain although each rate is not."""
+    report = importlib.import_module("report")
+    rows = []
+    for task in "abcdef":
+        for trial in (1, 2):
+            rows.append(_row("none", task, task in "abc" and trial == 1, trial))
+            rows.append(_row("mem", task, task in "abc" or trial == 1, trial))
+    mem = report.summarize(rows, "none")["arms"]["mem"]
+    assert mem["pass_rate_ci"][0] < mem["pass_rate_ci"][1]
+    assert mem["pass_rate_diff_ci"] == [0.5, 0.5]
+
+
+def _grid() -> list[dict]:
+    return [_row(arm, t, False, n) for arm in ("none", "mem", "x") for t in "ab" for n in (1, 2)]
+
+
+@pytest.mark.parametrize(
+    ("spoil", "said"),
+    [
+        (lambda rows: rows.pop(), "x: 1 tasks without exactly 2 trials"),
+        (lambda rows: rows[-1].update(trial=1), "x: 1 tasks without exactly 2 trials"),
+        (lambda rows: rows[0]["fingerprint"].update(bench=4), "mixed bench"),
+        (lambda rows: rows[0]["fingerprint"].update(arm="old"), "mixed version of arm none"),
+        (lambda rows: rows[0]["fingerprint"].update(task="old"), "mixed data of task r/a"),
+        (lambda rows: rows[0]["fingerprint"].update(screening=False), "mixed screening"),
+    ],
+)
+def test_report_names_what_makes_an_experiment_incomplete_or_mixed(bench, spoil, said):
+    report = importlib.import_module("report")
+    assert report.problems(_grid()) == []
+    rows = _grid()
+    spoil(rows)
+    assert [said in p for p in report.problems(rows)] == [True]
+
+
+def test_report_misses_no_planned_arm_or_trial(bench):
+    report = importlib.import_module("report")
+    assert report.problems(_grid(), ["none", "gone"]) == ["gone: 2 tasks without exactly 2 trials"]
+    assert len(report.problems(_grid(), trials=3)) == 3
+
+
+@pytest.mark.parametrize(
+    ("extra", "code"), [([], 1), (["--partial"], 0)], ids=["refused", "partial"]
+)
+def test_report_shows_an_unfinished_experiment_only_when_asked(
+    bench, tmp_path, monkeypatch, capsys, extra, code
+):
+    report = importlib.import_module("report")
+    for row in _grid()[:-1]:
+        cell = tmp_path / "runs" / "r" / row["task"] / row["arm"] / str(row["trial"])
+        cell.mkdir(parents=True)
+        (cell / "result.json").write_text(json.dumps(row | {"class": "thread"}))
+    monkeypatch.setattr(sys, "argv", ["report.py", str(tmp_path / "runs"), *extra])
+    assert report.main() == code
+    assert ("all vs none" in capsys.readouterr().out) is (code == 0)
+
+
+def test_the_cap_takes_the_first_tasks_by_hash(bench):
+    import hashlib
+
+    screen = importlib.import_module("screen")
+    ids = [f"demo-{n}" for n in range(60)]
+    kept = screen.capped(ids)
+    assert len(kept) == 40
+    assert set(kept) == set(screen.capped(ids[::-1]))
+    rank = {i: hashlib.sha256(i.encode()).hexdigest() for i in ids}
+    assert max(rank[i] for i in kept) < min(rank[i] for i in set(ids) - set(kept))
+
+
+@pytest.fixture
+def screening(bench, tmp_path):
+    """``pick`` over tasks a and b, as a function of their verdicts."""
+    from types import SimpleNamespace
+
+    screen = importlib.import_module("screen")
+    folder = tmp_path / "screen" / "r"
+    (folder / "tasks").mkdir(parents=True)
+    for name in ("repo.json", "corpus.jsonl"):
+        (folder / name).write_text("{}")
+    for task in "ab":
+        (folder / "tasks" / f"{task}.json").write_text("{}")
+        (folder / "answers" / task).mkdir(parents=True)
+
+    def pick(rows: list[dict]) -> list[str]:
+        runs, into = (Path(tempfile.mkdtemp(dir=tmp_path)) for _ in range(2))
+        for row in rows:
+            cell = runs / "r" / row["task"] / row["arm"] / str(row["trial"])
+            cell.mkdir(parents=True)
+            (cell / "result.json").write_text(json.dumps(row))
+        repo = SimpleNamespace(name="r", dir=folder)
+        screen.cmd_pick(repo, SimpleNamespace(runs=runs, into=into))
+        return sorted(p.stem for p in into.glob("r/tasks/*.json"))
+
+    return pick
+
+
+def _screened(task: str, none: list[bool], oracle: list[bool]) -> list[dict]:
+    rows = [_row("none", task, ok, n) for n, ok in enumerate(none, 1)]
+    return rows + [_row("oracle", task, ok, n) for n, ok in enumerate(oracle, 1)]
+
+
+def test_screening_follows_the_thresholds(screening):
+    out = _screened("b", [True], [True])
+    assert screening(_screened("a", [False, True, False], [True, False, True]) + out) == ["a"]
+    assert screening(_screened("a", [False, True, True], [True, True, True]) + out) == []
+    assert screening(_screened("a", [False, False, False], [True, False, False]) + out) == []
+
+
+def test_screening_does_not_take_a_missing_run_for_a_verdict(screening, capsys):
+    good = _screened("a", [False] * 3, [True] * 3)
+    for rows in (good, good + _screened("b", [False], []), good + _screened("b", [], [False])):
+        with pytest.raises(SystemExit, match="round one is not complete, 1 tasks: b"):
+            screening(rows)
+    half = _screened("a", [False] * 3, [True] * 3)[:-1] + _screened("b", [True], [True])
+    assert screening(half) == []
+    assert "second round needed: a" in capsys.readouterr().out
+
+
+def test_screening_takes_only_screening_runs(screening):
+    rows = _screened("a", [False] * 3, [True] * 3) + _screened("b", [True], [True])
+    rows[0]["fingerprint"]["screening"] = False
+    with pytest.raises(SystemExit, match="--screening"):
+        screening(rows)
+
+
+def test_an_issue_edited_after_the_discussion_began_is_out(bench):
+    """The comment was itself edited later, which must not hide the edit of the issue."""
+    screen = importlib.import_module("screen")
+    day = lambda n: f"2026-11-{n:02}T00:00:00Z"  # noqa: E731
+    comment = {"databaseId": 5, "createdAt": day(2), "author": {"login": "keeper"}}
+    issue = {"createdAt": day(1), "lastEditedAt": day(3), "body": "b", "author": {"login": "me"}}
+    issue |= {"comments": {"nodes": [comment]}, "timelineItems": {"nodes": []}}
+    said = [{"id": "issue-7-i5", "number": 7, "date": day(4), "text": "x" * 100}]
+    ask = ({"pr": 9, "linked": [7]}, {9: {"createdAt": day(8)}}, {7: issue}, {7: said})
+    assert screen.screenable(*ask) == ("issue text changed after the discussion began", [])
+    issue["lastEditedAt"] = day(1)
+    assert screen.screenable(*ask) == ("", said)
+
+
+def test_refused_notes_are_read_by_name(bench):
+    from arms import refused_notes
+
+    log = (
+        "Indexed 3 files\n"
+        "  2 file(s) blocked by redaction guard:\n"
+        "    /tmp/s/notes/2026-01-01-pr-1-n1.md\n"
+        "    /tmp/s/notes/2026-01-02-issue-2-n3.md\n"
+        "  \u2192 re-run with --force-unsafe\n"
+        "    /tmp/s/notes/2026-01-03-pr-3-n1.md\n"
+    )
+    assert refused_notes(log) == {"2026-01-01-pr-1-n1.md", "2026-01-02-issue-2-n3.md"}
+    assert refused_notes("Indexed 3 files\n") == set()
+
+
+@pytest.mark.parametrize("stored", ["refused only", "one more missing"])
+def test_a_note_missing_for_another_reason_fails_the_store(bench, tmp_path, monkeypatch, stored):
+    import arms
+
+    records = [_record(f"pr-{n}", "2026-11-01T00:00:00Z") for n in (1, 2, 3)]
+    names = [arms.doc_name(r) for r in records]
+    full = tmp_path / "full"
+    full.mkdir()
+    listed = f"  1 file(s) blocked by redaction guard:\n    /n/{names[0]}\n"
+    (full / "index.log").write_text(listed)
+    arm = arms.MemtomemBm25()
+    kept = names[1:] if stored == "refused only" else names[2:]
+    monkeypatch.setattr(arm, "full_store", lambda ctx: full)
+    monkeypatch.setattr(arm, "copy_store", lambda source, home: home.mkdir())
+    monkeypatch.setattr(arm, "run", lambda *a: f"warning\nKEPT {json.dumps(kept)}\n12\n")
+    rest = {"foreign": [], "records_all": records, "foreign_all": [], "evidence": []}
+    paths = {"workspace": tmp_path, "state": tmp_path, "cache": tmp_path}
+    ctx = arms.Context(records=records, store_key="t", **rest, **paths)
+    if stored == "refused only":
+        assert (arm.task_store(ctx) / "kept.txt").read_text() == "2/3"
+    else:
+        with pytest.raises(RuntimeError, match="1 of 3 records were not indexed"):
+            arm.task_store(ctx)
+
+
+def test_a_store_is_named_by_the_text_of_its_notes(bench):
+    from arms import store_digest
+
+    note = _record("pr-1", "2026-11-01T00:00:00Z") | {"url": ""}
+    assert store_digest([note], "v1") == store_digest([dict(note)], "v1")
+    assert store_digest([note], "v1") != store_digest([note | {"text": "y"}], "v1")
+    assert store_digest([note], "v1") != store_digest([note], "v2")
+
+
+@pytest.mark.parametrize(
+    ("change", "again"),
+    [
+        ({}, False),
+        ({"ended": "error_max_budget_usd", "is_error": True}, False),
+        ({"ended": None, "is_error": True, "timed_out": True}, False),
+        ({"ended": None, "is_error": True}, True),
+        ({"is_error": True}, True),
+        ({"ended": "error_during_execution", "is_error": True}, True),
+        ({"ended": None, "is_error": True, "timed_out": True, "began": False}, True),
+    ],
+)
+def test_only_a_run_that_used_up_its_limits_is_graded_after_a_bad_end(bench, change, again):
+    record = {"began": True, "ended": "success", "is_error": False, "timed_out": False}
+    assert bool(bench.infrastructure_failure(record | {"result": ""} | change)) is again
 
 
 def test_environment_keeps_metadata_but_no_project_source(bench, tmp_path):
@@ -237,6 +445,7 @@ def graded(bench, repo, tmp_path, monkeypatch):
     (source / "tests").mkdir(parents=True)
     git = lambda *args: bench.git(*args, cwd=source)  # noqa: E731
     git("init", "-q", "-b", "main")
+    (source / "CLAUDE.md").write_text("rules\n")
     (source / "calc.py").write_bytes(b"def double(x):\r\n    return x + 1\r\n")
     (source / "tests" / "test_calc.py").write_text("def test_old(): pass\n")
     git("add", "-A")
@@ -298,10 +507,86 @@ def test_a_test_file_the_agent_renamed_is_put_back(graded):
     assert run(rename)["passed"] is False
 
 
+def test_an_agents_pytest_options_cannot_change_the_grade(bench, graded, monkeypatch):
+    run, _ = graded
+    cheat = (
+        b"diff --git a/pytest.ini b/pytest.ini\nnew file mode 100644\n"
+        b"--- /dev/null\n+++ b/pytest.ini\n@@ -0,0 +1,2 @@\n"
+        b"+[pytest]\n+addopts = -p cheat\n"
+        b"diff --git a/cheat.py b/cheat.py\nnew file mode 100644\n"
+        b"--- /dev/null\n+++ b/cheat.py\n@@ -0,0 +1,2 @@\n"
+        b"+import calc\n+calc.double = lambda x: x * 2\n"
+    )
+    assert run(cheat)["passed"] is False
+    monkeypatch.setattr(bench, "TEST_CONFIGS", ())
+    assert run(cheat)["passed"] is True
+
+
+def test_every_grading_attempt_starts_from_a_clean_tree(bench, graded, monkeypatch):
+    run, fix = graded
+    seen = []
+
+    def tests(repo, ws, home, files, log):
+        seen.append((ws / "left.txt").exists())
+        (ws / "left.txt").write_text("x")
+        # Fails in the whole set, passes alone, then passes in the whole set.
+        return {"tests/test_calc.py::test_double": "failed" if len(seen) == 1 else "passed"}
+
+    monkeypatch.setattr(bench, "run_tests", tests)
+    assert run(fix)["passed"] is True
+    assert seen == [False, False, False]
+
+
+def test_a_failed_retry_is_not_a_reason_for_another_attempt(bench, graded, monkeypatch):
+    run, fix = graded
+    answers = [{"tests/test_calc.py::test_double": "failed"}, "tests timed out"]
+    monkeypatch.setattr(bench, "run_tests", lambda *a: answers.pop(0))
+    assert run(fix)["passed"] is False
+    assert answers == []
+
+
+def test_an_instruction_file_the_agent_wrote_does_not_spoil_its_patch(
+    bench, graded, repo, tmp_path
+):
+    """`none` starts without the committed CLAUDE.md, so writing one would clash when graded."""
+    run, _ = graded
+    base = bench.git("rev-parse", "HEAD~1", cwd=Path(repo.meta["url"])).strip()
+    ws = tmp_path / "ws"
+    start = repo.checkout(base, ws, agent_files=False)
+    (ws / "calc.py").write_bytes(b"def double(x):\r\n    return x * 2\r\n")
+    (ws / "CLAUDE.md").write_text("mine\n")
+    (ws / ".claude").mkdir()
+    (ws / ".claude" / "settings.json").write_text("{}")
+    patch = bench.source_diff(ws, start)
+    assert b"calc.py" in patch
+    assert b"CLAUDE.md" not in patch
+    assert b".claude" not in patch
+    assert run(patch)["passed"] is True
+
+
+def test_a_changed_input_changes_the_fingerprint(bench, graded, repo):
+    from types import SimpleNamespace
+
+    opt = SimpleNamespace(model="m", claude_version="1", run_budget=1.0, timeout=9, screening=False)
+    task = {"id": "t"}
+    prints = [bench.fingerprint(repo, task, "none", opt)]
+    for key, value in (("timeout", 10), ("screening", True)):
+        setattr(opt, key, value)
+        prints.append(bench.fingerprint(repo, task, "none", opt))
+    (repo.dir / "answers" / "t" / "tests.patch").write_bytes(b"other")
+    prints.append(bench.fingerprint(repo, task, "none", opt))
+    (repo.dir / "corpus.jsonl").write_text(json.dumps(_record("pr-1", "2026-11-01T00:00:00Z")))
+    again = bench.Repo(repo.dir.parent, "demo")
+    again.meta = repo.meta
+    prints.append(bench.fingerprint(again, task, "none", opt))
+    assert len({json.dumps(p) for p in prints}) == 5
+
+
 def test_a_result_made_with_other_settings_is_refused(bench, graded, repo, tmp_path):
     from types import SimpleNamespace
 
     opt = SimpleNamespace(out=tmp_path / "out", model="m", claude_version="1", run_budget=1.0)
+    opt.timeout, opt.screening = 9, False
     task = {"id": "t", "cutoff": "2026-11-03T00:00:00Z", "class": "plain"}
     done = opt.out / "demo" / "t" / "none" / "1"
     done.mkdir(parents=True)

@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from arm_claude_mem import SECRETS, kill_under, wrap_hooks
-from arms import Context, RepoInstructions, Setup, doc_name, write_docs
+from arms import Context, RepoInstructions, Setup, doc_name, store_digest, write_docs
 
 VERSION = "3.12.1"
 SDIST = (
@@ -119,8 +119,7 @@ class MemPalace(RepoInstructions):
     def full_store(self, ctx: Context, tool: Path) -> Path:
         """Every record of the repository, embedded once; a task's store is cut down from it."""
         wing = ctx.workspace.name
-        names = "\n".join([wing, *(f"{r['id']} {r['date']}" for r in ctx.records_all)])
-        key = hashlib.sha256(names.encode()).hexdigest()[:10]
+        key = store_digest(ctx.records_all, wing, VERSION)
         store = ctx.cache / "stores" / f"mempalace-{key}"
         if not (store / ".ready").exists():
             shutil.rmtree(store, ignore_errors=True)
@@ -149,8 +148,9 @@ class MemPalace(RepoInstructions):
             drop.write_text(json.dumps(sorted(self.stored(tool, home) - keep)))
             self.call(tool, home, "python", "-P", "-c", PRUNE, str(drop), ctx.workspace.name)
             have = self.stored(tool, home)
-            if have - keep:
-                raise RuntimeError(f"{len(have - keep)} later notes are still in the palace")
+            if have != keep:
+                text = f"{len(have - keep)} later notes, {len(keep - have)} missing"
+                raise RuntimeError(f"the palace is not what the task may see: {text}")
             (store / "kept.txt").write_text(f"{len(have)}/{len(keep)}")
             (store / ".ready").touch()
         return store

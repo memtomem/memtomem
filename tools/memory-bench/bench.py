@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Does a memory tool make a coding agent pass more hidden tests? One command answers.
 
-    python3 tools/memory-bench/bench.py run --data <data root> --arms none,memtomem --budget 5
+    python3.12 tools/memory-bench/bench.py run --data <data root> --arms none,memtomem --budget 5
 
 Each run rebuilds a real repository at a past commit, gives a headless Claude Code one task and
 one memory arm, takes the resulting diff, and runs the tests that came with the real fix in a
@@ -38,7 +38,7 @@ BUILTIN_TOOLS = "Bash,Read,Edit,Write,ToolSearch,Skill"
 TIMEOUT_S = 3600  # a stuck run, not a slow machine; --run-budget is the real limit
 TEST_TIMEOUT_S = 1800
 # Raise this when a change can move a result: runs of different versions are never mixed.
-BENCH_VERSION = 4
+BENCH_VERSION = 5
 PASSED_ENV = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "TERM")
 PASSED_ENV += ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN")
 # Outside HOME, because the agent's sandbox denies all of HOME.
@@ -71,6 +71,14 @@ def load_json(path: Path) -> dict:
 def load_jsonl(path: Path) -> list[dict]:
     # Not splitlines(): it also breaks on U+2028, which a JSON string may hold raw.
     return [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x.strip()]
+
+
+def file_digest(paths: list[Path]) -> str:
+    found = hashlib.sha256()
+    for path in paths:
+        found.update(path.read_bytes() if path.exists() else b"")
+        found.update(b"\0")
+    return found.hexdigest()[:10]
 
 
 def drop_project(venv: Path, source: Path) -> None:
@@ -135,6 +143,7 @@ class Repo:
         self.tasks = [load_json(p) for p in sorted((self.dir / "tasks").glob("*.json"))]
         self._notes: list[dict] | None = None
         self.lock = threading.RLock()  # venv() checks out a workspace, which needs mirror()
+        self.corpus_digest = file_digest([self.dir / "corpus.jsonl"])
 
     def answer(self, task_id: str) -> dict:
         return load_json(self.dir / "answers" / task_id / "answer.json")
@@ -371,6 +380,7 @@ def read_trace(path: Path) -> dict:
     calls: dict[str, int] = {}
     final: dict = {}
     servers: list = []
+    began = False
     tokens = {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}
     for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
         try:
@@ -380,6 +390,7 @@ def read_trace(path: Path) -> dict:
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "init":
             servers = event.get("mcp_servers", [])
+            began = True
         elif kind == "assistant":
             for block in event["message"].get("content", []):
                 if block.get("type") == "tool_use":
@@ -392,6 +403,7 @@ def read_trace(path: Path) -> dict:
         tokens["cache_read"] += usage.get("cacheReadInputTokens", 0)
         tokens["output"] += usage.get("outputTokens", 0)
     return {
+        "began": began,
         "ended": final.get("subtype"),
         "is_error": final.get("is_error", True),
         "result": str(final.get("result", ""))[:2000],
@@ -474,10 +486,25 @@ def is_test_path(path: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
 
 
-def grade(repo: Repo, task: dict, patch: bytes, box: Path) -> dict:
-    """Take the agent's source changes, put the real fix's test tree beside them, run its tests."""
-    answer = repo.answer(task["id"])
-    ws = box / "grade"
+# Where pytest looks for its options: the folders of the graded files and those above them.
+TEST_CONFIGS = ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml")
+TEST_CONFIGS += ("pyproject.toml", "tox.ini", "setup.cfg")
+
+
+def source_diff(workspace: Path, start: str) -> bytes:
+    """The agent's change without agent instruction files, which `none` starts without.
+
+    A CLAUDE.md written there would clash with the committed one when graded, for that arm only.
+    """
+    hidden = [f":(exclude,glob)**/{n}" for n in AGENT_FILES]
+    hidden += [f":(exclude,glob)**/{n}/**" for n in AGENT_FILES if n.startswith(".")]
+    git("add", "-A", cwd=workspace)
+    return git_bytes("diff", "--cached", "--binary", start, "--", ".", *hidden, cwd=workspace)
+
+
+def graded_tree(repo: Repo, task: dict, patch: bytes, box: Path, ws: Path, files: list[str]) -> str:
+    """Build in ``ws`` what the tests run on. Returns why it cannot be built, or ""."""
+    configs = {str(up / name) for f in files for up in Path(f).parents for name in TEST_CONFIGS}
     repo.checkout(task["base_sha"], ws, agent_files=True)
     if patch.strip():
         file = box / "agent.patch"
@@ -485,42 +512,60 @@ def grade(repo: Repo, task: dict, patch: bytes, box: Path) -> dict:
         try:
             git("apply", "--whitespace=nowarn", str(file), cwd=ws)
         except RuntimeError as exc:
-            return {"passed": False, "why": f"patch did not apply: {exc}"}
-        # The agent's own tests, fixtures and conftest.py do not take part in the grade.
+            return f"patch did not apply: {exc}"
+        # The agent's own tests, fixtures, conftest.py and pytest options take no part in the grade.
         git("add", "-A", cwd=ws)
         names = git("diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", cwd=ws).split(
             "\0"
         )
-        for name in filter(is_test_path, names):
+        for name in (n for n in names if is_test_path(n) or n in configs):
             git("rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", name, cwd=ws)
             (ws / name).unlink(missing_ok=True)
             if git("ls-tree", "HEAD", "--", name, cwd=ws):
                 git("checkout", "-q", "HEAD", "--", name, cwd=ws)
     tests = repo.dir / "answers" / task["id"] / "tests.patch"
     git("apply", "--whitespace=nowarn", str(tests), cwd=ws)
+    return ""
+
+
+def grade(repo: Repo, task: dict, patch: bytes, box: Path) -> dict:
+    """Take the agent's source changes, put the real fix's test tree beside them, run its tests."""
+    answer = repo.answer(task["id"])
     wanted = [*answer["fail_to_pass"], *answer["pass_to_pass"]]
     log = box / "tests.log"
     files = sorted({node.split("::")[0] for node in wanted})
+    trees = 0
+
+    def attempt_on(names: list[str]) -> dict[str, str] | str:
+        """Each try gets its own tree and HOME: an earlier one may have left files behind."""
+        nonlocal trees
+        trees += 1
+        ws, home = box / f"grade-{trees}", box / f"grade-home-{trees}"
+        if why := graded_tree(repo, task, patch, box, ws, files):
+            return why
+        home.mkdir()
+        got = run_tests(repo, ws, home, names, log)
+        shutil.rmtree(ws, ignore_errors=True)
+        return got
+
     status: dict[str, str] = {}
     why = ""
     # A loaded machine fails tests that wait on a clock. Tests that fail are run once more alone;
     # if they pass there, the whole set gets another try, and one try has to pass by itself.
     # The rule is the same for every arm.
     for attempt in range(3):
-        home = box / f"grade-home-{attempt}"
-        home.mkdir()
-        got = run_tests(repo, ws, home, files, log)
+        got = attempt_on(files)
         if isinstance(got, str):
             why = got
+            if why.startswith("patch did not apply"):
+                break
             continue
         status = got
         lost = [n for n in wanted if status.get(n) != "passed"]
         if not lost or any(n not in status for n in lost):
             break
-        home = box / f"grade-alone-{attempt}"
-        home.mkdir()
-        alone = run_tests(repo, ws, home, lost, log)
-        if isinstance(alone, dict) and any(alone.get(n) != "passed" for n in lost):
+        alone = attempt_on(lost)
+        if isinstance(alone, str) or any(alone.get(n) != "passed" for n in lost):
             break
     if not status:
         return {"passed": False, "why": why}
@@ -593,10 +638,13 @@ def digest(value: object) -> str:
 def fingerprint(repo: Repo, task: dict, arm_name: str, opt) -> dict:
     """Everything that can move a result. A run is reused only when all of it is the same."""
     meta = {k: v for k, v in repo.meta.items() if k not in ("license", "split")}
-    found = {"bench": BENCH_VERSION, "task": digest([task, repo.answer(task["id"]), meta])}
+    patch = repo.dir / "answers" / task["id"] / "tests.patch"
+    inputs = [task, repo.answer(task["id"]), meta, repo.corpus_digest, file_digest([patch])]
+    found = {"bench": BENCH_VERSION, "task": digest(inputs)}
     if arm_name in ARMS:
         found |= {"model": opt.model, "claude": opt.claude_version}
         found |= {"arm": ARMS[arm_name].revision(), "run_budget": opt.run_budget}
+        found |= {"timeout": opt.timeout, "screening": opt.screening}
     return found
 
 
@@ -656,14 +704,11 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
                 record["prepare_s"] = round(time.monotonic() - began, 1)
             record |= run_agent(repo, task, setup, ws, state, opt)
             cleanup()
-            git("add", "-A", cwd=ws)
-            patch = git_bytes("diff", "--cached", "--binary", start, cwd=ws)
+            patch = source_diff(ws, start)
             shutil.copy2(state / "trace.jsonl", out / "trace.jsonl")
             shutil.copy2(state / "stderr.txt", out / "stderr.txt")
-            if record["ended"] is None and not record["timed_out"]:
-                raise RuntimeError(f"no result event: {(state / 'stderr.txt').read_text()[-500:]}")
-            if record["is_error"] and record["ended"] == "success":
-                raise RuntimeError(f"API error: {record['result'][:300]}")
+            if why := infrastructure_failure(record):
+                raise RuntimeError(f"{why} {(state / 'stderr.txt').read_text()[-500:]}")
             up = {s["name"] for s in record["servers"] if s.get("status") == "connected"}
             if missing := set(setup.mcp) - up:
                 raise RuntimeError(f"the arm's server never connected: {sorted(missing)}")
@@ -683,10 +728,29 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
     return record
 
 
+def infrastructure_failure(record: dict) -> str:
+    """Why a run says nothing about its arm, or "". The rule is the same for every arm.
+
+    A run that used up its budget or its time is graded on what it left. Anything else that did
+    not end well is run again, and so is a session that never began.
+    """
+    if not record["began"]:
+        return "the session never began"
+    if record["timed_out"] or record["ended"] == "error_max_budget_usd":
+        return ""
+    if record["ended"] is None:
+        return "no result event"
+    if record["is_error"]:
+        return f"{record['ended']}: {record['result'][:300]}"
+    return ""
+
+
 STORE_LOCK = threading.Lock()
 
 
 def cmd_run(opt) -> int:
+    # git and the tests run in other folders, where a relative path would point elsewhere.
+    opt.data, opt.out = opt.data.resolve(), opt.out.resolve()
     names = sorted(p.parent.name for p in opt.data.glob("*/repo.json"))
     if opt.repos:
         names = [n for n in names if n in opt.repos.split(",")]
@@ -778,13 +842,19 @@ def main() -> int:
     run.add_argument("--trials", type=int, default=1)
     run.add_argument("--jobs", type=int, default=4)
     run.add_argument("--model", default="claude-haiku-5-5")
-    run.add_argument("--budget", type=float, default=5.0, help="stop starting runs at this cost")
+    run.add_argument(
+        "--budget",
+        type=float,
+        default=5.0,
+        help="stop starting runs at this cost; counts this command only, not finished runs",
+    )
     run.add_argument("--run-budget", type=float, default=1.0, help="cost cap of one run")
     run.add_argument("--timeout", type=int, default=TIMEOUT_S)
     run.add_argument("--foreign", type=Path, help="corpus.jsonl of an unrelated repository")
     run.add_argument("--variant", action="append", default=[], help="label=<memtomem checkout>")
     run.add_argument("--claude", default="claude")
     run.add_argument("--seed", type=int, default=0)
+    run.add_argument("--screening", action="store_true", help="runs that only select tasks")
     run.add_argument("--keep", action="store_true", help="keep workspaces for debugging")
     run.set_defaults(func=cmd_run)
     opt = parser.parse_args()
