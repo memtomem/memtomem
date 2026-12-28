@@ -319,10 +319,16 @@ def test_ui_smoke_matrix(page, mode: str, viewport: tuple[int, int]) -> None:
             )
             assert page.locator(".home-layout").evaluate("el => el.scrollWidth === el.clientWidth")
             page.locator("#lang-toggle").click()
-            page.wait_for_function("() => document.documentElement.lang === 'ko'")
+            # The button shows the new code once the locale is applied; the
+            # document's ``lang`` changes earlier, before the fetch.
+            page.wait_for_function(
+                "() => document.getElementById('lang-toggle').textContent === 'KO'"
+            )
             assert page.locator(".home-layout").evaluate("el => el.scrollWidth === el.clientWidth")
             page.locator("#lang-toggle").click()
-            page.wait_for_function("() => document.documentElement.lang === 'en'")
+            page.wait_for_function(
+                "() => document.getElementById('lang-toggle').textContent === 'EN'"
+            )
 
         page.locator('.tab-btn[data-tab="search"]').focus()
         before_history = page.evaluate("() => history.length")
@@ -537,6 +543,9 @@ def test_direct_hash_entry_populates_header_stats(page, route: str) -> None:
     page.set_viewport_size({"width": 390, "height": 844})
     _install_error_capture(page)
     _install_smoke_stubs(page, "prod")
+
+    # The stats below are read in English, whatever the browser's language is.
+    page.add_init_script("localStorage.setItem('m2m-lang', 'en')")
 
     with _web_server("prod") as base_url:
         page.goto(f"{base_url}/{route}", wait_until="domcontentloaded")

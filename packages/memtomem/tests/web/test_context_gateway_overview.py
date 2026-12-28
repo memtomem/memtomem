@@ -202,7 +202,7 @@ def test_langchange_rerenders_card_label_text(page, mm_web_url: str) -> None:
     )
     label = skills_tile.locator(".ctx-overview-label")
     pre = (label.text_content() or "").strip()
-    assert pre == "Skills", f"default locale (EN) tile label should be 'Skills', got {pre!r}"
+    assert pre == "Skills", f"EN tile label should be 'Skills', got {pre!r}"
     initial_calls = len(overview_calls)
     assert initial_calls >= 1, (
         f"dashboard mount should fire at least one overview fetch; got {overview_calls!r}"

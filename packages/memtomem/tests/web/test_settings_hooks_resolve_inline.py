@@ -37,7 +37,7 @@ from .conftest import goto_after_i18n_init, install_default_stubs
 pytestmark = pytest.mark.browser
 
 
-# Locale-pinned EN strings (default locale).
+# EN strings; each spec that reads them starts in English.
 HOOKS_REPLACE_TITLE = "Replace hook rule"  # confirm.hooks_replace_title
 HOOKS_IN_SYNC_BADGE = "All hooks are in sync"  # settings.hooks.in_sync
 
