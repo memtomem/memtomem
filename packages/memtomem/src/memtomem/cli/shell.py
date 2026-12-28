@@ -7,6 +7,7 @@ import shlex
 
 import click
 
+from memtomem._display import chunk_preview, escaped
 from memtomem.tools.temporal import format_source_name
 
 
@@ -131,7 +132,7 @@ async def _cmd_search(comp, args: list[str]) -> None:
         return
 
     for r in results:
-        src = str(r.chunk.metadata.source_file)
+        src = escaped(str(r.chunk.metadata.source_file))
         if len(src) > 35:
             src = "..." + src[-32:]
         heading = (
@@ -139,8 +140,8 @@ async def _cmd_search(comp, args: list[str]) -> None:
             if r.chunk.metadata.heading_hierarchy
             else ""
         )
-        label = heading or src
-        snippet = r.chunk.content[:100].replace("\n", " ")
+        label = escaped(heading) or src
+        snippet = chunk_preview(r.chunk.content, 100)
 
         click.echo(
             f"  {click.style(f'[{r.rank}]', fg='cyan')} {click.style(f'{r.score:.3f}', fg='bright_black')} {label}"
@@ -391,8 +392,8 @@ async def _cmd_recall(comp, args: list[str]) -> None:
 
     click.secho(f"Recent memories (last {days} days):", fg="cyan")
     for c in chunks:
-        src = format_source_name(c.metadata.source_file)
-        snippet = c.content[:80].replace("\n", " ")
+        src = escaped(format_source_name(c.metadata.source_file))
+        snippet = chunk_preview(c.content, 80)
         click.echo(f"  {click.style(src, fg='bright_black')} {snippet}")
 
 

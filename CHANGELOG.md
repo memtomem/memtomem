@@ -44,6 +44,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   affects a URL that worked, such as `https://gateway.example/u/@me`: write the `@` as `%40`. It
   applies to `embedding.base_url` and `llm.base_url`, in the path, the query and the fragment.
 
+- **Japanese and Chinese notes need one rebuild of the keyword index.** Keyword search now finds
+  words inside Japanese and Chinese text (see Fixed), but only in chunks indexed from this release
+  on. Upgrade every process that opens the store, then rebuild its keyword index as
+  [the configuration guide](docs/guides/configuration.md#japanese-and-chinese-text-in-the-keyword-index)
+  describes. Until then, chunks indexed earlier match a query only as typed, and one that matches
+  part of a query can give way to a newly indexed chunk that matches all of it. Stores set to
+  `kiwipiepy`, and stores with only Korean or English notes, need nothing.
+
 ### Added
 
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
@@ -58,12 +66,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   another checkout. A worktree with a registered tier of its own keeps its own project, and
   records already saved under `shared:<worktree-name>` stay there.
 
+- **Status says when a store's keyword index was written with another tokenizer (#3404).** Two
+  processes that use one store with different `search.tokenizer` settings write two kinds of
+  keyword rows, and each can miss the other's notes without any warning. The store now records which
+  tokenizers have written to its keyword index since it was last empty or rebuilt, and `mem_status`
+  and `mm status` report `keyword_index_tokenizer_mismatch` when they are not exactly the one the
+  process uses. It is not shown beside `tokenizer_fallback`, whose remedy already ends in a
+  rebuild. Nothing is refused or rebuilt on its own; the warning points to
+  [the rebuild steps](docs/guides/configuration.md#rebuild-the-keyword-index). A store that already
+  holds notes has no record until its index is rebuilt, or is emptied and written again, and
+  earlier releases do not update the record.
+
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
   and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more
   that still has the keyword table from before the prefix index, and point to the rebuild steps
   in [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
-  It is not shown beside a `tokenizer_fallback` or `tokenizer_switch_pending` warning, whose
-  remedies rebuild the index anyway.
+  It is not shown beside a `tokenizer_fallback`, `tokenizer_switch_pending` or
+  `keyword_index_tokenizer_mismatch` warning, whose remedies rebuild the index anyway.
 
 - **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
   there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out
@@ -97,7 +116,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   (768 dimensions). The default stays `multilingual-e5-small`. An existing index has to be
   reset, which deletes its vectors, and then force re-indexed.
 
+- **`memtomem-embed-small`, memtomem's own small multilingual embedding model, can be selected
+  on ONNX.** It is about 48 MB with 384 dimensions. Set `embedding.provider=onnx` and
+  `embedding.model=memtomem-embed-small`; its files are downloaded from Hugging Face and checked
+  against pinned checksums. `embedding.onnx_artifact_path` can name a local directory with the
+  same files instead. The default stays `multilingual-e5-small`. An existing index has to be reset, which
+  deletes its vectors, and then force re-indexed.
+
 ### Changed
+
+- **`mem_search` shows up to 2,000 characters of each match instead of 500, and the server
+  instructions tell agents to search before they change code.** A longer match now ends with the
+  number of characters left and the `mem_read` call that returns all of it; for a match from
+  another project, whose id `mem_read` does not resolve, it names `output_format="structured"`.
+  This covers the compact and verbose formats of `mem_search` and `mem_agent_search`. Ten long
+  matches come to about 21,000 characters, so pass a smaller `top_k` if your client cuts large
+  responses. In the verbose format, code fences inside a note no longer break the results after it.
+
+- **A question finds the notes that each hold part of its answer when keyword search runs alone.**
+  Keyword search returned only the chunks that held every word of a query when there was one, so a
+  chunk with all the words by chance hid the others. When no semantic search runs beside it, a
+  query that ends in a question mark or holds an English word such as `what`, `did` or `my` now
+  matches any of its words. On 172 questions from public conversations that need several pieces
+  of evidence, the first 10 results held 60.0% of the evidence instead of 56.7%. Keyword queries,
+  queries that quote a phrase and hybrid searches match as before.
 
 - **A git worktree outside its main checkout shares the main checkout's project memory
   (#3948).** A linked worktree placed beside a repository, as tools that run one agent per
@@ -180,6 +222,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The `budget` check of `mm memory doctor` ends the lines of `MEMORY.md` where Claude Code does
+  (#4538).** Blank lines at either end no longer count, so an index of 200 lines followed by blank
+  ones is within the 200-line cap. A Unicode line separator, form feed, vertical tab or lone CR no longer
+  adds a line. The `L` numbers of lines over 200 characters are now those of the other findings,
+  and such a line is measured whole when it holds one of these characters other than CR.
+
+- **`mm memory doctor --fix --apply` no longer removes a pointer after reading its target as another
+  path (#4537).** A file target with whitespace at either end, such as `[a](<live.md >)`, was
+  checked without it, and one that starts with `~` was looked up in the home directory, so the line
+  of an existing file could be removed. The report now lists both as `ambiguous_index_line` and
+  `--fix` leaves them alone, also when the link is dead or the path without the whitespace exists;
+  that file can then appear as an `index_orphan`. Write a file name that starts with `~` as
+  `./~draft.md`. A link such as `[a](~draft.md)` also ended the command with a traceback when no
+  such user exists, as a `[[~draft]]` wikilink did for the report. A leading `~` in a wikilink is
+  now part of the name, relative to the memory directory.
+
+- **`mm embedding-reset` reads the settings the way indexing does.** A `config.d` fragment that
+  fits only the selected model's chunk budget was dropped, so a reset could delete the vectors
+  under settings that indexing then refused, or write folders into `config.json` that the
+  fragment had turned off. `--mode apply-current` now also stops, with nothing deleted, when
+  the chunk settings do not fit the model.
+
 - **Follow-up commands and examples name the artifact kind to push (#4499).** `mm context move`,
   `copy`, `migrate` and `import`, the empty user-store hint in the web UI, `mm context version
   --help` and the guides advised `mm context sync` without `--include`. Run as printed, it pushed
@@ -204,12 +268,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `ambiguous_index_line` finding quoted the wrong line for the same reason. A line now ends only at
   LF, CRLF or CR, as the parser counts it.
 
+- **Keyword search finds words inside Japanese and Chinese text.** `unicode61` reads a run of
+  Japanese or Chinese characters as one word, so a query found it only from its first character:
+  with keyword search alone, 577 of 600 Japanese and 587 of 600 Chinese questions from two public
+  reading sets returned nothing. Such runs are now indexed as overlapping pairs of characters, and
+  queries match those pairs. The paragraph that answers the question was among the first 10 results
+  for 4% of the Japanese and 2% of the Chinese questions before, and for over 98% of both now. Results
+  for the Korean and English sets measured with it did not change. The keyword index of such text
+  is about 2.3 times larger. `MemtomemHybridStore` and stores set to `kiwipiepy` match as before.
+
 - **Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).** Neither is
   JSON, so strict parsers refused the file. A number too large for a float, such as `1e400`, became
   `Infinity` when a save of any setting kept it. Such a save now leaves the file as it is and names the
   setting, or the section of an unknown key, also when the file already holds `Infinity` or `NaN`; the
   file still loads. Correct the setting with `mm config set`, or remove it with `mm config unset` or in
   the file. A new edit of `decay.half_life_days` to `inf` or `nan` is refused; a saved one still loads.
+
+- **`mem_search_feedback` and `mem_expand` use one project for the whole call (#4539).** Both read
+  the caller's project twice. When it changed in between, `mem_search_feedback` reported a valid
+  run as not found, and `mem_expand` left out neighbours the caller may read. `mem_agent_share`
+  now also screens the source and attributes the copy with one value; the copy and its link were
+  not affected. The similar-memory warning after a write still looks the project up on its own.
 
 - **Replacing a quantized ONNX model's files under a running process no longer mislabels vectors
   (#4445).** The model loads on first use, so files replaced after the start could be loaded under
@@ -242,6 +321,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   variable, also for a directory that is already listed; index such a directory with its Index or
   Reindex button, or `mm index <dir>`. Adding a directory that overlaps a `read_only_memory_dirs`
   entry is refused too, because a configuration with both can keep memtomem from starting.
+
+- **`mm mem init` refuses a project inside a protected directory (#4525).** When the project's
+  memory directory overlapped an `indexing.read_only_memory_dirs` entry, it created that directory,
+  registered it and reported success. memtomem then did not start, or did not use the registration.
+  The command now stops before it writes anything and names the protected entry, and `--dry-run`
+  reports the refusal `tier_protected`. Saved entries that
+  `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS`, or that key in `MEMTOMEM_INDEXING`, replaces count
+  too. So does any other project directory that registering would copy into `config.json`. Both
+  forms now load the whole configuration, also when `config.json` holds a `project_memory_dirs`
+  list, and exit 1 when it does not load. So a repeated run in a tier that is registered and
+  protected is refused instead of "Already initialized". A `config.json` that an earlier run already
+  changed is not repaired: remove the writable directory that the error names from its
+  `project_memory_dirs`.
 
 - **The `auto_discover` migration leaves out protected directories (#4524).** The first start with a
   `config.json` that did not set `indexing.auto_discover` added every provider directory it found to

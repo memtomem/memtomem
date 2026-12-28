@@ -9,6 +9,7 @@ import pytest
 from memtomem import __version__
 from memtomem.chunking.bounded import _tokenizer
 from memtomem.config import EmbeddingConfig, Mem2MemConfig
+from memtomem.embedding.memtomem_small import MEMTOMEM_SMALL_TOKENIZER
 from memtomem.embedding.profiles import (
     E5_TOKENIZER,
     e5_snapshot,
@@ -39,6 +40,7 @@ def block_import(monkeypatch, module, missing=None):
         ("huggingface_hub", lambda: resolve_tokenizer(E5_TOKENIZER)),
         ("huggingface_hub", e5_snapshot),
         ("huggingface_hub", minilm_snapshot),
+        ("huggingface_hub", lambda: resolve_tokenizer(MEMTOMEM_SMALL_TOKENIZER)),
         ("tokenizers", lambda: _tokenizer("missing-dependency-tokenizer.json", 0, 0)),
     ],
 )

@@ -2,7 +2,7 @@
 
 By default, memtomem uses **BM25-only mode** (provider `none`) for keyword search. To search by meaning as well, enable embeddings. Hybrid search combines **dense** semantic matches with BM25 results.
 
-Choose **ONNX** to run locally without a server, **Ollama** for a local server, or **OpenAI** for a cloud service. Set the provider, model, and vector dimension together. The dimension is **not auto-detected**, and a mismatch causes indexing errors. Two ONNX models are exceptions. Setting `provider=onnx` without a model selects `multilingual-e5-small` and sets the dimension to 384, and selecting `embeddinggemma-2` without a dimension sets it to 768. An explicit dimension that does not match the model is refused.
+Choose **ONNX** to run locally without a server, **Ollama** for a local server, or **OpenAI** for a cloud service. Set the provider, model, and vector dimension together. The dimension is **not auto-detected**, and a mismatch causes indexing errors. Three ONNX models are exceptions. Setting `provider=onnx` without a model selects `multilingual-e5-small` and sets the dimension to 384, selecting `embeddinggemma-2` without a dimension sets it to 768, and `memtomem-embed-small` sets it to 384. An explicit dimension that does not match the model is refused.
 
 ## Which provider should I choose?
 
@@ -17,6 +17,8 @@ By default, memtomem uses keyword search without an embedding model or server. T
 
 BM25 first looks for chunks that match every term in your query. If it finds any, it excludes partial matches. You might miss an older decision if the newer note uses different wording. Try fewer terms that appear in both notes, or enable embeddings to search by meaning.
 
+A question is handled differently when keyword search runs alone, because its answer is often spread over several notes. BM25 then looks for chunks that match any of its words and ranks them, so notes that each hold part of the answer are returned together. A query counts as a question when it ends in a question mark or contains an English word such as `what`, `how`, `did` or `my`. Such a word in capitals does not count, and neither does a query that contains a `"` character. When semantic search is on, questions are matched like any other query, also when that search fails and only keyword results are returned. Stores set to `kiwipiepy` are not affected.
+
 Choose the model for a new store with `mm init`. To change the model of a store that already holds memories, follow [Switching Models on an Existing Index](#switching-models-on-an-existing-index). Either way, set the provider, model, and dimension together — choose a row from the table below.
 
 ## Supported Models
@@ -28,6 +30,7 @@ Choose the model for a new store with `mm init`. To change the model of a store 
 | `bge-small-en-v1.5` | ONNX | 384 | Better English accuracy (~67 MB) |
 | `bge-m3` | ONNX / Ollama | 1024 | Multilingual (KR/EN/JP/CN), highest accuracy |
 | `embeddinggemma-2` | ONNX | 768 | Multilingual (100+ languages); about half the download of `bge-m3` (~1.1 GB) |
+| `memtomem-embed-small` | ONNX | 384 | Small multilingual (KR/EN/JP/CN) and code (~48 MB); opt-in |
 | `nomic-embed-text` | Ollama | 768 | General English, lightweight, no GPU |
 | `text-embedding-3-small` | OpenAI | 1536 | Cloud-based, no GPU needed |
 | `text-embedding-3-large` | OpenAI | 3072 | Best accuracy |
@@ -148,7 +151,37 @@ export MEMTOMEM_EMBEDDING__DIMENSION=768
   forced re-index then builds new ones: see
   [Switching Models on an Existing Index](#switching-models-on-an-existing-index).
 
-For models other than `multilingual-e5-small`, local ONNX inference uses these
+`memtomem-embed-small` is memtomem's own small multilingual model (~48 MB). It is opt-in.
+Its scores, limits and training data are on its
+[model page](https://huggingface.co/memtomem/memtomem-embed-small):
+
+```bash
+export MEMTOMEM_EMBEDDING__PROVIDER=onnx
+export MEMTOMEM_EMBEDDING__MODEL=memtomem-embed-small
+```
+
+- Set both together, as above or as `provider` and `model` in the `embedding` section of
+  `~/.memtomem/config.json`. `mm init` does not offer it.
+- The files are downloaded from Hugging Face once, at a fixed revision, and checked against the
+  checksums in this version.
+- To use your own copy instead, for example on a machine without internet access, set
+  `MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH` to the absolute path of a directory with its
+  `model.onnx` and `tokenizer.json`. When one is missing or does not match its checksum,
+  startup stops and names this setting. The path with another `fp32` model is refused too.
+- A reset does not test the model first. Check that it loads with `mm warmup`, then reset.
+- The dimension must be `384` and `MAX_SEQUENCE_TOKENS` must be `512`; both are set when you
+  leave them unset. Leave `ONNX_VARIANT` unset too: the weights are already quantized.
+- It needs `onnxruntime` 1.23 or later, which `memtomem[onnx]` does not guarantee. With an older one,
+  loading the model fails and names the version it needs; `mm warmup` checks this.
+- It uses the same chunk budget and `query: ` / `passage: ` prefixes as
+  `multilingual-e5-small`, with its own tokenizer.
+- Texts are embedded one at a time, and `ONNX_BATCH_SIZE` is ignored. In a larger batch,
+  padding to the longest text would shift the vectors of the others slightly.
+- The recorded embedding policy contains the checksums. A memtomem version with new weights
+  therefore reports a mismatch on an existing index until you reset it and re-index: see
+  [Switching Models on an Existing Index](#switching-models-on-an-existing-index).
+
+For models other than `multilingual-e5-small` and `memtomem-embed-small`, local ONNX inference uses these
 memory-safe batching, sequence, and allocator defaults:
 
 ```bash
@@ -172,7 +205,7 @@ of mixed-length texts fail. If your cache had that revision, a text over 128
 tokens it managed to embed keeps its vector until `mm index --force`
 re-embeds it.
 
-`multilingual-e5-small` does not truncate passages: its chunker keeps
+`multilingual-e5-small` and `memtomem-embed-small` do not truncate passages: the chunker keeps
 indexed chunks inside 512 tokens, and embedding a passage that still exceeds
 the limit fails instead of producing a vector for its prefix. Query-side
 embeddings, such as search queries, are truncated with a warning.
@@ -258,8 +291,8 @@ To change the embedding model of a store that already holds memories:
    start in, or set an absolute path first. Then **run `mm status`**, which also checks that the
    settings work together; `mm config show` does not. A warning that the stored and configured
    embeddings differ is expected here. If it stops with an error instead, fix that first: with E5,
-   for example, an `indexing.chunk_model_tokens` above 512 left from the old model lets the reset
-   delete the vectors, and then `mm index` cannot start. `mm status` does not load
+   for example, an `indexing.chunk_model_tokens` above 512 left from the old model stops the reset
+   below, with nothing deleted, and `mm index` cannot start either. `mm status` does not load
    the model or try the embedding server. For an ONNX model, run `mm warmup`, which loads it; for
    Ollama or OpenAI, make sure that the server, the model and the API key work.
 5. **Reset, then re-embed each path from step 2:**
