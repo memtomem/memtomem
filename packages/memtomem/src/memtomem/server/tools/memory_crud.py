@@ -2199,8 +2199,7 @@ async def mem_add(
         idempotency_key: Optional key (max 256 chars) making this write
                          idempotent for 24h — a retry with the same key
                          returns the original result and writes nothing.
-                         Only successful writes are recorded, so a failed
-                         call may be retried with the same key, unless the
+                         A failed call may be retried with it, unless the
                          answer says the entry may be on disk. Without a
                          key, semantics are at-least-once.
         allow_namespace_mix: Append even if ``file`` holds another
