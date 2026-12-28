@@ -701,6 +701,8 @@ def test_core_tool_count_comes_from_the_template_not_a_literal() -> None:
 
 
 _MUST_SURVIVE = (
+    "Before you change code, mem_search the behaviour you will change",
+    'Notes go to "default"; agent_id, namespace= are optional.',
     "Namespace conventions:",
     "agent-runtime:<id>",
     "cross-agent shared scope",

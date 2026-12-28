@@ -54,6 +54,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **Shared project memory can merge without conflicts.** `mm mem init --scope project_shared
+  --entry-files` sets a repository up to keep one file per shared memory. After that, `mem_add`,
+  `mem_batch_add`, `mm add`, the Web UI and the LangGraph adapter create a new file for each
+  `project_shared` write and tag it `author:<name>`, from the new `memory.author` setting or from
+  `git config user.name`. An edit writes a new file and leaves one constant line in the old one, and a
+  delete leaves the same line, so changes to the same memory on two branches also merge. There
+  `mem_batch_add` saves its items one by one and says what happened to each, a memory is deleted
+  only as a whole, and `mem_dedup_remove` is refused. Day files from before are edited in place, as
+  they were. A teammate runs `mm mem init --scope project_shared` once after cloning, and that run prints the command that
+  indexes the memories already there. A repository without the setup, and the `user` and
+  `project_local` tiers, work as before. See
+  [the guide](docs/guides/team-shared-memory.md) and ADR-0051.
+
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
   `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and
   the other two used `shared:<worktree-name>`. They now ask the server which project the worktree
@@ -65,6 +78,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   that share a project now share its handoffs: resume asks before it acts on a record saved in
   another checkout. A worktree with a registered tier of its own keeps its own project, and
   records already saved under `shared:<worktree-name>` stay there.
+
+- **`mm init` repairs a keyword index that was written with another tokenizer (#3404).** Until now
+  it rebuilt the index only in a run that changed the database or the tokenizer, so a rebuild that
+  was skipped or failed was not retried by running it again. When neither changes, it now reads the
+  store's record of the tokenizers that wrote the index and rebuilds if they are not exactly the
+  one search uses. If `kiwipiepy` is configured but cannot be loaded, such a run leaves the index as
+  it is and says to run init again once it can. A store without a record is left alone, as before.
 
 - **Status says when a store's keyword index was written with another tokenizer (#3404).** Two
   processes that use one store with different `search.tokenizer` settings write two kinds of
@@ -124,6 +144,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   deletes its vectors, and then force re-indexed.
 
 ### Changed
+
+- **`mem_search` shows up to 2,000 characters of each match instead of 500, and the server
+  instructions tell agents to search before they change code.** A longer match now ends with the
+  number of characters left and the `mem_read` call that returns all of it; for a match from
+  another project, whose id `mem_read` does not resolve, it names `output_format="structured"`.
+  This covers the compact and verbose formats of `mem_search` and `mem_agent_search`. Ten long
+  matches come to about 21,000 characters, so pass a smaller `top_k` if your client cuts large
+  responses. In the verbose format, code fences inside a note no longer break the results after it.
 
 - **A question finds the notes that each hold part of its answer when keyword search runs alone.**
   Keyword search returned only the chunks that held every word of a query when there was one, so a
