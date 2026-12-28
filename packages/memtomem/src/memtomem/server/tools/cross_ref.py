@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from memtomem._display import chunk_preview, escaped
 from memtomem.models import Chunk
 from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
@@ -64,10 +65,10 @@ async def mem_link(
 
     await app.storage.add_relation(src_uid, tgt_uid, relation_type)
 
-    src_preview = src.content[:60].replace("\n", " ")
-    tgt_preview = tgt.content[:60].replace("\n", " ")
+    src_preview = chunk_preview(src.content, 60, quote=True)
+    tgt_preview = chunk_preview(tgt.content, 60, quote=True)
     return (
-        f"Linked: {source_id[:8]}... ←({relation_type})→ {target_id[:8]}...\n"
+        f"Linked: {source_id[:8]}... ←({escaped(relation_type)})→ {target_id[:8]}...\n"
         f"  Source: {src_preview}...\n"
         f"  Target: {tgt_preview}..."
     )
@@ -168,11 +169,12 @@ async def mem_related(
 
     lines = [f"Related to {chunk_id[:8]}... ({len(visible)} links):\n"]
     for related_id_text, rel_type, related in visible:
+        rel_type = escaped(rel_type)
         if related is None:
             lines.append(f"  - [{rel_type}] {related_id_text} (deleted)")
             continue
-        preview = related.content[:80].replace("\n", " ")
-        source = format_source_name(related.metadata.source_file)
+        preview = chunk_preview(related.content, 80, quote=True)
+        source = escaped(format_source_name(related.metadata.source_file))
         lines.append(f"  - [{rel_type}] {related_id_text[:8]}... ({source})")
         lines.append(f"    {preview}...")
 
