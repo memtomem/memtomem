@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -172,7 +172,7 @@ def test_real_drag_onto_a_project_header_opens_a_prefilled_modal(page, mm_web_ur
     install_default_stubs(page)
     state = _stub(page)
     _seed_advanced(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
 
     page.drag_and_drop(_CARD, _TARGET)
@@ -209,7 +209,7 @@ def test_cancel_returns_focus_to_the_dragged_card(page, mm_web_url: str) -> None
     install_default_stubs(page)
     _stub(page)
     _seed_advanced(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
 
     page.drag_and_drop(_CARD, _TARGET)
@@ -230,7 +230,7 @@ def test_drag_hover_marks_the_target_and_announces_it(page, mm_web_url: str) -> 
     install_default_stubs(page)
     _stub(page)
     _seed_advanced(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
 
     card = page.locator(_CARD)

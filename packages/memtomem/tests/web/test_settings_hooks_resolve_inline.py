@@ -32,7 +32,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -159,7 +159,7 @@ def test_resolve_ok_removes_conflict_card(page, mm_web_url: str) -> None:
 
     page.route("**/api/context/settings/resolve", _resolve_ok)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     # Cold mount renders one conflict card.
@@ -279,7 +279,7 @@ def test_resolve_aborted_envelope_keeps_card_and_emits_error_toast(page, mm_web_
 
     page.route("**/api/context/settings/resolve", _resolve_aborted)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
     page.wait_for_function(
         "() => document.querySelectorAll('.hooks-sync-conflict').length === 1",
@@ -360,7 +360,7 @@ def test_resolve_http_error_keeps_card_and_emits_error_toast(page, mm_web_url: s
 
     page.route("**/api/context/settings/resolve", _resolve_http_error)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
     page.wait_for_function(
         "() => document.querySelectorAll('.hooks-sync-conflict').length === 1",
@@ -430,7 +430,7 @@ def test_resolve_privacy_refusal_shows_the_localized_hint(page, mm_web_url: str)
         ),
     )
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
     page.wait_for_function(
         "() => document.querySelectorAll('.hooks-sync-conflict').length === 1",
@@ -491,7 +491,7 @@ def test_sync_privacy_refusal_shows_the_localized_hint(
     install_default_stubs(page)
     _stub_sync(page, post_status, post_body)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
     page.locator("#hooks-sync-btn").click()
 

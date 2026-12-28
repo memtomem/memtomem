@@ -20,6 +20,8 @@ from urllib.parse import urlparse
 
 import pytest
 
+from .conftest import goto_after_i18n_init
+
 pytestmark = pytest.mark.browser
 
 
@@ -266,7 +268,7 @@ def test_ui_smoke_matrix(page, mode: str, viewport: tuple[int, int]) -> None:
     _install_smoke_stubs(page, mode)
 
     with _web_server(mode) as base_url:
-        page.goto(base_url, wait_until="domcontentloaded")
+        goto_after_i18n_init(page, base_url, lang="en")
         page.wait_for_selector(".tab-nav .tab-btn", timeout=5_000)
 
         expected_tabs = [
@@ -561,7 +563,7 @@ def test_hash_history_back_forward_keeps_url_tab_and_panel_in_sync(page) -> None
     _install_smoke_stubs(page, "prod")
 
     with _web_server("prod") as base_url:
-        page.goto(f"{base_url}/#search", wait_until="domcontentloaded")
+        goto_after_i18n_init(page, f"{base_url}/#search", lang="en")
         page.wait_for_selector('.tab-btn[data-tab="search"].active')
         page.click('.tab-btn[data-tab="sources"]')
         page.wait_for_selector('.tab-btn[data-tab="sources"].active')
@@ -590,7 +592,7 @@ def test_reset_panel_counts_every_stored_chunk(page) -> None:
     stats_queries: list[str] = []
 
     with _web_server("prod") as base_url:
-        page.goto(f"{base_url}/#settings", wait_until="domcontentloaded")
+        goto_after_i18n_init(page, f"{base_url}/#settings", lang="en")
         page.on(
             "request",
             lambda request: (

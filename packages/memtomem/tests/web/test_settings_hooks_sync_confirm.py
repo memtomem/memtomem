@@ -261,7 +261,7 @@ def test_hooks_sync_confirm_transitions_badge_to_in_sync(page, mm_web_url: str) 
         page, _OUT_OF_SYNC_GET, after_post=_IN_SYNC_GET, post_handler=_post
     )
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
     initial_get_count = get_state["get_count"]
 
@@ -384,7 +384,7 @@ def test_hooks_sync_post_body_carries_allow_host_writes(page, mm_web_url: str) -
 
     _stub_settings_sync(page, _OUT_OF_SYNC_GET, after_post=_IN_SYNC_GET, post_handler=_post)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     page.locator("#hooks-sync-btn").click()
@@ -445,7 +445,7 @@ def test_hooks_sync_scope_drift_aborts_before_host_write(page, mm_web_url: str) 
     # (``?target_scope=user``) is stubbed too, not sent to a real backend.
     page.route("**/api/settings-sync**", _handler)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     # Baseline: project_shared emits no query param, so the snapshot URL is
@@ -489,7 +489,7 @@ def test_hooks_sync_target_label_reflects_project_shared_scope(page, mm_web_url:
     }
     _stub_settings_sync(page, in_sync_project_shared)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     label_el = page.locator("#hooks-sync-status .hooks-status-target")
@@ -529,7 +529,7 @@ def test_hooks_sync_needs_confirmation_surfaces_banner(page, mm_web_url: str) ->
 
     _stub_settings_sync(page, _OUT_OF_SYNC_GET, post_handler=_post)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     page.locator("#hooks-sync-btn").click()
@@ -615,7 +615,7 @@ def test_hooks_sync_runtime_error_not_reported_as_success(page, mm_web_url: str)
 
     _stub_settings_sync(page, _OUT_OF_SYNC_GET, post_handler=_post)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_hooks_sync(page)
 
     page.locator("#hooks-sync-btn").click()

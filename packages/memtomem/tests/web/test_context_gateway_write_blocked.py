@@ -26,7 +26,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -124,7 +124,7 @@ def test_user_tier_keeps_open_family_buttons_live_and_gates_mcp(page, mm_web_url
     """
     install_default_stubs(page)
     _stub_projects_and_skills(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _switch_tier(page, "user")
 
@@ -190,7 +190,7 @@ def test_project_local_tier_uses_project_local_specific_copy(page, mm_web_url: s
     """
     install_default_stubs(page)
     _stub_projects_and_skills(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _switch_tier(page, "project_local")
 
@@ -234,7 +234,7 @@ def test_project_shared_tier_clears_write_blocked_state(page, mm_web_url: str) -
     """
     install_default_stubs(page)
     _stub_projects_and_skills(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _switch_tier(page, "project_local")
 
@@ -291,7 +291,7 @@ def test_blocked_create_click_fires_toast_and_skips_post(page, mm_web_url: str) 
 
     page.route("**/api/context/skills", _on_create)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _switch_tier(page, "project_local")
 
@@ -349,7 +349,7 @@ def test_per_item_edit_and_delete_buttons_follow_tier_gate(page, mm_web_url: str
             ),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _switch_tier(page, "user")
 
@@ -426,7 +426,7 @@ def test_write_blocked_banner_sits_above_runtime_only_banner(page, mm_web_url: s
         "scanned_dirs": ["/srv/cwd/.claude/skills/"],
     }
     _stub_projects_and_skills(page, skills_payload=runtime_only_skills)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _switch_tier(page, "user")
 
@@ -498,7 +498,7 @@ def test_project_local_missing_canonical_remediation_shows_draft_cli_flow(
         "scanned_dirs": ["/srv/cwd/.claude/skills/"],
     }
     _stub_projects_and_skills(page, skills_payload=runtime_only_skills)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _switch_tier(page, "project_local")
 
@@ -524,7 +524,7 @@ def test_langchange_re_translates_write_blocked_tooltips(page, mm_web_url: str) 
     """
     install_default_stubs(page)
     _stub_projects_and_skills(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _switch_tier(page, "project_local")
 
