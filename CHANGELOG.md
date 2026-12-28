@@ -214,6 +214,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The `budget` check of `mm memory doctor` ends the lines of `MEMORY.md` where Claude Code does
+  (#4538).** Blank lines at either end no longer count, so an index of 200 lines followed by blank
+  ones is within the 200-line cap. A Unicode line separator, form feed, vertical tab or lone CR no longer
+  adds a line. The `L` numbers of lines over 200 characters are now those of the other findings,
+  and such a line is measured whole when it holds one of these characters other than CR.
+
 - **`mm memory doctor --fix --apply` no longer removes a pointer after reading its target as another
   path (#4537).** A file target with whitespace at either end, such as `[a](<live.md >)`, was
   checked without it, and one that starts with `~` was looked up in the home directory, so the line
