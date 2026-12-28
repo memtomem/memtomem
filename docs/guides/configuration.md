@@ -803,6 +803,10 @@ index is consistent:
 - `mm web` has no status report. What it writes shows up in the status of your MCP servers, but one
   that only searches with another tokenizer is not reported.
 
+`mm init` rebuilds the index of the active database when that record names another tokenizer, even
+if the run changes no setting. It does so only for the process that runs it: the steps below also
+cover the others.
+
 A rebuild must run on a memtomem release later than 0.8.0: 0.8.0 gives the same reply but neither
 adds the prefix index nor updates the record.
 

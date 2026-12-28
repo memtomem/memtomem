@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
 import tomllib
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
@@ -2522,7 +2524,9 @@ def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
 def _echo_rebuild_after_check(state: dict) -> None:
     """Name the command that rebuilds a skipped keyword index, after the checks.
 
-    Running init again does not: once the tokenizer is saved, it sees no change.
+    Running init again is no substitute: once the tokenizer is saved it sees no
+    change, and then rebuilds only when the store's record shows a mismatch,
+    which a store from before the record does not have.
     ``config show`` comes first because the status command opens the database,
     and creates it if it is missing.
     """
@@ -2537,12 +2541,29 @@ def _echo_rebuild_after_check(state: dict) -> None:
     )
 
 
+def _recorded_fts_tokenizers(db_path: Path) -> frozenset[str] | None:
+    """The tokenizers the store records for its keyword index; ``None`` when unknown.
+
+    Read-only and best effort: any failure is unknown, and unknown never
+    causes a rebuild.
+    """
+    from memtomem.storage.fts_tokenizer_record import read_fts_tokenizers
+    from memtomem.storage.sqlite_helpers import sqlite_file_uri
+
+    try:
+        with closing(sqlite3.connect(sqlite_file_uri(db_path, mode="ro"), uri=True)) as db:
+            return read_fts_tokenizers(db)
+    except (sqlite3.Error, OSError):
+        return None
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
     from memtomem._store_identity import is_non_file_target
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.config import _override_path
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
+    from memtomem.storage.fts_tokenizer import usable_tokenizer
 
     # The rebuild below acts on this snapshot after the vector-reset prompt,
     # which can stay open indefinitely. Another process (``mm config set``, the
@@ -2632,6 +2653,13 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         state.pop("_active_db_tokenizer", None)
         return
 
+    # The saved settings are the ones from before this run, so only the store
+    # can say that an earlier rebuild was skipped or failed, or that another
+    # process wrote with another tokenizer (#3404). Read before config_after,
+    # so the comparison below covers this wait too.
+    unchanged = before == (str(db_path), effective)
+    recorded = _recorded_fts_tokenizers(db_path) if unchanged else None
+
     config_after = _config_file_bytes(_override_path)
     config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
     # Also catch config.d edits/breakage or reset-check failures while waiting:
@@ -2647,8 +2675,22 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         state.pop("_active_db_tokenizer", None)
     else:
         state["_active_db_tokenizer"] = effective
-    if before == (str(db_path), effective):
-        return
+    if unchanged:
+        if config_changed or active_db_lost or recorded is None or recorded == {effective}:
+            return
+        written = " and ".join(sorted(recorded))
+        if usable_tokenizer(effective) != effective:
+            # A rebuild here would replace kiwipiepy rows with fallback rows.
+            click.secho(
+                f"  The keyword (FTS) index was not rebuilt. It was written with {written}, and "
+                f"{effective} cannot be loaded here. "
+                f"{_fts_fallback_recovery_step(state, effective)}",
+                fg="yellow",
+            )
+            return
+        click.echo(
+            f"  The keyword (FTS) index was written with {written}; search uses {effective}."
+        )
 
     if config_changed:
         retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
@@ -4544,7 +4586,8 @@ def _write_config_and_summary(
     _apply_deferred_wizard_writes(state)
     # Reconcile indexes before MCP registration or summary hooks can raise:
     # once ``config.json`` carries the new tokenizer, a retry sees no config
-    # change and would otherwise skip the rebuild permanently (#4089).
+    # change, and a store without a tokenizer record would then never be
+    # rebuilt (#4089).
     if after_config_save is not None:
         after_config_save()
 
