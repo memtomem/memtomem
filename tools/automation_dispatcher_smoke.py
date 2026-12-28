@@ -30,7 +30,8 @@ sys.path.insert(0, {bin!r})
 import quiet_memory
 
 quiet_memory.RECALL_DEADLINE_S = 600.0
-quiet_memory.GIT_DEADLINE_S = 60.0
+quiet_memory.GIT_DEADLINE_S = quiet_memory.LOOK_GIT_DEADLINE_S = 60.0
+quiet_memory.LOOK_DEADLINE_S = 60.0
 quiet_memory.PUBLISH_WAIT_S = quiet_memory.COMMIT_LOCK_WAIT_S = 60.0
 sys.argv[0] = {dispatcher!r}
 runpy.run_path(sys.argv[0], run_name="__main__")

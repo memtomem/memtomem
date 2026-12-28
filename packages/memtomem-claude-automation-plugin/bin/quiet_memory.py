@@ -97,6 +97,8 @@ COMMAND_WAIT_S = 5.0
 INDEX_WAIT_S = 2.0  # for the index, in a command; a hook waits LOCK_WAIT_S
 MAX_COMMITS = 8  # taken from one command, the newest ones
 GIT_DEADLINE_S = 5.0  # for all git calls after one command; the hook itself has 12 seconds
+LOOK_GIT_DEADLINE_S = 0.5  # for reading the uncommitted changes, which a large tree can make slow
+LOOK_DEADLINE_S = 0.03  # for comparing them with the notes, the most changed files first
 
 INDEX_VERSION = "4"
 UNDO_COMMAND = "/memtomem-automation:undo"
@@ -1402,6 +1404,39 @@ def _ready(store: Store) -> sqlite3.Connection:
     return db
 
 
+def _weights(db: sqlite3.Connection, pointed: Dict[str, float]) -> Dict[int, float]:
+    """What a prompt pointed at, by row id."""
+    weights: Dict[int, float] = {}
+    for memory_id, weight in pointed.items():
+        row = db.execute("SELECT id FROM memory WHERE file = ?", (memory_id + ".md",))
+        weights.update((found[0], weight) for found in row)
+    return weights
+
+
+def best_edit(
+    store: Store, edits: List[Dict[str, Any]], seen: Set[str], pointed: Dict[str, float]
+) -> Optional[Dict[str, Any]]:
+    """The one of several edits that a note not yet *seen* fits best, if one fits well enough."""
+    db = _ready(store)
+    db.execute("BEGIN")
+    try:
+        index = _Index(store)
+        weights = _weights(db, pointed)
+        known = {row[0] for row in db.execute("SELECT id, file FROM memory") if row[1][:-3] in seen}
+        until = time.perf_counter() + LOOK_DEADLINE_S
+        best, chosen = EDIT_MIN_SCORE, None
+        for edit in sorted(edits, key=lambda edit: -len(edit["old"])):
+            if time.perf_counter() > until:
+                break
+            for memory, tally in _score_edit(index, edit, weights).items():
+                if tally.score >= best and memory not in known:
+                    best, chosen = tally.score, edit
+        return chosen
+    finally:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+
+
 def recall(
     store: Store,
     *,
@@ -1430,9 +1465,7 @@ def recall(
             matches, order, minimum = _match_prompt(index, prompt)
             weights = _pointed_at(order)
         elif pointed:
-            for memory_id, weight in pointed.items():
-                row = db.execute("SELECT id FROM memory WHERE file = ?", (memory_id + ".md",))
-                weights.update((found[0], weight) for found in row)
+            weights = _weights(db, pointed)
         if edit:
             tallies = _score_edit(index, edit, weights)
         else:
@@ -1636,6 +1669,26 @@ class Session:
         except OSError:
             pass
 
+    # Uncommitted files that were there when a note was shown for them, as hashes, by checkout.
+
+    def looked(self, checkout: str) -> Set[str]:
+        raw = _read_file(os.path.join(self.folder, "looked-" + _digest(checkout)), 1_000_000)
+        return set((raw or "").split())
+
+    def look(self, checkout: str, files: Set[str]) -> None:
+        path = os.path.join(self.folder, "looked-" + _digest(checkout))
+        temporary = f"{path}.{os.getpid()}"
+        try:
+            if not files:
+                os.unlink(path)
+                return
+            os.makedirs(self.folder, mode=0o700, exist_ok=True)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(sorted(files)))
+            os.replace(temporary, path)
+        except OSError:
+            pass
+
     def pointed(self) -> Dict[str, float]:
         try:
             value = json.loads(_read_file(os.path.join(self.folder, "last-prompt"), 65_536) or "{}")
@@ -1783,6 +1836,37 @@ def _git(
     return b"".join(chunks).decode("utf-8", "replace"), not whole.is_set()
 
 
+_DIFF = [
+    "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+    "--src-prefix=a/", "--dst-prefix=b/", "-U0",
+]  # fmt: skip
+
+
+def _diff_files(text: str, cut: bool) -> List[Dict[str, Any]]:
+    """The files of a diff made with _DIFF. The one where a cut diff ends is left out."""
+    files: List[Dict[str, Any]] = []
+    in_hunk = False
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            half = line[11:]
+            files.append(
+                {"path": half[len(half) // 2 + 3 :].strip('"'), "added": [], "removed": []}
+            )
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and files and line[:1] in "+-" and line:
+            files[-1]["added" if line[0] == "+" else "removed"].append(line[1:])
+    return files[:-1] if cut else files
+
+
+def uncommitted(root: str, until: float) -> Optional[List[Dict[str, Any]]]:
+    """What the tracked files of a checkout hold that HEAD does not. None when git did not tell."""
+    arguments = ["-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "diff", *_DIFF]
+    printed = _git(root, [*arguments, "HEAD", "--"], MAX_CODE_CHARS * 6, until)
+    return None if printed is None else _diff_files(*printed)
+
+
 def own_email(directory: str, until: float) -> str:
     """The email git would commit with in this repository, as it works that out itself."""
     printed = _git(directory, ["var", "GIT_COMMITTER_IDENT"], 4096, until)
@@ -1797,9 +1881,8 @@ def read_commit(directory: str, sha: str, until: float) -> Optional[Dict[str, An
     line no longer looks like the secret it may hold.
     """
     arguments = [
-        "-c", "log.showSignature=false", "-c", "core.quotePath=false", "show", "--no-color",
-        "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
-        "-U0", "--format=%H%x00%ct%x00%ae%x00%ce%x00%s%x00%b%x00", sha,
+        "-c", "log.showSignature=false", "-c", "core.quotePath=false", "show", *_DIFF,
+        "--format=%H%x00%ct%x00%ae%x00%ce%x00%s%x00%b%x00", sha,
     ]  # fmt: skip
     printed = _git(directory, arguments, MAX_CODE_CHARS * 6, until)
     if printed is None:
@@ -1808,21 +1891,6 @@ def read_commit(directory: str, sha: str, until: float) -> Optional[Dict[str, An
     parts = raw.split("\0", 6)
     if len(parts) != 7:  # the message itself was cut
         return None
-    files: List[Dict[str, Any]] = []
-    in_hunk = False
-    for line in parts[6].split("\n"):
-        if line.startswith("diff --git "):
-            half = line[11:]
-            files.append(
-                {"path": half[len(half) // 2 + 3 :].strip('"'), "added": [], "removed": []}
-            )
-            in_hunk = False
-        elif line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and files and line[:1] in "+-" and line:
-            files[-1]["added" if line[0] == "+" else "removed"].append(line[1:])
-    if cut and files:
-        files.pop()
     return {
         "sha": parts[0],
         "time": parts[1],
@@ -1830,7 +1898,7 @@ def read_commit(directory: str, sha: str, until: float) -> Optional[Dict[str, An
         "committer": parts[3],
         "subject": parts[4],
         "body": parts[5],
-        "files": files,
+        "files": _diff_files(parts[6], cut),
     }
 
 
@@ -1855,6 +1923,8 @@ def _shown_line(shown: List[Surfaced]) -> str:
     return _safe(f"memtomem showed Claude {first}{more} because {shown[0].why}")
 
 
+# The git commands that compare the files with the last commit themselves.
+_COMPARES = r"\bgit(?:\.exe)?\s[^\n;&|]*?\b(?:status|diff|add|commit)\b"
 _COMMAND = r"/memtomem-automation:(?:memories|undo|restore)\b"
 
 
@@ -1899,17 +1969,20 @@ class Hook:
                     break
                 taken.add(found[0].memory_id)
                 found = []
-        except sqlite3.OperationalError:
-            raise  # locked or not writable: not a damaged file
-        except sqlite3.DatabaseError:
-            self.log("index was damaged; rebuilding it from the Markdown files")
-            store.drop_index()
-            start_sync(store)
+        except sqlite3.DatabaseError as exc:
+            self._damaged(store, exc)
             return
         shown = found[:1] + [item for item in found[1:] if self._claim(item, event)]
         if shown:
             self.context = render(shown)
             self.messages.append(_shown_line(shown))
+
+    def _damaged(self, store: Store, exc: sqlite3.DatabaseError) -> None:
+        if isinstance(exc, sqlite3.OperationalError):
+            raise exc  # locked or not writable: not a damaged file
+        self.log("index was damaged; rebuilding it from the Markdown files")
+        store.drop_index()
+        start_sync(store)
 
     def _claim(self, item: Surfaced, event: str) -> bool:
         record = {"event": event, "why": item.why, "score": round(item.score, 2)}
@@ -1981,8 +2054,65 @@ class Hook:
     def shell(self) -> None:
         tool_input = self.payload.get("tool_input")
         command = tool_input.get("command") if isinstance(tool_input, dict) else None
-        if not isinstance(command, str) or "commit" not in command:
+        if not isinstance(command, str):
             return
+        if "commit" in command:
+            self._commits(command)
+        if re.search(_COMPARES, command):
+            self._look(command)
+
+    def _look(self, command: str) -> None:
+        """Show a note about the uncommitted changes: files are often edited by shell commands.
+
+        One note at most, about the file it fits best. After that, the files changed so far stay
+        quiet until they are committed or put back.
+        """
+        root, project, git_dir = find_project(self.cwd)
+        roots = [root] if git_dir else []
+        for directory in _commit_dirs(command, self.cwd):
+            place, of, git_dir = find_project(directory)
+            if git_dir and of == project:  # not another project's notes
+                roots.append(place)
+        store = self.store(project)
+        try:
+            if not os.path.isdir(store.folder):
+                return
+            until = time.monotonic() + LOOK_GIT_DEADLINE_S
+            for root in dict.fromkeys(reversed(roots)):  # the last one named first
+                files = uncommitted(root, until)
+                if files is None:
+                    return
+                if self._look_at(store, root, files):
+                    return
+        except sqlite3.DatabaseError as exc:
+            self._damaged(store, exc)
+        finally:
+            store.close()
+
+    def _look_at(self, store: Store, root: str, files: List[Dict[str, Any]]) -> bool:
+        changed = {_digest(item["path"]): item for item in files}
+        before = self.session.looked(root)
+        looked = before.intersection(changed)
+        edits = [
+            {
+                "path": item["path"],
+                "old": "\n".join(item["removed"]),
+                "new": "\n".join(item["added"]),
+            }
+            for key, item in changed.items()
+            if key not in looked
+        ]
+        pointed = self.session.pointed()
+        edit = best_edit(store, edits, self.session.seen(), pointed) if edits else None
+        if edit:
+            self._show(store, "PostToolUse", edit=edit, pointed=pointed)
+            looked = set(changed)
+        if looked != before:
+            self.session.look(root, looked)
+        return bool(edit)
+
+    def _commits(self, command: str) -> None:
+        """Save the commits that a command made."""
         spent = self.payload.get("duration_ms")
         # The log keeps whole seconds, and this hook starts a little after the command ended.
         since = int(time.time() - (spent / 1000 if isinstance(spent, (int, float)) else 0)) - 2

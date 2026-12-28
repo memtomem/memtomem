@@ -55,7 +55,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   message gives a reason. Each note is a Markdown file under
   `~/.memtomem/quiet-memory/<project>/`, which `mm search` does not see. While it is on, the
   search on every prompt is replaced by a local lookup that adds nothing unless rare words, names,
-  files or code lines match, and never more than 500 characters. A line tells you what was saved
+  files or code lines match, and never more than 500 characters. Files that Claude changes with a
+  shell command are looked up at its next `git status`, `diff`, `add` or `commit`. A line tells you what was saved
   or shown and why. `/memtomem-automation:memories` lists the notes, `/memtomem-automation:undo`
   takes back the last save, a session's or all of them, and `/memtomem-automation:restore`
   reverses that. It uses no language model and no network. A commit whose message or file names

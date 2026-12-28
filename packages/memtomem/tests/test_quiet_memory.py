@@ -56,7 +56,8 @@ import runpy, sys
 sys.path.insert(0, {str(_PLUGIN / "bin")!r})
 import quiet_memory
 quiet_memory.RECALL_DEADLINE_S = 600.0
-quiet_memory.GIT_DEADLINE_S = 60.0
+quiet_memory.GIT_DEADLINE_S = quiet_memory.LOOK_GIT_DEADLINE_S = 60.0
+quiet_memory.LOOK_DEADLINE_S = 60.0
 quiet_memory.PUBLISH_WAIT_S = quiet_memory.COMMIT_LOCK_WAIT_S = 60.0
 sys.argv = [{str(_DISPATCHER)!r}, sys.argv[1]]
 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -726,7 +727,8 @@ def test_a_commit_that_has_its_note_is_not_read_again(
 ) -> None:
     monkeypatch.setenv("HOME", str(saved.home))
     monkeypatch.setenv("USERPROFILE", str(saved.home))
-    monkeypatch.setattr(qm, "_git", lambda *_: pytest.fail("git was started"))
+    monkeypatch.setattr(qm, "own_email", lambda *_: pytest.fail("the commit was looked at"))
+    monkeypatch.setattr(qm, "read_commit", lambda *_: pytest.fail("the commit was read"))
     call = {"tool_name": "Bash", "tool_input": {"command": "git commit -q"}, "duration_ms": 9000}
     log: list[str] = []
     payload = {"session_id": "s1", "cwd": str(saved.repo), **call}
@@ -874,6 +876,129 @@ def test_editing_the_saved_lines_shows_the_memory(saved: Sandbox) -> None:
     assert _BODY in out["hookSpecificOutput"]["additionalContext"]
     assert out["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
     assert "the edit changes 2 lines it added" in out["systemMessage"]
+
+
+def _shell(box: Sandbox, command: str = "git status", session: str = "s2", **fields: object) -> str:
+    """What a note says that appears after a shell command, or nothing."""
+    out = box.committed(session, command, **fields)
+    return out.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+
+_CHANGED = _CODE.replace("latin-1", "utf-8")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status",
+        "cd src && git diff --stat",
+        "git -C . add -A",
+        "git --no-pager diff\necho done",
+    ],
+)
+def test_a_file_changed_by_a_shell_command_shows_its_note_at_git(
+    saved: Sandbox, command: str
+) -> None:
+    (saved.repo / "src/http_header.py").write_text(_CHANGED, encoding="utf-8")
+    saved.git("add", ".")  # staged or not makes no difference
+    assert _BODY in _shell(saved, command)
+    assert _shell(saved, command) == ""  # once in a session
+    # The session that made the commit knows it.
+    assert _shell(saved, command, session="s1") == ""
+
+
+@pytest.mark.parametrize("command", ["git log -1", "git push; echo status", "ls && echo git"])
+def test_other_commands_do_not_look_at_the_changes(saved: Sandbox, command: str) -> None:
+    (saved.repo / "src/http_header.py").write_text(_CHANGED, encoding="utf-8")
+    assert _shell(saved, command) == ""
+
+
+def test_changes_that_have_nothing_to_do_with_a_note_stay_silent_at_git(saved: Sandbox) -> None:
+    assert _shell(saved) == ""  # nothing changed
+    (saved.repo / "src/http_header.py").write_text(_CODE + "x = 1\n", encoding="utf-8")
+    (saved.repo / "new.py").write_text(_CODE, encoding="utf-8")  # untracked
+    assert _shell(saved) == ""
+
+
+def test_after_a_note_the_changed_files_stay_quiet_until_they_are_committed(box: Sandbox) -> None:
+    for name in ("first", "second"):
+        code = "".join(f"{name}_value_{n} = compute_total({name}_{n})\n" for n in range(4))
+        box.commit(f"{name}.py", code, f"fix: the cause was {name}_value")
+        box.committed()
+        (box.repo / f"{name}.py").write_text("", encoding="utf-8")
+        box.git("stash", "-q")
+    for number in (0, 1):
+        box.git("stash", "apply", "-q", f"stash@{{{number}}}")
+    shown = [_shell(box), _shell(box)]
+    assert sum(f"{name}_value" in shown[0] for name in ("first", "second")) == 1
+    assert shown[1] == ""
+    # Put back and changed again, both are looked at again. One note was shown, one was not.
+    box.git("stash", "-q")
+    assert _shell(box) == ""
+    box.git("stash", "pop", "-q")
+    again = _shell(box)
+    assert again and again != shown[0]
+
+
+def test_the_edit_that_a_note_fits_best_is_chosen_and_the_most_changed_come_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lines = [f"value_{n} = compute_total(first_{n}, second_{n})" for n in range(4)]
+    marks = [qm._fingerprint(line) for line in lines]
+    store = _notes(
+        tmp_path,
+        {"text": "About a", "created": _day(1), "lines": marks[:1], "files": ["a.py"]},
+        {"text": "About b", "created": _day(1), "lines": marks[1:], "files": ["b.py"]},
+    )
+    a = {"path": "a.py", "old": lines[0], "new": ""}
+    b = {"path": "b.py", "old": "\n".join(lines[1:]), "new": ""}
+    other = {"path": "c.py", "old": "x = 1\n" * 200, "new": ""}
+    assert qm.best_edit(store, [a, other, b], set(), {}) is b
+    assert qm.best_edit(store, [a, other, b], {"commit-1"}, {}) is a
+    assert qm.best_edit(store, [other], set(), {}) is None
+    # Out of time after the first one, which is the one with the most replaced text.
+    clock = iter([0.0, 0.0, 0.0, 9.0, 9.0, 9.0])
+    monkeypatch.setattr(qm.time, "perf_counter", lambda: next(clock, 9.0))
+    monkeypatch.setattr(qm._Index, "late", lambda self: False)
+    assert qm.best_edit(store, [a, b], set(), {}) is b
+
+
+def test_changes_in_a_linked_worktree_are_seen_and_another_project_is_not(
+    saved: Sandbox, tmp_path: Path
+) -> None:
+    (linked,) = _worktrees(saved, "linked")
+    other = tmp_path / "other"
+    shutil.copytree(saved.repo, other, ignore=shutil.ignore_patterns("worktrees"))
+    for folder in (linked, other):
+        (folder / "src/http_header.py").write_text(_CHANGED, encoding="utf-8")
+    assert _shell(saved, f"cd '{other}' && git status") == ""
+    assert _shell(saved) == ""
+    assert _BODY in _shell(saved, f"cd '{linked}' && git status")
+
+
+def test_git_that_does_not_answer_or_a_damaged_index_shows_nothing(
+    saved: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (saved.repo / "src/http_header.py").write_text(_CHANGED, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(saved.home))
+    monkeypatch.setenv("USERPROFILE", str(saved.home))
+    call = {"tool_name": "Bash", "tool_input": {"command": "git status"}}
+    payload = {"session_id": "s2", "cwd": str(saved.repo), **call}
+    log: list[str] = []
+    with monkeypatch.context() as patch:
+        patch.setattr(qm, "_git", lambda *_: None)
+        assert qm.handle("PostToolUse", payload, str(saved.data), log.append) == ""
+    assert log == []
+
+    def damaged(*_: object, **__: object) -> None:
+        raise sqlite3.DatabaseError("malformed")
+
+    started: list[object] = []
+    monkeypatch.setattr(qm, "best_edit", damaged)
+    monkeypatch.setattr(qm, "start_sync", started.append)
+    assert qm.handle("PostToolUse", payload, str(saved.data), log.append) == ""
+    assert log == ["index was damaged; rebuilding it from the Markdown files"]
+    assert len(started) == 1
 
 
 def test_the_same_file_alone_is_not_enough(saved: Sandbox) -> None:
