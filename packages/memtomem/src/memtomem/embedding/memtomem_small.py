@@ -102,8 +102,12 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
     Raises ``ValueError`` with a message that holds no local path.
     """
     from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
-    from memtomem.embedding.profiles import pinned_snapshot, verify_pinned_files
-    from memtomem.errors import Mem2MemError
+    from memtomem.embedding.profiles import (
+        ChecksumMismatchError,
+        pinned_snapshot,
+        verify_pinned_files,
+    )
+    from memtomem.errors import ConfigError
 
     if not artifact_path:
         try:
@@ -113,12 +117,11 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
                 MEMTOMEM_SMALL_SHA256,
                 resolve_fastembed_cache_dir(),
             )
-        except (Mem2MemError, ImportError):
+        except (ConfigError, ChecksumMismatchError):
             raise
         except Exception as exc:
-            if type(exc) is ValueError:  # A checksum mismatch. Hub errors are subclasses.
-                raise
-            # Hub, network and file errors can name the cache directory.
+            # Any other text comes from the Hub client, the network or the file system,
+            # and can name the cache directory or a proxy.
             raise ValueError(
                 f"{MEMTOMEM_SMALL_MODEL} could not be loaded from Hugging Face or the model "
                 f"cache ({type(exc).__name__}). Check the network, HF_HUB_OFFLINE and the free "

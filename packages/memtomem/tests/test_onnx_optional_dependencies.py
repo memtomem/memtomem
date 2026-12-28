@@ -62,7 +62,6 @@ def test_missing_optional_module_has_server_environment_guidance(monkeypatch, mo
         ("huggingface_hub", lambda: resolve_tokenizer(E5_TOKENIZER)),
         ("huggingface_hub", e5_snapshot),
         ("huggingface_hub", minilm_snapshot),
-        ("huggingface_hub", lambda: resolve_tokenizer(MEMTOMEM_SMALL_TOKENIZER)),
         ("tokenizers", lambda: _tokenizer("unrelated-missing-tokenizer.json", 0, 0)),
     ],
 )

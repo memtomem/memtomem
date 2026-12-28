@@ -119,13 +119,17 @@ def is_minilm(model: str) -> bool:
     return model.lower() in ("all-minilm-l6-v2", MINILM_MODEL.lower())
 
 
+class ChecksumMismatchError(ValueError):
+    """A pinned file has other contents. The message holds no path."""
+
+
 # Sized for every pinned snapshot in one process: E5, MiniLM and EmbeddingGemma 2
 # check five files each, memtomem's own model two.
 @lru_cache(maxsize=32)
 def _verify_file(path: Path, mtime: int, size: int, expected: str) -> None:
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-            raise ValueError("Pinned model artifact checksum mismatch")
+            raise ChecksumMismatchError("Pinned model artifact checksum mismatch")
 
 
 def verify_pinned_files(root: Path, pins: Mapping[str, str]) -> None:

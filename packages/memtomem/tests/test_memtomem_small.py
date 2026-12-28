@@ -204,24 +204,25 @@ def test_without_a_directory_the_files_are_downloaded_and_checked(
         small.memtomem_small_snapshot("")
 
 
-@pytest.mark.parametrize("failure", [OSError, FileNotFoundError, ConnectionError, RuntimeError])
+@pytest.mark.parametrize("failure", [OSError, FileNotFoundError, ValueError, ImportError])
 async def test_a_failed_download_says_what_to_do_and_shows_no_path(
     tmp_path, monkeypatch, failure: type[Exception]
 ) -> None:
     def fail(*_: Any) -> Path:
         raise failure(f"{tmp_path}/models--x/snapshots/y/tokenizer.json")
 
+    monkeypatch.setenv("MEMTOMEM_FASTEMBED_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(profiles, "pinned_snapshot", fail)
     monkeypatch.setattr("onnxruntime.__version__", "1.24.4")
     with pytest.raises(ValueError, match="embedding.onnx_artifact_path") as refused:
         profiles.resolve_tokenizer(small.MEMTOMEM_SMALL_TOKENIZER)
     assert failure.__name__ in str(refused.value) and str(tmp_path) not in str(refused.value)
+    assert type(refused.value.__cause__) is failure
 
     embedder = _embedder("")
     with pytest.raises(EmbeddingError) as unloaded:
         await embedder.embed_query("alpha")
-    assert "embedding.onnx_artifact_path" in (unloaded.value.public_message or "")
-    assert str(tmp_path) not in f"{unloaded.value}{embedder._load_error}"
+    assert unloaded.value.public_message == embedder._load_error == str(refused.value)
     await embedder.close()
 
 
@@ -293,7 +294,7 @@ def test_chunks_are_budgeted_with_its_own_tokenizer(model_dir: Path) -> None:
         validate_budget_configuration(config)
 
 
-def test_startup_without_a_directory_counts_with_the_published_tokenizer(
+def test_startup_without_a_directory_asks_for_the_published_files(
     model_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from memtomem.chunking.bounded import validate_budget_configuration
