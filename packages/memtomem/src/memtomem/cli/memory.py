@@ -10,6 +10,7 @@ from typing import get_args
 
 import click
 
+from memtomem._display import chunk_preview, escaped
 from memtomem._settlement import settle_thread_write
 from memtomem.cli._errors import exit_json_failure, raise_cli_error
 from memtomem.cli._prompts import confirm as _confirm
@@ -782,10 +783,10 @@ async def _recall(
             click.echo(f"{'Source':<40}{'Created':<18}{'Validity':<26}{'Content'}")
             click.echo("-" * 100)
             for c in chunks:
-                src = str(c.metadata.source_file)
+                src = escaped(str(c.metadata.source_file))
                 if len(src) > 38:
                     src = "..." + src[-35:]
-                snippet = c.content[:40].replace("\n", " ")
+                snippet = chunk_preview(c.content, 40)
                 vw = _render_validity_window(c.metadata.valid_from_unix, c.metadata.valid_to_unix)
                 click.echo(
                     f"{src:<40}{c.created_at.strftime('%Y-%m-%d %H:%M'):<18}{vw:<26}{snippet}"
@@ -794,9 +795,9 @@ async def _recall(
             click.echo(f"{'Source':<40}{'Created':<25}{'Content'}")
             click.echo("-" * 80)
             for c in chunks:
-                src = str(c.metadata.source_file)
+                src = escaped(str(c.metadata.source_file))
                 if len(src) > 38:
                     src = "..." + src[-35:]
-                snippet = c.content[:40].replace("\n", " ")
+                snippet = chunk_preview(c.content, 40)
                 click.echo(f"{src:<40}{c.created_at.strftime('%Y-%m-%d %H:%M'):<25}{snippet}")
         click.echo(f"\n{len(chunks)} chunk(s)")
