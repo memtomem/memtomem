@@ -25,7 +25,7 @@ MEMTOMEM_SMALL_HUB_REVISION: str | None = None
 # SHA-256 of both files. They are part of the embedding policy, so new weights never
 # share an index with vectors of the old ones.
 MEMTOMEM_SMALL_SHA256 = {
-    "model.onnx": "f1d8be3aa3b736de20529a10a8db037973e12c07fbe1d2509c572b5d9e0c48fb",
+    "model.onnx": "ca033462b8286f5eb49ee32b2f35bb2a43df848a4644162df7b502977dce1511",
     "tokenizer.json": "9fb762c62954d937fcdaf57b659ba188c7a8a55073b91792f42b82d2821e5cbe",  # gitleaks:allow
 }
 # The graph uses 8-bit ``MatMulNBits``. Measured on arm64: 1.21 and older cannot open
