@@ -13,8 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from memtomem.embedding.aliases import resolve_embedder_id
-from memtomem.embedding.fastembed_cache import fastembed_offline
-from memtomem.embedding.hub_telemetry import hub_telemetry_off
 
 EMBEDDINGGEMMA2_MODEL = "onnx-community/embeddinggemma-2-ONNX"
 EMBEDDINGGEMMA2_REVISION = "daa72c51243991dfcaf9f9137d2c573d8f7790c0"
@@ -71,42 +69,11 @@ def embeddinggemma2_policy() -> str:
 
 def embeddinggemma2_snapshot(cache_dir: Path) -> Path:
     """The pinned snapshot, from the cache when it is complete, else downloaded."""
-    from memtomem.embedding.hub_locks import prepare_hub_locks
+    from memtomem.embedding.profiles import pinned_snapshot
 
-    prepare_hub_locks(cache_dir)
-    with hub_telemetry_off():
-        try:
-            return _verified_snapshot(cache_dir, local_files_only=True)
-        except FileNotFoundError:
-            # A Hub cache miss, or a file missing from a partial snapshot.
-            if fastembed_offline():
-                raise
-        return _verified_snapshot(cache_dir, local_files_only=False)
-
-
-def _verified_snapshot(cache_dir: Path, *, local_files_only: bool) -> Path:
-    from huggingface_hub import snapshot_download
-
-    from memtomem.embedding.profiles import _verify_file
-
-    files = list(EMBEDDINGGEMMA2_SHA256)
-    if not local_files_only:
-        # Keep the model card and any licensing material with the weights.
-        files.extend(("README.md", "LICENSE*", "NOTICE*"))
-    snapshot = Path(
-        snapshot_download(
-            EMBEDDINGGEMMA2_MODEL,
-            revision=EMBEDDINGGEMMA2_REVISION,
-            cache_dir=str(cache_dir),
-            allow_patterns=files,
-            local_files_only=local_files_only,
-        )
+    return pinned_snapshot(
+        EMBEDDINGGEMMA2_MODEL, EMBEDDINGGEMMA2_REVISION, EMBEDDINGGEMMA2_SHA256, cache_dir
     )
-    for name, expected in EMBEDDINGGEMMA2_SHA256.items():
-        path = snapshot / name
-        stat = path.stat()
-        _verify_file(path, stat.st_mtime_ns, stat.st_size, expected)
-    return snapshot
 
 
 @lru_cache(maxsize=1)

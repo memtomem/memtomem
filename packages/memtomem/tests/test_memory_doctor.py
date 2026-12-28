@@ -45,6 +45,7 @@ from memtomem.cli.memory_doctor_cmd import (
     _REINDEX_TAG_NOTE,
     _apply_fix,
     _gather_reports,
+    _index_lines,
     _missing_target_entries,
     _partition_candidates,
     _splice_lines,
@@ -68,6 +69,13 @@ def _fail_the_open(monkeypatch, path: Path, error: OSError) -> None:
         return real_open(target, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", opening)
+
+
+# Where ``str.splitlines`` ends a line and the Markdown parser does not (#4469).
+_NON_BREAKING_SEPARATORS = [
+    pytest.param(chr(cp), id=f"U+{cp:04X}")
+    for cp in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029)
+]
 
 
 # ── Pure: parser ────────────────────────────────────────────────────
@@ -104,7 +112,7 @@ class TestParser:
 
     def test_crlf_line_numbers_stay_aligned(self):
         # Entry line numbers come from markdown-it's source maps, but --fix
-        # splices by `splitlines(keepends=True)` index. The two counters agree
+        # splices by `_index_lines(keepends=True)` index. The two counters agree
         # on CRLF only because both treat \r\n as one break — if they ever
         # diverged, every splice on a Windows-authored index would cut the
         # wrong line, and TestSpliceRoundTrip can't see it (it's handed line
@@ -118,6 +126,25 @@ class TestParser:
             (3, "b.md"),
         ]
         assert parsed.entries[1].raw == "- [Dead](gone.md) — y"  # terminator-stripped
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    def test_a_separator_the_parser_reads_through_moves_no_line(self, sep):
+        head, dead = f"head{sep}er", f"- [Dead](gone.md) — y{sep}z"
+        parsed = parse_memory_index(f"{head}\n\n- [A](a.md) — x\n{dead}\nprose\n")
+        assert [(e.line_no, e.raw) for e in parsed.entries] == [(3, "- [A](a.md) — x"), (4, dead)]
+        assert parsed.other_lines == ((1, head), (2, ""), (5, "prose"))
+
+    def test_every_ending_the_parser_counts_ends_a_line(self):
+        # A lone \r is one of them, so ``split_source_lines`` would not do here.
+        text = "# h\r\r\n\n- [A](a.md)\r- [B](b.md)\r\n- [C](c.md)\n- [D](d.md)"
+        parsed = parse_memory_index(text)
+        assert [(e.line_no, e.raw) for e in parsed.entries] == [
+            (4, "- [A](a.md)"),
+            (5, "- [B](b.md)"),
+            (6, "- [C](c.md)"),
+            (7, "- [D](d.md)"),
+        ]
+        assert parsed.other_lines == ((1, "# h"), (2, ""), (3, ""))
 
     def test_every_link_on_a_line_is_an_entry(self):
         # #1757 defect 1/2: a line-anchored, match-once parser saw only ``a``,
@@ -202,6 +229,15 @@ class TestDeceivingLines:
         ("- [Live](live.md?view=1)", "query string may not be part of the filename"),
         ("- [Live](live%2Emd)", "percent-escape may not be part of the filename"),
         ("- [Live](urn:live.md)", "a scheme that is neither a url nor a path"),
+        ("- [Live](< live.md>)", "leading space"),
+        ("- [Live](<live.md >)", "trailing space"),
+        ("- [Live](< live.md#s>)", "leading space before a section"),
+        ("- [Live](&#32;live.md)", "leading space as an entity"),
+        ("- [Live](&#9;live.md)", "leading tab as an entity"),
+        ("- [Live](live.md&nbsp;)", "trailing no-break space as an entity"),
+        ("- [Live](live.md&#10;)", "trailing newline as an entity"),
+        ("- [Live](~/live.md)", "home directory to a shell"),
+        ("- [Live](~draft.md)", "a user's home directory to a shell"),
     ]
 
     @pytest.mark.parametrize("line,why", WONT_GUESS, ids=[w for _, w in WONT_GUESS])
@@ -210,6 +246,20 @@ class TestDeceivingLines:
         parsed = parse_memory_index(line + "\n")
         assert parsed.entries[0].unreadable is True, why
         assert parsed.ambiguous_lines == frozenset({1}), why
+
+    @pytest.mark.parametrize(
+        "destination,target",
+        [
+            (" live.md ", "live.md"),  # link syntax, not part of the destination
+            ("<live.md>", "live.md"),
+            ("live.md 'title '", "live.md"),
+            ("a~b.md", "a~b.md"),
+            ("./~draft.md", "./~draft.md"),
+        ],
+    )
+    def test_a_plain_destination_stays_readable(self, destination, target):
+        (entry,) = parse_memory_index(f"- [A]({destination})\n").entries
+        assert (entry.target, entry.unreadable) == (target, False)
 
     def test_doubt_about_one_target_does_not_cover_for_its_neighbour(self):
         """Readability is per entry; only the refusal to delete is per line.
@@ -845,6 +895,28 @@ class TestClassifyLink:
         inner = tmp_path / "memory"
         inner.mkdir()
         assert classify_link("/etc/hosts", root=inner, source_dir=inner) == "outside_root"
+
+    @pytest.mark.parametrize("target", ["~/a.md", "~no-such-user/a.md", "~draft.md", "./~draft.md"])
+    def test_a_tilde_is_a_plain_character(self, tmp_path, monkeypatch, target):
+        from helpers import set_home
+
+        set_home(monkeypatch, tmp_path)
+        (tmp_path / "a.md").write_text("x", encoding="utf-8")
+        root = tmp_path / "memory"
+        root.mkdir()
+        assert classify_link(target, root=root, source_dir=root) == "missing_target"
+        (root / target).parent.mkdir(exist_ok=True)
+        (root / target).write_text("x", encoding="utf-8")
+        assert classify_link(target, root=root, source_dir=root) == "ok"
+
+    @pytest.mark.parametrize(
+        "target,expected",
+        [(" ", "anchor"), (" #s", "anchor"), (" https://example.com/x", "url")],
+    )
+    def test_edge_whitespace_does_not_hide_an_anchor_or_url(self, tmp_path, target, expected):
+        (entry,) = parse_memory_index(f"- [A](<{target}>)\n").entries
+        assert not entry.unreadable
+        assert classify_link(entry.target, root=tmp_path, source_dir=tmp_path) == expected
 
     def test_url_not_a_file(self, tmp_path):
         assert classify_link("https://example.com/x", root=tmp_path, source_dir=tmp_path) == "url"
@@ -1545,6 +1617,25 @@ async def test_unread_pointer_is_reported_beside_a_good_link(tmp_path, monkeypat
     assert "[B](b.md" in by["ambiguous_index_line"].items[0]
 
 
+@pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+def test_an_unread_pointer_is_quoted_from_its_own_line(tmp_path, monkeypatch, sep):
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-quoted" / "memory"
+    _write(mem_dir / "a.md", "# a\n")
+    _write(mem_dir / "MEMORY.md", f"head{sep}er\n\n- [A](a.md) — x\n- [B](b.md\n")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "quoted.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
+
+    assert by["ambiguous_index_line"].items == ["L4 [unreadable link syntax] - [B](b.md"]
+
+
 @pytest.mark.asyncio
 async def test_unresolvable_target_feeds_neither_conclusion(tmp_path, monkeypatch):
     """A destination we won't resolve is reported, and used for nothing else.
@@ -1577,6 +1668,57 @@ async def test_unresolvable_target_feeds_neither_conclusion(tmp_path, monkeypatc
     assert "broken_link" not in by  # never guessed dead
     assert by["index_orphan"].items == ["live.md"]  # nor guessed listed
     assert not any(f.severity == "error" for f in report.findings)
+
+
+@pytest.mark.parametrize(
+    "destination,shown",
+    [
+        ("<live.md >", "'live.md '"),
+        ("live.md&#10;", r"'live.md\n'"),
+        ("live.md&nbsp;", r"'live.md\xa0'"),
+        ("li&#10;ve.md", r"'li\nve.md'"),
+        ("~live.md", "~live.md"),
+        ("<li ve.md>", "li ve.md"),
+    ],
+)
+def test_an_unreadable_target_is_shown_as_it_was_given(tmp_path, monkeypatch, destination, shown):
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-shown" / "memory"
+    _write(mem_dir / "live.md", "# real\n")
+    _write(mem_dir / "MEMORY.md", f"- [Live]({destination}) — x\n")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "shown.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
+
+    assert by["ambiguous_index_line"].items == [f"L1 [unreadable target] {shown}"]
+    assert "broken_link" not in by
+    assert by["index_orphan"].items == ["live.md"]
+
+
+def test_a_wikilink_that_starts_with_a_tilde_is_a_name_in_the_memory_dir(tmp_path, monkeypatch):
+    # It ended the report with a traceback: ``~draft.md`` was read as a user's home.
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-tilde" / "memory"
+    _write(mem_dir / "a.md", "# a\n")
+    _write(mem_dir / "~draft.md", "# d\n")
+    _write(mem_dir / "MEMORY.md", "- [A](a.md) — [[~draft]] [[~gone]]\n")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "tilde.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
+
+    assert by["dangling_wikilink"].items == ["L1 [missing_target] [[~gone]] → ~gone.md"]
 
 
 @pytest.mark.asyncio
@@ -3877,6 +4019,8 @@ class TestSpliceRoundTrip:
             "- [A](a.md)\r\n- [B](b.md)\r\n- [C](c.md)",  # CRLF, no trailing
             "",  # empty file
             "\n\n",  # blank lines only
+            "a\r\r\n\n\rb\nc\r\n \t",  # mixed endings, whitespace-only tail
+            "a\u2028b\x85\n\x0c",  # separators that end no line
         ],
     )
     def test_no_removal_is_byte_identity(self, text):
@@ -3903,6 +4047,12 @@ class TestSpliceRoundTrip:
     def test_remove_first_of_no_trailing(self):
         text = "- [A](a.md)\n- [B](b.md)"
         assert _splice_lines(text, {1}) == "- [B](b.md)"
+
+    def test_mixed_endings_are_split_where_the_parser_does(self):
+        text = "a\r\r\n\n\rb\nc\r\n \t"
+        kept = ["a\r", "\r\n", "\n", "\r", "b\n", "c\r\n", " \t"]
+        assert _index_lines(text, keepends=True) == kept
+        assert _index_lines(text) == ["a", "", "", "", "b", "c", " \t"]
 
 
 # ── Tier 2: missing_target-only subtractive guard (ADR-0020 §1) ───────
@@ -3992,6 +4142,48 @@ class TestApplyFix:
         for keep in ("# TOC", "exists.md", "etc/passwd", "https://x.com"):
             assert keep in out
 
+    # Nothing named ``live.md`` exists, so these fail wherever the OS cannot
+    # hold the odd name itself (Windows drops a trailing space).
+    @pytest.mark.parametrize(
+        "destination",
+        [
+            "< live.md>",
+            "<live.md >",
+            "< live.md#s>",
+            "&#32;live.md",
+            "&#9;live.md",
+            "live.md&nbsp;",
+            "live.md&#10;",
+            "~/mem/live.md",
+            "~live.md",
+        ],
+    )
+    def test_a_target_read_as_another_path_removes_nothing(
+        self, tmp_path, monkeypatch, destination
+    ):
+        # #4537: the path probed was not the one the link names.
+        from helpers import set_home
+
+        set_home(monkeypatch, tmp_path)
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        spared = f"- [Live]({destination}) — keep\n"
+        text = f"{spared}- [Dead]( gone.md ) — drop\n"
+        index.write_bytes(text.encode("utf-8"))
+        removed, skipped = _apply_fix(index, root, _analysis(text, root))
+        assert removed == [(2, "- [Dead]( gone.md ) — drop")]
+        assert skipped == []
+        assert index.read_bytes() == spared.encode("utf-8")
+
+    @pytest.mark.parametrize("destination", [" gone.md ", "<gone.md>", "./~gone.md"])
+    def test_a_dead_plain_destination_is_still_removed(self, tmp_path, destination):
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        text = f"- [Dead]({destination}) — drop\n"
+        index.write_bytes(text.encode("utf-8"))
+        assert _apply_fix(index, root, _analysis(text, root)) == ([(1, text[:-1])], [])
+        assert index.read_bytes() == b""
+
     def test_crlf_survivors_preserved(self, tmp_path):
         root = self._setup(tmp_path)
         index = root / "MEMORY.md"
@@ -4001,6 +4193,33 @@ class TestApplyFix:
         raw = index.read_bytes()
         # Survivor keeps CRLF; the dropped line is gone; no LF normalization.
         assert raw == b"- [Ok](exists.md) \xe2\x80\x94 keep\r\n"
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    @pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"], ids=["LF", "CRLF", "CR"])
+    def test_a_separator_above_or_in_the_dead_line_moves_no_removal(self, tmp_path, sep, eol):
+        # #4469: the live pointer went and the dead one stayed.
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        dead = f"- [Dead](gone.md) — b{sep}c"
+        before = f"head{sep}er{eol}{eol}- [Ok](exists.md) — a{eol}"
+        after = f"- [Ok](exists.md) — d{sep}{eol}tail{sep}"
+        text = f"{before}{dead}{eol}{after}"
+        index.write_bytes(text.encode("utf-8"))
+        assert _apply_fix(index, root, _analysis(text, root)) == ([(4, dead)], [])
+        assert index.read_bytes() == (before + after).encode("utf-8")
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    def test_an_edit_after_a_separator_spares_the_line(self, tmp_path, sep):
+        # The guard compares whole lines, so an edit past the separator counts.
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        snapshot = _analysis(f"- [Dead](gone.md) — a{sep}old\n", root)
+        fresh = f"- [Dead](gone.md) — a{sep}NEW"
+        index.write_bytes(f"{fresh}\n".encode("utf-8"))
+        removed, skipped = _apply_fix(index, root, snapshot)
+        assert removed == []
+        assert [(n, raw) for n, raw, _ in skipped] == [(1, fresh)]
+        assert index.read_bytes() == f"{fresh}\n".encode("utf-8")
 
     def test_no_trailing_newline_preserved(self, tmp_path):
         root = self._setup(tmp_path)
@@ -4402,6 +4621,23 @@ class TestFixCli:
         assert "Removed" in result.output
         out = (mem_dir / "MEMORY.md").read_text(encoding="utf-8")
         assert out == "- [Ok](exists.md) — keep\n"
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    def test_a_separator_in_the_index_does_not_change_which_line_goes(
+        self, tmp_path, monkeypatch, sep
+    ):
+        config, mem_dir = _fix_env(tmp_path, monkeypatch, body="")
+        self._patch_loader(monkeypatch, config)
+        index = mem_dir / "MEMORY.md"
+        kept = f"head{sep}er\n\n- [Ok](exists.md) — keep\n"
+        _write(index, f"{kept}- [Dead](gone.md) — drop\n")
+
+        for args in ([], ["--apply"]):
+            result = CliRunner().invoke(cli, ["memory", "doctor", "--fix", "--json", *args])
+            assert json.loads(result.output)["files"][0]["removed"] == [
+                {"line": 4, "text": "- [Dead](gone.md) — drop"}
+            ]
+        assert index.read_bytes() == kept.encode("utf-8")
 
     def test_apply_without_fix_errors(self, tmp_path, monkeypatch):
         config, _ = _fix_env(tmp_path, monkeypatch, body=self._BODY)

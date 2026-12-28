@@ -113,10 +113,10 @@ Checks (per configured ``memory_dir``):
   not list. Distinct from ``db_coverage``: "not in the TOC" ≠ "not indexed".
 * **ambiguous_index_line** — a pointer line naming something we won't resolve
   on a guess: a link target that isn't a plain relative path (it carries a
-  query, a percent-escape, a scheme or a space), link syntax that resolved to
-  no link at all, or a wholly-bracketed link label the raw source cannot
-  attribute (a same-named genuine wikilink and escaped pointer sharing a
-  line, #1774). Left unclassified rather than guessed at, so the line is
+  query, a percent-escape, a scheme or whitespace, or starts with ``~``),
+  link syntax that resolved to no link at all, or a wholly-bracketed link
+  label the raw source cannot attribute (a same-named genuine wikilink and
+  escaped pointer sharing a line, #1774). Left unclassified rather than guessed at, so the line is
   reported for a human instead of being link-checked, counted as listed, or
   offered to ``--fix``.
 * **budget** — the index file exceeds its UTF-16-unit / line / per-line-char budget
@@ -277,9 +277,9 @@ class IndexEntry:
 class ParsedIndex:
     """Parsed index file: pointer entries plus every other (preserved) line.
 
-    ``other_lines`` keeps prose / comments / blanks verbatim with their line
-    numbers so a future write phase can round-trip the file; Tier 1 only reads
-    them for the budget measurement.
+    ``other_lines`` keeps prose / comments / blanks with their line numbers,
+    without their terminators, so the file cannot be rebuilt from them
+    (:func:`_splice_lines`).
 
     ``unresolved_syntax_lines`` holds the 1-based numbers of lines that meant a
     pointer the parser could not resolve to a link (an unclosed ``[B](b.md``).
@@ -339,9 +339,11 @@ _UNRESOLVED_LINK_SYNTAX_RE = re.compile(r"(?<!\])\]\(")
 # willing to treat as a filename. A destination carrying URI machinery (``?``
 # query, ``%`` escape, ``:`` scheme) may name a different file than its literal
 # text does, and the index convention is plain relative filenames anyway, so
-# anything else is left for a human rather than resolved on a guess. ``url`` and
-# ``anchor`` targets never reach this test — they are not path-resolved.
-_PLAIN_RELATIVE_TARGET_RE = re.compile(r"^[^\s?%:]+$")
+# anything else is left for a human rather than resolved on a guess. A leading
+# ``~`` is a home directory to a shell and a plain character to Markdown.
+# ``url`` and ``anchor`` targets never reach this test — they are not
+# path-resolved. For ``fullmatch``: ``$`` would let a final newline through.
+_PLAIN_RELATIVE_TARGET_RE = re.compile(r"(?!~)[^\s?%:]+")
 
 # A link label that is itself a whole ``[[wikilink]]``. CommonMark has no
 # wikilinks, so it reads ``[[note]](미커밋)`` as an ordinary link — label
@@ -740,6 +742,24 @@ def _own_inlines(body: list[Token]) -> list[Token]:
     return inlines
 
 
+# What markdown-it ends a source line at: its normalize step folds these to
+# ``\n`` and the source map counts nothing else.
+_INDEX_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+")
+
+
+def _index_lines(text: str, *, keepends: bool = False) -> list[str]:
+    """Split *text* into the lines a parser ``line_no`` counts.
+
+    ``str.splitlines`` also ends a line at U+2028, U+0085, ``\\x0c`` and five
+    other characters, so after one of those every number named an earlier line,
+    and ``--fix --apply`` removed a live pointer (#4469).
+    ``chunking.base.split_source_lines`` does not fit either: it does not end a
+    line at a lone ``\\r``, which the parser does.
+    """
+    lines = _INDEX_LINE_RE.findall(text)
+    return lines if keepends else [line.rstrip("\r\n") for line in lines]
+
+
 def _item_is_one_line(body: list[Token], inline: Token) -> bool:
     """Whether a list item is exactly the one line its pointer sits on.
 
@@ -762,11 +782,22 @@ def _item_is_one_line(body: list[Token], inline: Token) -> bool:
 
 
 def _target_is_unreadable(target: str) -> bool:
-    """Whether *target* will be path-resolved but may not be the path it reads as."""
+    """Whether *target* will be path-resolved but may not be the path it reads as.
+
+    *target* is what the parser gave. Whitespace at its edges is part of the name
+    there (``<live.md >``), so it is only ignored to tell an anchor or a url:
+    without it another path was probed, and ``--fix`` removed a live pointer
+    (#4537).
+    """
     t = target.strip()
     if not t or t.startswith("#") or _is_url(t):
         return False  # anchor / url — never resolved against the filesystem
-    return not _PLAIN_RELATIVE_TARGET_RE.match(t)
+    return _PLAIN_RELATIVE_TARGET_RE.fullmatch(target) is None
+
+
+def _shown_target(target: str) -> str:
+    """*target* for a report item, quoted when printing it would hide or break something."""
+    return target if target == target.strip() and target.isprintable() else repr(target)
 
 
 def parse_memory_index(text: str) -> ParsedIndex:
@@ -784,7 +815,7 @@ def parse_memory_index(text: str) -> ParsedIndex:
     line ``--fix`` splices by (ADR-0020 §2), and reference definitions resolve
     because the document is read as one.
     """
-    lines = text.splitlines()
+    lines = _index_lines(text)
     entries: list[IndexEntry] = []
     unresolved_syntax: set[int] = set()
     multiline: set[int] = set()
@@ -817,7 +848,7 @@ def parse_memory_index(text: str) -> ParsedIndex:
                 IndexEntry(
                     line_no=line_no,
                     title=title,
-                    target=target.strip(),
+                    target=target,
                     raw=lines[line_no - 1],
                     # Target-shape doubt wins the wording when both hold: a
                     # target we can't resolve is the stronger claim, and
@@ -916,7 +947,9 @@ def _classify_link(target: str, *, root: Path, source_dir: Path) -> tuple[LinkCl
     path_part = t.split("#", 1)[0]  # strip ``file.md#section`` anchor suffix
     if not path_part:
         return "anchor", None
-    raw = Path(path_part).expanduser()
+    # Not ``expanduser``: a name is relative to the memory dir, and it raises for
+    # ``~name`` when there is no such user, which ended the whole report.
+    raw = Path(path_part)
     base = raw if raw.is_absolute() else (source_dir / raw)
     # A refusal is looked for on the target as written, which the OS follows
     # itself: the non-strict resolution below drops a component it cannot
@@ -2515,7 +2548,9 @@ def _analyze_index_file(
     listed_norm: set[str] = set()
     for entry in parsed.entries:
         if entry.unreadable:
-            ambiguous_items.append(f"L{entry.line_no} [{entry.unreadable_reason}] {entry.target}")
+            ambiguous_items.append(
+                f"L{entry.line_no} [{entry.unreadable_reason}] {_shown_target(entry.target)}"
+            )
             ambiguous_line_nos.add(entry.line_no)
             continue
         cls, error = _classify_link(entry.target, root=root, source_dir=root)
@@ -2535,7 +2570,7 @@ def _analyze_index_file(
     # beside a live ``[A](a.md)`` is the same pointer-hiding-behind-its-company
     # shape as above, and the line yields no --fix candidate to surface it
     # either.
-    raw_lines = text.splitlines()
+    raw_lines = _index_lines(text)
     for line_no in sorted(parsed.unresolved_syntax_lines):
         ambiguous_items.append(f"L{line_no} [unreadable link syntax] {raw_lines[line_no - 1]}")
         ambiguous_line_nos.add(line_no)
@@ -2557,9 +2592,10 @@ def _analyze_index_file(
                 summary=(
                     f"{len(ambiguous_line_nos)} line(s) in {index_file_name} name a target this "
                     "command will not resolve on a guess (it carries a query, percent-escape, "
-                    "scheme or space), hold link syntax that resolved to no link, or carry a "
-                    "wikilink-shaped label the raw source cannot attribute — they are "
-                    "neither link-checked nor counted as listed, and --fix will not touch them; "
+                    "scheme or whitespace, or starts with ~), hold link syntax that resolved to "
+                    "no link, or carry a wikilink-shaped label the raw source cannot attribute "
+                    "— those links are neither checked nor counted as listed, and --fix will "
+                    "not touch their lines; "
                     "rewrite the target as a plain relative filename, or rename the wholly "
                     "bracketed label if the link is a pointer (un-escaping it makes it a "
                     "wikilink instead)"
@@ -3092,16 +3128,16 @@ def _splice_lines(original_text: str, remove_line_nos: set[int]) -> str:
     """Return *original_text* with the given 1-based lines removed, byte-exact.
 
     ADR-0020 §2: every surviving line keeps its exact end-of-line terminator
-    (LF vs CRLF) and the file's trailing-newline state is untouched. The
-    mechanism is a *splice* of the original text — ``splitlines(keepends=True)``
-    has the same 1-based line indexing as the parser's terminator-stripped
-    ``splitlines()``, so a parser ``line_no`` maps directly to an index here —
-    NOT a reconstruction from ``IndexEntry.raw`` / ``other_lines`` (which are
-    terminator-stripped and could not round-trip CRLF or the EOF newline).
+    (LF vs CRLF), so the file ends as its last surviving line did. The
+    mechanism is a *splice* of the original text — :func:`_index_lines` ends a
+    line where the parser does, so a parser ``line_no`` maps directly to an
+    index here — NOT a reconstruction from ``IndexEntry.raw`` / ``other_lines``
+    (which are terminator-stripped and could not round-trip CRLF or the EOF
+    newline).
     """
     return "".join(
         line
-        for i, line in enumerate(original_text.splitlines(keepends=True), start=1)
+        for i, line in enumerate(_index_lines(original_text, keepends=True), start=1)
         if i not in remove_line_nos
     )
 
