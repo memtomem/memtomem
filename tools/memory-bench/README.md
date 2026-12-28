@@ -144,6 +144,14 @@ the held-out repositories.
 - **Too few tasks:** with fewer than 20 selected tasks the final run does not start by itself.
 - An unclear result is published as it is. No task or trial is added after seeing it.
 
+### Amendment 7, 2026-12-28, after the held-out run and before any run it describes
+
+Amendment 6 left out the guard: the held-out data has no `plain` tasks. It is measured on held-out
+tasks that the screening did not select, which are the ordinary case: the first 100 of those 413 by
+the SHA-256 of the task id, `none` and `memtomem-bm25@final`, 2 trials each, once. The guard fails
+if the whole 95% interval of the difference lies below zero. The result is published either way,
+and it does not change the primary comparison.
+
 ## Known limits
 
 - The memory is made of project records, not of an agent's own past sessions.
