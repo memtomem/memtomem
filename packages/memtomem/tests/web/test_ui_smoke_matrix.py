@@ -319,15 +319,17 @@ def test_ui_smoke_matrix(page, mode: str, viewport: tuple[int, int]) -> None:
             )
             assert page.locator(".home-layout").evaluate("el => el.scrollWidth === el.clientWidth")
             page.locator("#lang-toggle").click()
-            # The button shows the new code once the locale is applied; the
-            # document's ``lang`` changes earlier, before the fetch.
+            page.wait_for_function("() => document.documentElement.lang === 'ko'")
+            # ``lang`` changes before the fetch, and a failed fetch leaves English
+            # on screen, so wait for a translated word before measuring.
             page.wait_for_function(
-                "() => document.getElementById('lang-toggle').textContent === 'KO'"
+                "() => document.getElementById('home-search-go').textContent === '검색'"
             )
             assert page.locator(".home-layout").evaluate("el => el.scrollWidth === el.clientWidth")
             page.locator("#lang-toggle").click()
+            page.wait_for_function("() => document.documentElement.lang === 'en'")
             page.wait_for_function(
-                "() => document.getElementById('lang-toggle').textContent === 'EN'"
+                "() => document.getElementById('home-search-go').textContent === 'Search'"
             )
 
         page.locator('.tab-btn[data-tab="search"]').focus()
