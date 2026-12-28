@@ -58,6 +58,11 @@ Each save creates its own file, such as `.memtomem/memories/2026-12-27/2026-12-2
 and a batch creates one file for each of its entries. Leave out `--file`, `file=` or `file`: a write
 to a named file is refused here.
 
+**In a linked git worktree**, look at the path after `Added to`. A worktree that is not registered itself uses the main
+checkout's memory, so the new file is in the main checkout: run `git add` and `git commit` there. To keep a worktree's
+memories on its own branch instead, run the command from [Join from a clone](#join-from-a-clone-once-per-machine) once in
+that worktree.
+
 **If your branch holds a `git revert` of a memory change, do not rebase it until it has landed.** Pull with a merge
 (`git pull --no-rebase`). A rebase can [drop a memory or bring old text back](#merge-a-branch-that-holds-a-revert)
 without a conflict.
@@ -217,6 +222,8 @@ alike in both cases, so read it. If you need the text, save it again as a new me
 - **A memory that is only a heading is refused**, because no search would find it. Add a line of text.
 - **A save with an unusual line break, such as U+2028, is refused**, because the memory could not be changed
   later. The answer names the character. Replace it with an ordinary line break.
+- **On a disk that ignores letter case, such as the default on macOS, index with the spelling the disk shows.** `mm index`
+  on a path typed in other letter case can bring the text of a replaced or deleted memory back into search.
 - **Text stays in git history**, as every committed file does. The privacy guard scans a shared entry
   before it is written, and `force_unsafe` does not apply to this tier.
 - **Hand edits are ordinary edits.** When two people change the same lines of one memory file in an editor, the
