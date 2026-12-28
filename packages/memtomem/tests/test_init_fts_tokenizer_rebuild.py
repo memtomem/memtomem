@@ -2306,14 +2306,19 @@ class TestKnownMismatchIsRepaired:
         assert REBUILT not in again.output
 
     def test_a_mixed_index_is_rebuilt(self, home: Path) -> None:
-        store = _minimal_store_with_notes(home)
-        store.set_record("kiwipiepy,unicode61")
+        store = self._stale_store(home)
+        added = _mm("add", "새 게이트웨이는 내일 엽니다.", "--json")
+        assert added.exit_code == 0, added.output
+        assert store.record() == "kiwipiepy,unicode61"
+        # Only the note written with the tokenizer that searches.
+        assert store.search_hits(QUERY_GATEWAY) == 1
 
-        result = store.init("--preset", "minimal")
+        result = store.init("--preset", "english", "--provider", "none")
 
         assert result.exit_code == 0, result.output
         assert "written with kiwipiepy and unicode61; search uses unicode61." in result.output
         assert store.record() == "unicode61"
+        assert store.search_hits(QUERY_GATEWAY) == 2
 
     def test_a_failed_rebuild_is_retried_by_the_next_run(
         self, home: Path, monkeypatch: pytest.MonkeyPatch
@@ -2351,7 +2356,7 @@ class TestKnownMismatchIsRepaired:
         assert store.record() == "unicode61"
         assert store.search_hits(QUERY_GATEWAY) == 1
 
-    @pytest.mark.parametrize("broken", ["missing", "fails-to-import"])
+    @pytest.mark.parametrize("broken", ["missing", "fails-to-import", "fails-to-load"])
     def test_kiwi_that_cannot_be_loaded_leaves_the_index_alone(
         self, home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str
     ) -> None:
@@ -2373,7 +2378,12 @@ class TestKnownMismatchIsRepaired:
         else:
             package = tmp_path / "broken" / "kiwipiepy"
             package.mkdir(parents=True)
-            (package / "__init__.py").write_text("raise ImportError('broken wheel')\n")
+            (package / "__init__.py").write_text(
+                "raise ImportError('broken wheel')\n"
+                if broken == "fails-to-import"
+                else "def Kiwi():\n    raise OSError('the model file is missing')\n",
+                encoding="utf-8",
+            )
             monkeypatch.delitem(sys.modules, "kiwipiepy", raising=False)
             monkeypatch.syspath_prepend(str(package.parent))
             assert importlib.util.find_spec("kiwipiepy") is not None
@@ -2383,9 +2393,31 @@ class TestKnownMismatchIsRepaired:
         assert result.exit_code == 0, result.output
         assert PENDING in result.output
         assert "kiwipiepy cannot be loaded here" in result.output
-        assert "config set search.tokenizer kiwipiepy" in result.output
+        assert "Run init again once it can." in result.output
         assert REBUILT not in result.output
         assert store.fts_terms() == before
+
+    def test_the_advice_works_and_keeps_the_saved_tokenizer(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Also with the same value in the environment, where ``mm config set``
+        would drop the saved one."""
+        from memtomem.cli import init_cmd
+
+        store = _minimal_store_with_notes(home)
+        assert store.init("--preset", "korean", "--provider", "none").exit_code == 0
+        store.set_record("unicode61")
+        monkeypatch.setenv("MEMTOMEM_SEARCH__TOKENIZER", "kiwipiepy")
+        with monkeypatch.context() as patch:
+            patch.setattr(init_cmd, "_tokenizer_loads", lambda _name: False)
+            first = store.init("--preset", "korean", "--provider", "none")
+        assert "Run init again once it can." in first.output
+
+        again = store.init("--preset", "korean", "--provider", "none")
+
+        assert again.exit_code == 0, again.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in again.output
+        assert store.config_tokenizer() == "kiwipiepy"
 
     def test_an_emptied_store_is_not_rebuilt_for_its_old_record(self, home: Path) -> None:
         store = self._stale_store(home)
@@ -2398,27 +2430,32 @@ class TestKnownMismatchIsRepaired:
         assert result.exit_code == 0, result.output
         assert REBUILT not in result.output
 
+    @pytest.mark.parametrize("step", ["_recorded_fts_tokenizers", "_tokenizer_loads"])
     def test_a_config_change_meanwhile_still_blocks_it(
-        self, home: Path, monkeypatch: pytest.MonkeyPatch
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, step: str
     ) -> None:
-        """The change lands after the record was read."""
+        """The change lands while the record is read, or while Kiwi loads."""
         from memtomem.cli import init_cmd
 
         store = self._stale_store(home)
         before = store.fts_terms()
-        real = init_cmd._recorded_fts_tokenizers
+        real = getattr(init_cmd, step)
+        ran: list[object] = []
 
-        def _changed_meanwhile(db_path: Path) -> frozenset[str] | None:
-            recorded = real(db_path)
+        def _changed_meanwhile(arg: object) -> object:
+            answer = real(arg)
             path = home / ".memtomem" / "config.json"
             path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-            return recorded
+            ran.append(answer)
+            return answer
 
-        monkeypatch.setattr(init_cmd, "_recorded_fts_tokenizers", _changed_meanwhile)
+        monkeypatch.setattr(init_cmd, step, _changed_meanwhile)
         result = store.init("--preset", "english", "--provider", "none")
 
         assert result.exit_code == 0, result.output
+        assert len(ran) == 1
         assert REBUILT not in result.output
+        assert PENDING not in result.output
         assert store.fts_terms() == before
 
     def test_a_reset_check_that_failed_still_blocks_it(
@@ -2432,12 +2469,21 @@ class TestKnownMismatchIsRepaired:
         def _lost(state: dict, *, interactive: bool) -> None:
             state["_active_db_status"] = init_cmd._ActiveDbStatus("unverified", store.db, None)
 
+        def _not_read(_db_path: Path) -> None:
+            raise AssertionError("the record of an unverified database was read")
+
         monkeypatch.setattr(init_cmd, "_maybe_offer_embedding_reset", _lost)
+        monkeypatch.setattr(init_cmd, "_recorded_fts_tokenizers", _not_read)
         result = store.init("--preset", "english", "--provider", "none")
 
         assert result.exit_code == 0, result.output
         assert REBUILT not in result.output
+        assert PENDING not in result.output
         assert store.fts_terms() == before
+
+
+# Characters that a URI built by hand would cut the path at or decode.
+_AWKWARD_NAME = "s#1 %20.db"
 
 
 @pytest.mark.parametrize("content", [None, b"not a database"], ids=["missing", "not-a-database"])
@@ -2446,8 +2492,25 @@ def test_a_record_that_cannot_be_read_is_unknown_and_nothing_is_created(
 ) -> None:
     from memtomem.cli.init_cmd import _recorded_fts_tokenizers
 
-    db = tmp_path / "s?.db" if os.name != "nt" else tmp_path / "s.db"
+    db = tmp_path / _AWKWARD_NAME
     if content is not None:
         db.write_bytes(content)
+    before = sorted(tmp_path.iterdir())
     assert _recorded_fts_tokenizers(db) is None
-    assert db.exists() is (content is not None)
+    assert sorted(tmp_path.iterdir()) == before
+
+
+def test_the_record_is_read_while_a_server_holds_the_store_open(tmp_path: Path) -> None:
+    from memtomem.cli.init_cmd import _recorded_fts_tokenizers
+
+    db = tmp_path / _AWKWARD_NAME
+    with closing(sqlite3.connect(db)) as server:
+        assert server.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        server.execute("CREATE TABLE _memtomem_meta (key TEXT PRIMARY KEY, value TEXT)")
+        server.execute("CREATE VIRTUAL TABLE chunks_fts USING fts5(content, source_file)")
+        server.execute("INSERT INTO chunks_fts VALUES ('harbour', 'a')")
+        server.execute("INSERT INTO _memtomem_meta VALUES ('fts_tokenizers', 'kiwipiepy')")
+        server.commit()
+        # Committed to the log, not yet to the file.
+        assert Path(f"{db}-wal").stat().st_size > 0
+        assert _recorded_fts_tokenizers(db) == {"kiwipiepy"}

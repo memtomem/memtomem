@@ -2557,13 +2557,25 @@ def _recorded_fts_tokenizers(db_path: Path) -> frozenset[str] | None:
         return None
 
 
+def _tokenizer_loads(name: str) -> bool:
+    """Whether this process can tokenize with *name*, settled by loading it.
+
+    An installed Kiwi can fail to import, and also while it loads its model.
+    """
+    from memtomem.storage.fts_tokenizer import usable_tokenizer
+
+    try:
+        return usable_tokenizer(name) == name
+    except Exception:  # noqa: BLE001 — whatever Kiwi raises, init has saved and goes on
+        return False
+
+
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     """Reconcile vectors first, then rebuild the keyword index search will read."""
     from memtomem._store_identity import is_non_file_target
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.config import _override_path
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
-    from memtomem.storage.fts_tokenizer import usable_tokenizer
 
     # The rebuild below acts on this snapshot after the vector-reset prompt,
     # which can stay open indefinitely. Another process (``mm config set``, the
@@ -2653,21 +2665,24 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         state.pop("_active_db_tokenizer", None)
         return
 
-    # The saved settings are the ones from before this run, so only the store
-    # can say that an earlier rebuild was skipped or failed, or that another
-    # process wrote with another tokenizer (#3404). Read before config_after,
-    # so the comparison below covers this wait too.
-    unchanged = before == (str(db_path), effective)
-    recorded = _recorded_fts_tokenizers(db_path) if unchanged else None
-
-    config_after = _config_file_bytes(_override_path)
-    config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
-    # Also catch config.d edits/breakage or reset-check failures while waiting:
-    # config_changed only inspects config.json, so an unusable or redirected
-    # config.d fragment leaves config_changed False even though cfg is stale.
+    # Reset-check failures while waiting: the target is no longer known.
     active_db_lost = active_status.status == "unverified" or (
         checked_wizard_db and active_status.status != "checked"
     )
+    # With the same settings as before this run, only the store can say that an
+    # earlier rebuild was skipped or failed, or that another process wrote with
+    # another tokenizer (#3404). Read, and the tokenizer loaded, before
+    # config_after, so the comparison below covers the time both take.
+    unchanged = before == (str(db_path), effective)
+    recorded = _recorded_fts_tokenizers(db_path) if unchanged and not active_db_lost else None
+    known_stale = recorded is not None and recorded != {effective}
+    can_rebuild = known_stale and _tokenizer_loads(effective)
+
+    config_after = _config_file_bytes(_override_path)
+    config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
+    # active_db_lost also catches config.d edits/breakage while waiting:
+    # config_changed only inspects config.json, so an unusable or redirected
+    # config.d fragment leaves config_changed False even though cfg is stale.
     if config_changed or active_db_lost:
         # Another process changed or broke config.json while init waited, so do
         # not emit a ``config set search.tokenizer`` uvx hint that would
@@ -2676,15 +2691,14 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     else:
         state["_active_db_tokenizer"] = effective
     if unchanged:
-        if config_changed or active_db_lost or recorded is None or recorded == {effective}:
+        if config_changed or recorded is None or not known_stale:
             return
         written = " and ".join(sorted(recorded))
-        if usable_tokenizer(effective) != effective:
+        if not can_rebuild:
             # A rebuild here would replace kiwipiepy rows with fallback rows.
             click.secho(
                 f"  The keyword (FTS) index was not rebuilt. It was written with {written}, and "
-                f"{effective} cannot be loaded here. "
-                f"{_fts_fallback_recovery_step(state, effective)}",
+                f"{effective} cannot be loaded here. Run init again once it can.",
                 fg="yellow",
             )
             return
