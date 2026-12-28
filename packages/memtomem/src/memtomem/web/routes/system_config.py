@@ -1376,7 +1376,9 @@ async def remove_memory_dir(
     send the resolved path (#2539).
 
     While an environment variable sets the list, the route answers 409 and
-    changes nothing (#4451).
+    changes nothing (#4451). While a variable sets ``read_only_memory_dirs``,
+    the saved entries it replaces count too, and a removal whose remaining
+    directories overlap one of them is refused with 409 (#4509).
     """
     sys_mod = _sys()
     hr = getattr(sys_mod, "_hot_reload", _hot_reload)
@@ -1430,6 +1432,11 @@ async def remove_memory_dir(
                     raise HTTPException(status_code=404, detail="Directory not in memory_dirs")
                 if len(new_dirs) == 0:
                     raise HTTPException(status_code=400, detail="Cannot remove last memory_dir")
+                # A removal saves the remaining list in use, so every surviving
+                # entry must still be disjoint from any hidden protection (#4509).
+                _refuse_overlap_hidden_by_env(
+                    [resolve_path(Path(p).expanduser()) for p in new_dirs]
+                )
 
                 snapshot = _ConfigSnapshot(config, {"indexing": {"memory_dirs"}})
                 config.indexing.memory_dirs = new_dirs
@@ -1847,6 +1854,7 @@ def _component_for(
     model: str | None,
     holder: object | None,
     enabled: bool,
+    artifact_path: str = "",
 ) -> ModelComponent:
     """Build a ``ModelComponent`` snapshot for one lazy loader.
 
@@ -1857,6 +1865,7 @@ def _component_for(
     """
     from memtomem.embedding.aliases import approx_size_mb, resolve_embedder_id
     from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
+    from memtomem.embedding.memtomem_small import loads_from_directory
     from memtomem.embedding.readiness import model_snapshot_present
 
     if not enabled or provider not in _INTROSPECTABLE_PROVIDERS or holder is None:
@@ -1871,7 +1880,7 @@ def _component_for(
     if fastembed_id:
         try:
             cache_dir = resolve_fastembed_cache_dir()
-            cache_present = model_snapshot_present(cache_dir, fastembed_id)
+            cache_present = model_snapshot_present(cache_dir, fastembed_id, artifact_path)
         except Exception:
             # Resolving the cache dir or stat'ing it should never raise in
             # practice; fall through to ``cache_present=False`` so the
@@ -1891,7 +1900,8 @@ def _component_for(
     elif load_error:
         state = "error"
     elif loading:
-        state = "downloading" if not cache_present else "loading"
+        local = loads_from_directory(fastembed_id or "", artifact_path)
+        state = "loading" if cache_present or local else "downloading"
     else:
         state = "cold"
 
@@ -1926,6 +1936,7 @@ async def get_model_readiness(
         model=emb_cfg.model,
         holder=embedder,
         enabled=True,
+        artifact_path=getattr(emb_cfg, "onnx_artifact_path", ""),
     )
 
     # Reranker: lives on the SearchPipeline. ``app.state.search_pipeline``

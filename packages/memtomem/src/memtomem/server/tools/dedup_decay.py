@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
+from memtomem._display import chunk_preview, escaped
+from memtomem._display import quoted as _quoted
 from memtomem.errors import IndexingError, RetryableError, StorageError
 from memtomem.indexing.engine import StoredSourceRead, read_stored_source
 from memtomem.models import ORIGIN_CONSOLIDATION_POLICY
@@ -115,10 +117,8 @@ def _scan_member(label: str, chunk: Chunk) -> str:
     characters escaped: neither value can end the line or start another.
     """
     meta = chunk.metadata
-    preview = _quoted(chunk.content[:80].replace("\n", " "))
-    return (
-        f"  {label} ({chunk.id}): {_escaped(str(meta.source_file))}:{meta.start_line} — {preview}"
-    )
+    preview = chunk_preview(chunk.content, 80, quote=True)
+    return f"  {label} ({chunk.id}): {escaped(str(meta.source_file))}:{meta.start_line} — {preview}"
 
 
 def _dedup_coverage_line(coverage: DedupCoverage, limit: int | None = None, offset: int = 0) -> str:
@@ -267,7 +267,7 @@ def _duplicate_brief(
 
 def _brief_member(label: str, chunk: Chunk, topology: ChunkTopology) -> str:
     meta = chunk.metadata
-    preview = _quoted(chunk.content[:80].replace("\n", " "))
+    preview = chunk_preview(chunk.content, 80, quote=True)
     scope = _quoted(meta.scope)
     if meta.project_root:
         scope += f" ({_quoted(str(meta.project_root))})"
@@ -320,31 +320,6 @@ def _brief_member(label: str, chunk: Chunk, topology: ChunkTopology) -> str:
 
 def _count(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
-
-
-def _quoted(text: str) -> str:
-    """*text* in double quotes, on one line.
-
-    Headings, tags, namespaces, paths and bodies are whatever a file or a
-    caller stored. Quoted, with the quote, the backslash and every
-    non-printable character escaped, such a value cannot end its own field,
-    pass for the next one, or start a line that reads as evidence.
-    ``str.isprintable`` is false for the line breaks ``splitlines`` honours
-    beyond ``\\n`` (U+0085, U+2028) as well as for control characters.
-    """
-    return f'"{_escaped(text, chr(34) + chr(92))}"'
-
-
-def _escaped(text: str, specials: str = "") -> str:
-    """*text* with every non-printable character, and each of *specials*, escaped."""
-    return "".join(
-        "\\" + ch
-        if ch in specials
-        else ch
-        if ch.isprintable()
-        else ch.encode("unicode_escape").decode("ascii")
-        for ch in text
-    )
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)

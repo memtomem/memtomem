@@ -93,9 +93,9 @@ async def mem_search_feedback(
     app = await _get_app_initialized(ctx)
     # Recording a judgment is a write about that chunk, so the same boundary
     # applies as everywhere else a chunk id is named (ADR-0036). Snapshot
-    # membership is not a substitute: it proves the id was in *some* run's
-    # results, not that this caller may address it. The run-id axis itself is
-    # unscoped and out of ADR-0036's scope — see #2243.
+    # membership is not a substitute: the run is looked up by project, but its
+    # snapshot is a record of what was returned then, not of what this caller
+    # may address now.
     try:
         uid: UUID | None = UUID(chunk_id)
     except (ValueError, TypeError):
@@ -104,7 +104,10 @@ async def mem_search_feedback(
         # given a new message — this change is about the boundary, not about
         # how a typo is reported.
         uid = None
-    if uid is not None and await resolve_chunk(app, uid) is None:
+    # One boundary for the screen and the run lookup: a run belongs to a project,
+    # so a root that changed in between would report a valid run as not found.
+    boundary = caller_boundary(app)
+    if uid is not None and await resolve_chunk(app, uid, boundary=boundary) is None:
         return not_found(chunk_id)
     # An agent posts feedback in the tool call right after its search, so the
     # run's backgrounded history row may not be committed yet (#2183); without
@@ -115,7 +118,7 @@ async def mem_search_feedback(
         chunk_id,
         judgment,
         replace=replace,
-        project_context_root=caller_boundary(app),
+        project_context_root=boundary,
     )
     if saved["created"]:
         return (

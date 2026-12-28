@@ -18,6 +18,7 @@ checking:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -25,8 +26,10 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from helpers import StubCtx
 from memtomem.models import Chunk, ChunkMetadata
 from memtomem.search.visibility import chunk_in_scope_boundary, resolve_visible_chunk
+from memtomem.server.context import AppContext
 
 pytestmark = pytest.mark.asyncio
 
@@ -273,6 +276,30 @@ class TestSingleBoundaryPerCall:
         monkeypatch.setattr("memtomem.server.tools.search._resolve_project_context_root", flip)
         return resolutions
 
+    @staticmethod
+    async def _store_rows(
+        comp,
+        root: Path | None,
+        *contents: str,
+        source: Path | None = None,
+        first_line: int = 1,
+    ) -> list[Chunk]:
+        """One file's rows in a real store, in line order."""
+        rows = [
+            _chunk(c, scope="user" if root is None else "project_shared", project_root=root)
+            for c in contents
+        ]
+        for i, row in enumerate(rows):
+            row.embedding = [0.1] * 1024
+            row.metadata = replace(
+                row.metadata,
+                source_file=source or row.metadata.source_file,
+                start_line=first_line + 3 * i,
+                end_line=first_line + 3 * i + 1,
+            )
+        await comp.storage.upsert_chunks(rows)
+        return rows
+
     async def test_link_screens_both_ends_against_one_boundary(self, monkeypatch):
         from memtomem.server.tools import cross_ref
 
@@ -423,6 +450,131 @@ class TestSingleBoundaryPerCall:
         assert result.startswith("Insight saved.")
         assert reflection._UNLINKED_NOTICE in result
         app.storage.add_relation.assert_not_awaited()
+
+    @pytest.mark.parametrize("scoped", [True, False], ids=["project", "outside-every-project"])
+    async def test_feedback_finds_the_run_of_the_boundary_it_screened(
+        self, bm25_only_components, monkeypatch, scoped
+    ):
+        """A run belongs to a project; looked up under another it is "not found" (#4539)."""
+        from memtomem.server.tools.search_history import mem_search_feedback
+
+        comp, _ = bm25_only_components
+        root = MINE if scoped else None
+        (chunk,) = await self._store_rows(comp, root, "zqfeedback relevance words")
+        _, stats = await comp.search_pipeline.search(
+            "zqfeedback", top_k=5, project_context_root=root
+        )
+        resolutions = self._flip(monkeypatch, first=root)
+
+        result = await mem_search_feedback(
+            run_id=stats.query_run_id,
+            chunk_id=str(chunk.id),
+            judgment="relevant",
+            ctx=StubCtx(AppContext.from_components(comp)),
+        )
+
+        assert result.startswith("Feedback recorded:"), result
+        assert resolutions == [None]
+
+    async def test_expand_screens_neighbours_with_the_anchors_boundary(
+        self, bm25_only_components, monkeypatch
+    ):
+        from memtomem.server.tools.search import mem_expand
+
+        comp, _ = bm25_only_components
+        rows = await self._store_rows(comp, MINE, "zqbefore", "zqanchor", "zqafter")
+        resolutions = self._flip(monkeypatch)
+
+        result = await mem_expand(
+            chunk_id=str(rows[1].id), ctx=StubCtx(AppContext.from_components(comp))
+        )
+
+        assert result.startswith("## Expand: chunk 2/3 in "), result
+        assert "zqbefore" in result and "zqafter" in result
+        assert resolutions == [None]
+
+    async def test_expand_keeps_none_as_the_boundary(self, bm25_only_components, monkeypatch):
+        """Outside every project, a project's neighbour stays hidden."""
+        from memtomem.server.tools.search import mem_expand
+
+        comp, _ = bm25_only_components
+        source = ELSEWHERE / ".memtomem" / "memories" / "n.md"
+        (anchor,) = await self._store_rows(comp, None, "zqanchor", source=source)
+        await self._store_rows(comp, ELSEWHERE, "zqforeign", source=source, first_line=11)
+        resolutions = self._flip(monkeypatch, first=None)
+
+        result = await mem_expand(
+            chunk_id=str(anchor.id), ctx=StubCtx(AppContext.from_components(comp))
+        )
+
+        assert result.startswith("## Expand: chunk 1/1 in "), result
+        assert "zqanchor" in result
+        assert "zqforeign" not in result
+        assert resolutions == [None]
+
+    async def test_share_attributes_the_copy_with_the_sources_boundary(self, monkeypatch):
+        """``_mem_add_core`` is faked: its own lookup is not the share's."""
+        from memtomem.server.tools import _append_target, memory_crud, multi_agent
+
+        source = _chunk("shared text", scope="project_shared", project_root=MINE)
+        copy = _chunk("shared text")
+        app = _app_returning(None, context=MINE)
+        rows = {source.id: source, copy.id: copy}
+        app.storage.get_chunk = AsyncMock(side_effect=lambda cid, **_kwargs: rows.get(cid))
+        app.storage.add_chunk_link = AsyncMock()
+        app.config.namespace.default_namespace = "default"
+        app.index_engine = SimpleNamespace(
+            _chunk_projected_content=lambda _src, text: [SimpleNamespace(content=text)]
+        )
+        stats = SimpleNamespace(appended_chunk_ids=(copy.id,), appended_attribution="exact")
+
+        async def fake_add_core(**kwargs):
+            kwargs["on_appended"]("shared text")
+            return "Memory added.", stats
+
+        monkeypatch.setattr(memory_crud, "_mem_add_core", fake_add_core)
+        monkeypatch.setattr(multi_agent, "_get_app_initialized", AsyncMock(return_value=app))
+        # The copy is user scope, so any boundary would link it: check the value.
+        attribute = AsyncMock(side_effect=_append_target.resolve_chunk)
+        monkeypatch.setattr(_append_target, "resolve_chunk", attribute)
+        resolutions = self._flip(monkeypatch)
+
+        result = await multi_agent.mem_agent_share(
+            chunk_id=str(source.id), target="shared", ctx=None
+        )
+
+        assert result.startswith("Shared to namespace"), result
+        assert app.storage.add_chunk_link.await_args.kwargs["target_id"] == copy.id
+        attribute.assert_awaited_once_with(app, copy.id, boundary=MINE)
+        assert resolutions == [None]
+
+    async def test_share_boundary_error_copies_nothing_and_frees_the_key(
+        self, bm25_only_components, monkeypatch
+    ):
+        from memtomem.server.tools.multi_agent import mem_agent_share
+
+        comp, mem_dir = bm25_only_components
+        (chunk,) = await self._store_rows(comp, None, "zqshare source text")
+        ctx = StubCtx(AppContext.from_components(comp))
+
+        def boom(_app):
+            raise RuntimeError("project dir unavailable")
+
+        async def share() -> str:
+            return await mem_agent_share(
+                chunk_id=str(chunk.id), target="shared", ctx=ctx, idempotency_key="k-4539"
+            )
+
+        with monkeypatch.context() as patched:
+            patched.setattr("memtomem.server.tools.search._resolve_project_context_root", boom)
+            failed = await share()
+        assert failed.startswith("Error:") and "project dir unavailable" in failed, failed
+        assert list(mem_dir.rglob("*.md")) == []
+
+        _pin_context(monkeypatch, None)
+        retried = await share()
+        assert retried.startswith("Shared to namespace"), retried
+        assert len(list(mem_dir.rglob("*.md"))) == 1
 
 
 class TestReflect:
@@ -578,10 +730,9 @@ class TestSearchFeedback:
     async def test_feedback_on_a_foreign_chunk_is_refused(self, monkeypatch):
         """Snapshot membership is not a substitute for the boundary.
 
-        Storage only checks that the id was in *some* run's results, which
-        says the id was returned once — not that this caller may address it.
-        Run ids are themselves unscoped (#2243), so that check is reachable
-        with another context's run.
+        Storage looks the run up by project and checks that the id is in its
+        snapshot. That says the id was returned once, not that this caller may
+        address it now.
         """
         from memtomem.server.tools import search_history
 

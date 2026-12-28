@@ -22,7 +22,6 @@ CANONICAL = {"config_signature.py:_build_config": (1, 1)}
 DEFERRED = {
     # CLI lifecycle and diagnostic contracts need their own migration review.
     "cli/context_cmd.py:_resolve_cli_scope": (1, 1),
-    "cli/embedding_cmd.py:_run": (1, 1),
     "cli/mem_cmd.py:rescan_files_cmd": (1, 1),
     "cli/reset_cmd.py:_run": (1, 1),
     "cli/sync_doctor_cmd.py:sync_doctor": (1, 0),

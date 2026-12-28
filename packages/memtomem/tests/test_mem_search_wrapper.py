@@ -15,7 +15,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -501,7 +501,7 @@ class TestFormatterDispatch:
             monkeypatch, app=_fake_app(), results=results, stats=RetrievalStats(final_total=1)
         )
 
-        formatter.assert_called_once_with(results, verbose=False)
+        formatter.assert_called_once_with(results, verbose=False, can_read=ANY)
         assert out == "FORMATTED"
 
     async def test_verbose_flag_selects_the_verbose_text_format(self, monkeypatch):
@@ -518,7 +518,7 @@ class TestFormatterDispatch:
             verbose=True,
         )
 
-        formatter.assert_called_once_with(["result"], verbose=True)
+        formatter.assert_called_once_with(["result"], verbose=True, can_read=ANY)
 
     async def test_verbose_appends_the_pipeline_stat_line(self, monkeypatch):
         from memtomem.server.tools import search as search_mod

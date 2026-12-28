@@ -15,6 +15,7 @@ from uuid import UUID
 
 import anyio
 
+from memtomem._display import chunk_preview
 from memtomem._settlement import drain_thread_write, settle_thread_write
 from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
@@ -1957,7 +1958,7 @@ async def _mem_add_core(
             if dupes:
                 result += "\n\n⚠ Similar memories found:"
                 for d in dupes:
-                    preview = d.chunk.content[:80].replace("\n", " ")
+                    preview = chunk_preview(d.chunk.content, 80)
                     result += f"\n  - (dense {d.score:.2f}) {preview}..."
     except Exception:
         logger.warning("Duplicate check after mem_add failed", exc_info=True)

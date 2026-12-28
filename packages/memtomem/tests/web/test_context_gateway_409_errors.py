@@ -28,10 +28,11 @@ a plain string. These specs pin:
 from __future__ import annotations
 
 import json
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -137,7 +138,7 @@ def test_cascade_delete_409_sync_paused(page, mm_web_url: str) -> None:
             }
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _mount_detail_and_delete(page)
 
@@ -163,7 +164,7 @@ def test_cascade_delete_409_sync_not_enrolled(page, mm_web_url: str) -> None:
             }
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _mount_detail_and_delete(page)
 
@@ -188,7 +189,7 @@ def test_cascade_delete_409_unknown_reason_falls_back_to_message(page, mm_web_ur
             }
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _mount_detail_and_delete(page)
 
@@ -213,7 +214,7 @@ def test_cascade_delete_409_sync_paused_ko(page, mm_web_url: str) -> None:
             }
         },
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     # Toast copy is resolved via ``t()`` at error time, so switch locale before
     # triggering the delete. ``setLang`` is async (it fetches ``/locales/ko.json``),
@@ -263,8 +264,14 @@ def _run_canonical_only_delete(page, mm_web_url: str, scope: dict, active_scope_
             body=json.dumps({"scopes": [scope]}),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
+    # Until the project list arrives, the active project is unknown and Delete
+    # offers the cascade option. Its group is rendered only after that.
+    page.wait_for_selector(
+        f'#ctx-skills-list .ctx-scope-group[data-scope-id="{active_scope_id}"][open]',
+        timeout=5_000,
+    )
     page.evaluate("() => { loadCtxDetail('skills', 'demo-skill'); }")
 
     # Delete stays ENABLED — a canonical-only delete is allowed on a paused /
@@ -295,6 +302,9 @@ def _run_canonical_only_delete(page, mm_web_url: str, scope: dict, active_scope_
     delete_req = req_info.value
     assert "cascade=false" in delete_req.url, (
         f"an ineligible scope must delete canonical-only (cascade=false); got {delete_req.url!r}"
+    )
+    assert parse_qs(urlsplit(delete_req.url).query).get("scope_id") == [active_scope_id], (
+        f"the delete must target the active project; got {delete_req.url!r}"
     )
     page.wait_for_selector("#ctx-skills-detail", state="hidden", timeout=3_000)
 
