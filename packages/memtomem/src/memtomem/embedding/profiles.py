@@ -142,6 +142,15 @@ def verify_pinned_files(root: Path, pins: Mapping[str, str]) -> None:
 
 def pinned_snapshot(repo: str, revision: str, pins: Mapping[str, str], cache_dir: Path) -> Path:
     """The pinned files of a Hub revision, from a complete cache, else downloaded."""
+    try:
+        import huggingface_hub  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name != "huggingface_hub":
+            raise
+        from memtomem.embedding._dependencies import missing_onnx_dependency
+
+        raise missing_onnx_dependency(exc.name) from exc
+
     from memtomem.embedding.fastembed_cache import fastembed_offline
     from memtomem.embedding.hub_locks import prepare_hub_locks
 
@@ -168,10 +177,14 @@ def pinned_snapshot(repo: str, revision: str, pins: Mapping[str, str], cache_dir
     with hub_telemetry_off():
         try:
             return snapshot(local_files_only=True)
-        except FileNotFoundError:
-            # A Hub cache miss, or a file missing from a partial snapshot.
+        except FileNotFoundError as exc:
+            # A Hub cache miss, or a file missing from a partial snapshot, whose error
+            # names the cache directory.
             if fastembed_offline():
-                raise
+                raise FileNotFoundError(
+                    f"the files of {repo} are not complete in the model cache, and "
+                    "HF_HUB_OFFLINE is set; unset it and load the model once"
+                ) from exc
         return snapshot(local_files_only=False)
 
 

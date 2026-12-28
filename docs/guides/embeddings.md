@@ -166,8 +166,8 @@ export MEMTOMEM_EMBEDDING__MODEL=memtomem-embed-small
   checksums in this version.
 - To use your own copy instead, for example on a machine without internet access, set
   `MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH` to the absolute path of a directory with its
-  `model.onnx` and `tokenizer.json`. Any other files are refused: startup stops and names this
-  setting. The path with another `fp32` model is refused too.
+  `model.onnx` and `tokenizer.json`. When one is missing or does not match its checksum,
+  startup stops and names this setting. The path with another `fp32` model is refused too.
 - A reset does not test the model first. Check that it loads with `mm warmup`, then reset.
 - The dimension must be `384` and `MAX_SEQUENCE_TOKENS` must be `512`; both are set when you
   leave them unset. Leave `ONNX_VARIANT` unset too: the weights are already quantized.

@@ -204,6 +204,27 @@ def test_without_a_directory_the_files_are_downloaded_and_checked(
         small.memtomem_small_snapshot("")
 
 
+@pytest.mark.parametrize("failure", [OSError, FileNotFoundError, ConnectionError, RuntimeError])
+async def test_a_failed_download_says_what_to_do_and_shows_no_path(
+    tmp_path, monkeypatch, failure: type[Exception]
+) -> None:
+    def fail(*_: Any) -> Path:
+        raise failure(f"{tmp_path}/models--x/snapshots/y/tokenizer.json")
+
+    monkeypatch.setattr(profiles, "pinned_snapshot", fail)
+    monkeypatch.setattr("onnxruntime.__version__", "1.24.4")
+    with pytest.raises(ValueError, match="embedding.onnx_artifact_path") as refused:
+        profiles.resolve_tokenizer(small.MEMTOMEM_SMALL_TOKENIZER)
+    assert failure.__name__ in str(refused.value) and str(tmp_path) not in str(refused.value)
+
+    embedder = _embedder("")
+    with pytest.raises(EmbeddingError) as unloaded:
+        await embedder.embed_query("alpha")
+    assert "embedding.onnx_artifact_path" in (unloaded.value.public_message or "")
+    assert str(tmp_path) not in f"{unloaded.value}{embedder._load_error}"
+    await embedder.close()
+
+
 def test_readiness_looks_where_the_loader_does(model_dir, tmp_path, monkeypatch) -> None:
     def present(artifact: Path | str = "") -> bool:
         return readiness.model_snapshot_present(tmp_path, _NAME, str(artifact))

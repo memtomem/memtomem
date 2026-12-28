@@ -2267,6 +2267,8 @@ ONNX model names are matched without regard to case, and a short alias and its
 full id (`multilingual-e5-small` and `intfloat/multilingual-e5-small`, `bge-m3`
 and `BAAI/bge-m3`) name one model. Changing only the spelling therefore keeps
 the same profile, dimension and pinned snapshot, and is not a model switch.
+`memtomem-embed-small` has only its short name; its Hugging Face repository id is
+not accepted as a model name.
 Ollama and OpenAI model names are still compared exactly, because those
 providers receive them as written.
 
