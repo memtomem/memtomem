@@ -39,3 +39,83 @@ jobs:
       - run: uv run python tools/cpu-embedding/smoke.py
         env:
           MEMTOMEM_FASTEMBED_CACHE: ${{ runner.temp }}/e5-models
+
+  # memtomem-embed-small on the platforms a new install meets. The vectors go up as
+  # artifacts; `platform_check.py compare` holds them against a reference made elsewhere.
+  small:
+    name: small (${{ matrix.cell }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # fresh:  the wheel with today's dependencies, as `uv tool install` resolves them
+        # locked: the workspace environment of uv.lock
+        # oldest: fresh, with the oldest ONNX Runtime the model accepts
+        # Windows on ARM is missing because sqlite-vec has no wheel for it.
+        include:
+          - {cell: fresh-linux-x86_64, lane: fresh, os: ubuntu-latest, system: Linux, machine: x86_64}
+          - {cell: fresh-windows-x86_64, lane: fresh, os: windows-latest, system: Windows, machine: x86_64}
+          - {cell: fresh-macos-arm64, lane: fresh, os: macos-latest, system: Darwin, machine: arm64}
+          - {cell: fresh-linux-arm64, lane: fresh, os: ubuntu-24.04-arm, system: Linux, machine: arm64}
+          - {cell: fresh-macos-x86_64, lane: fresh, os: macos-15-intel, system: Darwin, machine: x86_64}
+          - {cell: locked-linux-x86_64, lane: locked, os: ubuntu-latest, system: Linux, machine: x86_64}
+          - {cell: locked-windows-x86_64, lane: locked, os: windows-latest, system: Windows, machine: x86_64}
+          - {cell: locked-macos-arm64, lane: locked, os: macos-latest, system: Darwin, machine: arm64}
+          - {cell: oldest-linux-x86_64, lane: oldest, os: ubuntu-latest, system: Linux, machine: x86_64}
+          - {cell: oldest-windows-x86_64, lane: oldest, os: windows-latest, system: Windows, machine: x86_64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CELL: ${{ matrix.cell }}
+      SYSTEM: ${{ matrix.system }}
+      MACHINE: ${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.16'
+      - name: Install from the lock
+        if: matrix.lane == 'locked'
+        run: |
+          uv python pin 3.12
+          uv sync --frozen
+          echo "PY=$(uv python find .venv)" >> "$GITHUB_ENV"
+          echo "EXPECT=--expect-from checkout --expect-ort locked" >> "$GITHUB_ENV"
+      - name: Install the wheel with today's dependencies
+        if: matrix.lane != 'locked'
+        run: |
+          uv build --package memtomem --wheel --out-dir "$RUNNER_TEMP/dist"
+          uv venv --no-project --python 3.12 "$RUNNER_TEMP/fresh"
+          PY="$(uv python find "$RUNNER_TEMP/fresh")"
+          wheel="$(ls "$RUNNER_TEMP"/dist/*.whl)"
+          uv pip install --python "$PY" "${wheel}[all]" pytest pytest-asyncio
+          echo "PY=$PY" >> "$GITHUB_ENV"
+          echo "EXPECT=--expect-from installed" >> "$GITHUB_ENV"
+      - name: Go back to the oldest ONNX Runtime
+        if: matrix.lane == 'oldest'
+        run: |
+          uv pip install --python "$PY" onnxruntime==1.23.0
+          echo "EXPECT=--expect-from installed --expect-ort 1.23.0" >> "$GITHUB_ENV"
+      - name: Download the model and embed the fixture
+        # $EXPECT holds several arguments.
+        run: >-
+          "$PY" tools/cpu-embedding/platform_check.py embed --cell "$CELL"
+          --output "$RUNNER_TEMP/vectors" --github-env "$GITHUB_ENV"
+          --expect-system "$SYSTEM" --expect-machine "$MACHINE" $EXPECT
+        env:
+          MEMTOMEM_FASTEMBED_CACHE: ${{ runner.temp }}/small-models
+      - name: Run the real-model tests
+        run: |
+          "$PY" -m pytest packages/memtomem/tests/test_memtomem_small.py -k test_real_model \
+            --junit-xml "$RUNNER_TEMP/junit.xml"
+          "$PY" tools/cpu-embedding/platform_check.py junit "$RUNNER_TEMP/junit.xml"
+      # Last, so a cell with a failed step has no result to compare.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vectors-${{ matrix.cell }}
+          path: ${{ runner.temp }}/vectors/*.npz
+          if-no-files-found: error
