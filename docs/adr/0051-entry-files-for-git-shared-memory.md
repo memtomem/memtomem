@@ -1,6 +1,6 @@
 # ADR-0051: One file per write for git-shared project memory
 
-**Status:** Proposed
+**Status:** Accepted
 
 **Date:** 2026-12-27
 
