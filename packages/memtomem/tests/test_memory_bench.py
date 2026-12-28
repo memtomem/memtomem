@@ -289,6 +289,15 @@ def test_an_agents_conftest_cannot_change_the_grade(bench, graded, monkeypatch):
     assert run(cheat)["passed"] is True
 
 
+def test_a_test_file_the_agent_renamed_is_put_back(graded):
+    """git names only the new path of a rename, and the hidden tests may edit the old one."""
+    run, fix = graded
+    rename = b"diff --git a/tests/test_calc.py b/tests/test_moved.py\nsimilarity index 100%\n"
+    rename += b"rename from tests/test_calc.py\nrename to tests/test_moved.py\n"
+    assert run(rename + fix)["passed"] is True
+    assert run(rename)["passed"] is False
+
+
 def test_a_result_made_with_other_settings_is_refused(bench, graded, repo, tmp_path):
     from types import SimpleNamespace
 

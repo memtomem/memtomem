@@ -488,7 +488,9 @@ def grade(repo: Repo, task: dict, patch: bytes, box: Path) -> dict:
             return {"passed": False, "why": f"patch did not apply: {exc}"}
         # The agent's own tests, fixtures and conftest.py do not take part in the grade.
         git("add", "-A", cwd=ws)
-        names = git("diff", "--cached", "--name-only", "-z", "HEAD", cwd=ws).split("\0")
+        names = git("diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", cwd=ws).split(
+            "\0"
+        )
         for name in filter(is_test_path, names):
             git("rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", name, cwd=ws)
             (ws / name).unlink(missing_ok=True)
