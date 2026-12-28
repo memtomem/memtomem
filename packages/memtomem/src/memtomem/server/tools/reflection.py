@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from memtomem._display import chunk_preview
 from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
@@ -114,7 +115,7 @@ async def mem_reflect(
             if chunk is None or not in_boundary(chunk, boundary):
                 continue
             links = row["link_count"]
-            preview = chunk.content[:50].replace("\n", " ")
+            preview = chunk_preview(chunk.content, 50)
             rendered.append(f"  {links} links — {preview}...")
 
         if rendered:
