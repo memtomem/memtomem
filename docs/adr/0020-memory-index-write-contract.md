@@ -77,8 +77,9 @@ deletion **iff both** hold:
     — the line meant a pointer the grammar could not read;
   - a target the doctor will not resolve on a guess — a destination that is
     not a plain relative path (it carries a `?` query, a `%` escape, a `:`
-    scheme, or whitespace) may name a file other than its literal text does,
-    so its pointer is never *provably* dead;
+    scheme, or whitespace, at its edges too, or starts with `~`) may name a
+    file other than its literal text does, so its pointer is never *provably*
+    dead (edges and `~`: amended 2026-12-27, #4537);
   - a link whose wholly bracketed label the raw source cannot attribute — a
     genuine `[[memo]](note)` wikilink and an escaped `[\[memo\]](file.md)`
     pointer sharing a line decode to the same label, and the parse cannot say
@@ -316,7 +317,9 @@ contract) are **unchanged**: no flag, no write, no behavior change.
   the limit gets the per-file `error` above, unless a read-only root refuses the
   directory first. The limit is there for the
   analysis and not for the read: `--fix` compares each dead line with every
-  entry. A file within the 200-line and 200-character caps is always under it.
+  entry. Text within the budget's 24,400 UTF-16 units is 73,200 bytes at most;
+  only blank ends, which the budget does not count, can take such a file past
+  the limit.
 
 ## Considered & rejected
 
