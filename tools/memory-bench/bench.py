@@ -215,7 +215,11 @@ class Repo:
         return env
 
     def checkout(self, sha: str, target: Path, *, agent_files: bool) -> str:
-        """A repository holding only ``sha`` and its ancestors. Returns the starting commit."""
+        """A repository holding only ``sha`` and its ancestors. Returns the starting tree.
+
+        That is the tree git makes of the files as checked out. It can differ from the commit's
+        when .gitattributes does not fit a file; the agent did not make that difference.
+        """
         target.mkdir(parents=True)
         git("init", "-q", "-b", "main", cwd=target)
         git("fetch", "-q", "--no-tags", str(self.mirror()), sha, cwd=target)
@@ -227,7 +231,10 @@ class Repo:
             if git("ls-files", "--", *names, cwd=target).strip():
                 git("rm", "-r", "-q", "--ignore-unmatch", "--", *names, cwd=target)
                 git("commit", "-q", "-m", "chore: drop agent files", cwd=target)
-        return git("rev-parse", "HEAD", cwd=target).strip()
+        git("add", "-A", cwd=target)
+        start = git("write-tree", cwd=target).strip()
+        git("reset", "-q", cwd=target)
+        return start
 
 
 # ── agent ─────────────────────────────────────────────────────────────

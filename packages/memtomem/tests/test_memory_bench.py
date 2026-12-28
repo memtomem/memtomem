@@ -826,6 +826,31 @@ def test_an_instruction_file_the_agent_wrote_does_not_spoil_its_patch(
     assert run(patch)["passed"] is True
 
 
+def test_a_file_git_calls_changed_at_checkout_stays_out_of_the_patch(bench, graded, repo, tmp_path):
+    """An encoding rule that does not fit the committed bytes: only checking out changes the file."""
+    source = Path(repo.meta["url"])
+    (source / "names.inc").write_bytes("caf\u00e9\n".encode("latin-1"))
+    bench.git("add", "-A", cwd=source)
+    bench.git("commit", "-q", "-m", "raw bytes", cwd=source)
+    (source / ".gitattributes").write_text("*.inc text working-tree-encoding=latin-1\n")
+    (source / "calc.py").write_bytes(b"def double(x):\r\n    return x + 1\r\n")
+    bench.git("add", ".gitattributes", "calc.py", cwd=source)
+    bench.git("commit", "-q", "-m", "rule", cwd=source)
+    base = bench.git("rev-parse", "HEAD", cwd=source).strip()
+    ws = tmp_path / "ws"
+    start = repo.checkout(base, ws, agent_files=True)
+    assert "names.inc" in bench.git("status", "--porcelain", cwd=ws)  # the case is real
+    assert bench.source_diff(ws, start) == b""
+    (ws / "calc.py").write_bytes(b"def double(x):\r\n    return x * 2\r\n")
+    patch = bench.source_diff(ws, start)
+    assert b"names.inc" not in patch
+    fresh = tmp_path / "fresh"
+    repo.checkout(base, fresh, agent_files=True)
+    (tmp_path / "p").write_bytes(patch)
+    bench.git("apply", str(tmp_path / "p"), cwd=fresh)
+    assert b"x * 2" in (fresh / "calc.py").read_bytes()
+
+
 def test_a_changed_input_changes_the_fingerprint(bench, graded, repo):
     from types import SimpleNamespace
 

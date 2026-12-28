@@ -199,6 +199,11 @@ the cap held in all 25 repositories; no run was graded twice or repeated after a
 counting every pass with changed pytest options as a failure gives 35 of 120 against 10 of 120. The
 control arm `memtomem-foreign` was never used in a published comparison and is gone.
 
+One more gap was found while the guard ran. Where `.gitattributes` does not fit a committed file,
+checking the file out is enough for git to call it changed. Version 4 put that change into every
+patch, which then could not be applied, so no arm could pass. None of the 24 selected tasks is
+concerned, and 1 of the 100 guard tasks is.
+
 Two steps of Amendments 6 and 7 are done by hand, not by this code: not starting with fewer than 20
 selected tasks, and drawing the 100 tasks of the guard.
 
