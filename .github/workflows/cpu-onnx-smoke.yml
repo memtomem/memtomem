@@ -69,6 +69,9 @@ jobs:
         shell: bash
     env:
       CELL: ${{ matrix.cell }}
+      # The macOS images carry a Python 3.12 whose sqlite3 cannot load extensions, and
+      # memtomem cannot open a store with it, whatever the model.
+      UV_PYTHON_PREFERENCE: only-managed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
