@@ -296,8 +296,15 @@ def test_a_rule_that_overrules_the_setup_is_reported(repo, file, rule, said):
         ".gitignore": ".memtomem/memories/**/.*.lock\n",
     }.get(file, "")
     path.write_text(f"{own}{rule}\n", encoding="utf-8")
+    before = sorted(p for p in repo.rglob("*") if ".git" not in p.parts)
     result = _init(*SETUP)
     assert result.exit_code != 0 and said in result.output, result.output
+    if file == ".memtomem/memories/.gitattributes":
+        # Git can answer this one only once the setup's own rule is there to be overruled.
+        assert "the setup is not complete" in result.output
+    else:
+        assert "nothing was written" in result.output
+        assert sorted(p for p in repo.rglob("*") if ".git" not in p.parts) == before
     assert not project_uses_entry_files(repo)
     path.write_text(own, encoding="utf-8")
     assert _init(*SETUP).exit_code == 0

@@ -145,13 +145,22 @@ def test_project_below_a_protected_directory(
     assert _load().indexing.read_only_memory_dirs == [Path(WORK)]
 
 
-@pytest.mark.parametrize("broken_marker", [False, True])
+@pytest.mark.parametrize(
+    ("also", "reason"),
+    [
+        (None, "tier_protected"),
+        ("broken marker", "entry_files_blocked"),
+        ("ignored marker", "entry_files_overruled"),
+    ],
+)
 def test_entry_files_setup_is_refused_before_it_writes(
-    home: Path, project: Path, broken_marker: bool
+    home: Path, project: Path, also: str | None, reason: str
 ) -> None:
-    """Both forms name the same reason, also when the marker cannot be read either."""
+    """Both forms name the same reason, also when the setup itself cannot work either."""
     _save(home, {"read_only_memory_dirs": ["~/work"]})
-    if broken_marker:
+    if also == "ignored marker":
+        (project / ".gitignore").write_text(".memtomem/shared-memory.json\n", encoding="utf-8")
+    if also == "broken marker":
         marker = project / ".memtomem" / "shared-memory.json"
         marker.parent.mkdir()
         marker.write_text("{", encoding="utf-8")
@@ -160,9 +169,9 @@ def test_entry_files_setup_is_refused_before_it_writes(
     run = _mm("project_shared", "--entry-files")
     assert _tree(home) == before
     refusal = json.loads(dry.stdout)["refusal"]
-    assert refusal["reason"] == ("entry_files_blocked" if broken_marker else "tier_protected")
+    assert refusal["reason"] == reason
     assert run.exit_code == 1
-    assert run.stderr.strip().endswith(f"Error: {refusal['message']}")
+    assert f"Error: {refusal['message']}" in run.stderr
 
 
 def test_protected_directory_inside_the_tier(home: Path, project: Path, scope: str) -> None:

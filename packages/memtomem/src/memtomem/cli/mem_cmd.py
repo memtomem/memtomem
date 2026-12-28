@@ -565,17 +565,14 @@ def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
     return None
 
 
-def _write_entry_files_setup(root: Path) -> None:
-    """Write what ``--entry-files`` adds and is missing, the marker last.
+def _write_entry_files_setup(root: Path, state: dict[str, bool]) -> None:
+    """Write what ``--entry-files`` adds and ``state`` says is missing, the marker last.
 
     Until the marker is there nothing changes, so a run that stops halfway, or
     that finds a rule in the way, leaves a repository that works as before.
     """
     from memtomem.context._atomic import atomic_write_bytes, atomic_write_text
 
-    state = _entry_files_state(root)
-    if (conflict := _entry_files_conflict(root, state)) is not None:
-        raise click.ClickException(f"{conflict} Fix that and run this again; nothing was written.")
     try:
         for name, why, rules in _ENTRY_FILES_RULES:
             if state[name]:
@@ -1150,11 +1147,16 @@ def init_cmd(
     if blocker is not None:
         raise click.ClickException(_tier_not_directory_message(root, blocker))
 
+    entry_files_state: dict[str, bool] | None = None
     if entry_files:
         if not (root / ".git").exists():
             raise click.ClickException(_entry_files_need_git_message(root))
         # Before the mkdir: a part that cannot be used refuses the whole run.
-        _entry_files_state(root)
+        entry_files_state = _entry_files_state(root)
+        if (conflict := _entry_files_conflict(root, entry_files_state)) is not None:
+            raise click.ClickException(
+                f"{conflict} Fix that and run this again; nothing was written."
+            )
 
     # Before the first write to the project.
     try:
@@ -1201,8 +1203,8 @@ def init_cmd(
     # registration so a tier Git would let be staged is never registered.
     if scope == "project_local":
         _require_local_tier_ignored(root)
-    if entry_files:
-        _write_entry_files_setup(root)
+    if entry_files_state is not None:
+        _write_entry_files_setup(root, entry_files_state)
 
     try:
         newly_registered = register_project_memory_dir(tier_dir)
