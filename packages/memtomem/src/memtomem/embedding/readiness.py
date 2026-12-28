@@ -168,7 +168,7 @@ def _pinned_spec(model_id: str) -> _CacheSpec | None:
             tuple(EMBEDDINGGEMMA2_SHA256),
             markers=(),
         )
-    if is_memtomem_small(model_id) and MEMTOMEM_SMALL_HUB_REPO is not None:
+    if is_memtomem_small(model_id):
         return _CacheSpec(
             MEMTOMEM_SMALL_HUB_REPO,
             MEMTOMEM_SMALL_HUB_REVISION,
@@ -260,7 +260,7 @@ def model_snapshot_present(cache_dir: Path, model_id: str, artifact_path: str = 
     them and reports the cache as absent.
     """
     if loads_from_directory(model_id, artifact_path):
-        return bool(artifact_path) and _snapshot_complete(
+        return _snapshot_complete(
             Path(artifact_path).expanduser(), tuple(MEMTOMEM_SMALL_SHA256), ()
         )
     spec = _cache_spec(model_id)

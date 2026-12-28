@@ -3840,7 +3840,7 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
             resolve_embedder_id(cfg.embedding.model),
             cfg.embedding.onnx_variant,
         )
-    if not artifact or expand_setting_path("embedding.onnx_artifact_path", artifact).is_absolute():
+    if expand_setting_path("embedding.onnx_artifact_path", artifact).is_absolute():
         check_local_files(cfg.embedding)
     if not cfg.indexing.hard_max_chunk_tokens:
         return
