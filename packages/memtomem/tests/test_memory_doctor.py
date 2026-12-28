@@ -1894,6 +1894,46 @@ async def test_nested_roots_no_false_uncovered(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["project_shared", "user"])
+async def test_db_coverage_leaves_out_retired_entry_files(tmp_path, monkeypatch, scope):
+    """ADR-0051: no chunks is their finished state. In any other tier the line is text."""
+    from helpers import isolate_memtomem_env
+
+    from memtomem.memory_scope import RETIRED_ENTRY_LINE, SHARED_MEMORY_MARKER
+
+    isolate_memtomem_env(monkeypatch)
+    root = tmp_path / "proj"
+    tier = root / ".memtomem" / "memories"
+    day = tier / "2026-12-28"
+    day.mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / ".memtomem" / SHARED_MEMORY_MARKER).write_text(
+        '{"layout": "entry-files", "version": 1}', encoding="utf-8"
+    )
+    retired = day / "2026-12-28-012345abcdef.md"
+    retired.write_text(f"{RETIRED_ENTRY_LINE}\n\nold text\n", encoding="utf-8")
+    live = day / "2026-12-28-abcdef012345.md"
+    live.write_text("## A\n\ntext\n", encoding="utf-8")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "doctor.db"
+    roots = "project_memory_dirs" if scope == "project_shared" else "memory_dirs"
+    setattr(config.indexing, roots, [tier])
+    backend = SqliteBackend(
+        config.storage, dimension=0, embedding_provider="none", embedding_model=""
+    )
+    await backend.initialize()
+    await backend.close()
+
+    (report,) = [
+        r for r in _gather_reports(config=config, inspect_dirs=[tier]) if not r.path.startswith("(")
+    ]
+    coverage = _findings_by_check(report)["db_coverage"]
+    expected = [live.name] if scope == "project_shared" else [retired.name, live.name]
+    assert coverage.items == expected
+    assert report.disk_indexable == len(expected)
+
+
 async def test_db_coverage_separates_files_refused_by_indexer(tmp_path, monkeypatch):
     """#4435: ``db_coverage`` must not advise ``mm index <dir>`` for files it skips."""
     from helpers import isolate_memtomem_env

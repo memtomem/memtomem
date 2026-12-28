@@ -1386,6 +1386,19 @@ def _read_source_or_refusal(path: Path) -> tuple[str | None, str | None, str | N
     return content, None, None
 
 
+def _is_retired(path: Path, content: str, config: Mem2MemConfig) -> bool:
+    """Whether the index leaves ``path`` out as a replaced or deleted entry file."""
+    from memtomem.config import classify_scope
+    from memtomem.memory_scope import holds_retired_line, is_retired_entry
+    from memtomem.storage.sqlite_helpers import resolve_path
+
+    if not holds_retired_line(content):
+        return False
+    source = resolve_path(path)
+    scope, _ = classify_scope(source, config.indexing.project_memory_dirs)
+    return is_retired_entry(source, scope, content)
+
+
 def _read_indexable_content(path: Path) -> str | None:
     """The text of ``path`` under the indexer's read limits, or ``None``.
 
@@ -2271,11 +2284,12 @@ def _analyze_dir(
     # 2. db_coverage / db_coverage_skipped — on disk, no chunks (including
     # any the staleness re-confirm just found emptied). Files the indexer
     # refuses before chunking (over the size limit, binary, non-regular) are
-    # split out so we don't advise ``mm index <dir>`` for them (#4435).
+    # split out so we don't advise ``mm index <dir>`` for them (#4435). A replaced
+    # or deleted entry file has no chunks by design (ADR-0051), so it is not counted.
     uncovered_all = sorted(p for k, p in disk_norm.items() if k not in db_norm or k in emptied)
     uncovered: list[Path] = []
     skipped_uncovered: list[tuple[Path, str]] = []
-    not_counted = 0  # could not be read, or gone since the walk listed it
+    not_counted = 0  # could not be read, gone since the walk listed it, or retired
     for p in uncovered_all:
         content, reason, err = _read_source_or_refusal(p)
         if err is not None:
@@ -2283,7 +2297,7 @@ def _analyze_dir(
             not_counted += 1
         elif reason is not None:
             skipped_uncovered.append((p, reason))
-        elif content is None:
+        elif content is None or _is_retired(p, content, config):
             not_counted += 1
         else:
             uncovered.append(p)
