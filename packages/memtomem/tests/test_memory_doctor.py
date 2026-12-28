@@ -1941,13 +1941,16 @@ async def test_a_retired_entry_beside_a_looping_project_dir_does_not_end_the_rep
     """Which tier the file is in cannot be told, so it stays in the count."""
     from helpers import isolate_memtomem_env
 
-    from memtomem.memory_scope import RETIRED_ENTRY_LINE
+    from memtomem.memory_scope import RETIRED_ENTRY_LINE, SHARED_MEMORY_MARKER
 
     isolate_memtomem_env(monkeypatch)
     tier = tmp_path / "proj" / ".memtomem" / "memories"
     retired = tier / "2026-12-28" / "2026-12-28-012345abcdef.md"
     retired.parent.mkdir(parents=True)
     retired.write_text(f"{RETIRED_ENTRY_LINE}\n", encoding="utf-8")
+    (tier.parent / SHARED_MEMORY_MARKER).write_text(
+        '{"layout": "entry-files", "version": 1}', encoding="utf-8"
+    )
     loop = tmp_path / "other" / ".memtomem" / "memories"
     loop.parent.mkdir(parents=True)
     loop.symlink_to(loop)
@@ -1961,10 +1964,15 @@ async def test_a_retired_entry_beside_a_looping_project_dir_does_not_end_the_rep
     await backend.initialize()
     await backend.close()
 
-    (report,) = [
-        r for r in _gather_reports(config=config, inspect_dirs=[tier]) if not r.path.startswith("(")
-    ]
-    assert _findings_by_check(report)["db_coverage"].items == [retired.name]
+    def coverage() -> list[list[str]]:
+        reports = _gather_reports(config=config, inspect_dirs=[tier])
+        (report,) = [r for r in reports if not r.path.startswith("(")]
+        return [f.items for f in report.findings if f.check == "db_coverage"]
+
+    assert coverage() == [[retired.name]]
+    loop.unlink()
+    loop.mkdir()
+    assert coverage() == []
 
 
 async def test_db_coverage_separates_files_refused_by_indexer(tmp_path, monkeypatch):
