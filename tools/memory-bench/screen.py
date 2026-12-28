@@ -109,7 +109,9 @@ def cmd_build(repo: mine.Repo, args: argparse.Namespace) -> None:
             continue
         number = next(n for n in cand["linked"] if n in issues)
         issue, tid = issues[number], f"{repo.name}-{number}"
-        prompt = f"Please fix this issue in the repository.\n\n{issue['title']}\n\n{issue['body']}"
+        prompt = (
+            f"Please fix this issue in the repository.\n\n{issue['title']}\n\n{issue['body'] or ''}"
+        )
         # A name that neither the prompt nor the discussion gives cannot be guessed.
         shown = prompt + " ".join(r["text"] for r in evidence)
         if any(s.split(".")[-1] not in shown for s in val["missing_symbols"]):
@@ -205,8 +207,10 @@ def cmd_pick(repo: mine.Repo, args: argparse.Namespace) -> None:
         target = args.into / repo.name
         (target / "tasks").mkdir(parents=True)
         (target / "answers").mkdir()
-        for name in ("repo.json", "corpus.jsonl"):
-            shutil.copy2(repo.dir / name, target / name)
+        shutil.copy2(repo.dir / "corpus.jsonl", target / "corpus.jsonl")
+        whole = bench.Repo(repo.dir.parent, repo.name)
+        meta = whole.meta | {"env_commit": whole.env_commit()}
+        (target / "repo.json").write_text(json.dumps(meta, indent=2) + "\n", "utf-8")
         for tid in keep:
             shutil.copy2(repo.dir / "tasks" / f"{tid}.json", target / "tasks")
             shutil.copytree(repo.dir / "answers" / tid, target / "answers" / tid)

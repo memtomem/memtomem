@@ -117,15 +117,19 @@ def test_agent_settings_deny_home_data_and_network(bench, tmp_path):
     venv = tmp_path / "venv"
     notes, plugin = tmp_path / "notes", tmp_path / "plugin"
     setup = Setup(readable=[notes], plugin_dirs=[plugin])
-    settings = bench.agent_settings(setup, tmp_path / "ws", tmp_path / "scratch", data, venv)
+    results = tmp_path / "results"
+    settings = bench.agent_settings(
+        setup, tmp_path / "ws", tmp_path / "scratch", [data, results], venv
+    )
     sandbox = settings["sandbox"]
     assert sandbox["enabled"] is True
     assert sandbox["network"]["allowedDomains"] == []
     assert sandbox["allowUnsandboxedCommands"] is False
     assert sandbox["failIfUnavailable"] is True
-    assert {str(Path.home()), str(data.resolve())} <= set(sandbox["filesystem"]["denyRead"])
+    hidden = {str(Path.home()), str(data.resolve()), str(results.resolve())}
+    assert hidden <= set(sandbox["filesystem"]["denyRead"])
     assert str(data) not in sandbox["filesystem"]["allowRead"]
-    reads = {f"Read(/{Path.home()}/**)", f"Read(/{data.resolve()}/**)"}
+    reads = {f"Read(/{path}/**)" for path in hidden}
     reads |= {f"Read(/{bench.ROOT}/{name}/**)" for name in ("mirrors", "cache")}
     assert {"WebFetch", "WebSearch"} | reads <= set(settings["permissions"]["deny"])
     # The file tools are not in the shell's sandbox. A bare "Read" would open the other runs.
@@ -151,7 +155,7 @@ def test_a_confined_step_cannot_reach_a_host_socket(bench, tmp_path, step):
         if step == "tests":
             wrapped = bench.confined(ask, [own])
         else:
-            wrapped = bench.confined_server(ask, [own], tmp_path)
+            wrapped = bench.confined_server(ask, [own], [tmp_path])
         with socket.socket(socket.AF_UNIX) as outside, socket.socket(socket.AF_UNIX) as inside:
             for server, folder in ((outside, host), (inside, own)):
                 server.bind(str(folder / "s"))
@@ -168,9 +172,35 @@ def test_a_confined_step_cannot_reach_a_host_socket(bench, tmp_path, step):
 def test_a_server_is_never_shown_a_folder_that_holds_hidden_ones(bench, tmp_path):
     """The folder of a system interpreter is "/", which would undo every rule before it."""
     data = tmp_path / "data"
-    for path in (Path("/"), Path.home(), Path.home().parent, bench.ROOT, data):
+    results = tmp_path / "results"
+    for path in (Path("/"), Path.home(), Path.home().parent, bench.ROOT, data, results):
         with pytest.raises(RuntimeError, match="may not be shown"):
-            bench.confined_server(["x"], [tmp_path / "ws", path], data)
+            bench.confined_server(["x"], [tmp_path / "ws", path], [data, results])
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" and not shutil.which("bwrap"), reason="needs bubblewrap"
+)
+def test_a_server_cannot_read_the_results_wherever_they_are(bench, tmp_path):
+    """tmp_path is outside HOME, the bench root and, on macOS, /tmp."""
+    results, own = tmp_path / "results", tmp_path / "own"
+    for folder in (results, own):
+        folder.mkdir()
+        (folder / "f").write_text("x")
+    read = lambda private, folder: subprocess.run(  # noqa: E731
+        bench.confined_server(["/bin/cat", str(folder / "f")], [own], private), capture_output=True
+    )
+    assert read([results], own).stdout == b"x"
+    assert read([results], results).stdout == b""
+    if sys.platform == "darwin":  # Linux hides all of /tmp, where tmp_path may be
+        assert read([], results).stdout == b"x"  # it is this rule that hides them
+
+
+def test_the_results_cannot_hold_the_workspaces(bench, repo, monkeypatch):
+    argv = ["bench.py", "run", "--data", str(repo.dir.parent), "--out", str(bench.ROOT.parent)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="cannot hold"):
+        bench.main()
 
 
 @pytest.mark.parametrize("name", ["memtomem-bm25", "mempalace"])
@@ -199,7 +229,9 @@ def test_servers_do_not_inherit_the_workspace_import_path(bench, tmp_path):
     servers = {"mem": {"command": sys.executable, "env": {"KEEP": "1", "RT": "own"}}}
     test_env = {"PYTHONPATH": str(tmp_path), "RT": "{home}/rt"}
     bench.shield_servers(servers, test_env)
-    assert servers["mem"]["env"] == {"KEEP": "1", "RT": "own", "PYTHONPATH": ""}
+    secrets = {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"}
+    env = servers["mem"]["env"]
+    assert env == {"KEEP": "1", "RT": "own", "PYTHONPATH": ""} | dict.fromkeys(secrets, "")
     child = {**test_env, **servers["mem"]["env"]}
     code = "import importlib.util as u; s = u.find_spec('memtomem'); print(s and s.origin)"
     out = subprocess.run(
@@ -374,7 +406,7 @@ def test_a_directory_takes_no_cells_of_another_experiment(bench, tmp_path, key):
 
 def test_the_runner_plans_every_cell_before_the_first_run(bench, graded, repo, monkeypatch):
     (repo.dir / "tasks" / "t.json").write_text(
-        json.dumps({"id": "t", "class": "thread", "cutoff": "2026-11-03T00:00:00Z"})
+        json.dumps({"id": "t", "class": "thread", "cutoff": "2026-11-03", "base_sha": "x"})
     )
     # A repository without tasks lies beside it, as one of the held-out ones did.
     empty = repo.dir.parent / "empty"
@@ -389,7 +421,7 @@ def test_the_runner_plans_every_cell_before_the_first_run(bench, graded, repo, m
         return {"grade": {"passed": arm == "fix"}}
 
     monkeypatch.setattr(bench, "one_run", one_run)
-    monkeypatch.setattr(bench.Repo, "venv", lambda self: self.newest())
+    monkeypatch.setattr(bench.Repo, "venv", lambda self: self.env_commit())
     argv = ["bench.py", "run", "--data", str(repo.dir.parent), "--out", str(out)]
     monkeypatch.setattr(sys, "argv", [*argv, "--arms", "fix,noop", "--claude", "true"])
     monkeypatch.setattr(bench.subprocess, "run", _version(bench.subprocess.run))
@@ -412,7 +444,7 @@ def test_the_budget_stops_neither_early_nor_late(
     import time
 
     (repo.dir / "tasks" / "t.json").write_text(
-        json.dumps({"id": "t", "class": "thread", "cutoff": "2026-11-03T00:00:00Z"})
+        json.dumps({"id": "t", "class": "thread", "cutoff": "2026-11-03", "base_sha": "x"})
     )
     (repo.dir / "answers" / "t").mkdir(parents=True)
     (repo.dir / "answers" / "t" / "answer.json").write_text("{}")
@@ -504,6 +536,56 @@ def test_the_miner_leaves_no_project_source_in_its_environment(mined, monkeypatc
     assert dropped == [(repo.venv, repo.venv / "src")]
 
 
+@pytest.mark.parametrize(
+    ("meta", "by_hand"),
+    [
+        ({}, False),
+        ({"setup": ["uv sync --frozen"]}, False),
+        ({"setup": []}, True),
+        ({"setup": ["uv pip install x"]}, True),
+    ],
+)
+def test_the_miner_keeps_test_settings_given_by_hand(mined, meta, by_hand):
+    mine, repo, args = mined
+    given = {"env": {"X": "{ws}/x"}, "pytest_args": ["-p", "no:randomly"]}
+    (repo.dir / "repo.json").write_text(json.dumps(meta | given))
+    again = mine.Repo(args)
+    assert bool(again.meta) is by_hand
+    assert again.pytest_args == ["-p", "no:randomly"]
+    box = repo.dir / "box"
+    box.mkdir()
+    assert mine.test_env(again, repo.dir / "tree", box)["X"] == f"{repo.dir}/tree/x"
+
+
+@pytest.mark.parametrize("extra", [[], [8]])
+def test_a_thread_task_leaves_out_what_its_label_names(mined, monkeypatch, extra):
+    mine, repo, args = mined
+    args.add = False
+    day = lambda n: f"2026-11-{n:02}T00:00:00Z"  # noqa: E731
+    cand = {"pr": 9, "issue": 7, "linked": [7], "cutoff": day(1), "tests": ["t.py"]}
+    cand |= {"base_sha": "HEAD", "fix_sha": "HEAD", "fix_date": day(6)}
+    val = {"pr": 9, "status": "ok", "errors": {}} | dict.fromkeys(mine.GRADED, ["t.py::test_a"])
+    label = {"pr": 9, "class": "thread", "prompt": "p", "also_exclude": extra}
+    corpus = [{"id": f"issue-{n}", "number": n, "date": day(2)} for n in (7, 8, 9)]
+    rows = {"candidates": [cand], "validated": [val], "prs": [{"number": 9, "createdAt": day(5)}]}
+    for name, data in rows.items():
+        mine.write_jsonl(repo.work / f"{name}.jsonl", data)
+    mine.write_jsonl(repo.dir / "labels.jsonl", [label])
+    mine.write_jsonl(repo.dir / "corpus.jsonl", corpus)
+    monkeypatch.setattr(mine, "check_label", lambda *a: [])
+    monkeypatch.setattr(mine, "why_text", lambda label: "")
+    monkeypatch.setattr(mine, "write_repo_json", lambda *a: None)
+    mine.cmd_export(repo, args)
+    task = json.loads((repo.dir / "tasks" / "demo-7.json").read_text())
+    assert task["exclude"] == [*(["issue-8"] if extra else []), "issue-9"]
+
+
+def test_test_ids_do_not_depend_on_a_project_above_the_workspace(bench, graded, tmp_path):
+    run, fix = graded
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    assert run(fix)["passed"] is True
+
+
 def test_a_repository_name_matches_in_any_case(bench):
     mine = importlib.import_module("mine")
     assert mine.same("Textualize/rich", "textualize/Rich")
@@ -554,7 +636,8 @@ def screening(bench, tmp_path):
     for name in ("repo.json", "corpus.jsonl"):
         (folder / name).write_text("{}")
     for task in "ab":
-        text = json.dumps({"id": task, "cutoff": "2026-11-01", "base_sha": "x"})
+        day = {"a": 1, "b": 2}[task]
+        text = json.dumps({"id": task, "cutoff": f"2026-11-0{day}", "base_sha": f"base of {task}"})
         (folder / "tasks" / f"{task}.json").write_text(text)
         (folder / "answers" / task).mkdir(parents=True)
         (folder / "answers" / task / "answer.json").write_text("{}")
@@ -569,6 +652,7 @@ def screening(bench, tmp_path):
         spoil(folder)
         repo = SimpleNamespace(name="r", dir=folder)
         screen.cmd_pick(repo, SimpleNamespace(runs=runs, into=into))
+        pick.into = into
         return sorted(p.stem for p in into.glob("r/tasks/*.json"))
 
     return pick
@@ -599,6 +683,13 @@ def test_screening_does_not_take_a_missing_run_for_a_verdict(screening, capsys):
     with pytest.raises(SystemExit, match="before round two"):
         screening(half)
     assert "second round needed: a" in capsys.readouterr().out
+
+
+def test_a_selection_keeps_the_environment_of_the_whole_set(bench, screening):
+    """Task b is newer. Without it the environment would come from a's older commit."""
+    rows = _screened("a", [False] * 3, [True] * 3) + _screened("b", [True], [True])
+    assert screening(rows) == ["a"]
+    assert bench.Repo(screening.into, "r").env_commit() == "base of b"
 
 
 @pytest.mark.parametrize("change", ["prompt", "patch", "records", "task gone"])
@@ -667,6 +758,7 @@ def test_a_note_missing_for_another_reason_fails_the_store(bench, tmp_path, monk
     full.mkdir()
     listed = f"  1 file(s) blocked by redaction guard:\n    /n/{names[0]}\n"
     (full / "index.log").write_text(listed)
+    (full / ".ready").touch()
     arm = arms.MemtomemBm25()
     kept = {"refused only": names[1:], "one more missing": names[2:]}.get(stored, names[:2])
     monkeypatch.setattr(arm, "full_store", lambda ctx: full)
@@ -677,9 +769,30 @@ def test_a_note_missing_for_another_reason_fails_the_store(bench, tmp_path, monk
     ctx = arms.Context(records=records, store_key="t", **rest, **paths)
     if stored == "refused only":
         assert (arm.task_store(ctx) / "kept.txt").read_text() == "2/3"
+        assert (full / ".ready").exists()
     else:
         with pytest.raises(RuntimeError, match="1 of 3 records were not indexed"):
             arm.task_store(ctx)
+        assert not (full / ".ready").exists()  # so that the next call indexes again
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_an_index_that_failed_is_not_taken_for_one_with_refusals(
+    bench, tmp_path, monkeypatch, refused
+):
+    import arms
+
+    log = "  1 file(s) blocked by redaction guard:\n    /n/a.md\n" if refused else "disk full\n"
+    arm = arms.MemtomemBm25()
+    monkeypatch.setattr(arm, "python", lambda ctx: "python")
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, log, "")
+    )
+    if refused:
+        assert arm.run(None, tmp_path, "-c", "code", "index", "notes") == log
+    else:
+        with pytest.raises(RuntimeError, match="disk full"):
+            arm.run(None, tmp_path, "-c", "code", "index", "notes")
 
 
 def test_a_new_file_in_the_checkout_is_another_version(bench, tmp_path):

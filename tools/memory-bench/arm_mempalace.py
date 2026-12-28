@@ -16,8 +16,9 @@ import time
 import urllib.request
 from pathlib import Path
 
-from arm_claude_mem import SECRETS, kill_under, wrap_hooks
+from arm_claude_mem import kill_under, wrap_hooks
 from arms import (
+    SECRETS,
     Context,
     RepoInstructions,
     Setup,

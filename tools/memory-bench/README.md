@@ -72,16 +72,16 @@ refuses some notes, as it would for a user; those stay missing.
 
 - The workspace holds the base commit and its ancestors only. The git history stays, because a
   real agent has it; a decision that a commit message already records helps every arm.
-- The agent's shell has no network, and cannot read HOME, the task data or other runs. Its file
-  tools may read its own workspace, the test environment and what its arm gives it, and write only
-  in the workspace and its own temporary folder. Web tools are off. The user's own settings, memory
-  and connectors are not loaded.
+- The agent's shell has no network, and cannot read HOME, the task data, the results or other runs.
+  Its file tools may read its own workspace, the test environment and what its arm gives it, and
+  write only in the workspace and its own temporary folder. Web tools are off. The user's own
+  settings, memory and connectors are not loaded.
 - Hidden tests are added after the agent has finished, in a separate copy, and run without network.
 - What the agent changed in test folders, `test_*.py`, `*_test.py`, `conftest.py` and the files that
   hold pytest's options is put back before grading, for the real fix too. A fixture kept anywhere
   else is not recognized. Every grading attempt gets a fresh tree.
-- An arm's MCP server cannot read HOME, the answers or the unpruned stores either, except its own
-  program: its interpreter and packages, and the model cache.
+- An arm's MCP server cannot read HOME, the answers, the results or the unpruned stores either,
+  except its own program: its interpreter and packages, and the model cache.
 - Neither the tests nor an arm's MCP server can reach a Unix socket in the host's usual places,
   such as Docker's. "Known limits" says what is still open to them.
 - A run that used up its budget or its time is graded on what it left. Any other bad end, and a

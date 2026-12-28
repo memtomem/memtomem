@@ -20,6 +20,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+# What signs the agent in. No memory tool gets it.
+SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 AGENT_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".claude", ".cursor", ".mcp.json")
 
 
@@ -248,11 +250,12 @@ class Memtomem(RepoInstructions):
         done = subprocess.run(
             cmd, env=self.env(home), cwd=home, capture_output=True, text=True, check=False
         )
+        log = done.stdout + done.stderr
         # ``mm index`` also exits 1 when the redaction guard refuses some notes; those stay out,
         # and task_store() fails on any other note that is missing.
-        if done.returncode and not (done.returncode == 1 and "index" in args):
+        if done.returncode and not ("index" in args and refused_notes(log)):
             raise RuntimeError(f"{args[-3:]}: {done.stdout[-800:]}{done.stderr[-800:]}")
-        return done.stdout + done.stderr
+        return log
 
     def full_store(self, ctx: Context) -> Path:
         """Every record of the repository, indexed once; a task's store is pruned from it."""
@@ -290,6 +293,7 @@ class Memtomem(RepoInstructions):
             # that is missing is a failed import.
             lost = wanted - have - refused_notes((full / "index.log").read_text())
             if lost:
+                (full / ".ready").unlink()  # the next call indexes again
                 raise RuntimeError(f"{len(lost)} of {len(wanted)} records were not indexed")
             (store / "kept.txt").write_text(f"{len(have)}/{len(wanted)}")
             (store / ".ready").touch()

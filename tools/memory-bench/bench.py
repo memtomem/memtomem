@@ -31,7 +31,7 @@ from pathlib import Path
 import plan
 from arm_claude_mem import ClaudeMem
 from arm_mempalace import MemPalace
-from arms import AGENT_FILES, ARMS, Context, Setup, add_variant
+from arms import AGENT_FILES, ARMS, SECRETS, Context, Setup, add_variant
 
 ARMS |= {arm.name: arm for arm in (ClaudeMem(), MemPalace())}
 
@@ -172,14 +172,19 @@ class Repo:
                 part.rename(path)
         return path
 
-    def newest(self) -> dict:
-        """The task whose commit the test environment is built from."""
-        return max(self.tasks, key=lambda t: (t["cutoff"], t["id"]))
+    def env_commit(self) -> str:
+        """The commit that the test environment is built from: the newest task's.
+
+        A selection of the tasks names the one of the whole set, because an older commit can
+        install less than the tests of a newer one need.
+        """
+        newest = max(self.tasks, key=lambda t: (t["cutoff"], t["id"]))
+        return self.meta.get("env_commit") or newest["base_sha"]
 
     def venv(self) -> Path:
         """One test environment per repository, built from repo.json ``setup``."""
-        newest = self.newest()
-        parts = [self.meta["python"], self.meta["setup"], newest["base_sha"], "no project source"]
+        commit = self.env_commit()
+        parts = [self.meta["python"], self.meta["setup"], commit, "no project source"]
         text = json.dumps(parts)
         key = hashlib.sha256(text.encode()).hexdigest()[:10]
         path = ROOT / "envs" / f"{self.name}-{key}"
@@ -191,7 +196,7 @@ class Repo:
                 cmd = ["uv", "venv", "-q", "-p", self.meta["python"], str(path)]
                 subprocess.run(cmd, check=True, env=env)
                 source = path / "src"
-                self.checkout(newest["base_sha"], source, agent_files=True)
+                self.checkout(commit, source, agent_files=True)
                 env["UV_PROJECT_ENVIRONMENT"] = str(path)
                 env |= {"VIRTUAL_ENV": str(path), "PATH": f"{path}/bin:{os.environ['PATH']}"}
                 for command in self.meta["setup"]:
@@ -240,19 +245,23 @@ class Repo:
 # ── agent ─────────────────────────────────────────────────────────────
 
 
-def agent_settings(setup: Setup, workspace: Path, scratch: Path, data: Path, venv: Path) -> dict:
+def agent_settings(
+    setup: Setup, workspace: Path, scratch: Path, private: list[Path], venv: Path
+) -> dict:
+    """``private``: the task data and the results of all runs, wherever the user keeps them."""
     home = str(Path.home())
     shared_tmp = str(Path(tempfile.gettempdir()).resolve())
     # Real paths only: denying the /tmp symlink also blocks a file the shell tool itself writes,
     # and every command then reports exit code 1.
-    deny = {home, str(data.resolve()), str(ROOT), shared_tmp, str(Path("/tmp").resolve())}
+    private = [path.resolve() for path in private]
+    deny = {home, *map(str, private), str(ROOT), shared_tmp, str(Path("/tmp").resolve())}
     if sys.platform != "darwin":
         deny |= set(SOCKET_DIRS)
     allow = [workspace, scratch, venv, ROOT / "python", *setup.readable]
     # The file tools run outside the shell's sandbox: these rules are all that holds them.
     reads = [f"Read(/{path}/**)" for path in (*allow, *setup.plugin_dirs)]
     edits = [f"Edit(/{path}/**)" for path in (workspace, scratch)]
-    closed = [home, data.resolve(), ROOT / "mirrors", ROOT / "cache"]
+    closed = [home, *private, ROOT / "mirrors", ROOT / "cache"]
     settings = {
         "autoMemoryEnabled": False,
         "sandbox": {
@@ -280,23 +289,27 @@ def agent_settings(setup: Setup, workspace: Path, scratch: Path, data: Path, ven
 def shield_servers(servers: dict, test_env: dict) -> None:
     """Blank the repository's test variables for MCP servers, which inherit the agent's environment.
 
+    The sign-in goes too: a server that calls a model would spend outside the run's budget.
     A PYTHONPATH into the workspace made memtomem's server import the task's old copy of itself.
     """
     for server in servers.values():
         for key in test_env:
             server.setdefault("env", {}).setdefault(key, "")
+        server.setdefault("env", {}).update(dict.fromkeys(SECRETS, ""))
 
 
 def run_agent(repo: Repo, task: dict, setup: Setup, ws: Path, state: Path, opt) -> dict:
     scratch = state / "tmp"
     scratch.mkdir()
     settings = state / "settings.json"
-    settings.write_text(json.dumps(agent_settings(setup, ws, scratch, opt.data, repo.venv())))
+    settings.write_text(
+        json.dumps(agent_settings(setup, ws, scratch, [opt.data, opt.out], repo.venv()))
+    )
     mcp = state / "mcp.json"
     shield_servers(setup.mcp, repo.meta.get("env", {}))
     for server in setup.mcp.values():
         full = [server["command"], *server.get("args", [])]
-        full = confined_server(full, [ws, state, *setup.server_reads], opt.data)
+        full = confined_server(full, [ws, state, *setup.server_reads], [opt.data, opt.out])
         server["command"], server["args"] = full[0], full[1:]
     mcp.write_text(json.dumps({"mcpServers": setup.mcp}))
     cmd = [opt.claude, "-p", setup.prompt_prefix + task["prompt"], "--model", opt.model]
@@ -473,13 +486,13 @@ def confined(cmd: list[str], writable: list[Path], readable: Iterable[Path] = ()
     return [*args, *cmd]
 
 
-def confined_server(cmd: list[str], visible: list[Path], data: Path) -> list[str]:
+def confined_server(cmd: list[str], visible: list[Path], private: list[Path]) -> list[str]:
     """An arm's MCP server, unable to read HOME, the answers, other runs or the full stores.
 
     MCP servers run outside the agent's sandbox. A tool that takes a path, such as mem_index,
     would otherwise reach records after the task's cutoff.
     """
-    hidden = [Path.home(), data.resolve(), ROOT]
+    hidden = [Path.home(), *(path.resolve() for path in private), ROOT]
     for path in visible:
         if any(kept.is_relative_to(path.resolve()) for kept in hidden):
             raise RuntimeError(f"a server may not be shown {path}: it holds what is hidden from it")
@@ -617,7 +630,8 @@ def run_tests(
     report = home / "junit.xml"
     cmd = [str(Path(env["VIRTUAL_ENV"]) / "bin" / "python"), "-m", "pytest", "-q"]
     cmd += ["-p", "no:cacheprovider", "-o", "junit_family=xunit1", f"--junitxml={report}"]
-    cmd += [*repo.meta.get("pytest_args", []), *files]
+    # Otherwise a pyproject.toml above the workspace could become the root of the test ids.
+    cmd += [f"--rootdir={ws}", *repo.meta.get("pytest_args", []), *files]
     with log.open("ab") as out:
         start = out.tell()
         needs = [repo.venv(), ROOT / "python"]
@@ -662,7 +676,7 @@ def task_digest(repo: Repo, task: dict) -> str:
     meta = {k: v for k, v in repo.meta.items() if k != "license"}
     patches = [repo.dir / "answers" / task["id"] / f"{name}.patch" for name in ("tests", "fix")]
     inputs = [task, repo.answer(task["id"]), meta, repo.corpus_digest, file_digest(patches)]
-    return digest([*inputs, repo.newest().get("base_sha")])
+    return digest([*inputs, repo.env_commit()])
 
 
 def fingerprint(repo: Repo, task: dict, arm_name: str, opt) -> dict:
@@ -776,6 +790,8 @@ STORE_LOCK = threading.Lock()
 def cmd_run(opt) -> int:
     # git and the tests run in other folders, where a relative path would point elsewhere.
     opt.data, opt.out = opt.data.resolve(), opt.out.resolve()
+    if any(ROOT.is_relative_to(path) for path in (opt.data, opt.out)):
+        raise SystemExit(f"--data and --out are hidden from the agent and cannot hold {ROOT}")
     names = sorted(p.parent.name for p in opt.data.glob("*/repo.json"))
     if opt.repos:
         names = [n for n in names if n in opt.repos.split(",")]

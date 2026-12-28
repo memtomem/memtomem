@@ -21,10 +21,9 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from arms import Context, RepoInstructions, Setup, doc_text, store_digest
+from arms import SECRETS, Context, RepoInstructions, Setup, doc_text, store_digest
 
 VERSION = "17.20.8"
-SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
 
 def wrap_hooks(plugin: Path, env: dict[str, str]) -> None:

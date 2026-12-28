@@ -109,8 +109,11 @@ class Repo:
         path = self.dir / "repo.json"
         meta = json.loads(path.read_text("utf-8")) if path.exists() else {}
         # A hand-written repo.json says how to install and run; without one, uv.lock does.
-        by_lock = all(c.startswith("uv sync") for c in meta.get("setup", []))
+        setup = meta.get("setup")
+        by_lock = setup is None or (setup and all(c.startswith("uv sync") for c in setup))
         self.meta = {} if by_lock else meta
+        # How the tests run, whichever way the environment is built. bench.py reads the same keys.
+        self.env, self.pytest_args = meta.get("env", {}), meta.get("pytest_args", [])
         self.packages = [] if self.meta else args.packages
         self.work.mkdir(parents=True, exist_ok=True)
 
@@ -226,11 +229,12 @@ def cmd_corpus(repo: Repo, args: argparse.Namespace) -> None:
     prs = fetch_all(repo, "pullRequests", PR_FIELDS, ",states:MERGED", 20)
     if args.closed_prs:  # rejected attempts, and the reviews that say why
         closed = fetch_all(repo, "pullRequests", PR_FIELDS, ",states:CLOSED", 20)
-        write_jsonl(repo.work / "closed.jsonl", closed)
     else:
         closed = []
     refetch_long(repo, prs)
     refetch_long(repo, closed)
+    if closed:
+        write_jsonl(repo.work / "closed.jsonl", closed)
     issues = fetch_all(repo, "issues", ISSUE_FIELDS, "", 50)
     write_jsonl(repo.work / "prs.jsonl", prs)
     write_jsonl(repo.work / "issues.jsonl", issues)
@@ -373,7 +377,7 @@ def test_env(repo: Repo, tree: Path, box: Path) -> dict[str, str]:
     path = f"{repo.venv / 'bin'}:{box / 'site/bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     given = {
         k: v.replace("{ws}", str(tree)).replace("{home}", str(box / "h"))
-        for k, v in repo.meta.get("env", {}).items()
+        for k, v in repo.env.items()
     }
     sources += [given.pop("PYTHONPATH")] if "PYTHONPATH" in given else []
     return (
@@ -414,7 +418,7 @@ def run_tests(repo: Repo, tree: Path, box: Path, files: list[str]) -> dict[str, 
     # --continue-on-collection-errors: one unimportable file must not hide the others.
     cmd = [str(repo.venv / "bin/python"), "-m", "pytest", "-q", "-p", "membench_recorder"]
     cmd += ["-p", "no:cacheprovider", "--continue-on-collection-errors"]
-    cmd += [*repo.meta.get("pytest_args", []), *files]
+    cmd += [f"--rootdir={tree}", *repo.pytest_args, *files]
     with (box / "log.txt").open("w") as log:
         proc = subprocess.Popen(
             confined(cmd, [box, tree], [repo.box, ROOT / "python"]),
@@ -657,7 +661,7 @@ def cmd_export(repo: Repo, args: argparse.Namespace) -> None:
         own = {cand["pr"], *cand["linked"], *label.get("also_exclude", [])}
         if label["class"] == "thread":  # the issue's discussion is one of the records
             cand = cand | {"cutoff": opened[cand["pr"]]}
-            own = {cand["pr"]}
+            own = {cand["pr"], *label.get("also_exclude", [])}
         exclude = sorted(i for i, r in corpus.items() if r["number"] in own)
         dropped = set(label.get("drop_tests", []))  # test function names
         kept = {k: [n for n in val[k] if function_name(n) not in dropped] for k in GRADED}
