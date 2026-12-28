@@ -99,9 +99,9 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
     """The directory holding both files, each checked against its pin.
 
     Without *artifact_path* it is the published revision, downloaded when not cached.
-    Raises ``ValueError`` with a message that holds no local path.
+    Raises ``ValueError`` with a message that holds no local path, or ``ConfigError``
+    with the install guidance when ``huggingface_hub`` is missing.
     """
-    from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
     from memtomem.embedding.profiles import (
         ChecksumMismatchError,
         pinned_snapshot,
@@ -115,7 +115,7 @@ def memtomem_small_snapshot(artifact_path: str) -> Path:
                 MEMTOMEM_SMALL_HUB_REPO,
                 MEMTOMEM_SMALL_HUB_REVISION,
                 MEMTOMEM_SMALL_SHA256,
-                resolve_fastembed_cache_dir(),
+                None,
             )
         except (ConfigError, ChecksumMismatchError):
             raise
