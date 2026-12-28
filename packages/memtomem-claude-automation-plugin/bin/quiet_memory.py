@@ -1499,8 +1499,13 @@ def recall(
         if not text:
             continue
         what = edit.get("what", "edit") if edit else "prompt"
+        if edit and tally.strong:
+            code = [str(edit.get(side) or "")[:MAX_CODE_CHARS] for side in ("old", "new")]
+            if _unsafe(*code):
+                tally.strong = []  # one of the names may be the secret
         why = _why(tally, what)
-        if _unsafe(why):  # words of a note, but spelled as the prompt or the edit has them
+        # Words of a note, but spelled as the prompt or the edit has them.
+        if _unsafe(why) or _unsafe(_safe(why)):
             why = f"the {what} matches it"
         item = Surfaced(
             name[:-3],
@@ -1718,61 +1723,6 @@ def _commit_dirs(command: str, cwd: str) -> List[str]:
     return list(dict.fromkeys(dirs))
 
 
-_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s;&|()'"])+"""
-_CD_OR_DIFF = (
-    rf"(?:^|[\s;&|(])(?:cd(?:[ \t]+(?P<cd>{_VALUE}))?|git(?:\.exe)?(?P<options>"
-    rf"(?:\s+(?:-[Cc]\s+{_VALUE}|(?!-[Cc]\s)--?[\w-]+(?:={_VALUE})?))*)\s+(?P<diff>diff))"
-    r"(?=[\s;&|)]|$)"
-)
-# Other ways to change the folder or the repository, a cd that ends with its parenthesis, and a
-# comparison of two files outside any repository.
-_ELSEWHERE = (
-    r"--git-dir|--work-tree|--no-index|\bGIT_(?:DIR|WORK_TREE)=|\((?:[^()\n]*[\s;&|])?cd\s"
-    r"|(?i:\b(?:pushd|popd|chdir|sl|(?:Set|Push|Pop)-Location)\b)"
-)
-
-
-def _diffed_project(command: str, cwd: str) -> Optional[str]:
-    """The project in which every `git diff` of a shell command ran. None when that is not sure.
-
-    What a command prints does not say where it comes from, so this is read from the command. A
-    variable counts when the command itself gives it one plain value.
-    """
-    if re.search(_ELSEWHERE, command) or {"GIT_DIR", "GIT_WORK_TREE"}.intersection(os.environ):
-        return None
-    values: Dict[str, Set[str]] = {"HOME": {os.path.expanduser("~")}}
-    for name, value in re.findall(rf"(?:^|[\s;&|(])([A-Za-z_]\w*)=({_VALUE})", command):
-        values.setdefault(name, set()).add(re.sub("[\"']", "", value))
-
-    def folder(base: Optional[str], written: str) -> Optional[str]:
-        path = re.sub("[\"']", "", written)
-        for _ in range(4):  # a value can name another variable
-            for name in set(re.findall(r"\$\{?(\w+)", path)):
-                if len(values.get(name, ())) == 1:
-                    (value,) = values[name]
-                    path = re.sub(rf"\$(?:{name}\b|\{{{name}\}})", lambda _: value, path)
-        path = os.path.expanduser(path)
-        if not path or re.search(r"[$`*?]", path) or not (base or os.path.isabs(path)):
-            return None
-        whole = os.path.normpath(os.path.join(base or "", path))
-        if not os.path.isdir(whole) and base == cwd:
-            # The hook may be told the folder that the command ended in.
-            whole = cwd if cwd.endswith(os.sep + os.path.normpath(path)) else whole
-        return whole if os.path.isdir(whole) else None
-
-    base: Optional[str] = cwd
-    projects: Set[Optional[str]] = set()
-    for call in re.finditer(_CD_OR_DIFF, command):
-        if not call["diff"]:
-            base = folder(base, call["cd"] or "")
-            continue
-        place = base
-        for named in re.findall(rf"\s-C\s+({_VALUE})", call["options"]):
-            place = folder(place, named)
-        projects.add(find_project(place)[1] if place else None)
-    return projects.pop() if len(projects) == 1 else None
-
-
 def checkouts(project: str) -> Dict[str, str]:
     """The git directory and folder of a project's main checkout and every linked worktree."""
     common = os.path.join(project, ".git")
@@ -1881,8 +1831,8 @@ _DIFF = [
 ]  # fmt: skip
 
 
-def _diff_path(written: str) -> str:
-    """A path as git writes it in a diff, without quotes, escapes and the a/ or b/ before it."""
+def _diff_name(written: str) -> str:
+    """A name as git writes it in a diff, without quotes and escapes, on one line."""
     written = written.rstrip("\t\r")
     if written[:1] == '"':
         plain = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
@@ -1891,40 +1841,74 @@ def _diff_path(written: str) -> str:
             code = int(octal, 8) if octal else plain.get(letter, 63)
             out += other.encode("utf-8", "replace") if other else bytes([code & 255])
         written = out.decode("utf-8", "replace")
-    return re.sub(r"^[abciow]/", "", written)
+    return "".join(c if c.isprintable() else " " for c in written)
+
+
+def _diff_path(old: str, new: str) -> str:
+    """The path of the new name. Git puts a different letter before each, or nothing at all."""
+    letters = [re.match(r"([abciow])/", name) for name in (old, new)]
+    if letters[0] and letters[1] and letters[0][1] != letters[1][1]:
+        return new[2:]
+    return new
+
+
+_DIFF_HEAD = (
+    "index ", "old mode ", "new mode ", "new file ", "deleted file ", "similarity ",
+    "dissimilarity ", "rename ", "copy ", "--- ", "+++ ",
+)  # fmt: skip
 
 
 def _diff_files(text: str, cut: bool) -> List[Dict[str, Any]]:
     """The files of a diff, which can stand among other text. The one where it is cut is left out.
 
-    A hunk says how many lines it has, so what a command prints after it is not taken for a change.
+    A hunk says how many lines of each side it has, so what a command prints after it is not taken
+    for a change, and a hunk that follows such text belongs to no file.
     """
     files: List[Dict[str, Any]] = []
     old = new = 0  # lines of the hunk still to come
-    head = False
+    first = ""  # the old name
+    place = ""  # "head" of a file, its "body", or neither
     for line in text.split("\n"):
+        mark = line[:1]
         if old > 0 or new > 0:
-            mark = line[:1]
-            if mark in ("+", "-"):
-                files[-1]["added" if mark == "+" else "removed"].append(line[1:])
-            if mark in ("+", "-", " ", "", "\\", "\r"):
-                old -= mark not in ("+", "\\")
-                new -= mark not in ("-", "\\")
+            if mark == "-" and old > 0:
+                files[-1]["removed"].append(line[1:])
+                old -= 1
+                continue
+            if mark == "+" and new > 0:
+                files[-1]["added"].append(line[1:])
+                new -= 1
+                continue
+            if mark in (" ", "", "\r") and old > 0 and new > 0:
+                old, new = old - 1, new - 1
+                continue
+            if mark == "\\":
                 continue
             old = new = 0  # some lines are missing
         if line.startswith("diff --git "):
             both = line[11:].rstrip("\r")
-            path = _diff_path(both[len(both) // 2 + 1 :])
-            files.append({"path": path, "added": [], "removed": []})
-            head = True
-        elif head and line.startswith(("--- ", "+++ ")):
-            if line[4:].rstrip("\r") != "/dev/null":
-                files[-1]["path"] = _diff_path(line[4:])
-        elif files and line.startswith("@@ "):
-            head = False
+            half = len(both) // 2
+            first, second = _diff_name(both[:half]), _diff_name(both[half + 1 :])
+            path = _diff_path(first, second)
+            # Two different names cannot be told apart here. The lines below say them again.
+            same = path in (first, first[2:])
+            files.append({"path": path if same else "", "added": [], "removed": []})
+            place = "head"
+        elif place and line.startswith("@@ "):
             sizes = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+            place = "body" if sizes else ""
             if sizes:
                 old, new = (int(size or 1) for size in sizes.groups())
+        elif place == "head" and line.startswith(_DIFF_HEAD):
+            name = _diff_name(line.split(" ", 2 if mark in "rc" else 1)[-1])
+            if line.startswith("--- "):
+                first = name
+            elif line.startswith(("rename to ", "copy to ")):
+                files[-1]["path"] = name
+            elif mark == "+" and "/dev/null" not in (first, name):
+                files[-1]["path"] = _diff_path(first, name)
+        elif mark != "\\":
+            place = ""
     return files[:-1] if cut else files
 
 
@@ -1984,6 +1968,11 @@ def _shown_line(shown: List[Surfaced]) -> str:
     return _safe(f"memtomem showed Claude {first}{more} because {shown[0].why}")
 
 
+# A `git diff` with its options, not another command that has the word somewhere.
+_PRINTS_DIFF = (
+    r"""\bgit(?:\.exe)?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^-\s;&|"']\S*))?)*"""
+    r"""\s+diff(?=[\s;&|)]|$)"""
+)
 _COMMAND = r"/memtomem-automation:(?:memories|undo|restore)\b"
 
 
@@ -2119,17 +2108,15 @@ class Hook:
             self._commits(command)
         response = self.payload.get("tool_response")
         printed = response.get("stdout") if isinstance(response, dict) else None
-        if isinstance(printed, str) and re.search(r"(?m)^diff --git ", printed):
-            self._diffed(command, printed)
+        if isinstance(printed, str) and re.search(_PRINTS_DIFF, command):
+            self._diffed(printed)
 
-    def _diffed(self, command: str, printed: str) -> None:
+    def _diffed(self, printed: str) -> None:
         """Show what is known about a diff that Claude has just read: at most one file's notes.
 
-        Files are often changed by shell commands, which do not say what they change.
+        Files are often changed by shell commands, which do not say what they change. Where the
+        diff was made is not known for sure, but the notes are always this project's own.
         """
-        project = find_project(self.cwd)[1]
-        if _diffed_project(command, self.cwd) != project:
-            return  # another project's changes do not belong to these notes
         edits = [
             {
                 "path": item["path"],
@@ -2138,10 +2125,13 @@ class Hook:
                 "what": "diff",
             }
             for item in _diff_files(printed[:MAX_CODE_CHARS], len(printed) > MAX_CODE_CHARS)
+            if item["added"] or item["removed"]
         ]
-        store = self.store(project)
+        if not edits:
+            return
+        store = self.store(find_project(self.cwd)[1])
         try:
-            if edits and os.path.isdir(store.folder):
+            if os.path.isdir(store.folder):
                 pointed = self.session.pointed()
                 edit = best_edit(store, edits, self.session.seen(), pointed)
                 if edit:

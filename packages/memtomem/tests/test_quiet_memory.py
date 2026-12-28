@@ -929,6 +929,17 @@ def test_a_diff_that_has_nothing_to_do_with_a_note_stays_silent(saved: Sandbox) 
     assert _shell(saved, "git diff", saved.git("diff")) == ""
 
 
+def test_a_file_without_changed_lines_shows_nothing(saved: Sandbox) -> None:
+    note = saved.files()[0]
+    session = qm.Session(str(saved.data), "s2", note.parent.name)
+    session.point({note.stem: 1.0})  # with the file name alone this would be enough
+    names = "a/src/http_header.py b/src/http_header.py"
+    mode = f"diff --git {names}\nold mode 100644\nnew mode 100755\n"
+    assert _shell(saved, "git diff", mode) == ""
+    lines = "--- a/src/http_header.py\n+++ b/src/http_header.py\n@@ -9 +9 @@\n-x = 1\n+x = 2\n"
+    assert _BODY in _shell(saved, "git diff", mode + lines)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
 def test_reading_a_diff_starts_no_git(saved: Sandbox, monkeypatch: pytest.MonkeyPatch) -> None:
     """A repository's filters run in git, so the hook must leave them alone."""
@@ -966,65 +977,27 @@ def test_the_edit_that_a_note_fits_best_is_chosen_and_the_most_changed_come_firs
     assert qm.best_edit(store, [a, b], set(), {}) is b
 
 
-def test_a_diff_in_a_linked_worktree_counts_and_one_of_another_project_does_not(
+def test_a_diff_shows_only_notes_of_the_sessions_own_project(
     saved: Sandbox, tmp_path: Path
 ) -> None:
-    (linked,) = _worktrees(saved, "linked")
+    """Where a diff was made is not checked. The notes come from one project whatever it says."""
     other = tmp_path / "other"
-    shutil.copytree(saved.repo, other, ignore=shutil.ignore_patterns("worktrees"))
-    printed = _change(saved)
-    for command in (
-        f"cd '{other}' && git diff",
-        f"git -C '{other}' diff",
-        f"git diff; git -C '{other}' diff",  # which of the two printed it?
-        f"cd '{other}'; (cd '{saved.repo}' && ls); git diff",
-        f"D='{other}'; cd $D/src; git diff",
-    ):
-        assert _shell(saved, command, printed) == "", command
-    assert _BODY in _shell(saved, f"cd '{other}'; ls; cd '{linked}' && git diff", printed)
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "cd $NOWHERE_SET && git diff",
-        'for d in a b; do git -C "$d" diff; done',
-        "D=src; D=.; cd $D; git diff",
-        "cd $(git rev-parse --show-toplevel) && git diff",
-        "cd gone; git diff",
-        "cd && git diff",
-        "cd -; git diff",
-        "GIT_DIR=../x/.git git diff",
-        "git --git-dir ../x/.git diff",
-        "git diff --no-index a b",
-        "pushd ../x; git diff",
-        "Set-Location ../x; git diff",
-    ],
-)
-def test_a_diff_from_an_unclear_place_shows_nothing(saved: Sandbox, command: str) -> None:
-    assert _shell(saved, command, _change(saved)) == ""
-
-
-def test_a_diff_under_another_repository_in_the_environment_shows_nothing(saved: Sandbox) -> None:
-    printed = _change(saved)
-    saved.env["GIT_DIR"] = str(saved.repo / ".git")
-    assert _shell(saved, "git diff", printed) == ""
-
-
-@pytest.mark.parametrize("told", ["before", "after"])
-def test_a_relative_cd_counts_from_either_folder_the_hook_is_told(
-    saved: Sandbox, told: str
-) -> None:
-    cwd = saved.repo / "src" if told == "after" else saved.repo
-    assert _BODY in _shell(saved, "cd src && git diff", _change(saved), cwd=str(cwd))
+    other.mkdir()
+    saved.git("init", "-q", cwd=other)
+    saved.commit("src/http_header.py", _CODE, "fix: the other project's own reason", cwd=other)
+    assert "saved" in saved.committed(cwd=str(other))["systemMessage"]
+    context = _shell(saved, f"git -C '{other}' diff", _change(saved, where=other))
+    assert _BODY in context and "other project" not in context
+    (linked,) = _worktrees(saved, "linked")
+    assert _BODY in _shell(saved, "git diff", _change(saved), session="s3", cwd=str(linked))
 
 
 def test_a_long_command_is_read_in_time() -> None:
-    for text in ("git " + "-c -c " * 20_000, "cd " * 40_000, "A=$A;" * 20_000, "(" * 60_000):
-        started = time.process_time()
+    for text in ("git " + "-c -c " * 20_000, "git " * 40_000, "git " + '-c "a" ' * 20_000):
         for end in (" diff", " x"):
-            qm._diffed_project(text + end, os.getcwd())
-        assert time.process_time() - started < 5, text[:8]
+            started = time.process_time()
+            re.search(qm._PRINTS_DIFF, text + end)
+            assert time.process_time() - started < 1, text[:8]
 
 
 def test_a_note_edited_by_hand_is_shown_at_the_next_diff(saved: Sandbox) -> None:
@@ -1072,15 +1045,27 @@ def test_only_the_lines_a_hunk_counts_are_changes() -> None:
     # Output with a gap: the next file is not swallowed.
     gap = diff.replace("+z\n", "[9 lines truncated]\n")
     assert _parsed(gap + diff) == [("a.py", ["-- y"], []), one]
+    # One side is complete: a line more of it is not part of the hunk, nor is what follows.
+    more = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n-err\n+z\n"
+    assert _parsed(more) == [("a.py", ["x"], [])]
+    more = more.replace("-err\n+z", "+z\n+err").replace("-1 +1", "-1,2 +1")
+    assert _parsed(more) == [("a.py", ["x"], ["z"])]
+    hunk = "@@ -8 +8 @@\n-no\n+no2\n"
+    assert _parsed(f"{diff}other\n{hunk}") == [one]
+    assert _parsed(f"{diff}\\ No newline at end of file\n{hunk}") == [
+        ("a.py", ["-- y", "no"], ["z", "no2"])
+    ]
+    mode = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"
+    assert _parsed(f"{mode}done\n{hunk}") == [("run.sh", [], [])]
 
 
 @pytest.mark.parametrize(
     ("names", "path"),
     [
         ("--- a/old.py\n+++ b/new.py", "new.py"),
-        ("--- a/gone.py\n+++ /dev/null", "gone.py"),
         ("--- i/src/a.py\n+++ w/src/a.py", "src/a.py"),
         ("--- src/a.py\n+++ src/a.py", "src/a.py"),
+        ("--- a/a.py\n+++ a/a.py", "a/a.py"),
         ("--- a/a b.py\t\n+++ b/a b.py\t", "a b.py"),
     ],
 )
@@ -1089,10 +1074,24 @@ def test_the_path_of_a_diff_is_read_in_each_way_git_writes_it(names: str, path: 
     assert _parsed(text) == [(path, ["x"], ["y"])]
 
 
+def test_a_header_alone_gives_a_path_only_when_both_names_agree() -> None:
+    def path(names: str, more: str = "") -> str:
+        ((path, _, _),) = _parsed(f"diff --git {names}\n{more}")
+        return path
+
+    assert path("a/src/x.py b/src/x.py") == "src/x.py"
+    assert path("a/x.py a/x.py") == "a/x.py"  # --no-prefix
+    assert path("a/gone.py b/gone.py", "--- a/gone.py\n+++ /dev/null\n") == "gone.py"
+    assert path("a/new.py a/new.py", "--- /dev/null\n+++ a/new.py\n") == "a/new.py"
+    assert path("a/x b/longname.py") == ""
+    assert path("a/x b/longname.py", "rename from x\nrename to longname.py\n") == "longname.py"
+    assert path("a/x b/longname.py", 'copy to "long\\tname.py"\n') == "long name.py"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows does not allow these names")
 @pytest.mark.parametrize("quote", ["true", "false"])
 def test_a_quoted_path_is_the_real_one(box: Sandbox, quote: str) -> None:
-    names = sorted(['a"b.py', "back\\slash.py", "tab\there.py", "한글 이름.py", "plain.py"])
+    names = sorted(['a"b.py', "back\\slash.py", "한글 이름.py", "plain.py"])
     for name in names:
         (box.repo / name).write_text("x = 1\n", encoding="utf-8")
     box.git("add", ".")
@@ -1116,6 +1115,31 @@ def test_a_reason_that_reads_like_a_secret_is_not_kept(tmp_path: Path) -> None:
         assert shown.why == f"the {what} matches it"
         (shown,) = qm.recall(store, edit={**edit, "path": name}, pointed={"commit-0": 1.0})
         assert name in shown.why
+
+
+def test_a_reason_names_nothing_from_code_that_seems_to_hold_a_secret(tmp_path: Path) -> None:
+    names = {"names": ["meadow_river42"], "files": ["a.py"]}
+    store = _notes(tmp_path, {"text": "About a", "created": _day(1), **names})
+    for what in ("diff", "edit"):
+        edit = {"path": "a.py", "old": "", "new": "x = meadow_river42", "what": what}
+        (shown,) = qm.recall(store, edit=edit, pointed={"commit-0": 1.0})
+        assert "uses meadow_river42" in shown.why
+        edit["new"] = "password" + "=meadow_river42"
+        (shown,) = qm.recall(store, edit=edit, pointed={"commit-0": 1.0})
+        assert shown.why == f"the {what} is in a.py and it matches your last request"
+
+
+def test_a_file_name_over_two_lines_is_checked_as_one(tmp_path: Path) -> None:
+    label = "REPORT_TOKEN\\n=" + "sample123.py"
+    ((path, _, _),) = _parsed(f'diff --git "a/{label}" "b/{label}"\n')
+    assert "\n" not in path and qm._unsafe(path)
+    assert _capture(tmp_path, {"path": path, "added": ["x = 1"]}) == []
+    # An edit gives the name as it is, and the reason is shown on one line.
+    name = "report_token" + "\n=sample123.py"
+    store = _notes(tmp_path, {"text": "About it", "created": _day(1), "files": [name]})
+    edit = {"path": name.upper(), "old": "", "new": ""}
+    (shown,) = qm.recall(store, edit=edit, pointed={"commit-0": 1.0})
+    assert shown.why == "the edit matches it"
 
 
 def test_the_same_file_alone_is_not_enough(saved: Sandbox) -> None:

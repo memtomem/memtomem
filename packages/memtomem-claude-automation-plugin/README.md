@@ -84,9 +84,9 @@ replaces lines or uses names from that change, and your last request pointed at 
 note. Files are often changed by a shell command instead, which does not say what it
 changes. So the changes in a `git diff` that Claude runs are compared in the same way,
 whoever made them, and one diff shows notes for one file at most. Only what the command
-printed is read: a change that Claude never prints as a diff is missed. An edit or a diff
-in another project than the session's shows nothing, and neither does a diff when the
-command does not make clear where it ran. Among similar notes
+printed is read: a change that Claude never prints as a diff is missed. An edit in another
+project than the session's shows nothing. Where a diff was made is not checked, but the
+notes shown are always the session's own project's. Among similar notes
 the newer change comes first. The best note comes with its reason and up to five more
 with title and date only. No event adds more than 500 characters, and each note is shown
 once per session. For the edits that follow, the session keeps the ids of the notes your
