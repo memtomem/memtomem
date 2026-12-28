@@ -81,12 +81,12 @@ the notes know none of its Korean words, everyday ones aside, those do not count
 this: the notes are probably in English. After an
 edit Claude made, three things count together: the note is about that file, the edit
 replaces lines or uses names from that change, and your last request pointed at the
-note. Files are often changed by a shell command instead. So after a `git status`,
-`git diff`, `git add` or `git commit` that Claude runs, the uncommitted changes of
-tracked files in that checkout are compared in the same way, yours included. One such
-look shows notes for one file at most, and the files changed by then stay quiet until
-they are committed or put back. Changes that are committed in the same command are not
-seen. An edit in another project than the session's shows nothing. Among similar notes
+note. Files are often changed by a shell command instead, which does not say what it
+changes. So the changes in a `git diff` that Claude runs are compared in the same way,
+whoever made them, and one diff shows notes for one file at most. Only what the command
+printed is read: a change that Claude never prints as a diff is missed. An edit or a diff
+in another project than the session's shows nothing, and neither does a diff when the
+command does not make clear where it ran. Among similar notes
 the newer change comes first. The best note comes with its reason and up to five more
 with title and date only. No event adds more than 500 characters, and each note is shown
 once per session. For the edits that follow, the session keeps the ids of the notes your

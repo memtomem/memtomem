@@ -97,8 +97,7 @@ COMMAND_WAIT_S = 5.0
 INDEX_WAIT_S = 2.0  # for the index, in a command; a hook waits LOCK_WAIT_S
 MAX_COMMITS = 8  # taken from one command, the newest ones
 GIT_DEADLINE_S = 5.0  # for all git calls after one command; the hook itself has 12 seconds
-LOOK_GIT_DEADLINE_S = 0.5  # for reading the uncommitted changes, which a large tree can make slow
-LOOK_DEADLINE_S = 0.03  # for comparing them with the notes, the most changed files first
+DIFF_DEADLINE_S = 0.03  # for comparing the files of a printed diff, the most changed ones first
 
 INDEX_VERSION = "4"
 UNDO_COMMAND = "/memtomem-automation:undo"
@@ -1374,8 +1373,9 @@ def _score_edit(
     return {memory: tally for memory, tally in tallies.items() if tally.score >= TITLE_MIN_SCORE}
 
 
-def _why(tally: _Tally, prompt: bool) -> str:
-    if prompt:
+def _why(tally: _Tally, what: str) -> str:
+    """Why a note is shown for *what*: "prompt", "edit" or "diff"."""
+    if what == "prompt":
         terms = list(dict.fromkeys(tally.strong))[:3]
         for _, word in sorted(tally.words, reverse=True):
             if len(terms) < 3 and not any(word.lower() in term.lower() for term in terms):
@@ -1383,9 +1383,9 @@ def _why(tally: _Tally, prompt: bool) -> str:
         return "the prompt mentions " + ", ".join(terms)
     parts = []
     if tally.lines:
-        parts.append(f"the edit changes {tally.lines} line{'s' * (tally.lines > 1)} it added")
+        parts.append(f"the {what} changes {tally.lines} line{'s' * (tally.lines > 1)} it added")
     elif tally.paths:
-        parts.append(f"the edit is in {tally.paths[0]}")
+        parts.append(f"the {what} is in {tally.paths[0]}")
     if tally.strong:
         parts.append("uses " + ", ".join(list(dict.fromkeys(tally.strong))[:2]))
     if tally.asked:
@@ -1423,7 +1423,7 @@ def best_edit(
         index = _Index(store)
         weights = _weights(db, pointed)
         known = {row[0] for row in db.execute("SELECT id, file FROM memory") if row[1][:-3] in seen}
-        until = time.perf_counter() + LOOK_DEADLINE_S
+        until = time.perf_counter() + DIFF_DEADLINE_S
         best, chosen = EDIT_MIN_SCORE, None
         for edit in sorted(edits, key=lambda edit: -len(edit["old"])):
             if time.perf_counter() > until:
@@ -1498,12 +1498,16 @@ def recall(
         meta, text = parse_memory(raw)
         if not text:
             continue
+        what = edit.get("what", "edit") if edit else "prompt"
+        why = _why(tally, what)
+        if _unsafe(why):  # words of a note, but spelled as the prompt or the edit has them
+            why = f"the {what} matches it"
         item = Surfaced(
             name[:-3],
             meta.get("source", ""),
             # No angle brackets: a note must not look like a tag of the conversation around it.
             text.replace("<", "‹").replace(">", "›"),
-            _why(tally, not edit),
+            why,
             tally.score,
             source_label(meta),
         )
@@ -1669,26 +1673,6 @@ class Session:
         except OSError:
             pass
 
-    # Uncommitted files that were there when a note was shown for them, as hashes, by checkout.
-
-    def looked(self, checkout: str) -> Set[str]:
-        raw = _read_file(os.path.join(self.folder, "looked-" + _digest(checkout)), 1_000_000)
-        return set((raw or "").split())
-
-    def look(self, checkout: str, files: Set[str]) -> None:
-        path = os.path.join(self.folder, "looked-" + _digest(checkout))
-        temporary = f"{path}.{os.getpid()}"
-        try:
-            if not files:
-                os.unlink(path)
-                return
-            os.makedirs(self.folder, mode=0o700, exist_ok=True)
-            with open(temporary, "w", encoding="utf-8") as handle:
-                handle.write("\n".join(sorted(files)))
-            os.replace(temporary, path)
-        except OSError:
-            pass
-
     def pointed(self) -> Dict[str, float]:
         try:
             value = json.loads(_read_file(os.path.join(self.folder, "last-prompt"), 65_536) or "{}")
@@ -1732,6 +1716,61 @@ def _commit_dirs(command: str, cwd: str) -> List[str]:
             if word == "cd":
                 base = path
     return list(dict.fromkeys(dirs))
+
+
+_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s;&|()'"])+"""
+_CD_OR_DIFF = (
+    rf"(?:^|[\s;&|(])(?:cd(?:[ \t]+(?P<cd>{_VALUE}))?|git(?:\.exe)?(?P<options>"
+    rf"(?:\s+(?:-[Cc]\s+{_VALUE}|(?!-[Cc]\s)--?[\w-]+(?:={_VALUE})?))*)\s+(?P<diff>diff))"
+    r"(?=[\s;&|)]|$)"
+)
+# Other ways to change the folder or the repository, a cd that ends with its parenthesis, and a
+# comparison of two files outside any repository.
+_ELSEWHERE = (
+    r"--git-dir|--work-tree|--no-index|\bGIT_(?:DIR|WORK_TREE)=|\((?:[^()\n]*[\s;&|])?cd\s"
+    r"|(?i:\b(?:pushd|popd|chdir|sl|(?:Set|Push|Pop)-Location)\b)"
+)
+
+
+def _diffed_project(command: str, cwd: str) -> Optional[str]:
+    """The project in which every `git diff` of a shell command ran. None when that is not sure.
+
+    What a command prints does not say where it comes from, so this is read from the command. A
+    variable counts when the command itself gives it one plain value.
+    """
+    if re.search(_ELSEWHERE, command) or {"GIT_DIR", "GIT_WORK_TREE"}.intersection(os.environ):
+        return None
+    values: Dict[str, Set[str]] = {"HOME": {os.path.expanduser("~")}}
+    for name, value in re.findall(rf"(?:^|[\s;&|(])([A-Za-z_]\w*)=({_VALUE})", command):
+        values.setdefault(name, set()).add(re.sub("[\"']", "", value))
+
+    def folder(base: Optional[str], written: str) -> Optional[str]:
+        path = re.sub("[\"']", "", written)
+        for _ in range(4):  # a value can name another variable
+            for name in set(re.findall(r"\$\{?(\w+)", path)):
+                if len(values.get(name, ())) == 1:
+                    (value,) = values[name]
+                    path = re.sub(rf"\$(?:{name}\b|\{{{name}\}})", lambda _: value, path)
+        path = os.path.expanduser(path)
+        if not path or re.search(r"[$`*?]", path) or not (base or os.path.isabs(path)):
+            return None
+        whole = os.path.normpath(os.path.join(base or "", path))
+        if not os.path.isdir(whole) and base == cwd:
+            # The hook may be told the folder that the command ended in.
+            whole = cwd if cwd.endswith(os.sep + os.path.normpath(path)) else whole
+        return whole if os.path.isdir(whole) else None
+
+    base: Optional[str] = cwd
+    projects: Set[Optional[str]] = set()
+    for call in re.finditer(_CD_OR_DIFF, command):
+        if not call["diff"]:
+            base = folder(base, call["cd"] or "")
+            continue
+        place = base
+        for named in re.findall(rf"\s-C\s+({_VALUE})", call["options"]):
+            place = folder(place, named)
+        projects.add(find_project(place)[1] if place else None)
+    return projects.pop() if len(projects) == 1 else None
 
 
 def checkouts(project: str) -> Dict[str, str]:
@@ -1842,29 +1881,51 @@ _DIFF = [
 ]  # fmt: skip
 
 
+def _diff_path(written: str) -> str:
+    """A path as git writes it in a diff, without quotes, escapes and the a/ or b/ before it."""
+    written = written.rstrip("\t\r")
+    if written[:1] == '"':
+        plain = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+        out = b""
+        for octal, letter, other in re.findall(r"\\([0-7]{3})|\\(.)|([^\\]+)", written[1:-1]):
+            code = int(octal, 8) if octal else plain.get(letter, 63)
+            out += other.encode("utf-8", "replace") if other else bytes([code & 255])
+        written = out.decode("utf-8", "replace")
+    return re.sub(r"^[abciow]/", "", written)
+
+
 def _diff_files(text: str, cut: bool) -> List[Dict[str, Any]]:
-    """The files of a diff made with _DIFF. The one where a cut diff ends is left out."""
+    """The files of a diff, which can stand among other text. The one where it is cut is left out.
+
+    A hunk says how many lines it has, so what a command prints after it is not taken for a change.
+    """
     files: List[Dict[str, Any]] = []
-    in_hunk = False
+    old = new = 0  # lines of the hunk still to come
+    head = False
     for line in text.split("\n"):
+        if old > 0 or new > 0:
+            mark = line[:1]
+            if mark in ("+", "-"):
+                files[-1]["added" if mark == "+" else "removed"].append(line[1:])
+            if mark in ("+", "-", " ", "", "\\", "\r"):
+                old -= mark not in ("+", "\\")
+                new -= mark not in ("-", "\\")
+                continue
+            old = new = 0  # some lines are missing
         if line.startswith("diff --git "):
-            half = line[11:]
-            files.append(
-                {"path": half[len(half) // 2 + 3 :].strip('"'), "added": [], "removed": []}
-            )
-            in_hunk = False
-        elif line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and files and line[:1] in "+-" and line:
-            files[-1]["added" if line[0] == "+" else "removed"].append(line[1:])
+            both = line[11:].rstrip("\r")
+            path = _diff_path(both[len(both) // 2 + 1 :])
+            files.append({"path": path, "added": [], "removed": []})
+            head = True
+        elif head and line.startswith(("--- ", "+++ ")):
+            if line[4:].rstrip("\r") != "/dev/null":
+                files[-1]["path"] = _diff_path(line[4:])
+        elif files and line.startswith("@@ "):
+            head = False
+            sizes = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+            if sizes:
+                old, new = (int(size or 1) for size in sizes.groups())
     return files[:-1] if cut else files
-
-
-def uncommitted(root: str, until: float) -> Optional[List[Dict[str, Any]]]:
-    """What the tracked files of a checkout hold that HEAD does not. None when git did not tell."""
-    arguments = ["-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "diff", *_DIFF]
-    printed = _git(root, [*arguments, "HEAD", "--"], MAX_CODE_CHARS * 6, until)
-    return None if printed is None else _diff_files(*printed)
 
 
 def own_email(directory: str, until: float) -> str:
@@ -1923,8 +1984,6 @@ def _shown_line(shown: List[Surfaced]) -> str:
     return _safe(f"memtomem showed Claude {first}{more} because {shown[0].why}")
 
 
-# The git commands that compare the files with the last commit themselves.
-_COMPARES = r"\bgit(?:\.exe)?\s[^\n;&|]*?\b(?:status|diff|add|commit)\b"
 _COMMAND = r"/memtomem-automation:(?:memories|undo|restore)\b"
 
 
@@ -2058,58 +2117,39 @@ class Hook:
             return
         if "commit" in command:
             self._commits(command)
-        if re.search(_COMPARES, command):
-            self._look(command)
+        response = self.payload.get("tool_response")
+        printed = response.get("stdout") if isinstance(response, dict) else None
+        if isinstance(printed, str) and re.search(r"(?m)^diff --git ", printed):
+            self._diffed(command, printed)
 
-    def _look(self, command: str) -> None:
-        """Show a note about the uncommitted changes: files are often edited by shell commands.
+    def _diffed(self, command: str, printed: str) -> None:
+        """Show what is known about a diff that Claude has just read: at most one file's notes.
 
-        One note at most, about the file it fits best. After that, the files changed so far stay
-        quiet until they are committed or put back.
+        Files are often changed by shell commands, which do not say what they change.
         """
-        root, project, git_dir = find_project(self.cwd)
-        roots = [root] if git_dir else []
-        for directory in _commit_dirs(command, self.cwd):
-            place, of, git_dir = find_project(directory)
-            if git_dir and of == project:  # not another project's notes
-                roots.append(place)
-        store = self.store(project)
-        try:
-            if not os.path.isdir(store.folder):
-                return
-            until = time.monotonic() + LOOK_GIT_DEADLINE_S
-            for root in dict.fromkeys(reversed(roots)):  # the last one named first
-                files = uncommitted(root, until)
-                if files is None:
-                    return
-                if self._look_at(store, root, files):
-                    return
-        except sqlite3.DatabaseError as exc:
-            self._damaged(store, exc)
-        finally:
-            store.close()
-
-    def _look_at(self, store: Store, root: str, files: List[Dict[str, Any]]) -> bool:
-        changed = {_digest(item["path"]): item for item in files}
-        before = self.session.looked(root)
-        looked = before.intersection(changed)
+        project = find_project(self.cwd)[1]
+        if _diffed_project(command, self.cwd) != project:
+            return  # another project's changes do not belong to these notes
         edits = [
             {
                 "path": item["path"],
                 "old": "\n".join(item["removed"]),
                 "new": "\n".join(item["added"]),
+                "what": "diff",
             }
-            for key, item in changed.items()
-            if key not in looked
+            for item in _diff_files(printed[:MAX_CODE_CHARS], len(printed) > MAX_CODE_CHARS)
         ]
-        pointed = self.session.pointed()
-        edit = best_edit(store, edits, self.session.seen(), pointed) if edits else None
-        if edit:
-            self._show(store, "PostToolUse", edit=edit, pointed=pointed)
-            looked = set(changed)
-        if looked != before:
-            self.session.look(root, looked)
-        return bool(edit)
+        store = self.store(project)
+        try:
+            if edits and os.path.isdir(store.folder):
+                pointed = self.session.pointed()
+                edit = best_edit(store, edits, self.session.seen(), pointed)
+                if edit:
+                    self._show(store, "PostToolUse", edit=edit, pointed=pointed)
+        except sqlite3.DatabaseError as exc:
+            self._damaged(store, exc)
+        finally:
+            store.close()
 
     def _commits(self, command: str) -> None:
         """Save the commits that a command made."""
