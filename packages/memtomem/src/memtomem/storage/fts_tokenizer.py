@@ -83,13 +83,6 @@ def effective_tokenizer(name: str) -> str:
     return name
 
 
-def resolved_tokenizer(name: str) -> str:
-    """:func:`effective_tokenizer`, after trying the import that would settle it."""
-    if name == "kiwipiepy":
-        _get_kiwi()
-    return effective_tokenizer(name)
-
-
 def _get_kiwi():
     """Lazy-load the shared Kiwi instance; ``None`` if kiwipiepy cannot be imported."""
     global _kiwi_instance, _kiwi_unavailable

@@ -121,9 +121,9 @@ def search_query(question: str, tokenizer: str) -> str:
     The default tokenizer matches the beginning of a word, so ``재시도를`` does not find
     ``재시도는`` but ``재시도`` finds both. The Korean tokenizer splits particles off itself.
     """
-    from memtomem.storage.fts_tokenizer import resolved_tokenizer
+    from memtomem.storage.fts_tokenizer import usable_tokenizer
 
-    if not _HANGUL_RE.search(question) or resolved_tokenizer(tokenizer) != "unicode61":
+    if not _HANGUL_RE.search(question) or usable_tokenizer(tokenizer) != "unicode61":
         return question
     words: list[str] = []
     for word in question.split():
@@ -210,11 +210,11 @@ class _History:
     """
 
     def __init__(self, repo: Repository, tokenizer: str) -> None:
-        from memtomem.storage.fts_tokenizer import resolved_tokenizer
+        from memtomem.storage.fts_tokenizer import usable_tokenizer
 
         self._repo = repo
         # The index records it, so it has to be the one that is really used.
-        self._tokenizer = resolved_tokenizer(tokenizer)
+        self._tokenizer = usable_tokenizer(tokenizer)
 
     def search(self, question: str, limit: int = COMMITS) -> list[Said]:
         head = head_commit(self._repo.top)
