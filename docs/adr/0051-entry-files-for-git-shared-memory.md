@@ -195,8 +195,8 @@ and the append is a commit of its own.
   line from about 2,000. Save the new text as a new memory, then write the line to the old file and index it. Refusing long memories at
   the save was rejected: they can be found and read, and the day file takes them too.
 - **On a file system that ignores letter case, a path typed in other letter case can bring retired text back.** `mm index` on
-  another spelling of the project's directory stores its files in the user tier, where the line is ordinary text, and another
-  spelling of the file's own name is not an entry file's name. Either way the old text is indexed under that spelling.
+  another spelling of the project's directory stores its files in the user tier, where the line is ordinary text, and a file
+  name with its twelve hexadecimal digits in capitals is not an entry file's name. Either way the old text is indexed under that spelling.
 - **An edit or a delete in a day file rewrites that file in place**, truncating it and then writing the rest, with or without this
   layout. If the machine stops between the two steps, the file can be left cut off, and Git has the last committed version.
 - **Cherry-picking an edit onto a branch that never had the memory conflicts.** The commit changes a file that is not

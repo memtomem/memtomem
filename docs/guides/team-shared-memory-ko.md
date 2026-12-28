@@ -58,8 +58,8 @@ git add .memtomem/memories && git commit -m "Record the deploy day"
 한꺼번에 저장하면 기억마다 파일이 하나씩 생깁니다. `--file`, `file=`, `file`은 쓰지 마세요. 이 저장소에서는
 파일 이름을 지정한 저장을 거부합니다.
 
-**연결된 git worktree에서는** `Added to` 뒤에 나오는 경로를 확인하세요. 따로 등록하지 않은 worktree는 메인 체크아웃의 기억을
-쓰므로 새 파일도 메인 체크아웃에 생깁니다. `git add`와 `git commit`은 그곳에서 실행하세요. worktree의 기억을 그 브랜치에
+**연결된 git worktree에서는** `Added to` 뒤에 나오는 경로를 확인하고, 그 파일이 있는 체크아웃에서 `git add`와 `git commit`을
+실행하세요. 따로 등록하지 않은 worktree에서 저장하면 보통 메인 체크아웃에 저장됩니다. worktree의 기억을 그 브랜치에
 따로 두려면 [복제한 저장소에서 참여하기](#복제한-저장소에서-참여하기-컴퓨터마다-한-번)의 명령을 그 worktree에서 한 번 실행하세요.
 
 **기억 변경을 `git revert`한 커밋이 있는 브랜치는 기본 브랜치에 합쳐질 때까지 rebase하지 마세요.** 받을 때는 병합을

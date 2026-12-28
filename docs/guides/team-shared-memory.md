@@ -58,8 +58,8 @@ Each save creates its own file, such as `.memtomem/memories/2026-12-27/2026-12-2
 and a batch creates one file for each of its entries. Leave out `--file`, `file=` or `file`: a write
 to a named file is refused here.
 
-**In a linked git worktree**, look at the path after `Added to`. A worktree that is not registered itself uses the main
-checkout's memory, so the new file is in the main checkout: run `git add` and `git commit` there. To keep a worktree's
+**In a linked git worktree**, look at the path after `Added to`, and run `git add` and `git commit` in the checkout that
+holds it. A worktree that is not registered itself usually saves to the main checkout. To keep a worktree's
 memories on its own branch instead, run the command from [Join from a clone](#join-from-a-clone-once-per-machine) once in
 that worktree.
 
