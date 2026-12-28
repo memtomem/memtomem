@@ -317,7 +317,9 @@ contract) are **unchanged**: no flag, no write, no behavior change.
   the limit gets the per-file `error` above, unless a read-only root refuses the
   directory first. The limit is there for the
   analysis and not for the read: `--fix` compares each dead line with every
-  entry. A file within the 200-line and 200-character caps is always under it.
+  entry. Text within the budget's 24,400 UTF-16 units is 73,200 bytes at most;
+  only blank ends, which the budget does not count, can take such a file past
+  the limit.
 
 ## Considered & rejected
 

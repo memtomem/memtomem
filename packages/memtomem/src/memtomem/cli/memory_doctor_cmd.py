@@ -196,14 +196,17 @@ if TYPE_CHECKING:
 # them. The file total is measured in UTF-16 code units of the text trimmed the
 # way JavaScript ``trim()`` does — what Claude Code compares with its 25,000
 # cap — so CJK prose isn't double-counted as UTF-8 bytes (24,400 leaves a
-# 600-unit margin). The per-line cap is measured in characters.
+# 600-unit margin). The line cap is Claude Code's too, and counts the lines of
+# that trimmed text. The per-line cap is this command's own target: Claude Code
+# loads a longer line whole. It is measured in characters.
 _INDEX_MAX_UNITS = 24_400
 _INDEX_MAX_LINES = 200
 _INDEX_MAX_LINE_CHARS = 200
 # The largest index file this command accepts. The time goes into parsing and
 # link checks, and ``--fix`` compares every dead line with every entry, so a
-# limit on the read is what bounds them. A file inside the two line caps above
-# is about 160 KB at most (four bytes a character), so it is always read.
+# limit on the read is what bounds them. It is no part of the budget: text inside
+# the unit cap is 73,200 bytes at most (three a unit), but blank ends are not
+# counted there and do count here.
 _INDEX_READ_LIMIT_BYTES = 256 * 1024
 
 Severity = Literal["error", "warn", "info"]
@@ -984,7 +987,9 @@ def _classify_link(target: str, *, root: Path, source_dir: Path) -> tuple[LinkCl
 class BudgetMeasure:
     utf16_units: int
     line_count: int
-    overlong_lines: tuple[int, ...]  # 1-based line numbers exceeding the char cap
+    # 1-based numbers of the file's lines exceeding the char cap. Not limited by
+    # ``line_count``, which leaves out blank lines at either end.
+    overlong_lines: tuple[int, ...]
 
     @property
     def over_budget(self) -> bool:
@@ -1013,18 +1018,24 @@ def measure_budget(text: str) -> BudgetMeasure:
 
     ``text`` is the file as decoded, with its newlines intact (Claude Code does
     not fold CRLF before measuring). The total is the UTF-16 code-unit length of
-    the JS-trimmed text; lines are counted from ``splitlines``; per-line length
-    is character count (``len``) so a CJK line isn't penalised for its
-    multi-byte encoding.
+    the JS-trimmed text.
+
+    ``line_count`` is the number Claude Code compares with its cap: the lines of
+    the trimmed text, ended by LF only (measured on 2.1.354, #4538). An empty
+    text has none. Claude Code first leaves out a leading ``---`` block and HTML
+    comments; both are still counted here, in the total too (#4563).
+
+    ``overlong_lines`` names lines of the file as every other finding does
+    (:func:`_index_lines`), from the text as it is. Length is character count
+    (``len``) so a CJK line isn't penalised for its multi-byte encoding.
     """
-    lines = text.splitlines()
     overlong = tuple(
-        i for i, line in enumerate(lines, start=1) if len(line) > _INDEX_MAX_LINE_CHARS
+        i for i, line in enumerate(_index_lines(text), start=1) if len(line) > _INDEX_MAX_LINE_CHARS
     )
     trimmed = text.strip(_JS_TRIM_CHARS)
     return BudgetMeasure(
         utf16_units=len(trimmed.encode("utf-16-le", errors="surrogatepass")) // 2,
-        line_count=len(lines),
+        line_count=trimmed.count("\n") + 1 if trimmed else 0,
         overlong_lines=overlong,
     )
 
@@ -2686,11 +2697,14 @@ def _analyze_index_file(
     budget = measure_budget(raw)
     if budget.over_budget:
         parts = [f"{budget.utf16_units} UTF-16 units (cap {_INDEX_MAX_UNITS})"]
-        parts.append(f"{budget.line_count} lines (cap {_INDEX_MAX_LINES})")
+        parts.append(
+            f"{budget.line_count} lines without blank ones at either end (cap {_INDEX_MAX_LINES})"
+        )
         if budget.overlong_lines:
             shown = ", ".join(f"L{n}" for n in budget.overlong_lines[:_SAMPLE_LIMIT])
             parts.append(
-                f"{len(budget.overlong_lines)} line(s) over {_INDEX_MAX_LINE_CHARS} chars ({shown})"
+                f"{len(budget.overlong_lines)} line(s) over {_INDEX_MAX_LINE_CHARS} chars "
+                f"(in the file: {shown})"
             )
         report.findings.append(
             Finding(

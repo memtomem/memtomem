@@ -1,6 +1,7 @@
 """Missing tokenizer extras must be actionable before storage opens."""
 
 import builtins
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,6 +10,8 @@ import pytest
 from memtomem import __version__
 from memtomem.chunking.bounded import _tokenizer
 from memtomem.config import EmbeddingConfig, Mem2MemConfig
+from memtomem.embedding.embeddinggemma import embeddinggemma2_snapshot
+from memtomem.embedding.memtomem_small import MEMTOMEM_SMALL_TOKENIZER
 from memtomem.embedding.profiles import (
     E5_TOKENIZER,
     e5_snapshot,
@@ -39,10 +42,17 @@ def block_import(monkeypatch, module, missing=None):
         ("huggingface_hub", lambda: resolve_tokenizer(E5_TOKENIZER)),
         ("huggingface_hub", e5_snapshot),
         ("huggingface_hub", minilm_snapshot),
+        ("huggingface_hub", lambda: resolve_tokenizer(MEMTOMEM_SMALL_TOKENIZER)),
+        ("huggingface_hub", lambda: embeddinggemma2_snapshot(Path("unused"))),
         ("tokenizers", lambda: _tokenizer("missing-dependency-tokenizer.json", 0, 0)),
     ],
 )
-def test_missing_optional_module_has_server_environment_guidance(monkeypatch, module, invoke):
+def test_missing_optional_module_has_server_environment_guidance(
+    monkeypatch, tmp_path, module, invoke
+):
+    # A cache directory that cannot be created must not hide the guidance.
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    monkeypatch.setenv("MEMTOMEM_FASTEMBED_CACHE", str(tmp_path / "file" / "cache"))
     error = block_import(monkeypatch, module)
     with pytest.raises(ConfigError) as caught:
         invoke()
@@ -60,6 +70,7 @@ def test_missing_optional_module_has_server_environment_guidance(monkeypatch, mo
         ("huggingface_hub", lambda: resolve_tokenizer(E5_TOKENIZER)),
         ("huggingface_hub", e5_snapshot),
         ("huggingface_hub", minilm_snapshot),
+        ("huggingface_hub", lambda: embeddinggemma2_snapshot(Path("unused"))),
         ("tokenizers", lambda: _tokenizer("unrelated-missing-tokenizer.json", 0, 0)),
     ],
 )

@@ -18,10 +18,9 @@ if TYPE_CHECKING:
     from memtomem.config import EmbeddingConfig
 
 MEMTOMEM_SMALL_MODEL = "memtomem-embed-small"
-# Where the files are published. Not decided yet: with ``None`` they load only from
-# ``embedding.onnx_artifact_path``. Set both together; the revision is a commit id.
-MEMTOMEM_SMALL_HUB_REPO: str | None = None
-MEMTOMEM_SMALL_HUB_REVISION: str | None = None
+# Where the files are published. The revision is a commit id.
+MEMTOMEM_SMALL_HUB_REPO = "memtomem/memtomem-embed-small"
+MEMTOMEM_SMALL_HUB_REVISION = "615f8c10c62e232cb34d4236108ddc0adc01c742"
 # SHA-256 of both files. They are part of the embedding policy, so new weights never
 # share an index with vectors of the old ones.
 MEMTOMEM_SMALL_SHA256 = {
@@ -81,7 +80,7 @@ def memtomem_small_policy() -> str:
 
 def loads_from_directory(model: str, artifact_path: str) -> bool:
     """Whether this model's files come from a local directory, never from a download."""
-    return is_memtomem_small(model) and (bool(artifact_path) or MEMTOMEM_SMALL_HUB_REPO is None)
+    return is_memtomem_small(model) and bool(artifact_path)
 
 
 def check_local_files(embedding: EmbeddingConfig) -> None:
@@ -99,24 +98,36 @@ def check_local_files(embedding: EmbeddingConfig) -> None:
 def memtomem_small_snapshot(artifact_path: str) -> Path:
     """The directory holding both files, each checked against its pin.
 
-    Raises ``ValueError`` with a message that holds no local path.
+    Without *artifact_path* it is the published revision, downloaded when not cached.
+    Raises ``ValueError`` with a message that holds no local path, or ``ConfigError``
+    with the install guidance when ``huggingface_hub`` is missing.
     """
-    from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
-    from memtomem.embedding.profiles import pinned_snapshot, verify_pinned_files
+    from memtomem.embedding.profiles import (
+        ChecksumMismatchError,
+        pinned_snapshot,
+        verify_pinned_files,
+    )
+    from memtomem.errors import ConfigError
 
     if not artifact_path:
-        if MEMTOMEM_SMALL_HUB_REPO is None or MEMTOMEM_SMALL_HUB_REVISION is None:
-            raise ValueError(
-                f"{MEMTOMEM_SMALL_MODEL} is not published for download yet. Set "
-                "embedding.onnx_artifact_path to a local directory that holds its model.onnx "
-                "and tokenizer.json, or choose another embedding.model."
+        try:
+            return pinned_snapshot(
+                MEMTOMEM_SMALL_HUB_REPO,
+                MEMTOMEM_SMALL_HUB_REVISION,
+                MEMTOMEM_SMALL_SHA256,
+                None,
             )
-        return pinned_snapshot(
-            MEMTOMEM_SMALL_HUB_REPO,
-            MEMTOMEM_SMALL_HUB_REVISION,
-            MEMTOMEM_SMALL_SHA256,
-            resolve_fastembed_cache_dir(),
-        )
+        except (ConfigError, ChecksumMismatchError):
+            raise
+        except Exception as exc:
+            # Any other text comes from the Hub client, the network or the file system,
+            # and can name the cache directory or a proxy.
+            raise ValueError(
+                f"{MEMTOMEM_SMALL_MODEL} could not be loaded from Hugging Face or the model "
+                f"cache ({type(exc).__name__}). Check the network, HF_HUB_OFFLINE and the free "
+                "disk space, or set embedding.onnx_artifact_path to a local directory that "
+                "holds its model.onnx and tokenizer.json."
+            ) from exc
     try:
         root = expand_setting_path("embedding.onnx_artifact_path", artifact_path).resolve()
         verify_pinned_files(root, MEMTOMEM_SMALL_SHA256)
