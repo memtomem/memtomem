@@ -178,7 +178,17 @@ class Memtomem(RepoInstructions):
         dirty = subprocess.run(
             [*git, "diff", "HEAD", "--", *paths], check=True, capture_output=True
         )
-        edits = hashlib.sha256(dirty.stdout).hexdigest()[:8] if dirty.stdout else "clean"
+        # New files count too: the plugin folder is copied whole and the source is used in place.
+        new = subprocess.run(
+            [*git, "ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", *paths],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split("\0")
+        found = dirty.stdout
+        for name in filter(None, new):
+            found += name.encode() + b"\0" + (self.checkout / name).read_bytes()
+        edits = hashlib.sha256(found).hexdigest()[:8] if found else "clean"
         return "-".join([*(tree[:10] for tree in head), edits])
 
     def python(self, ctx: Context) -> Path:

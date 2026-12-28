@@ -23,12 +23,17 @@ def mixed(cells: dict[str, dict]) -> list[str]:
     return [f"mixed {what}: {sorted(found)}" for what, found in seen.items() if len(found) > 1]
 
 
+def unplanned(root: Path, cells: dict[str, dict]) -> list[str]:
+    there = {str(p.parent.relative_to(root)) for p in root.glob("*/*/*/*/result.json")}
+    return sorted(there - set(cells))
+
+
 def add(root: Path, cells: dict[str, dict]) -> None:
     """Plan these cells beside those that the directory has already."""
     path = root / NAME
     old = json.loads(path.read_text("utf-8")) if path.exists() else {}
-    if not old and any(root.glob("*/*/*/*/result.json")):
-        raise SystemExit(f"{root} holds results but no {NAME}. Use another --out.")
+    if extra := unplanned(root, old):
+        raise SystemExit(f"{root} holds {len(extra)} unplanned results. Use another --out.")
     changed = [c for c in cells if old.get(c, cells[c]) != cells[c]]
     if found := mixed(old | cells) or [f"changed: {c}" for c in changed]:
         raise SystemExit(f"{root} was planned with other settings. Use another --out.\n{found}")
@@ -49,7 +54,8 @@ def load(root: Path) -> tuple[list[dict], list[str]]:
     cells = json.loads(path.read_text("utf-8"))
     if found := mixed(cells):
         raise SystemExit(f"{path}: {found}")
-    rows, missing = [], []
+    rows: list[dict] = []
+    missing: list[str] = []
     for cell, print_ in cells.items():
         file = root / cell / "result.json"
         if not file.exists():
@@ -60,7 +66,6 @@ def load(root: Path) -> tuple[list[dict], list[str]]:
         if own != cell or row["fingerprint"] != print_:
             raise SystemExit(f"{file} is not the planned run")
         rows.append(row)
-    there = {str(p.parent.relative_to(root)) for p in root.glob("*/*/*/*/result.json")}
-    if extra := sorted(there - set(cells)):
+    if extra := unplanned(root, cells):
         raise SystemExit(f"{root} holds {len(extra)} results that were not planned: {extra[:5]}")
     return rows, missing

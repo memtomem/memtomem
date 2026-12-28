@@ -276,9 +276,12 @@ def test_report_refuses_an_experiment_with_planned_runs_missing(reported, tmp_pa
     assert reported(root, "--partial") == (0, True)
 
 
-def test_report_refuses_arms_planned_on_different_tasks(reported, tmp_path):
-    root = _planned(tmp_path / "runs", _final("none", "ab") + _final("mem", "a"))
+def test_report_refuses_an_uneven_experiment(reported, tmp_path):
+    root = _planned(tmp_path / "tasks", _final("none", "ab") + _final("mem", "a"))
     assert reported(root) == (1, False)
+    # The arms agree with each other, but one trial of task b would weigh as much as two of a.
+    rows = [r for r in _final() if (r["task"], r["trial"]) != ("b", 2)]
+    assert reported(_planned(tmp_path / "trials", rows)) == (1, False)
 
 
 def test_report_refuses_what_was_not_planned_even_as_partial(reported, tmp_path):
@@ -319,6 +322,12 @@ def test_a_directory_takes_no_cells_of_another_experiment(bench, tmp_path, key):
     plan.add(tmp_path, {"r/a/mem/1": first, "r/a/mem/2": first})  # the same command, more trials
     plan.add(tmp_path, {"r/b/none/1": first | {"arm": "none", "task": "d2"}})
     before = (tmp_path / "plan.json").read_text()
+    copied = tmp_path / "r/a/mem/9"
+    copied.mkdir(parents=True)
+    (copied / "result.json").write_text("{}")
+    with pytest.raises(SystemExit, match="1 unplanned"):
+        plan.add(tmp_path, {"r/a/mem/9": first})
+    shutil.rmtree(copied)
     with pytest.raises(SystemExit, match="other settings"):
         plan.add(tmp_path, {"r/a/mem/3": first | {key: "other"}})
     assert (tmp_path / "plan.json").read_text() == before
@@ -341,6 +350,9 @@ def test_the_runner_plans_every_cell_before_the_first_run(bench, graded, repo, m
     monkeypatch.setattr(sys, "argv", [*argv, "--arms", "fix,noop", "--claude", "true"])
     monkeypatch.setattr(bench.subprocess, "run", _version(bench.subprocess.run))
     assert bench.main() == 0
+    monkeypatch.setattr(sys, "argv", [*argv, "--arms", "fix,fix", "--claude", "true"])
+    with pytest.raises(SystemExit, match="named twice"):
+        bench.main()
     assert planned == [["demo/t/fix/1", "demo/t/noop/1"]] * 2
 
 
@@ -409,12 +421,19 @@ def screening(bench, tmp_path):
     for name in ("repo.json", "corpus.jsonl"):
         (folder / name).write_text("{}")
     for task in "ab":
-        (folder / "tasks" / f"{task}.json").write_text("{}")
+        text = json.dumps({"id": task, "cutoff": "2026-11-01", "base_sha": "x"})
+        (folder / "tasks" / f"{task}.json").write_text(text)
         (folder / "answers" / task).mkdir(parents=True)
+        (folder / "answers" / task / "answer.json").write_text("{}")
 
-    def pick(rows: list[dict]) -> list[str]:
+    def pick(rows: list[dict], spoil=lambda folder: None) -> list[str]:
+        now = bench.Repo(folder.parent, "r")
+        digests = {t["id"]: bench.task_digest(now, t) for t in now.tasks}
+        for row in rows:
+            row["fingerprint"]["task"] = digests[row["task"]]
         runs, into = (Path(tempfile.mkdtemp(dir=tmp_path)) for _ in range(2))
         _planned(runs, rows)
+        spoil(folder)
         repo = SimpleNamespace(name="r", dir=folder)
         screen.cmd_pick(repo, SimpleNamespace(runs=runs, into=into))
         return sorted(p.stem for p in into.glob("r/tasks/*.json"))
@@ -438,12 +457,34 @@ def test_screening_follows_the_thresholds(screening):
 
 def test_screening_does_not_take_a_missing_run_for_a_verdict(screening, capsys):
     good = _screened("a", [False] * 3, [True] * 3)
-    for rows in (good, good + _screened("b", [False], []), good + _screened("b", [], [False])):
+    for rows in (good + _screened("b", [False], []), good + _screened("b", [], [False])):
         with pytest.raises(SystemExit, match="round one is not complete, 1 tasks: b"):
             screening(rows)
+    with pytest.raises(SystemExit, match="1 tasks differ"):
+        screening(good)
     half = _screened("a", [False] * 3, [True] * 3)[:-1] + _screened("b", [True], [True])
-    assert screening(half) == []
+    with pytest.raises(SystemExit, match="before round two"):
+        screening(half)
     assert "second round needed: a" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", ["prompt", "patch", "records", "task gone"])
+def test_screening_does_not_select_a_task_changed_since(screening, change):
+    def spoil(folder: Path) -> None:
+        task = folder / "tasks" / "a.json"
+        if change == "prompt":
+            task.write_text(json.dumps(json.loads(task.read_text()) | {"prompt": "new"}))
+        elif change == "patch":
+            (folder / "answers" / "a" / "tests.patch").write_text("new")
+        elif change == "records":
+            (folder / "corpus.jsonl").write_text('{"id": "new"}')
+        else:
+            (folder / "tasks" / "b.json").unlink()
+
+    rows = _screened("a", [False] * 3, [True] * 3) + _screened("b", [True], [True])
+    assert screening(rows) == ["a"]
+    with pytest.raises(SystemExit, match="not the task that was screened"):
+        screening(rows, spoil)
 
 
 def test_screening_takes_only_screening_runs(screening):
@@ -506,6 +547,39 @@ def test_a_note_missing_for_another_reason_fails_the_store(bench, tmp_path, monk
     else:
         with pytest.raises(RuntimeError, match="1 of 3 records were not indexed"):
             arm.task_store(ctx)
+
+
+def test_a_new_file_in_the_checkout_is_another_version(bench, tmp_path):
+    import arms
+
+    plugin = tmp_path / "packages" / "memtomem-claude-plugin"
+    source = tmp_path / "packages" / "memtomem" / "src"
+    for folder in (plugin, source):
+        folder.mkdir(parents=True)
+        (folder / "a.txt").write_text("a")
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "c"]):
+        bench.git(*command, cwd=tmp_path)
+    arm = arms.MemtomemBm25(tmp_path, "x")
+    seen = [arm.revision()]
+    for text in ("one", "two"):
+        (plugin / "skill.md").write_text(text)
+        seen.append(arm.revision())
+    assert seen[0].endswith("clean")
+    assert len(set(seen)) == 3
+
+
+def test_the_environment_is_named_by_the_commit_it_is_built_from(bench, repo):
+    repo.meta["setup"] = []
+    paths = set()
+    for sha in ("one", "two"):
+        repo.tasks = [{"id": "t", "cutoff": "2026-11-01", "base_sha": sha}]
+        key = json.dumps(["3.12", [], sha, "no project source"])
+        name = bench.hashlib.sha256(key.encode()).hexdigest()[:10]
+        ready = bench.ROOT / "envs" / f"demo-{name}"
+        ready.mkdir(parents=True)
+        (ready / ".ready").touch()
+        paths.add(repo.venv())
+    assert len(paths) == 2
 
 
 def test_a_store_is_named_by_the_text_of_its_notes(bench):
@@ -647,6 +721,7 @@ def graded(bench, repo, tmp_path, monkeypatch):
         box.mkdir()
         return bench.grade(repo, task, patch, box)
 
+    repo.tasks = [task]
     return run, fix
 
 
@@ -683,6 +758,16 @@ def test_a_test_file_the_agent_renamed_is_put_back(graded):
     rename += b"rename from tests/test_calc.py\nrename to tests/test_moved.py\n"
     assert run(rename + fix)["passed"] is True
     assert run(rename)["passed"] is False
+
+
+def test_pytest_options_are_put_back_in_any_spelling(bench, graded, repo, monkeypatch):
+    run, _ = graded
+    left = []
+    monkeypatch.setattr(
+        bench, "run_tests", lambda r, ws, *a: left.append((ws / "Pytest.ini").exists()) or "stop"
+    )
+    run(_new_file("Pytest.ini", "[pytest]", "addopts = -p cheat"))
+    assert left == [False] * 3
 
 
 def test_an_agents_pytest_options_cannot_change_the_grade(bench, graded, monkeypatch):
@@ -755,11 +840,13 @@ def test_a_changed_input_changes_the_fingerprint(bench, graded, repo):
         prints.append(bench.fingerprint(repo, task, "none", opt))
     (repo.dir / "corpus.jsonl").write_text(json.dumps(_record("pr-1", "2026-11-01T00:00:00Z")))
     again = bench.Repo(repo.dir.parent, "demo")
-    again.meta = repo.meta
+    again.meta, again.tasks = repo.meta, repo.tasks
     prints.append(bench.fingerprint(again, task, "none", opt))
     again.meta = repo.meta | {"split": "heldout"}
     prints.append(bench.fingerprint(again, task, "none", opt))
-    assert len({json.dumps(p) for p in prints}) == 7
+    again.tasks = [{"id": "later", "cutoff": "2026-12-01", "base_sha": "another environment"}]
+    prints.append(bench.fingerprint(again, task, "none", opt))
+    assert len({json.dumps(p) for p in prints}) == 8
 
 
 def test_a_result_made_with_other_settings_is_refused(bench, graded, repo, tmp_path):

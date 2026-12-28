@@ -47,6 +47,9 @@ print(json.dumps(sorted({row["source_file"] for row in rows})), file=open(sys.ar
 class MemPalace(RepoInstructions):
     name = "mempalace"
 
+    def revision(self) -> str:
+        return f"{self.name} {VERSION}"
+
     def tool(self, ctx: Context) -> Path:
         tool = ctx.cache / "tools" / f"mempalace-{VERSION}"
         if (tool / ".ready").exists():

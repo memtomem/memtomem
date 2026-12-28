@@ -23,8 +23,10 @@ Answer: `{"id", "fix_sha", "fix_date", "issue", "pr", "test_files": [...], "fail
 Rules
 - An arm sees only corpus records with `date < cutoff` whose id is not in `exclude`.
 - `cutoff` is the earliest creation time among the fix PR and its linked issues; `thread` differs.
-- `prompt` never names a hidden test, the fix PR, or the decision that `evidence` holds. `mine.py`
-  checks this for labelled tasks. For screened ones the prompt is the issue text, unchecked.
+- `prompt` never names a hidden test, the fix PR, or the decision that `evidence` holds. For
+  labelled tasks `mine.py` looks for quoted evidence, the names of the tests that must turn green
+  and the PR number; a paraphrase is for the labeller to notice. For screened tasks the prompt is
+  the issue text, unchecked.
 - `class = decision` needs an evidence record that predates the cutoff, states something the hidden
   tests check, and is not restated in the prompt. Labelled before any model run, never after.
 - Labels, tasks and tests are never edited in response to an arm's score.

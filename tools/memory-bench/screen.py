@@ -19,6 +19,7 @@ import shutil
 from collections import Counter
 from pathlib import Path
 
+import bench
 import mine
 import plan
 
@@ -147,14 +148,27 @@ def cmd_build(repo: mine.Repo, args: argparse.Namespace) -> None:
 Verdicts = dict[str, dict[str, dict[int, bool]]]  # task -> arm -> trial -> passed
 
 
-def verdicts(runs: Path, repo: str) -> Verdicts:
+def verdicts(runs: Path, repo: mine.Repo) -> Verdicts:
+    """The verdicts on this repository's tasks, if they are the tasks that were screened."""
+    now = bench.Repo(repo.dir.parent, repo.name)
+    data = {f"{repo.name}/{t['id']}": bench.task_digest(now, t) for t in now.tasks}
     found: Verdicts = {}
-    for row in plan.load(runs)[0]:
+    rows, missing = plan.load(runs)
+    planned = [c.split("/") for c in missing if c.startswith(f"{repo.name}/")]
+    screened = {f"{name}/{task}" for name, task, *_ in planned}
+    for row in rows:
         if not row["fingerprint"].get("screening"):
             raise SystemExit(f"{runs} was not made with --screening")
-        if row["repo"] == repo:
-            cell = found.setdefault(row["task"], {}).setdefault(row["arm"], {})
-            cell[row["trial"]] = row["grade"]["passed"]
+        if row["repo"] != repo.name:
+            continue
+        task = f"{row['repo']}/{row['task']}"
+        screened.add(task)
+        if data.get(task) != row["fingerprint"]["task"]:
+            raise SystemExit(f"{task} is not the task that was screened")
+        cell = found.setdefault(row["task"], {}).setdefault(row["arm"], {})
+        cell[row["trial"]] = row["grade"]["passed"]
+    if screened != set(data):
+        raise SystemExit(f"{len(screened ^ set(data))} tasks differ between {runs} and the data")
     return found
 
 
@@ -175,13 +189,15 @@ def selected(cell: dict[str, dict[int, bool]]) -> bool:
 
 
 def cmd_pick(repo: mine.Repo, args: argparse.Namespace) -> None:
-    cells = verdicts(args.runs, repo.name)
+    cells = verdicts(args.runs, repo)
     tasks = sorted(p.stem for p in (repo.dir / "tasks").glob("*.json"))
     if missing := lacking(cells, tasks, 1):
         raise SystemExit(f"round one is not complete, {len(missing)} tasks: {','.join(missing)}")
     again = [t for t in tasks if first_round(cells[t])]
     if waiting := lacking(cells, again, 3):
         print("second round needed:", ",".join(waiting))
+        if args.into:
+            raise SystemExit("nothing is selected before round two is complete")
         return
     keep = [t for t in again if selected(cells[t])]
     print(f"{len(tasks)} screened, {len(again)} in round two, {len(keep)} selected: {keep}")

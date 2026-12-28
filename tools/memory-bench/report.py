@@ -24,14 +24,14 @@ def total_tokens(row: dict) -> int:
 
 
 def uneven(rows: list[dict]) -> list[str]:
-    """What keeps a finished directory from comparing its arms on the same tasks and trials."""
-    trials: dict[str, set[str]] = defaultdict(set)
+    """Task and arm pairs without the trials that the others have: every pair needs the same."""
+    trials: dict[tuple[str, str], set[int]] = defaultdict(set)
     for row in rows:
-        trials[row["arm"]].add(f"{row['repo']}/{row['task']}/{row['trial']}")
-    every = set().union(*trials.values())
-    return [
-        f"{arm}: {len(every - has)} runs of others" for arm, has in trials.items() if every - has
-    ]
+        trials[f"{row['repo']}/{row['task']}", row["arm"]].add(row["trial"])
+    want = set().union(*trials.values())
+    pairs = [(task, arm) for task in {t for t, _ in trials} for arm in {a for _, a in trials}]
+    lost = sum(trials.get(pair, set()) != want for pair in pairs)
+    return [f"{lost} task and arm pairs without all of trials {sorted(want)}"] if lost else []
 
 
 METRICS = {

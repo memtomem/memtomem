@@ -187,6 +187,9 @@ class Worker:
 class ClaudeMem(RepoInstructions):
     name = "claude-mem"
 
+    def revision(self) -> str:
+        return f"{self.name} {VERSION}"
+
     # ── install ──────────────────────────────────────────────────────
 
     def tool(self, ctx: Context) -> Path:

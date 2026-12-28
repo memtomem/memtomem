@@ -172,9 +172,15 @@ class Repo:
                 part.rename(path)
         return path
 
+    def newest(self) -> dict:
+        """The task whose commit the test environment is built from."""
+        return max(self.tasks, key=lambda t: (t["cutoff"], t["id"]))
+
     def venv(self) -> Path:
         """One test environment per repository, built from repo.json ``setup``."""
-        text = json.dumps([self.meta["python"], self.meta["setup"], "no project source"])
+        newest = self.newest()
+        parts = [self.meta["python"], self.meta["setup"], newest["base_sha"], "no project source"]
+        text = json.dumps(parts)
         key = hashlib.sha256(text.encode()).hexdigest()[:10]
         path = ROOT / "envs" / f"{self.name}-{key}"
         with self.lock:
@@ -184,7 +190,6 @@ class Repo:
                 env["UV_PYTHON_PREFERENCE"] = "only-managed"
                 cmd = ["uv", "venv", "-q", "-p", self.meta["python"], str(path)]
                 subprocess.run(cmd, check=True, env=env)
-                newest = max(self.tasks, key=lambda t: t["cutoff"])
                 source = path / "src"
                 self.checkout(newest["base_sha"], source, agent_files=True)
                 env["UV_PROJECT_ENVIRONMENT"] = str(path)
@@ -506,6 +511,7 @@ def source_diff(workspace: Path, start: str) -> bytes:
 def graded_tree(repo: Repo, task: dict, patch: bytes, box: Path, ws: Path, files: list[str]) -> str:
     """Build in ``ws`` what the tests run on. Returns why it cannot be built, or ""."""
     configs = {str(up / name) for f in files for up in Path(f).parents for name in TEST_CONFIGS}
+    configs = {c.lower() for c in configs}  # a file system may not tell Pytest.ini from pytest.ini
     repo.checkout(task["base_sha"], ws, agent_files=True)
     if patch.strip():
         file = box / "agent.patch"
@@ -520,7 +526,7 @@ def graded_tree(repo: Repo, task: dict, patch: bytes, box: Path, ws: Path, files
         names = git("diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", cwd=ws).split(
             "\0"
         )
-        for name in (n for n in names if is_test_path(n) or n in configs):
+        for name in (n for n in names if is_test_path(n) or n.lower() in configs):
             git("rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", name, cwd=ws)
             (ws / name).unlink(missing_ok=True)
             if git("ls-tree", "HEAD", "--", name, cwd=ws):
@@ -637,12 +643,17 @@ def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:10]
 
 
-def fingerprint(repo: Repo, task: dict, arm_name: str, opt) -> dict:
-    """Everything that can move a result. A run is reused only when all of it is the same."""
+def task_digest(repo: Repo, task: dict) -> str:
+    """All that a task is made of: its text, answer, tests, records and test environment."""
     meta = {k: v for k, v in repo.meta.items() if k != "license"}
     patches = [repo.dir / "answers" / task["id"] / f"{name}.patch" for name in ("tests", "fix")]
     inputs = [task, repo.answer(task["id"]), meta, repo.corpus_digest, file_digest(patches)]
-    found = {"bench": BENCH_VERSION, "task": digest(inputs)}
+    return digest([*inputs, repo.newest().get("base_sha")])
+
+
+def fingerprint(repo: Repo, task: dict, arm_name: str, opt) -> dict:
+    """Everything that can move a result. A run is reused only when all of it is the same."""
+    found = {"bench": BENCH_VERSION, "task": task_digest(repo, task)}
     if arm_name in ARMS:
         found |= {"model": opt.model, "claude": opt.claude_version}
         found |= {"arm": ARMS[arm_name].revision(), "run_budget": opt.run_budget}
@@ -777,6 +788,8 @@ def cmd_run(opt) -> int:
     cells = {}
     for repo, task, arm, trial in jobs:
         cells[f"{repo.name}/{task['id']}/{arm}/{trial}"] = fingerprint(repo, task, arm, opt)
+    if len(cells) != len(jobs):
+        raise SystemExit("the same arm is named twice")
     plan.add(opt.out, cells)
     # One task's arms run next to each other, in random order: drift in the service or the machine
     # hits them alike, and an unfinished batch still holds complete comparisons.
