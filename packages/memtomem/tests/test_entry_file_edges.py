@@ -860,6 +860,41 @@ def _of_class(cls, how: str):
     return _index
 
 
+@pytest.mark.parametrize("first", ["free", "pending", "completed"])
+async def test_a_stopped_batch_names_every_item_it_did_not_try(opted_in, first):
+    """Also when another call holds, or has just finished, the item that met the change."""
+    from memtomem.server.tools import memory_crud
+
+    storage, tool = opted_in.comp.storage, memory_crud._BATCH_ITEM_LEDGER
+    key = memory_crud._batch_item_key(opted_in.root, "k", None, 0, ("Same", "a", None))
+    if first == "pending":
+        await storage.idempotency_claim(tool, key)
+    add, look = memory_crud._mem_add_core, storage.idempotency_get
+    looked: list[str] = []
+
+    async def _finished_after_the_first_look(name, wanted):
+        found = await look(name, wanted)
+        if wanted == key and not looked:
+            looked.append(wanted)
+            await storage.idempotency_claim(tool, key)
+            await storage.idempotency_complete(tool, key, "Memory added to /x.md")
+        return found
+
+    async def _add(*args, **kw):
+        (opted_in.root / ".memtomem" / "shared-memory.json").unlink(missing_ok=True)
+        if first == "completed":
+            opted_in.monkeypatch.setattr(storage, "idempotency_get", _finished_after_the_first_look)
+        return await add(*args, **kw)
+
+    opted_in.monkeypatch.setattr(memory_crud, "_mem_add_core", _add)
+    result = await _batch_of(opted_in, "a", "b", "c", key="k")
+    assert result.startswith("Error: ") and "changed while the batch was saved" in result, result
+    assert ("Not saved: [0, 1, 2]" if first == "free" else "Not saved: [1, 2]") in result, result
+    assert ("Not confirmed: [0]" in result) == (first == "pending"), result
+    assert ("Saved: [0]" in result) == (first == "completed"), result
+    assert "with a new idempotency_key" in result and _memories(opted_in.tier) == []
+
+
 async def test_a_batch_stopped_by_the_marker_asks_for_a_new_key(opted_in):
     """Under the old key the day-file layout would write the saved items again."""
     engine = opted_in.comp.index_engine

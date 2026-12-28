@@ -1372,6 +1372,13 @@ def _judge_explicit_file(
     return target, cast(TargetScope, inferred_scope), inferred_root
 
 
+#: Why the rest of a batch is not saved when its repository's setup changed.
+_BATCH_STOPPED = (
+    ".memtomem/shared-memory.json changed while the batch was saved, so the repository keeps "
+    "shared memory another way now. Send these items again."
+)
+
+
 @dataclass(slots=True)
 class _BatchItem:
     """One entry of a batch in a tier of entry files, and what became of it (ADR-0051)."""
@@ -1593,10 +1600,7 @@ async def _mem_add_core(
             named=target,
         )
         if batch_item is not None and not layout.entry_files:
-            raise MemoryScopeError(
-                ".memtomem/shared-memory.json changed while the batch was saved, so the "
-                "repository keeps shared memory another way now. Send these items again."
-            )
+            raise MemoryScopeError(_BATCH_STOPPED)
     except MemoryScopeError as exc:
         if batch_item is not None:
             batch_item.stop = True
@@ -3029,7 +3033,11 @@ async def _batch_add_entry_files(
     unsaved: dict[str, list[int]] = {}
     namespaces: dict[str, None] = {}
     replays = chunks = skipped = 0
-    item, stopped = _BatchItem(), []
+    item = _BatchItem()
+    # Items not tried once the setup changed, and why. The item that met the change
+    # can itself be saved or uncertain, by another call with its key.
+    stopped: list[int] = []
+    stop_cause = _BATCH_STOPPED
 
     for at, entry in enumerate(entries):
         title, value, tags = _entry_parts(entry)
@@ -3085,9 +3093,12 @@ async def _batch_add_entry_files(
         elif key is not None and _idempotency_in_progress_error(key) in message:
             uncertain.append(f"[{at}] {_INTERRUPTED_ITEM}")
         else:
-            unsaved.setdefault(message.removeprefix("Error: "), []).append(at)
+            cause = message.removeprefix("Error: ")
+            unsaved.setdefault(cause, []).append(at)
             if item.stop:
-                stopped = unsaved[message.removeprefix("Error: ")]
+                stop_cause = cause
+    if stopped:
+        unsaved.setdefault(stop_cause, []).extend(stopped)
 
     total = len(entries) - skipped
     if unsaved or uncertain:
