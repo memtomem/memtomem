@@ -9,12 +9,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
 import tomllib
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
@@ -2522,7 +2524,9 @@ def _config_file_bytes(path_of: Callable[[], Path]) -> bytes | object | None:
 def _echo_rebuild_after_check(state: dict) -> None:
     """Name the command that rebuilds a skipped keyword index, after the checks.
 
-    Running init again does not: once the tokenizer is saved, it sees no change.
+    Running init again is no substitute: once the tokenizer is saved it sees no
+    change, and then rebuilds only when the store's record shows a mismatch,
+    which a store from before the record does not have.
     ``config show`` comes first because the status command opens the database,
     and creates it if it is missing.
     """
@@ -2535,6 +2539,35 @@ def _echo_rebuild_after_check(state: dict) -> None:
         "index.",
         fg="yellow",
     )
+
+
+def _recorded_fts_tokenizers(db_path: Path) -> frozenset[str] | None:
+    """The tokenizers the store records for its keyword index; ``None`` when unknown.
+
+    Read-only and best effort: any failure is unknown, and unknown never
+    causes a rebuild.
+    """
+    from memtomem.storage.fts_tokenizer_record import read_fts_tokenizers
+    from memtomem.storage.sqlite_helpers import sqlite_file_uri
+
+    try:
+        with closing(sqlite3.connect(sqlite_file_uri(db_path, mode="ro"), uri=True)) as db:
+            return read_fts_tokenizers(db)
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def _tokenizer_loads(name: str) -> bool:
+    """Whether this process can tokenize with *name*, settled by loading it.
+
+    An installed Kiwi can fail to import, and also while it loads its model.
+    """
+    from memtomem.storage.fts_tokenizer import usable_tokenizer
+
+    try:
+        return usable_tokenizer(name) == name
+    except Exception:  # noqa: BLE001 — whatever Kiwi raises, init has saved and goes on
+        return False
 
 
 def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
@@ -2632,14 +2665,24 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         state.pop("_active_db_tokenizer", None)
         return
 
-    config_after = _config_file_bytes(_override_path)
-    config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
-    # Also catch config.d edits/breakage or reset-check failures while waiting:
-    # config_changed only inspects config.json, so an unusable or redirected
-    # config.d fragment leaves config_changed False even though cfg is stale.
+    # Reset-check failures while waiting: the target is no longer known.
     active_db_lost = active_status.status == "unverified" or (
         checked_wizard_db and active_status.status != "checked"
     )
+    # With the same settings as before this run, only the store can say that an
+    # earlier rebuild was skipped or failed, or that another process wrote with
+    # another tokenizer (#3404). Read, and the tokenizer loaded, before
+    # config_after, so the comparison below covers the time both take.
+    unchanged = before == (str(db_path), effective)
+    recorded = _recorded_fts_tokenizers(db_path) if unchanged and not active_db_lost else None
+    known_stale = recorded is not None and recorded != {effective}
+    can_rebuild = known_stale and _tokenizer_loads(effective)
+
+    config_after = _config_file_bytes(_override_path)
+    config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
+    # active_db_lost also catches config.d edits/breakage while waiting:
+    # config_changed only inspects config.json, so an unusable or redirected
+    # config.d fragment leaves config_changed False even though cfg is stale.
     if config_changed or active_db_lost:
         # Another process changed or broke config.json while init waited, so do
         # not emit a ``config set search.tokenizer`` uvx hint that would
@@ -2647,8 +2690,21 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
         state.pop("_active_db_tokenizer", None)
     else:
         state["_active_db_tokenizer"] = effective
-    if before == (str(db_path), effective):
-        return
+    if unchanged:
+        if config_changed or recorded is None or not known_stale:
+            return
+        written = " and ".join(sorted(recorded))
+        if not can_rebuild:
+            # A rebuild here would replace kiwipiepy rows with fallback rows.
+            click.secho(
+                f"  The keyword (FTS) index was not rebuilt. It was written with {written}, and "
+                f"{effective} cannot be loaded here. Run init again once it can.",
+                fg="yellow",
+            )
+            return
+        click.echo(
+            f"  The keyword (FTS) index was written with {written}; search uses {effective}."
+        )
 
     if config_changed:
         retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")
@@ -3840,7 +3896,7 @@ def _validate_runtime_embedding_and_budget(cfg: Mem2MemConfig) -> None:
             resolve_embedder_id(cfg.embedding.model),
             cfg.embedding.onnx_variant,
         )
-    if not artifact or expand_setting_path("embedding.onnx_artifact_path", artifact).is_absolute():
+    if expand_setting_path("embedding.onnx_artifact_path", artifact).is_absolute():
         check_local_files(cfg.embedding)
     if not cfg.indexing.hard_max_chunk_tokens:
         return
@@ -4544,7 +4600,8 @@ def _write_config_and_summary(
     _apply_deferred_wizard_writes(state)
     # Reconcile indexes before MCP registration or summary hooks can raise:
     # once ``config.json`` carries the new tokenizer, a retry sees no config
-    # change and would otherwise skip the rebuild permanently (#4089).
+    # change, and a store without a tokenizer record would then never be
+    # rebuilt (#4089).
     if after_config_save is not None:
         after_config_save()
 

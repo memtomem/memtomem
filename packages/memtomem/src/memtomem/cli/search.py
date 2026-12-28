@@ -15,6 +15,7 @@ import json
 
 import click
 
+from memtomem._display import chunk_preview, escaped
 from memtomem.cli._errors import exit_json_failure, raise_cli_error
 from memtomem.services.search_service import hidden_namespace_hint, run_search
 from memtomem.tools.temporal import format_source_name
@@ -569,10 +570,10 @@ def render_search_results(query: str, fmt: str, payload: SearchPayload) -> None:
         click.echo(f"{'Rank':<6}{'Score':<10}{'Source':<40}{'Content'}")
         click.echo("-" * 80)
         for r in results:
-            src = str(r.chunk.metadata.source_file)
+            src = escaped(str(r.chunk.metadata.source_file))
             if len(src) > 38:
                 src = "..." + src[-35:]
-            snippet = r.chunk.content[:60].replace("\n", " ")
+            snippet = chunk_preview(r.chunk.content, 60)
             click.echo(f"{r.rank:<6}{r.score:<10.4f}{src:<40}{snippet}")
         dense_note = " (suppressed: embedding mismatch)" if stats.dense_suppressed_mismatch else ""
         search_note = " across both queries" if payload.translation_merged else ""

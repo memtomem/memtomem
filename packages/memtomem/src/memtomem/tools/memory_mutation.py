@@ -54,6 +54,7 @@ from memtomem.tools.memory_writer import (
 if TYPE_CHECKING:
     from memtomem.indexing.engine import MutationOutcome, RemedySurface
     from memtomem.tools.memory_writer import Rewrite
+    from memtomem.tools.entry_replacement import EntryReplacement
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
     from uuid import UUID
@@ -186,6 +187,7 @@ async def mutate_source_and_reindex(
     stored: ChunkMetadata | None = None,
     op: str = "edit",
     surface: RemedySurface = "web",
+    replacement: EntryReplacement | None = None,
 ) -> IndexingStats:
     """Backup-read → ``mutate`` (in a worker thread) → incremental re-index with
     ``lock_held=True``, restoring the pre-image and re-raising on failure.
@@ -250,6 +252,10 @@ async def mutate_source_and_reindex(
     :func:`~memtomem.tools.memory_writer.explain_read_only_span` raises
     ``NonLfLineBreakError`` or ``StoredReadOnlyError`` from the pre-image the
     preflight judged, before the rollback region, having written nothing.
+
+    ``replacement`` does the edit of an entry file instead of ``mutate``
+    (``tools/entry_replacement.py``, ADR-0051). It runs after every gate, on the
+    same pre-image, and has its own answers: nothing below rolls back for it.
     """
     if index_engine.is_excluded(source_file):
         raise ExcludedSourceError(str(source_file))
@@ -301,6 +307,8 @@ async def mutate_source_and_reindex(
     if mutate is None:
         await asyncio.to_thread(explain_read_only_span, pre_image.data)
         raise AssertionError("explain_read_only_span returned")
+    if replacement is not None:
+        return await replacement.run(pre_image, source_path)
     mutation_completed = False
     try:
         written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)

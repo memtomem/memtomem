@@ -789,6 +789,19 @@ C0_SITES: dict[tuple[str, str, int, str], tuple[str, str, str]] = {
         "The same source's adjacent sidecar, taken only if a writer already "
         "left one. Entered after the detached lock.",
     ),
+    (
+        "tools/entry_replacement.py",
+        "EntryReplacement.run",
+        0,
+        "async_writable_memory_file_lock",
+    ): (
+        MEMORY_L2,
+        "",
+        "Memory file (L2), the new entry file of an ADR-0051 edit. Nested in the "
+        "L2 of the file it replaces, and the one place two are taken apart from "
+        "each other: the new name is random and not on disk yet, so no other "
+        "holder can be waiting for it while it waits for the old file.",
+    ),
     ("server/tools/memory_crud.py", "_locked_chunk", 0, "async_memory_file_lock"): (
         MEMORY_L2,
         "",
