@@ -1097,8 +1097,6 @@ def _rewrite_in_place(
     file_path: Path,
     expected_identity: tuple[int, int] | None,
     edit: Callable[[str], str],
-    *,
-    lf_only: bool = False,
 ) -> Rewrite:
     """Read *file_path*, hand its text to *edit*, and write the result back — but
     only while the path still holds the file the caller was editing (#2367).
@@ -1146,7 +1144,8 @@ def _rewrite_in_place(
 
     Text mode, unlike the byte-level restore: these helpers have always read
     with universal newlines and written with the platform's, and this is a
-    refusal fix, not a newline change. ``lf_only`` writes LF on every platform.
+    refusal fix, not a newline change. An entry file gets LF on every platform,
+    as in :func:`append_blocks`.
 
     **Both ends are held to the size the indexer reads** (#3843). The re-index
     after a rewrite skips a file past ``_MAX_INDEX_FILE_BYTES`` and reports
@@ -1169,7 +1168,10 @@ def _rewrite_in_place(
     from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
     from memtomem.indexing.redaction_exemption import indexer_text
 
+    from memtomem.memory_scope import keeps_entry_file
+
     limit = _MAX_INDEX_FILE_BYTES
+    lf_only = keeps_entry_file(file_path, "project_shared")
     handle = _open_existing(file_path, "r+", refusal=_EDIT)
 
     with handle:
@@ -1636,8 +1638,8 @@ def chunk_body_edit(
 def rewrite_whole_file(
     file_path: Path, expected_identity: tuple[int, int] | None, edit: Callable[[str], str]
 ) -> Rewrite:
-    """Replace a file's whole text, with LF, under :func:`_rewrite_in_place`'s checks."""
-    return _rewrite_in_place(file_path, expected_identity, edit, lf_only=True)
+    """Replace a file's whole text under :func:`_rewrite_in_place`'s checks."""
+    return _rewrite_in_place(file_path, expected_identity, edit)
 
 
 def _validate_source_span(

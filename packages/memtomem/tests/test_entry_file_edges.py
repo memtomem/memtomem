@@ -1083,9 +1083,9 @@ async def test_a_text_with_carriage_returns_can_be_edited_and_deleted(opted_in, 
     assert ok and new.read_bytes() == RETIRED, answer
 
 
-@surfaces
-async def test_entry_files_have_lf_where_the_platform_writes_crlf(opted_in, surface):
-    """What Windows' text mode does, so that a checkout on any system holds the same bytes."""
+@pytest.fixture
+def crlf_platform(monkeypatch):
+    """Text handles write CRLF for LF, as Windows' text mode does."""
     real_append, real_open = memory_writer._text_appender, memory_writer._open_existing
 
     def _appender(fd):
@@ -1099,8 +1099,13 @@ async def test_entry_files_have_lf_where_the_platform_writes_crlf(opted_in, surf
             handle.reconfigure(newline="\r\n")
         return handle
 
-    opted_in.monkeypatch.setattr(memory_writer, "_text_appender", _appender)
-    opted_in.monkeypatch.setattr(memory_writer, "_open_existing", _open)
+    monkeypatch.setattr(memory_writer, "_text_appender", _appender)
+    monkeypatch.setattr(memory_writer, "_open_existing", _open)
+
+
+@surfaces
+async def test_entry_files_have_lf_where_the_platform_writes_crlf(opted_in, surface, crlf_platform):
+    """So that a checkout on any system holds the same bytes."""
     path, chunk = await _added(opted_in, "first\r\nsecond\rthird")
     assert b"first\nsecond\nthird" in path.read_bytes() and b"\r" not in path.read_bytes()
     ok, answer = await _edit(opted_in, chunk, chunk.content + "\r\nfourth", surface)
@@ -1113,12 +1118,21 @@ async def test_entry_files_have_lf_where_the_platform_writes_crlf(opted_in, surf
     assert ok and new.read_bytes() == RETIRED, answer
 
 
-async def test_a_day_file_keeps_the_platforms_line_breaks(opted_in):
-    """Only entry files changed: a tier that did not opt in is written as before."""
-    day = opted_in.tier.parent.parent / "2026-01-02.md"
-    judged = memory_writer.read_for_append(day)
-    appended = memory_writer.append_blocks(day, ["\n## A\n\na\r\nb\n"], judged=judged)
-    assert "\r\n" in appended.text and b"a\r" in day.read_bytes()
+@pytest.mark.parametrize("entry", [True, False])
+def test_only_entry_files_leave_the_platforms_line_break(opted_in, crlf_platform, entry):
+    """A day file of the same tier is appended to and rewritten as before."""
+    from memtomem.tools.header_migration import rewrite_entry_headers
+
+    name = "2026-01-02/2026-01-02-0123456789ab.md" if entry else "2026-01-02.md"
+    path = opted_in.tier / name
+    path.parent.mkdir(exist_ok=True)
+    text = "intro\n\n> created: 2026-01-02T00:00:00+00:00\n\n## Example\n\nbody\n"
+    judged = memory_writer.read_for_append(path)
+    memory_writer.append_blocks(path, [text], judged=judged)
+    end = b"\n" if entry else b"\r\n"
+    assert path.read_bytes() == text.encode().replace(b"\n", end)
+    rewritten = rewrite_entry_headers(path).result
+    assert rewritten != text and path.read_bytes() == rewritten.encode().replace(b"\n", end)
 
 
 async def test_a_delete_answers_in_the_released_words(opted_in):
