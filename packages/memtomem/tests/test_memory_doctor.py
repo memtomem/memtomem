@@ -229,6 +229,15 @@ class TestDeceivingLines:
         ("- [Live](live.md?view=1)", "query string may not be part of the filename"),
         ("- [Live](live%2Emd)", "percent-escape may not be part of the filename"),
         ("- [Live](urn:live.md)", "a scheme that is neither a url nor a path"),
+        ("- [Live](< live.md>)", "leading space"),
+        ("- [Live](<live.md >)", "trailing space"),
+        ("- [Live](< live.md#s>)", "leading space before a section"),
+        ("- [Live](&#32;live.md)", "leading space as an entity"),
+        ("- [Live](&#9;live.md)", "leading tab as an entity"),
+        ("- [Live](live.md&nbsp;)", "trailing no-break space as an entity"),
+        ("- [Live](live.md&#10;)", "trailing newline as an entity"),
+        ("- [Live](~/live.md)", "home directory to a shell"),
+        ("- [Live](~draft.md)", "a user's home directory to a shell"),
     ]
 
     @pytest.mark.parametrize("line,why", WONT_GUESS, ids=[w for _, w in WONT_GUESS])
@@ -237,6 +246,20 @@ class TestDeceivingLines:
         parsed = parse_memory_index(line + "\n")
         assert parsed.entries[0].unreadable is True, why
         assert parsed.ambiguous_lines == frozenset({1}), why
+
+    @pytest.mark.parametrize(
+        "destination,target",
+        [
+            (" live.md ", "live.md"),  # link syntax, not part of the destination
+            ("<live.md>", "live.md"),
+            ("live.md 'title '", "live.md"),
+            ("a~b.md", "a~b.md"),
+            ("./~draft.md", "./~draft.md"),
+        ],
+    )
+    def test_a_plain_destination_stays_readable(self, destination, target):
+        (entry,) = parse_memory_index(f"- [A]({destination})\n").entries
+        assert (entry.target, entry.unreadable) == (target, False)
 
     def test_doubt_about_one_target_does_not_cover_for_its_neighbour(self):
         """Readability is per entry; only the refusal to delete is per line.
@@ -872,6 +895,28 @@ class TestClassifyLink:
         inner = tmp_path / "memory"
         inner.mkdir()
         assert classify_link("/etc/hosts", root=inner, source_dir=inner) == "outside_root"
+
+    @pytest.mark.parametrize("target", ["~/a.md", "~no-such-user/a.md", "~draft.md", "./~draft.md"])
+    def test_a_tilde_is_a_plain_character(self, tmp_path, monkeypatch, target):
+        from helpers import set_home
+
+        set_home(monkeypatch, tmp_path)
+        (tmp_path / "a.md").write_text("x", encoding="utf-8")
+        root = tmp_path / "memory"
+        root.mkdir()
+        assert classify_link(target, root=root, source_dir=root) == "missing_target"
+        (root / target).parent.mkdir(exist_ok=True)
+        (root / target).write_text("x", encoding="utf-8")
+        assert classify_link(target, root=root, source_dir=root) == "ok"
+
+    @pytest.mark.parametrize(
+        "target,expected",
+        [(" ", "anchor"), (" #s", "anchor"), (" https://example.com/x", "url")],
+    )
+    def test_edge_whitespace_does_not_hide_an_anchor_or_url(self, tmp_path, target, expected):
+        (entry,) = parse_memory_index(f"- [A](<{target}>)\n").entries
+        assert not entry.unreadable
+        assert classify_link(entry.target, root=tmp_path, source_dir=tmp_path) == expected
 
     def test_url_not_a_file(self, tmp_path):
         assert classify_link("https://example.com/x", root=tmp_path, source_dir=tmp_path) == "url"
@@ -1623,6 +1668,57 @@ async def test_unresolvable_target_feeds_neither_conclusion(tmp_path, monkeypatc
     assert "broken_link" not in by  # never guessed dead
     assert by["index_orphan"].items == ["live.md"]  # nor guessed listed
     assert not any(f.severity == "error" for f in report.findings)
+
+
+@pytest.mark.parametrize(
+    "destination,shown",
+    [
+        ("<live.md >", "'live.md '"),
+        ("live.md&#10;", r"'live.md\n'"),
+        ("live.md&nbsp;", r"'live.md\xa0'"),
+        ("li&#10;ve.md", r"'li\nve.md'"),
+        ("~live.md", "~live.md"),
+        ("<li ve.md>", "li ve.md"),
+    ],
+)
+def test_an_unreadable_target_is_shown_as_it_was_given(tmp_path, monkeypatch, destination, shown):
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-shown" / "memory"
+    _write(mem_dir / "live.md", "# real\n")
+    _write(mem_dir / "MEMORY.md", f"- [Live]({destination}) — x\n")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "shown.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
+
+    assert by["ambiguous_index_line"].items == [f"L1 [unreadable target] {shown}"]
+    assert "broken_link" not in by
+    assert by["index_orphan"].items == ["live.md"]
+
+
+def test_a_wikilink_that_starts_with_a_tilde_is_a_name_in_the_memory_dir(tmp_path, monkeypatch):
+    # It ended the report with a traceback: ``~draft.md`` was read as a user's home.
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-tilde" / "memory"
+    _write(mem_dir / "a.md", "# a\n")
+    _write(mem_dir / "~draft.md", "# d\n")
+    _write(mem_dir / "MEMORY.md", "- [A](a.md) — [[~draft]] [[~gone]]\n")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "tilde.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
+
+    assert by["dangling_wikilink"].items == ["L1 [missing_target] [[~gone]] → ~gone.md"]
 
 
 @pytest.mark.asyncio
@@ -4045,6 +4141,48 @@ class TestApplyFix:
         # Every non-missing_target line — including outside_root — survives.
         for keep in ("# TOC", "exists.md", "etc/passwd", "https://x.com"):
             assert keep in out
+
+    # Nothing named ``live.md`` exists, so these fail wherever the OS cannot
+    # hold the odd name itself (Windows drops a trailing space).
+    @pytest.mark.parametrize(
+        "destination",
+        [
+            "< live.md>",
+            "<live.md >",
+            "< live.md#s>",
+            "&#32;live.md",
+            "&#9;live.md",
+            "live.md&nbsp;",
+            "live.md&#10;",
+            "~/mem/live.md",
+            "~live.md",
+        ],
+    )
+    def test_a_target_read_as_another_path_removes_nothing(
+        self, tmp_path, monkeypatch, destination
+    ):
+        # #4537: the path probed was not the one the link names.
+        from helpers import set_home
+
+        set_home(monkeypatch, tmp_path)
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        spared = f"- [Live]({destination}) — keep\n"
+        text = f"{spared}- [Dead]( gone.md ) — drop\n"
+        index.write_bytes(text.encode("utf-8"))
+        removed, skipped = _apply_fix(index, root, _analysis(text, root))
+        assert removed == [(2, "- [Dead]( gone.md ) — drop")]
+        assert skipped == []
+        assert index.read_bytes() == spared.encode("utf-8")
+
+    @pytest.mark.parametrize("destination", [" gone.md ", "<gone.md>", "./~gone.md"])
+    def test_a_dead_plain_destination_is_still_removed(self, tmp_path, destination):
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        text = f"- [Dead]({destination}) — drop\n"
+        index.write_bytes(text.encode("utf-8"))
+        assert _apply_fix(index, root, _analysis(text, root)) == ([(1, text[:-1])], [])
+        assert index.read_bytes() == b""
 
     def test_crlf_survivors_preserved(self, tmp_path):
         root = self._setup(tmp_path)

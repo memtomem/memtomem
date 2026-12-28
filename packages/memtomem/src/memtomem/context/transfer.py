@@ -268,7 +268,19 @@ def _resolve_root(root: Path | str | None) -> Path | None:
     return None if root is None else Path(root).expanduser().resolve()
 
 
-def _sync_followup(to_scope: TargetScope, dst_project_root: Path | None) -> tuple[bool, str | None]:
+def artifact_sync_command(kind: ArtifactKind, scope: TargetScope) -> str:
+    """The ``mm context sync`` command that fans *kind* out at *scope*.
+
+    ``--include`` is what selects artifacts. Without it the same command
+    pushes none and regenerates CLAUDE.md, AGENTS.md etc. from ``context.md``,
+    replacing what those files held (#4499).
+    """
+    return f"mm context sync --include={kind} --scope {scope}"
+
+
+def _sync_followup(
+    kind: ArtifactKind, to_scope: TargetScope, dst_project_root: Path | None
+) -> tuple[bool, str | None]:
     """``(needs_sync, exact follow-up command)`` for the destination tier.
 
     Neither transfer mode generates destination runtime fan-out — that
@@ -281,7 +293,7 @@ def _sync_followup(to_scope: TargetScope, dst_project_root: Path | None) -> tupl
     """
     if to_scope == "project_local":
         return False, None
-    cmd = f"mm context sync --scope {to_scope}"
+    cmd = artifact_sync_command(kind, to_scope)
     if to_scope != "user" and dst_project_root is not None:
         cmd = f"cd {shlex.quote(str(dst_project_root))} && {cmd}"
     return True, cmd
@@ -930,8 +942,8 @@ def _partial_move_message(
     """EXDEV partial-move message; byte-identical to migrate_scope's when same-root.
 
     A ``project_local`` destination gets no "then run sync" instruction:
-    that tier has no runtime fan-out (ADR-0011 §3), so ``mm context sync
-    --scope project_local`` is a NO_FANOUT no-op and telling the user to
+    that tier has no runtime fan-out (ADR-0011 §3), so a sync at
+    ``project_local`` is a NO_FANOUT no-op and telling the user to
     run it undermines the (real) warning that follows. The stale-copy
     warning stays — the SOURCE tier's fan-out hazard is what matters.
 
@@ -952,7 +964,7 @@ def _partial_move_message(
         else:
             remove_clause = (
                 f"Remove {stale_path} manually, "
-                f"then run `mm context sync --scope {to_scope}` to refresh "
+                f"then run `{artifact_sync_command(kind, to_scope)}` to refresh "
                 f"runtime fan-out at the new tier. "
             )
         return (
@@ -962,13 +974,13 @@ def _partial_move_message(
             f"copy of the pre-move bytes are on disk (the removal may have "
             f"deleted part of it). {remove_clause}"
             f"Until then, do NOT run "
-            f"`mm context sync --scope {src_scope}` — this move stopped "
+            f"`{artifact_sync_command(kind, src_scope)}` — this move stopped "
             f"before clearing the source tier's runtime fan-out."
         )
     if to_scope == "project_local":
         remove_clause = f"Remove {stale_path} manually. "
     else:
-        followup = sync_command or f"mm context sync --scope {to_scope}"
+        followup = sync_command or artifact_sync_command(kind, to_scope)
         remove_clause = (
             f"Remove {stale_path} manually, "
             f"then run `{followup}` to refresh runtime fan-out at the destination. "
@@ -979,8 +991,8 @@ def _partial_move_message(
         f"The destination canonical and what is left of a source-side "
         f"copy of the pre-move bytes are on disk (the removal may have "
         f"deleted part of it). {remove_clause}"
-        f"Until then, do NOT run `mm context sync --scope "
-        f"{src_scope}` in the source project — this move stopped before "
+        f"Until then, do NOT run `{artifact_sync_command(kind, src_scope)}` "
+        f"in the source project — this move stopped before "
         f"clearing the source tier's runtime fan-out."
     )
 
@@ -1165,7 +1177,7 @@ def transfer_artifact(
             "(replace verb is a follow-up)."
         )
 
-    needs_sync, sync_command = _sync_followup(to_scope, dst_root)
+    needs_sync, sync_command = _sync_followup(kind, to_scope, dst_root)
     cross_root = src_root != dst_root
     # Same-root moves keep migrate_scope's historical Gate A block message
     # byte-identical; the transfer-native surfaces (cross-project, copy)

@@ -542,8 +542,8 @@ that client's terms; memtomem does not control that step.
 | `MEMTOMEM_EMBEDDING__BASE_URL` | _(empty)_ | API endpoint URL (Ollama defaults to `http://localhost:11434` when unset) |
 | `MEMTOMEM_EMBEDDING__API_KEY` | _(empty)_ | API key (required for OpenAI) |
 | `MEMTOMEM_EMBEDDING__BATCH_SIZE` | `64` | Texts per embedding API call |
-| `MEMTOMEM_EMBEDDING__ONNX_BATCH_SIZE` | `8` (`4` for `multilingual-e5-small` when unset) | Texts per local FastEmbed/ONNX inference batch (runtime-mutable) |
-| `MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS` | `1024` (`multilingual-e5-small` requires `512`) | Actual-token cap per local ONNX input; `0` restores the model limit, except for `multilingual-e5-small`, which rejects it (restart required) |
+| `MEMTOMEM_EMBEDDING__ONNX_BATCH_SIZE` | `8` (`4` for `multilingual-e5-small` when unset; `memtomem-embed-small` always uses 1) | Texts per local FastEmbed/ONNX inference batch (runtime-mutable) |
+| `MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS` | `1024` (`multilingual-e5-small` and `memtomem-embed-small` require `512`) | Actual-token cap per local ONNX input; `0` restores the model limit, except for those two models, which reject it (restart required) |
 | `MEMTOMEM_EMBEDDING__ONNX_CPU_MEM_ARENA` | `false` | Cache CPU allocations for reuse; disabled by default to release peak RSS after local ONNX indexing (restart required) |
 | `MEMTOMEM_EMBEDDING__MAX_CONCURRENT_BATCHES` | `4` | Max parallel embedding requests |
 | `MEMTOMEM_EMBEDDING__THREADS` | `4` (`2` for `multilingual-e5-small` when unset) | ONNX intra-op thread cap for the local `fastembed` provider |
@@ -557,8 +557,8 @@ created before this cap was enabled, force-reindex every memory directory so
 old and new vectors use the same prefix policy. Set
 `MEMTOMEM_EMBEDDING__MAX_SEQUENCE_TOKENS=0` before restart to retain the
 model's previous maximum context instead. This paragraph describes models other
-than `multilingual-e5-small`, which does not truncate passages (see
-[CPU ONNX profiles](#cpu-onnx-profiles)).
+than `multilingual-e5-small` and `memtomem-embed-small`, which do not truncate
+passages and reject `0` (see [CPU ONNX profiles](#cpu-onnx-profiles)).
 
 The ONNX CPU memory arena changes allocator reuse only, so toggling it does not
 change the embedding policy fingerprint and does not require re-indexing. It is
@@ -583,7 +583,10 @@ those settings may not be the ones you wrote. A server still running on a valid 
 loaded before the file broke applies that one. Restart the MCP server and `mm web` after fixing
 the file. A file in `config.d` that cannot be used refuses even if it was not about embeddings,
 because its content is unknown; fix or remove it. A missing `config.json` does not refuse.
-`mm embedding-reset --mode status` keeps working and names the file and the reason.
+`mm embedding-reset --mode status` keeps working and names the file and the reason. While a file is
+left out, the indexing errors, `mem_status`, `mem_watchdog` and the Web UI banner name it instead
+of a reset. If fixing it restores the stored
+settings, restart any running server and do not reset: the vectors are valid.
 
 Saving a setting refuses too while `config.json` cannot be used, or while one of its sections is not
 an object, and leaves the file as it is. See [Saving over a broken file](#saving-over-a-broken-file).
@@ -591,10 +594,10 @@ an object, and leaves the file as it is. See [Saving over a broken file](#saving
 A process that was already running when another process changed the store's embedding settings
 finds out in one of two ways. A search that is checked against the store says so in its own
 notice. A refused vector write is recorded: from then on the process's status, indexing and
-banner messages say the stored settings changed while it was running. Do not reset from that
-process: a reset applies the settings it is running with and deletes the vectors built since. Run
-`uv run mm embedding-reset` in a shell to see the stored settings next to the configuration, make
-them agree, and restart that process.
+banner messages say the stored settings changed while it was running. A reset from that process
+is refused and changes nothing, because it would apply the settings it is running with and delete
+the vectors built since. Run `uv run mm embedding-reset` in a shell to see the stored settings next
+to the configuration, make them agree, and restart that process.
 
 To resolve it, pick **one** of:
 
@@ -671,7 +674,8 @@ To resolve it, pick **one** of:
   without changing the runtime unless the stored policy records that same
   variant and artifact. A policy with no variant recorded counts as `fp32`.
   For `embeddinggemma-2` the whole recorded policy must match: model revision,
-  tokenizer, prompts and token cap. To
+  tokenizer, prompts and token cap. The same holds for `memtomem-embed-small`,
+  whose policy names the checksums of its files. To
   proceed, set `onnx_variant` (and its artifact path) to what the store was
   built with, or reset with `apply_current` and re-index. An empty database
   instead records the policy the revert runs. Revert also refuses when another
@@ -697,8 +701,8 @@ To resolve it, pick **one** of:
 > - If it is embedding a file, it holds that file's lock. `mm index --force`
 >   gives up on the file after 10 seconds, indexes the others and exits with
 >   status 1. Run it again once the process has stopped.
-> - A reset started from it switches the store back to the old model and
->   deletes the new vectors.
+> - A reset started from it is refused, because it would switch the store back
+>   to the old model and delete the new vectors.
 
 `mem_status` emits a `warnings[]` array entry with this schema when a
 mismatch is detected:
@@ -777,16 +781,35 @@ table again and fills it from the stored chunks.
 Status (`mem_status` or `mm status`) reports `keyword_index_no_prefix_index` for such a store
 once it holds 10,000 chunks or more, counting every chunk in the store. A smaller store gains
 less from the rebuild and is not told. The notice is not shown while the same report has a
-`tokenizer_fallback` or `tokenizer_switch_pending` warning.
+`tokenizer_fallback`, `tokenizer_switch_pending` or `keyword_index_tokenizer_mismatch` warning.
 
-A rebuild must run on a memtomem release later than 0.8.0: 0.8.0 gives the same reply but does
-not add the prefix index.
+To add it, [rebuild the keyword index](#rebuild-the-keyword-index).
+
+### Rebuild the keyword index
+
+Every process writes keyword rows with its own `search.tokenizer`. When two processes use one
+store with different tokenizers, each can miss the notes the other one indexed.
+
+From the release after 0.8.0, the store records which tokenizers have written to its keyword index
+since it was last empty or rebuilt. Status reports `keyword_index_tokenizer_mismatch` when they are
+not exactly the one the reporting process uses. Beside a `tokenizer_fallback` warning it is left
+out, because that warning's remedy already ends in a rebuild. No warning does not prove that the
+index is consistent:
+
+- A store that already held notes when it was upgraded has no record until its index is rebuilt, or
+  is emptied and written again.
+- memtomem 0.8.0 and earlier do not update the record. After one of them writes to the store or
+  rebuilds its index, the warning can be missing or wrong until a rebuild on a later release.
+- `mm web` has no status report. What it writes shows up in the status of your MCP servers, but one
+  that only searches with another tokenizer is not reported.
+
+A rebuild must run on a memtomem release later than 0.8.0: 0.8.0 gives the same reply but neither
+adds the prefix index nor updates the record.
 
 To rebuild:
 
-1. Decide which tokenizer the store should use, `unicode61` or `kiwipiepy`. The store does not
-   record which one built its index, and status shows only what the reporting process uses, which
-   may have been set at runtime and never saved.
+1. Decide which tokenizer the store should use, `unicode61` or `kiwipiepy`. Status shows what the
+   reporting process uses, which may have been set at runtime and never saved.
 2. Let running indexing commands finish, then stop every process that opens the store: the MCP
    servers of all your agents, `mm web`, `mm shell`, and applications embedding memtomem. One left
    on another tokenizer keeps writing its own kind of rows, after the rebuild too. Before you start
@@ -800,7 +823,8 @@ To rebuild:
      ([how to do that for each agent](korean-keyword-search.md#one-server-per-host)).
 3. Start those processes again and check `mem_status` on each MCP server. Each must show the same
    store, the tokenizer from step 1 as `search.tokenizer`, and neither `tokenizer_fallback` nor
-   `tokenizer_switch_pending`. A clean `mm status` in a shell says nothing about the servers.
+   `tokenizer_switch_pending`. `keyword_index_tokenizer_mismatch` can still be there until the
+   rebuild. A clean `mm status` in a shell says nothing about the servers.
 4. Skip this step if a tokenizer repair already rebuilt the index on a release later than 0.8.0,
    its reply passes step 5, and no process has written to the store with another tokenizer since.
    Rely on that reply: `keyword_index_no_prefix_index` can be absent for other reasons.
@@ -817,7 +841,9 @@ To rebuild:
    | Shell | `mm config set search.tokenizer unicode61` | `mm config set search.tokenizer kiwipiepy` |
 
 5. Read the reply. It must say `FTS index rebuilt with` the tokenizer from step 1, with no
-   fallback warning.
+   fallback warning. Then check `mem_status` on each MCP server again. If one still shows
+   `keyword_index_tokenizer_mismatch`, first repeat step 3 for that server. If it passes, a process
+   with another tokenizer has written since: go back to step 2.
 
 A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured there,
 and returns the outcome in `tokenizer` and `warning`. It accepts requests from this machine only,
@@ -828,6 +854,28 @@ The rebuild holds the store's write lock while it runs (about 9 seconds for 72,0
 `unicode61` and 54 seconds with `kiwipiepy` on one machine); other processes' writes wait for it
 and can fail if it takes longer than their timeout. It also discards FTS5 settings stored in the
 table by hand, such as a custom `rank`.
+
+### Japanese and Chinese text in the keyword index
+
+Japanese and Chinese are written without spaces, and `unicode61` reads a run of their characters
+as one word. The keyword index therefore stores such a run as overlapping pairs of characters:
+`東京都の人口` is found by `人口`, by `東京都` and by a whole question that shares pairs with it.
+Latin words written against such a run, as in `Redis設定`, are indexed as words of their own.
+
+- A chunk with at least as many Hangul characters as Japanese and Chinese ones is indexed as before.
+  A longer Japanese or Chinese phrase inside it is found only from its first character.
+- File names are matched as before: a query has to start the way the name, or a word of it, starts.
+- A query adds at most 256 such terms. A pasted page matches on its beginning.
+- A store set to `kiwipiepy` is not affected.
+
+Chunks indexed by memtomem 0.8.0 or earlier keep their old form until they change or the keyword
+index is rebuilt. Until then a query still matches them as typed, but most Japanese and Chinese
+questions miss them. They can also drop out of a result they were in: when another chunk holds every
+word of the query, chunks that hold only some of them are left out, and a newly indexed chunk can now
+be that one. Status does not report this. To bring the whole store up to date,
+upgrade every process that opens it, then follow the rebuild steps under
+[Prefix index of the keyword table](#prefix-index-of-the-keyword-table), with `unicode61`.
+The keyword index grows: 2,000 Japanese and 2,000 Chinese paragraphs took about 2.3 times the space.
 
 ## Query Expansion
 
@@ -995,15 +1043,25 @@ Two rules are worth knowing before you set it:
   Adding an overlapping directory in the Web UI is refused with HTTP 409.
   While an environment variable replaces the protected list, the saved
   entries it hides count too, for the new directory and for every other
-  one the save would write. If the saved protected list cannot be read
-  without the variable, for example because it already overlaps a saved
-  memory directory, every add is refused. The check covers only this
+  one the save would write. Removing a directory whose remaining list
+  would save an overlap is refused the same way; removing the
+  overlapping directory itself stays allowed when nothing left overlaps.
+  If the saved protected list cannot be read without the variable, for
+  example because it already overlaps a saved memory directory, every
+  add or remove is refused. The check covers only this
   overlap, not whether the rest of the configuration loads. A
   `MEMTOMEM_INDEXING` value is checked with only its `read_only_memory_dirs`
   key removed, so unsetting the whole variable can still give a different
   result. When that value and `MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS` both
   carry a list, the check misses an overlap that appears after only one of
   them is unset.
+  `mm mem init` refuses such a project tier before it writes anything, and
+  names the protected entry. Saved entries that a variable hides count here
+  too, within the same limits, and so does every root in use that the
+  registration would copy because `config.json` holds no
+  `project_memory_dirs` list. It also stops when the configuration does not
+  load, with the variable or without it. Protection in a `config.d` file that
+  cannot be read is not seen.
 - **A configuration that asks for protection and fails to load is
   fatal.** An invalid `[indexing]` section is normally warned about and
   ignored, but ignoring one that set `read_only_memory_dirs` would leave
@@ -2198,6 +2256,13 @@ also loaded from a pinned, checksummed revision. Queries get the prefix
 `task: search result | query: ` and documents `title: none | text: `. Input over
 `max_sequence_tokens` is truncated with a warning.
 
+`memtomem-embed-small` is opt-in too (384 dimensions, 512 input tokens). It
+takes the E5 chunk budget and prefixes above, counted with its own tokenizer,
+and refuses an oversized passage the same way. It keeps the default four
+inference threads and always embeds one text per run. Its files load from
+`onnx_artifact_path` with `onnx_variant` left at its default; see
+[Embeddings](embeddings.md#onnx-local-no-server).
+
 ONNX model names are matched without regard to case, and a short alias and its
 full id (`multilingual-e5-small` and `intfloat/multilingual-e5-small`, `bge-m3`
 and `BAAI/bge-m3`) name one model. Changing only the spelling therefore keeps
@@ -2208,8 +2273,8 @@ providers receive them as written.
 | Environment variable | Default | Meaning |
 |---|---|---|
 | `MEMTOMEM_EMBEDDING__ONNX_VARIANT` | `fp32` | `fp32`, `int8-arm64`, `int8-avx2`, `int8-avx512`, or `int8-avx512-vnni`; the quantized variants are accepted for E5-small and BGE-M3 only; restart and explicit index migration required when changed |
-| `MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH` | empty | Local exported quantized artifact directory with checksummed `manifest.json`; no automatic fallback |
-| `MEMTOMEM_INDEXING__CHUNK_INPUT_PREFIX` | empty; E5 `passage: ` | Exact model-role prefix included in final input token accounting; restart required |
+| `MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH` | empty | Local exported quantized artifact directory with checksummed `manifest.json`; no automatic fallback. For `memtomem-embed-small`, the directory with its `model.onnx` and `tokenizer.json`, without a manifest |
+| `MEMTOMEM_INDEXING__CHUNK_INPUT_PREFIX` | empty; E5 and `memtomem-embed-small` `passage: ` | Exact model-role prefix included in final input token accounting; restart required |
 | `MEMTOMEM_INDEXING__INDEX_MASKING_MANIFEST_PATH` | empty (disabled) | Owner-only reviewed masking manifest for exact source paths, content SHA-256, and complete-block line spans. Changed sources or invalid manifests use the normal privacy guard; masked chunks are read-only. Does not enable automatic masking. |
 | `MEMTOMEM_INDEXING__WATCHER_DEBOUNCE_MS` | `5000` | Quiet period before automatic reindexing, 1–30000 ms |
 | `MEMTOMEM_INDEXING__WATCHER_MAX_WAIT_MS` | `30000` | Maximum event collection window, 1–30000 ms, even under continuous edits |
