@@ -806,7 +806,8 @@ index is consistent:
 `mm init` rebuilds the index of the active database when that record names another tokenizer, even
 if the run changes no setting. That replaces the index for every process, but it does not change
 what the others tokenize with: the steps below cover them too. If `kiwipiepy` is set but cannot be
-loaded where `mm init` runs, it leaves the index as it is.
+loaded where `mm init` runs, a run that changes neither the database nor the tokenizer leaves the
+index as it is. A run that changes either still rebuilds, with `unicode61`, and says so.
 
 A rebuild must run on a memtomem release later than 0.8.0: 0.8.0 gives the same reply but neither
 adds the prefix index nor updates the record.

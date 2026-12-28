@@ -2342,6 +2342,30 @@ class TestKnownMismatchIsRepaired:
         assert result.exit_code == 0, result.output
         assert store.search_hits(QUERY_GATEWAY) == 1
 
+    def test_a_repair_that_fails_ends_init_and_is_retried(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from memtomem.errors import StorageError
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        store = self._stale_store(home)
+        before = store.fts_terms()
+
+        async def _failing_rebuild(self, **kwargs):
+            raise StorageError("simulated rebuild failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteBackend, "rebuild_fts", _failing_rebuild)
+            failed = store.init("--preset", "english", "--provider", "none")
+        assert failed.exit_code == 1
+        assert "simulated rebuild failure" in failed.output
+        assert (store.fts_terms(), store.record()) == (before, "kiwipiepy")
+
+        result = store.init("--preset", "english", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert store.record() == "unicode61"
+
     def test_the_effective_tokenizer_decides_under_an_environment_override(
         self, home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2498,6 +2522,29 @@ def test_a_record_that_cannot_be_read_is_unknown_and_nothing_is_created(
     before = sorted(tmp_path.iterdir())
     assert _recorded_fts_tokenizers(db) is None
     assert sorted(tmp_path.iterdir()) == before
+
+
+def test_the_record_is_read_without_write_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from memtomem.cli.init_cmd import _recorded_fts_tokenizers
+    from memtomem.storage import fts_tokenizer_record
+
+    db = tmp_path / _AWKWARD_NAME
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE t (x)")
+        conn.commit()
+    refused: list[str] = []
+
+    def _write(conn: sqlite3.Connection) -> frozenset[str]:
+        with pytest.raises(sqlite3.OperationalError) as error:
+            conn.execute("INSERT INTO t VALUES (1)")
+        refused.append(str(error.value))
+        return frozenset({"unicode61"})
+
+    monkeypatch.setattr(fts_tokenizer_record, "read_fts_tokenizers", _write)
+    assert _recorded_fts_tokenizers(db) == {"unicode61"}
+    assert refused == ["attempt to write a readonly database"]
 
 
 def test_the_record_is_read_while_a_server_holds_the_store_open(tmp_path: Path) -> None:

@@ -70,8 +70,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   it rebuilt the index only in a run that changed the database or the tokenizer, so a rebuild that
   was skipped or failed was not retried by running it again. When neither changes, it now reads the
   store's record of the tokenizers that wrote the index and rebuilds if they are not exactly the
-  one search uses. If `kiwipiepy` is configured but cannot be loaded, it leaves the index as it is
-  and says to run it again once it can. A store without a record is left alone, as before.
+  one search uses. If `kiwipiepy` is configured but cannot be loaded, such a run leaves the index as
+  it is and says to run init again once it can. A store without a record is left alone, as before.
 
 - **Status says when a store's keyword index was written with another tokenizer (#3404).** Two
   processes that use one store with different `search.tokenizer` settings write two kinds of
