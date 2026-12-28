@@ -202,10 +202,50 @@ control arm `memtomem-foreign` was never used in a published comparison and is g
 One more gap was found while the guard ran. Where `.gitattributes` does not fit a committed file,
 checking the file out is enough for git to call it changed. Version 4 put that change into every
 patch, which then could not be applied, so no arm could pass. None of the 24 selected tasks is
-concerned, and 1 of the 100 guard tasks is.
+concerned, and 1 of the 100 guard tasks is. Without it the guard is +1.5 [-2.0, +5.1].
 
 Two steps of Amendments 6 and 7 are done by hand, not by this code: not starting with fewer than 20
 selected tasks, and drawing the 100 tasks of the guard.
+
+## Result, 2026-12-28
+
+Haiku 5.5, Claude Code 2.1.358, bench version 4, memtomem at 5cd160680. Pass rate with 95%
+intervals.
+
+**Primary comparison, met.** 24 selected held-out `thread` tasks, 5 trials, 960 runs, run once:
+
+| arm | pass rate | minus `none` |
+|---|---|---|
+| `memtomem-bm25@final` | 30.0% | +20.0 [+10.8, +30.0] |
+| `none` | 10.0% | |
+| `claude-md` | 9.2% | -0.8 [-6.7, +5.0] |
+| `notes-folder` | 9.2% | -0.8 [-7.5, +4.2] |
+| `auto-memory` | 11.7% | +1.7 [-3.3, +6.7] |
+| `claude-mem` | 10.8% | +0.8 [-4.2, +5.8] |
+| `mempalace` | 10.8% | +0.8 [-4.2, +6.7] |
+| `oracle` | 69.2% | +59.2 [+45.0, +73.3] |
+
+`memtomem-bm25@final` minus `claude-md` is +20.8 [+12.5, +30.0].
+
+**Guard, passed.** 100 unselected held-out tasks, 2 trials, 400 runs: 22.5% against 21.0%, +1.5
+[-2.0, +5.0]. That shows no loss; it does not prove that there is none, and it is no gain either.
+
+What has to be said with these numbers:
+
+- The 24 tasks were selected out of 437 because the discussion decides them. On all 437, one run
+  each, even the deciding records moved the pass rate only from 27% to 32%.
+- The deciding record names the same problem as the task, which favours any memory tool. Strict
+  `decision` tasks were not run on held-out repositories.
+- claude-mem and MemPalace were connected but called in 6 and 0 of 120 runs. memtomem's
+  instructions say to search before changing code, and it searched in 70% of its runs. This
+  compares default behaviour, not how well each tool searches.
+- memtomem used 22% fewer tokens on the 24 tasks, but the interval of that difference includes
+  zero. One model was used.
+- The guard was interrupted. One graded test, run on a wrong patch, grew to about 19 GB and hit
+  the memory cap; the real fix passes under the same cap, so that run counts as failed. When the
+  runner was killed with it, the 6 runs that ended after the first kill were set aside, whatever
+  their result, and run again, as was one run killed later. The number of parallel runs changed
+  from 10 to 6, so its wall times are not compared.
 
 ## Known limits
 
