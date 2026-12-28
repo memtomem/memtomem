@@ -15,7 +15,9 @@ process, the **shared daemon**, and each client's `memtomem-server` becomes a sm
 
 ## When it helps
 
-It saves memory, not CPU. On one development Mac, 23 `memtomem-server` processes held
+It saves memory, and in everyday use not CPU. (Many files arriving at once are the exception, since
+every server indexes them: a pull of 1,000 files with 10 agents took 71.5 s of CPU time with separate
+servers and 9.2 s with a shared one.) On one development Mac, 23 `memtomem-server` processes held
 about 1.8 GB between them, 8 of them on the same store, while the busiest averaged about
 0.4 % CPU ([#3381](https://github.com/memtomem/memtomem/issues/3381)). It also removes
 the friction of several writers on one store, such as the

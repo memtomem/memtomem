@@ -54,6 +54,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **Shared project memory can merge without conflicts.** `mm mem init --scope project_shared
+  --entry-files` sets a repository up to keep one file per shared memory. After that, `mem_add`,
+  `mem_batch_add`, `mm add`, the Web UI and the LangGraph adapter create a new file for each
+  `project_shared` write and tag it `author:<name>`, from the new `memory.author` setting or from
+  `git config user.name`. An edit writes a new file and leaves one constant line in the old one, and a
+  delete leaves the same line, so changes to the same memory on two branches also merge. There
+  `mem_batch_add` saves its items one by one and says what happened to each, a memory is deleted
+  only as a whole, and `mem_dedup_remove` is refused. Day files from before are edited in place, as
+  they were. A teammate runs `mm mem init --scope project_shared` once after cloning, and that run prints the command that
+  indexes the memories already there. A repository without the setup, and the `user` and
+  `project_local` tiers, work as before. See
+  [the guide](docs/guides/team-shared-memory.md) and ADR-0051.
+
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
   `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and
   the other two used `shared:<worktree-name>`. They now ask the server which project the worktree

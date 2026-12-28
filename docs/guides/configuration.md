@@ -2208,6 +2208,12 @@ registry and stores local absolute paths.
 |----------|---------|-------------|
 | `MEMTOMEM_MAINTENANCE__EXPERIMENTAL_DUPLICATE_BRIEF` | `false` | [Experimental](../../README.md#stability). When `true`, `mem_dedup_scan` shows the following details for each member of a candidate pair — heading, namespace, scope, tags, validity window, the stored read-only flag, where it sits in its source, and its relations and links. One more line names the fields the two members differ on. Use these details to assess the pair. The scan makes no recommendation, changes no data, and selects and orders pairs as before. Each member is shown as the store holds it when the brief is written, which is a second read after the scan: a heading or line number that changed in between shows its new value, and a near pair keeps the score the scan computed. The final line counts omitted pairs. A pair is omitted if either member is missing on the second read or if the bodies of an exact pair no longer match. A member may have been deleted or hidden because its source is on hold or awaiting a check. The same rule applies to policy summaries whose parent source is in either state. Stored values (headings, tags, namespaces, scopes, paths, the preview) are printed in double quotes with quotes, backslashes and non-printable characters escaped; in the preview a line feed is shown as a space, as the plain scan shows it. A validity bound is printed to the second in UTC, or as `unix <seconds>` when it lies outside the years 1 to 9999. Output is about three times as long per pair. Set it in `config.json` (`{"maintenance": {"experimental_duplicate_brief": true}}`) or with this variable; `mm config set` and `mem_config` do not change it |
 
+## Memory
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MEMTOMEM_MEMORY__AUTHOR` | (empty) | The name in the `author:<name>` tag of the entries you write to a repository that keeps [one file per shared memory](team-shared-memory.md). Empty uses `git config user.name` in that repository. A running server uses a changed Git name within a minute. It is written as one line of at most 64 characters: control characters are removed and commas become spaces. A name that contains an email address is not used. Other writes carry no author tag. Set it in `config.json` (`{"memory": {"author": "Jay"}}`) or with this variable; `mm config set` and `mem_config` do not change it |
+
 ## Advanced / operator environment variables
 
 These are read directly from the process environment (not the layered
