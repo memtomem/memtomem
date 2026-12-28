@@ -916,10 +916,10 @@ def test_the_reason_speaks_of_the_diff(saved: Sandbox) -> None:
 
 @pytest.mark.parametrize(
     "command",
-    ["git status", "git log -p --grep=diff", "git show", "cat diff", "git difftool", "echo git"],
+    ["git show", "git log -p -1", "git stash show -p"],
 )
-def test_other_commands_do_not_show_a_note(saved: Sandbox, command: str) -> None:
-    assert _shell(saved, command, _change(saved)) == ""
+def test_a_diff_counts_whichever_git_command_printed_it(saved: Sandbox, command: str) -> None:
+    assert _BODY in _shell(saved, command, _change(saved))
 
 
 def test_a_diff_that_has_nothing_to_do_with_a_note_stays_silent(saved: Sandbox) -> None:
@@ -990,14 +990,6 @@ def test_a_diff_shows_only_notes_of_the_sessions_own_project(
     assert _BODY in context and "other project" not in context
     (linked,) = _worktrees(saved, "linked")
     assert _BODY in _shell(saved, "git diff", _change(saved), session="s3", cwd=str(linked))
-
-
-def test_a_long_command_is_read_in_time() -> None:
-    for text in ("git " + "-c -c " * 20_000, "git " * 40_000, "git " + '-c "a" ' * 20_000):
-        for end in (" diff", " x"):
-            started = time.process_time()
-            re.search(qm._PRINTS_DIFF, text + end)
-            assert time.process_time() - started < 1, text[:8]
 
 
 def test_a_note_edited_by_hand_is_shown_at_the_next_diff(saved: Sandbox) -> None:
@@ -1085,6 +1077,11 @@ def test_a_header_alone_gives_a_path_only_when_both_names_agree() -> None:
     assert path("a/new.py a/new.py", "--- /dev/null\n+++ a/new.py\n") == "a/new.py"
     assert path("a/x b/longname.py") == ""
     assert path("a/x b/longname.py", "rename from x\nrename to longname.py\n") == "longname.py"
+    names = "rename from a/old.py\nrename to b/new.py\n--- a/old.py\n+++ b/new.py\n"
+    assert path("a/old.py b/new.py", names) == "b/new.py"  # --no-prefix
+    # `git diff HEAD:x.py HEAD:other.py` names two files and has no line about a rename.
+    two = "diff --git a/x.py b/other.py\n--- a/x.py\n+++ b/other.py\n"
+    assert _parsed(f"diff --git a/old.py b/new.py\n{names}{two}")[1][0] == "other.py"
     assert path("a/x b/longname.py", 'copy to "long\\tname.py"\n') == "long name.py"
 
 
@@ -1103,30 +1100,28 @@ def test_a_quoted_path_is_the_real_one(box: Sandbox, quote: str) -> None:
     assert sorted(path for path, _, _ in _parsed(printed)) == names
 
 
-def test_a_reason_that_reads_like_a_secret_is_not_kept(tmp_path: Path) -> None:
-    """Notes are found whatever the letter case, but only upper case makes this one a label."""
-    name = "report_token=" + "sample123.py"
-    assert qm._unsafe(name.upper()) and not qm._unsafe(name)
-    note = {"text": "About a report", "created": _day(1), "files": [name]}
-    store = _notes(tmp_path, note)
-    for what in ("diff", "edit"):
-        edit = {"path": name.upper(), "old": "x = 1", "new": "x = 2", "what": what}
-        (shown,) = qm.recall(store, edit=edit, pointed={"commit-0": 1.0})
-        assert shown.why == f"the {what} matches it"
-        (shown,) = qm.recall(store, edit={**edit, "path": name}, pointed={"commit-0": 1.0})
-        assert name in shown.why
-
-
-def test_a_reason_names_nothing_from_code_that_seems_to_hold_a_secret(tmp_path: Path) -> None:
-    names = {"names": ["meadow_river42"], "files": ["a.py"]}
-    store = _notes(tmp_path, {"text": "About a", "created": _day(1), **names})
-    for what in ("diff", "edit"):
-        edit = {"path": "a.py", "old": "", "new": "x = meadow_river42", "what": what}
-        (shown,) = qm.recall(store, edit=edit, pointed={"commit-0": 1.0})
-        assert "uses meadow_river42" in shown.why
-        edit["new"] = "password" + "=meadow_river42"
-        (shown,) = qm.recall(store, edit=edit, pointed={"commit-0": 1.0})
-        assert shown.why == f"the {what} is in a.py and it matches your last request"
+@pytest.mark.parametrize("tool", ["Bash", "Edit"])
+def test_a_reason_quotes_nothing_from_code(box: Sandbox, tool: str) -> None:
+    """Any name in code can be a secret, also when its label is on a line that did not change."""
+    name, label = "Meadow_River42.py", "pass" + "word:"
+    box.commit(name, "def meadow_river42(raw_bytes):\n    pass\n", _SUBJECT, "It had a reason.")
+    box.committed()
+    (note,) = box.files()
+    session = qm.Session(str(box.data), "s2", note.parent.name)
+    session.point({note.stem: 1.0})
+    if tool == "Edit":
+        out = _edit(box, name, "raw_bytes", "meadow_river42")
+    else:
+        head = f"diff --git a/{name} b/{name}\n"
+        diff = f"{head}@@ -1,2 +1,2 @@\n {label}\n-    raw_bytes\n+    meadow_river42\n"
+        out = box.committed("s2", "git diff", tool_response=_reply(diff))
+    record = json.loads((Path(session.folder) / f"{note.stem}.json").read_text(encoding="utf-8"))
+    what = "diff" if tool == "Bash" else "edit"
+    assert record["why"] == (
+        f"the {what} is in a file it changed, uses 2 of its names and it matches your last request"
+    )
+    assert record["why"] in out["systemMessage"]
+    assert "river" not in out["systemMessage"].lower()
 
 
 def test_a_file_name_over_two_lines_is_checked_as_one(tmp_path: Path) -> None:
@@ -1134,12 +1129,6 @@ def test_a_file_name_over_two_lines_is_checked_as_one(tmp_path: Path) -> None:
     ((path, _, _),) = _parsed(f'diff --git "a/{label}" "b/{label}"\n')
     assert "\n" not in path and qm._unsafe(path)
     assert _capture(tmp_path, {"path": path, "added": ["x = 1"]}) == []
-    # An edit gives the name as it is, and the reason is shown on one line.
-    name = "report_token" + "\n=sample123.py"
-    store = _notes(tmp_path, {"text": "About it", "created": _day(1), "files": [name]})
-    edit = {"path": name.upper(), "old": "", "new": ""}
-    (shown,) = qm.recall(store, edit=edit, pointed={"commit-0": 1.0})
-    assert shown.why == "the edit matches it"
 
 
 def test_the_same_file_alone_is_not_enough(saved: Sandbox) -> None:
@@ -1155,7 +1144,9 @@ def test_a_weak_request_and_the_same_file_together_are_enough(saved: Sandbox) ->
     assert saved.ask("ok, go on") == ""
     out = _edit(saved, "src/http_header.py", "x = 1\n", "x = 2\n")
     assert _BODY in out["hookSpecificOutput"]["additionalContext"]
-    assert "the edit is in http_header.py and it matches your last request" in out["systemMessage"]
+    assert (
+        "the edit is in a file it changed and it matches your last request" in out["systemMessage"]
+    )
     # Another file, or a session that never asked, stays silent.
     saved.ask(_WEAK_ASK, session="s3")
     assert _edit(saved, "src/other.py", "x = 1\n", "x = 2\n", session="s3") == {}

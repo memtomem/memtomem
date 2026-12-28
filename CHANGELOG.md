@@ -55,7 +55,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   message gives a reason. Each note is a Markdown file under
   `~/.memtomem/quiet-memory/<project>/`, which `mm search` does not see. While it is on, the
   search on every prompt is replaced by a local lookup that adds nothing unless rare words, names,
-  files or code lines match, and never more than 500 characters. A `git diff` that Claude reads is
+  files or code lines match, and never more than 500 characters. A diff that Claude reads with git is
   looked up like an edit, because files are often changed by shell commands. A line tells you what
   was saved or shown and why. `/memtomem-automation:memories` lists the notes,
   `/memtomem-automation:undo` takes back the last save, a session's or all of them, and

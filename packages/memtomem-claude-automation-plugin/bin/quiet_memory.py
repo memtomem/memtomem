@@ -1374,7 +1374,11 @@ def _score_edit(
 
 
 def _why(tally: _Tally, what: str) -> str:
-    """Why a note is shown for *what*: "prompt", "edit" or "diff"."""
+    """Why a note is shown for *what*: "prompt", "edit" or "diff".
+
+    Of code it only counts what matched: any word or file name in it could be a secret. A prompt
+    that seems to hold one is not looked up at all.
+    """
     if what == "prompt":
         terms = list(dict.fromkeys(tally.strong))[:3]
         for _, word in sorted(tally.words, reverse=True):
@@ -1385,9 +1389,9 @@ def _why(tally: _Tally, what: str) -> str:
     if tally.lines:
         parts.append(f"the {what} changes {tally.lines} line{'s' * (tally.lines > 1)} it added")
     elif tally.paths:
-        parts.append(f"the {what} is in {tally.paths[0]}")
+        parts.append(f"the {what} is in a file it changed")
     if tally.strong:
-        parts.append("uses " + ", ".join(list(dict.fromkeys(tally.strong))[:2]))
+        parts.append(f"uses {len(set(tally.strong))} of its names")
     if tally.asked:
         parts.append("it matches your last request")
     return " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
@@ -1498,15 +1502,7 @@ def recall(
         meta, text = parse_memory(raw)
         if not text:
             continue
-        what = edit.get("what", "edit") if edit else "prompt"
-        if edit and tally.strong:
-            code = [str(edit.get(side) or "")[:MAX_CODE_CHARS] for side in ("old", "new")]
-            if _unsafe(*code):
-                tally.strong = []  # one of the names may be the secret
-        why = _why(tally, what)
-        # Words of a note, but spelled as the prompt or the edit has them.
-        if _unsafe(why) or _unsafe(_safe(why)):
-            why = f"the {what} matches it"
+        why = _why(tally, edit.get("what", "edit") if edit else "prompt")
         item = Surfaced(
             name[:-3],
             meta.get("source", ""),
@@ -1868,6 +1864,7 @@ def _diff_files(text: str, cut: bool) -> List[Dict[str, Any]]:
     old = new = 0  # lines of the hunk still to come
     first = ""  # the old name
     place = ""  # "head" of a file, its "body", or neither
+    named = False  # whether a rename or copy said the new name, which it does without a prefix
     for line in text.split("\n"):
         mark = line[:1]
         if old > 0 or new > 0:
@@ -1893,7 +1890,7 @@ def _diff_files(text: str, cut: bool) -> List[Dict[str, Any]]:
             # Two different names cannot be told apart here. The lines below say them again.
             same = path in (first, first[2:])
             files.append({"path": path if same else "", "added": [], "removed": []})
-            place = "head"
+            place, named = "head", False
         elif place and line.startswith("@@ "):
             sizes = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
             place = "body" if sizes else ""
@@ -1904,8 +1901,8 @@ def _diff_files(text: str, cut: bool) -> List[Dict[str, Any]]:
             if line.startswith("--- "):
                 first = name
             elif line.startswith(("rename to ", "copy to ")):
-                files[-1]["path"] = name
-            elif mark == "+" and "/dev/null" not in (first, name):
+                files[-1]["path"], named = name, True
+            elif mark == "+" and not named and "/dev/null" not in (first, name):
                 files[-1]["path"] = _diff_path(first, name)
         elif mark != "\\":
             place = ""
@@ -1968,11 +1965,6 @@ def _shown_line(shown: List[Surfaced]) -> str:
     return _safe(f"memtomem showed Claude {first}{more} because {shown[0].why}")
 
 
-# A `git diff` with its options, not another command that has the word somewhere.
-_PRINTS_DIFF = (
-    r"""\bgit(?:\.exe)?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^-\s;&|"']\S*))?)*"""
-    r"""\s+diff(?=[\s;&|)]|$)"""
-)
 _COMMAND = r"/memtomem-automation:(?:memories|undo|restore)\b"
 
 
@@ -2108,14 +2100,14 @@ class Hook:
             self._commits(command)
         response = self.payload.get("tool_response")
         printed = response.get("stdout") if isinstance(response, dict) else None
-        if isinstance(printed, str) and re.search(_PRINTS_DIFF, command):
+        if isinstance(printed, str):
             self._diffed(printed)
 
     def _diffed(self, printed: str) -> None:
         """Show what is known about a diff that Claude has just read: at most one file's notes.
 
-        Files are often changed by shell commands, which do not say what they change. Where the
-        diff was made is not known for sure, but the notes are always this project's own.
+        Files are often changed by shell commands, which do not say what they change. Which command
+        printed the diff, and where, is not asked: the notes are always this project's own.
         """
         edits = [
             {
