@@ -1060,7 +1060,7 @@ class TestCaseFOutputFormat:
     @pytest.mark.asyncio
     async def test_compact_default_unchanged(self, bm25_only_components):
         """The default ``"compact"`` form keeps the pre-fix behaviour:
-        no UUID in the output, ``Found N results`` header. Pinned so a
+        no UUID for a match shown whole, ``Found N results`` header. Pinned so a
         future change to the default doesn't quietly break callers that
         relied on the compact shape."""
         comp, _ = bm25_only_components
