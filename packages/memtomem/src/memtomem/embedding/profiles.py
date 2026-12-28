@@ -119,13 +119,17 @@ def is_minilm(model: str) -> bool:
     return model.lower() in ("all-minilm-l6-v2", MINILM_MODEL.lower())
 
 
+class ChecksumMismatchError(ValueError):
+    """A pinned file has other contents. The message holds no path."""
+
+
 # Sized for every pinned snapshot in one process: E5, MiniLM and EmbeddingGemma 2
 # check five files each, memtomem's own model two.
 @lru_cache(maxsize=32)
 def _verify_file(path: Path, mtime: int, size: int, expected: str) -> None:
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-            raise ValueError("Pinned model artifact checksum mismatch")
+            raise ChecksumMismatchError("Pinned model artifact checksum mismatch")
 
 
 def verify_pinned_files(root: Path, pins: Mapping[str, str]) -> None:
@@ -142,6 +146,15 @@ def verify_pinned_files(root: Path, pins: Mapping[str, str]) -> None:
 
 def pinned_snapshot(repo: str, revision: str, pins: Mapping[str, str], cache_dir: Path) -> Path:
     """The pinned files of a Hub revision, from a complete cache, else downloaded."""
+    try:
+        import huggingface_hub  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name != "huggingface_hub":
+            raise
+        from memtomem.embedding._dependencies import missing_onnx_dependency
+
+        raise missing_onnx_dependency(exc.name) from exc
+
     from memtomem.embedding.fastembed_cache import fastembed_offline
     from memtomem.embedding.hub_locks import prepare_hub_locks
 
@@ -168,10 +181,14 @@ def pinned_snapshot(repo: str, revision: str, pins: Mapping[str, str], cache_dir
     with hub_telemetry_off():
         try:
             return snapshot(local_files_only=True)
-        except FileNotFoundError:
-            # A Hub cache miss, or a file missing from a partial snapshot.
+        except FileNotFoundError as exc:
+            # A Hub cache miss, or a file missing from a partial snapshot, whose error
+            # names the cache directory.
             if fastembed_offline():
-                raise
+                raise FileNotFoundError(
+                    f"the files of {repo} are not complete in the model cache, and "
+                    "HF_HUB_OFFLINE is set; unset it and load the model once"
+                ) from exc
         return snapshot(local_files_only=False)
 
 
