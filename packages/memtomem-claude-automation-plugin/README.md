@@ -133,5 +133,6 @@ files is stored, not even their names. From the rest only file names are stored,
 they are checked. The check knows common formats, not every secret, and a plain word
 used as a password is not recognised when the message repeats it.
 
-Uninstalling the plugin deletes its index and the session records. The
+`undo` leaves the session records: when and why a note was shown, with up to three
+matching words of a prompt. Uninstalling the plugin deletes them and its index. The
 notes themselves stay.

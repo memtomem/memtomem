@@ -1820,6 +1820,16 @@ def test_a_hand_written_secret_is_never_shown_listed_or_indexed(saved: Sandbox) 
     store.close()
 
 
+def test_a_secret_in_the_front_matter_of_a_note_is_not_listed(saved: Sandbox) -> None:
+    secret = "password" + "=Example123"
+    note = saved.files()[0].parent / "mine.md"
+    note.write_text(f'---\nsource: "{secret}"\n---\nA plain note.\n', encoding="utf-8")
+    listed = saved.run("list")
+    assert "looks like a secret" in listed and "Example123" not in listed
+    assert "Example123" not in saved.run("undo", "mine")
+    assert not note.exists()
+
+
 def test_undo_by_id_and_history_stay_in_one_project(saved: Sandbox, tmp_path: Path) -> None:
     other = tmp_path / "other"
     other.mkdir()
@@ -2065,6 +2075,74 @@ def test_a_stuck_git_is_given_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert time.monotonic() - start < 10
 
 
+def test_a_partial_clone_is_not_completed_over_the_network(box: Sandbox, tmp_path: Path) -> None:
+    for value in ("first", "second"):
+        box.commit("a.py", f"{value}_value = 1\n", f"fix: the cause was {value}_value")
+    box.git("config", "uploadpack.allowFilter", "true")
+    clone, url = tmp_path / "clone", box.repo.as_uri()
+    box.git("clone", "-q", "--no-checkout", "--filter=blob:none", url, str(clone), cwd=tmp_path)
+
+    def missing() -> int:
+        return box.git("rev-list", "--objects", "--all", "--missing=print", cwd=clone).count("?")
+
+    if not missing():
+        pytest.skip("this git made a full clone")
+    version = [int(part) for part in re.findall(r"\d+", box.git("--version"))[:2]]
+    if version < [2, 45]:
+        pytest.skip("this git does not know GIT_NO_LAZY_FETCH")
+    before = missing()
+    sha = box.git("rev-parse", "HEAD", cwd=clone)
+    # The message alone could be read, but not whether a changed line holds a secret.
+    assert qm.read_commit(str(clone), sha, time.monotonic() + 60) is None
+    assert missing() == before
+
+
+def test_git_that_fails_after_printing_gives_nothing(tmp_path: Path) -> None:
+    assert qm._git(str(tmp_path), ["--version"], 4096, time.monotonic() + 60)
+    # Prints a line on stdout and ends with 1.
+    arguments = ["-c", "alias.x=!echo part; exit 1", "x"]
+    assert qm._git(str(tmp_path), arguments, 4096, time.monotonic() + 60) is None
+
+
+@pytest.mark.parametrize("switch", ["true", "false"])
+@pytest.mark.parametrize("encoding", ["cp1252", "cp949", "ascii"])
+def test_a_payload_is_utf8_whatever_the_console_encoding_is(
+    box: Sandbox, switch: str, encoding: str
+) -> None:
+    box.env.update(
+        CLAUDE_PLUGIN_OPTION_QUIET_MEMORY=switch, PYTHONUTF8="0", PYTHONIOENCODING=encoding
+    )
+    box.commit("a.py", "a = 1\n", "fix: 한글_이름 broke the à_table lookup")
+    payload = {"hook_event_name": "PostToolUse", "session_id": "s1", "cwd": str(box.repo)}
+    call = {"tool_name": "Bash", "tool_input": {"command": "git commit"}, "duration_ms": 9000}
+    text = json.dumps({**payload, **call, "tool_response": _reply("한글 à")}, ensure_ascii=False)
+    for raw, saved in ((b"\xff\xfe{", 0), (text.encode(), int(switch == "true"))):
+        done = subprocess.run(
+            [sys.executable, "-c", _LAUNCH, "PostToolUse"],
+            input=raw,
+            env=box.env,
+            cwd=box.repo,
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+        assert (done.returncode, done.stderr) == (0, b"")
+        assert len(box.files()) == saved
+
+
+@pytest.mark.parametrize("name", [".", "..", "owner", "../x", "a/b/c", ""])
+def test_the_evaluation_deletes_only_folders_of_one_repository(tmp_path: Path, name: str) -> None:
+    build = _load(_ROOT / "tools/quiet-memory-eval/build.py")
+    kept = [tmp_path / part / "other__repo/data" for part in ("mined", "clones")]
+    for path in kept:
+        path.parent.mkdir(parents=True)
+        path.write_text("x", encoding="utf-8")
+    build.clone = lambda *_: pytest.fail("it went on")
+    with pytest.raises(ValueError, match="OWNER/NAME"):
+        build.build_repo({"repo": name}, tmp_path)
+    assert all(path.exists() for path in kept)
+
+
 def test_every_shown_field_is_free_of_tags(saved: Sandbox) -> None:
     (path,) = saved.files()
     raw = path.read_text(encoding="utf-8")
@@ -2211,7 +2289,10 @@ def test_undo_a_session_a_note_or_everything(saved: Sandbox, tmp_path: Path) -> 
     saved.git("init", "-q", cwd=other)
     saved.note("rebase_gate", session="s6", cwd=other)
     assert len(saved.files()) == 2
-    assert "Undone: 2 memories" in saved.run("undo", "all")
+    undone = saved.run("undo", "all")
+    assert "Undone: 2 memories" in undone and "- 1 in other projects" in undone
+    # Claude reads the result, and this conversation is not about the other project.
+    assert _SUBJECT in undone and "rebase_gate" not in undone
     assert saved.files() == []
 
 

@@ -93,8 +93,9 @@ def _log(message: str) -> None:
 
 def _read_payload() -> dict[str, Any] | None:
     try:
-        value = json.load(sys.stdin)
-    except (json.JSONDecodeError, OSError) as exc:
+        # Bytes: the text is UTF-8, which is not what every Windows console encoding reads.
+        value = json.loads(sys.stdin.buffer.read())
+    except (ValueError, OSError) as exc:
         _log(f"invalid input: {exc}")
         return None
     if not isinstance(value, dict):

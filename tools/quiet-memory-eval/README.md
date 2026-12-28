@@ -67,8 +67,10 @@ the folders it does touch, chosen by a fixed hash from the files that earlier co
 are read after the prompt, apart from every view, so they change no other number. A file that was
 since deleted can be among them.
 
-Every read and edit event also passes the issue text as `prompt`, because the hook can keep the
-terms of the session's prompt. A product may ignore it.
+Every read and edit event also passes the issue text as `prompt`, which stands for what the hook
+keeps of a prompt: the ids and weights of the notes it pointed at, not its words. A product may
+ignore it. The replay calls `recall` directly, so it also looks up prompts that the hook would
+refuse because they are too long or seem to hold a secret.
 
 ## The sets
 

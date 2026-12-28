@@ -931,7 +931,7 @@ def format_memory(meta: Dict[str, Any], text: str) -> str:
     for key, value in meta.items():
         if key in _LISTS:
             if value and key == "lines":
-                # One short blob: a list of hashes would crowd out the text in `mm search`.
+                # One short blob: a list of hashes would be most of a file that people read.
                 packed = b"".join(bytes.fromhex(mark[1:]) for mark in value)
                 out.append(f'{key}: "{binascii.b2a_base64(packed, newline=False).decode("ascii")}"')
             elif value:
@@ -1774,9 +1774,10 @@ def made_commits(git_dir: str, since: float, folder: str = "") -> List[Gained]:
 def _git(
     directory: str, arguments: List[str], limit: int, until: float
 ) -> Optional[Tuple[str, bool]]:
-    """(what git prints up to *limit* bytes, whether it was cut). None when it is not done in time.
+    """(what git prints up to *limit* bytes, whether it was cut). None when git fails or is late.
 
-    *until* is a time of the monotonic clock.
+    *until* is a time of the monotonic clock. A partial clone does not fetch what it lacks, so git
+    fails there instead of using the network.
     """
     import subprocess
     import threading
@@ -1785,7 +1786,13 @@ def _git(
         process = subprocess.Popen(
             ["git", *arguments],
             cwd=directory,
-            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat"),
+            env=dict(
+                os.environ,
+                GIT_OPTIONAL_LOCKS="0",
+                GIT_PAGER="cat",
+                GIT_NO_LAZY_FETCH="1",
+                GIT_TERMINAL_PROMPT="0",
+            ),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -1812,12 +1819,20 @@ def _git(
 
     threading.Thread(target=drain, daemon=True).start()
     finished = done.wait(max(until - time.monotonic(), 0))
+    failed = False
+    if whole.is_set():  # it has said everything, so it is about to end
+        try:
+            failed = process.wait(max(until - time.monotonic(), 0)) != 0
+        except subprocess.TimeoutExpired:
+            failed = True
     process.kill()
     process.wait()
     if not finished:
         # The thread may still be reading, so the pipe is left to the end of this process.
         return None
     process.stdout.close()
+    if failed:
+        return None
     return b"".join(chunks).decode("utf-8", "replace"), not whole.is_set()
 
 
@@ -2258,6 +2273,7 @@ def _load(folders: Iterable[str]) -> List[Tuple[str, str, Dict[str, Any], str]]:
                 stamp = 0
             if _unsafe(raw, text):
                 text = "(not shown: it contains something that looks like a secret)"
+                meta = {key: meta[key] for key in ("saved", "event", "session") if key in meta}
             when = str(meta.get("saved") or ""), str(meta.get("event") or ""), stamp
             rows.append((*when, folder, name, meta, _safe(text)))
     rows.sort(key=lambda row: row[:3], reverse=True)
@@ -2354,9 +2370,17 @@ def command_undo(data: str, project: str, session: str, words: List[str]) -> str
     batch, moved = move_to_trash([(folder, name) for folder, name, _, _ in rows], "undo")
     in_step = _update_index(data, [(folder, name) for folder, name, _, _ in rows])
     out = [f"Undone: {moved} {'memory' if moved == 1 else 'memories'}. They will not be shown."]
-    out += [f"- {_shorten(text, 120)}" for _, _, _, text in rows[:20]]
-    if len(rows) > 20:
-        out.append(f"- and {len(rows) - 20} more")
+    # Claude reads this too, so it does not repeat notes of a project this session is not about.
+    known = [
+        text
+        for folder, _, meta, text in rows
+        if folder in here or (session and meta.get("session") == session)
+    ]
+    out += [f"- {_shorten(text, 120)}" for text in known[:20]]
+    if len(known) > 20:
+        out.append(f"- and {len(known) - 20} more")
+    if len(known) < len(rows):
+        out.append(f"- {len(rows) - len(known)} in other projects")
     if not in_step:
         out.append("The index was busy: their words stay in it until a later prompt cleans it up.")
     out.append(f"Bring them back with /memtomem-automation:restore. Kept in {batch}")
