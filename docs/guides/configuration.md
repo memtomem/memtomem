@@ -2259,9 +2259,9 @@ also loaded from a pinned, checksummed revision. Queries get the prefix
 `memtomem-embed-small` is opt-in too (384 dimensions, 512 input tokens). It
 takes the E5 chunk budget and prefixes above, counted with its own tokenizer,
 and refuses an oversized passage the same way. It keeps the default four
-inference threads and always embeds one text per run. Its files load from
-`onnx_artifact_path` with `onnx_variant` left at its default; see
-[Embeddings](embeddings.md#onnx-local-no-server).
+inference threads and always embeds one text per run. Its files are loaded from a
+pinned, checksummed revision, or from `onnx_artifact_path` when it is set, with
+`onnx_variant` left at its default; see [Embeddings](embeddings.md#onnx-local-no-server).
 
 ONNX model names are matched without regard to case, and a short alias and its
 full id (`multilingual-e5-small` and `intfloat/multilingual-e5-small`, `bge-m3`

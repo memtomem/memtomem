@@ -30,7 +30,7 @@ Choose the model for a new store with `mm init`. To change the model of a store 
 | `bge-small-en-v1.5` | ONNX | 384 | Better English accuracy (~67 MB) |
 | `bge-m3` | ONNX / Ollama | 1024 | Multilingual (KR/EN/JP/CN), highest accuracy |
 | `embeddinggemma-2` | ONNX | 768 | Multilingual (100+ languages); about half the download of `bge-m3` (~1.1 GB) |
-| `memtomem-embed-small` | ONNX | 384 | Under evaluation; multilingual, ~48 MB. Not published for download yet: loads from a local directory |
+| `memtomem-embed-small` | ONNX | 384 | Small multilingual (KR/EN/JP/CN) and code (~48 MB); opt-in |
 | `nomic-embed-text` | Ollama | 768 | General English, lightweight, no GPU |
 | `text-embedding-3-small` | OpenAI | 1536 | Cloud-based, no GPU needed |
 | `text-embedding-3-large` | OpenAI | 3072 | Best accuracy |
@@ -151,21 +151,23 @@ export MEMTOMEM_EMBEDDING__DIMENSION=768
   forced re-index then builds new ones: see
   [Switching Models on an Existing Index](#switching-models-on-an-existing-index).
 
-`memtomem-embed-small` is memtomem's own small multilingual model (~48 MB). It is opt-in and has
-no download location yet, so you need its two files, `model.onnx` and `tokenizer.json`, in a
-local directory:
+`memtomem-embed-small` is memtomem's own small multilingual model (~48 MB). It is opt-in.
+Its scores, limits and training data are on its
+[model page](https://huggingface.co/memtomem/memtomem-embed-small):
 
 ```bash
 export MEMTOMEM_EMBEDDING__PROVIDER=onnx
 export MEMTOMEM_EMBEDDING__MODEL=memtomem-embed-small
-export MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH=/absolute/path/to/the/directory
 ```
 
-- Set the three together, as above or as `provider`, `model` and `onnx_artifact_path` in the
-  `embedding` section of `~/.memtomem/config.json`. The path with another `fp32` model is
-  refused. `mm init` does not ask for it.
-- memtomem checks both files against the checksums in this version and refuses any others.
-  Without usable files, startup stops and names this setting.
+- Set both together, as above or as `provider` and `model` in the `embedding` section of
+  `~/.memtomem/config.json`. `mm init` does not offer it.
+- The files are downloaded from Hugging Face once, at a fixed revision, and checked against the
+  checksums in this version.
+- To use your own copy instead, for example on a machine without internet access, set
+  `MEMTOMEM_EMBEDDING__ONNX_ARTIFACT_PATH` to the absolute path of a directory with its
+  `model.onnx` and `tokenizer.json`. Any other files are refused: startup stops and names this
+  setting. The path with another `fp32` model is refused too.
 - A reset does not test the model first. Check that it loads with `mm warmup`, then reset.
 - The dimension must be `384` and `MAX_SEQUENCE_TOKENS` must be `512`; both are set when you
   leave them unset. Leave `ONNX_VARIANT` unset too: the weights are already quantized.
