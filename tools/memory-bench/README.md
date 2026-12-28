@@ -4,8 +4,8 @@ Does a coding agent finish more real work when it has a memory tool? Each run re
 repository at a past commit, gives a headless Claude Code one task that the project really fixed
 next, and grades the result with the tests that came with that fix.
 
-This is **not a CI check**. Every run calls a real model. `tools/agent-eval/` checks that an agent
-uses memtomem's tools correctly; this checks whether having them changes the outcome.
+This is **not a CI check**. Every agent run calls a real model. `tools/agent-eval/` checks that an
+agent uses memtomem's tools correctly; this checks whether having them changes the outcome.
 
 ## Run
 
@@ -26,19 +26,26 @@ python3.12 tools/memory-bench/report.py runs/a
 command that resumes starts again at zero. `--run-budget` caps one run. The data layout and the
 task rules are in `FORMAT.md`; `mine.py` builds the data from a GitHub repository.
 
-The held-out run of Amendment 6 was made this way, with bench version 4. Screening goes to a
-directory of its own, and `screen.py pick` takes only runs made with `--screening`:
+`run` first writes `plan.json`: every task, arm and trial it was asked for, with the settings, the
+version of each arm and a digest of each task's data. The report shows a comparison only when the
+results are exactly the planned ones; `--partial` shows an unfinished one.
+
+This is the procedure of Amendments 2 and 6 with bench version 5. The held-out run itself was made
+with version 4, which has no plan and no `--screening`; its results are read with that version's
+code. That screening and that run had separate directories too.
 
 ```bash
 python3.12 tools/memory-bench/bench.py run --data <capped> --out runs/screen \
   --arms none,oracle --screening --run-budget 0.3 --budget 22
-# pick names the tasks of round two: the same command with --trials 3 --tasks <those>
+# once per repository: names the tasks of round two
+python3.12 tools/memory-bench/screen.py pick --repo <owner/name> --data <capped> --runs runs/screen
+# round two: the bench.py command above with --trials 3 --tasks <those>, then per repository
 python3.12 tools/memory-bench/screen.py pick --repo <owner/name> --data <capped> \
   --runs runs/screen --into <selected>
 A=none,memtomem-bm25@final,claude-md,notes-folder,auto-memory,claude-mem,mempalace,oracle
 python3.12 tools/memory-bench/bench.py run --data <selected> --out runs/final --arms $A \
   --variant final=<checkout of 5cd160680> --trials 5 --run-budget 0.3 --budget 30
-python3.12 tools/memory-bench/report.py runs/final --baseline none --arms $A --trials 5
+python3.12 tools/memory-bench/report.py runs/final --baseline none claude-md
 ```
 
 ## Arms
@@ -50,7 +57,6 @@ python3.12 tools/memory-bench/report.py runs/final --baseline none --arms $A --t
 | `notes-folder` | the records as Markdown files, and one system-prompt line saying where |
 | `auto-memory` | the records as Claude Code auto memory (one topic file each, newest-first index) |
 | `memtomem`, `memtomem-bm25` | the records in memtomem, through its Claude Code plugin and server |
-| `memtomem-foreign` | control: memtomem holding another project's records |
 | `claude-mem` | the records in claude-mem 17.20.8, with its own hooks and server; needs Node and `npx` |
 | `mempalace` | the records in MemPalace 3.12.1, with its own hooks and server |
 | `oracle` | upper bound: only the deciding records, placed in the prompt |
@@ -59,7 +65,8 @@ Every memory arm also keeps the repository's own agent files. The *records* are 
 requests, issues and maintainer comments that were public before the task's cutoff. Every tool
 gets the same ones, one note per discussion (Amendment 4), through its own import path. The task's
 own pull request is always left out. Its own issue is left out too, except for `thread` tasks,
-whose point is what was said there before the cutoff (Amendment 1).
+whose point is what was said there before the cutoff (Amendment 1). memtomem's redaction guard
+refuses some notes, as it would for a user; those stay missing.
 
 ## What keeps it honest
 
@@ -68,16 +75,18 @@ whose point is what was said there before the cutoff (Amendment 1).
 - The agent's shell has no network, and cannot read HOME, the task data or other runs. Web tools
   are off. The user's own settings, memory and connectors are not loaded.
 - Hidden tests are added after the agent has finished, in a separate copy, and run without network.
-- Test files, fixtures, `conftest.py` and the files that hold pytest's options are put back before
-  grading, for the real fix too. Every grading attempt gets a fresh tree.
-- An arm's MCP server cannot read HOME, the answers or the unpruned stores either.
+- What the agent changed in test folders, `test_*.py`, `*_test.py`, `conftest.py` and the files that
+  hold pytest's options is put back before grading, for the real fix too. A fixture kept anywhere
+  else is not recognized. Every grading attempt gets a fresh tree.
+- An arm's MCP server cannot read HOME, the answers or the unpruned stores either, except its own
+  program: its interpreter and packages, and the model cache.
 - Neither the tests nor an arm's MCP server can reach a Unix socket in the host's usual places,
   such as Docker's. "Known limits" says what is still open to them.
-- A run that used up its budget or its time is graded on what it left. Any other bad end is run
-  again, by the same rule for every arm.
+- A run that used up its budget or its time is graded on what it left. Any other bad end, and a
+  session that never began, is an error for every arm: it is not scored, and the next call of the
+  same command runs it again.
 - Each result records the bench version, model, Claude Code version, arm revision and task hash. A
-  run directory made with other settings is refused, not mixed in. The report refuses results that
-  are mixed or incomplete.
+  run directory planned with other settings is refused, not mixed in.
 - An arm whose server did not connect is an error and is run again. It never counts as a failure.
 - One task's arms run next to each other in random order, so a slow hour does not fall on one arm.
 
@@ -116,7 +125,9 @@ judgement for `thread` tasks with a measurement:
 
 1. Every validated fix qualifies whose one linked issue has a maintainer's comment (80 characters
    or more, not by the reporter) from before the fix PR was opened. The prompt is the issue text as
-   reported; issues edited after that comment are out.
+   reported; issues edited after that comment are out. So are issues longer than 6,000 characters,
+   a second fix of the same issue, and tests that need a name which neither the issue nor the
+   discussion gives.
 2. Round one runs `none` and `oracle` once. A task goes on if `oracle` passes and `none` fails.
 3. Round two runs both twice more. A task is selected if `oracle` passed at least 2 of 3 and `none`
    at most 1 of 3.
@@ -178,13 +189,18 @@ and it does not change the primary comparison.
 
 ### Bench version 5, 2026-12-28, after the held-out run
 
-A review of the code found gaps that version 4 left open: an unfinished screening or experiment was
-not refused, the cap of Amendment 5 was applied outside this code, pytest options written by the
+Two reviews of the code found gaps that version 4 left open: an unfinished screening or experiment
+was not refused, the cap of Amendment 5 was applied outside this code, pytest options written by the
 agent stayed in place, a second grading attempt reused the first one's tree, and stores were named
 without their text. Version 5 closes them. The held-out numbers are those of version 4 and were not
-run again. Its files were checked for each gap: all 960 runs and all 437 screened tasks are there,
-the cap held in all 25 repositories, no run was graded twice or repeated after an error, and
-counting every pass with changed pytest options as a failure gives 35 of 120 against 10 of 120.
+run again. Its files were checked for each gap: all 960 runs of the 24 selected tasks and all 437
+screened tasks are there, with one model, one version of each arm and one state of each task's data;
+the cap held in all 25 repositories; no run was graded twice or repeated after an error; and
+counting every pass with changed pytest options as a failure gives 35 of 120 against 10 of 120. The
+control arm `memtomem-foreign` was never used in a published comparison and is gone.
+
+Two steps of Amendments 6 and 7 are done by hand, not by this code: not starting with fewer than 20
+selected tasks, and drawing the 100 tasks of the guard.
 
 ## Known limits
 

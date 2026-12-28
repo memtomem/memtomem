@@ -28,9 +28,7 @@ class Context:
     """What one run hands to its arm. ``state`` is outside the workspace."""
 
     records: list[dict]  # what this task may see
-    foreign: list[dict]
     records_all: list[dict]  # for building a store once; prune it to ``records`` before use
-    foreign_all: list[dict]
     evidence: list[dict]
     workspace: Path
     state: Path
@@ -62,7 +60,7 @@ def doc_text(record: dict) -> str:
 
 def store_digest(records: list[dict], *more: str) -> str:
     """Names a store by all that goes into it, so that changed notes are never served from it."""
-    text = "\n".join([*more, *(doc_name(r) + "\n" + doc_text(r) for r in records)])
+    text = "\n".join([*more, *(f"{r['date']} {doc_name(r)}\n{doc_text(r)}" for r in records)])
     return hashlib.sha256(text.encode()).hexdigest()[:10]
 
 
@@ -163,7 +161,6 @@ class Memtomem(RepoInstructions):
     """memtomem's Claude Code plugin with this checkout's server, over the past records."""
 
     name = "memtomem"
-    source = "records"
     dense = True
 
     def __init__(self, checkout: Path = REPO, label: str = "") -> None:
@@ -240,7 +237,7 @@ class Memtomem(RepoInstructions):
     def full_store(self, ctx: Context) -> Path:
         """Every record of the repository, indexed once; a task's store is pruned from it."""
         kind = "dense" if self.dense else "bm25"
-        records = ctx.foreign_all if self.source == "foreign" else ctx.records_all
+        records = ctx.records_all
         key = store_digest(records, self.revision())
         store = ctx.cache / "stores" / f"{kind}-{key}"
         if not (store / ".ready").exists():
@@ -261,7 +258,7 @@ class Memtomem(RepoInstructions):
         if not (store / ".ready").exists():
             shutil.rmtree(store, ignore_errors=True)
             self.copy_store(full, store)
-            records = ctx.foreign if self.source == "foreign" else ctx.records
+            records = ctx.records
             keep = store / "keep.json"
             wanted = {doc_name(r) for r in records}
             keep.write_text(json.dumps(sorted(wanted)))
@@ -320,13 +317,6 @@ class MemtomemBm25(Memtomem):
     dense = False
 
 
-class MemtomemForeign(MemtomemBm25):
-    """Control: the same tool filled with another repository's records of about equal length."""
-
-    name = "memtomem-foreign"
-    source = "foreign"
-
-
 ARMS: dict[str, Arm] = {
     arm.name: arm
     for arm in (
@@ -337,7 +327,6 @@ ARMS: dict[str, Arm] = {
         NotesFolder(),
         Memtomem(),
         MemtomemBm25(),
-        MemtomemForeign(),
     )
 }
 

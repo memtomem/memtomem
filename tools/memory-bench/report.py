@@ -12,46 +12,26 @@ import json
 import random
 import sys
 from collections import defaultdict
-from collections.abc import Iterable
 from pathlib import Path
 
+import plan
+
 DRAWS = 10_000
-
-
-def load(root: Path) -> list[dict]:
-    return [json.loads(p.read_text()) for p in sorted(root.glob("*/*/*/*/result.json"))]
 
 
 def total_tokens(row: dict) -> int:
     return sum(row.get("tokens", {}).values())
 
 
-def problems(rows: list[dict], arms: Iterable[str] = (), trials: int = 0) -> list[str]:
-    """What keeps these rows from being one complete experiment.
-
-    ``arms`` and ``trials`` are what was planned; without them an arm or a last trial that is
-    missing everywhere cannot be noticed.
-    """
-    found = []
-    seen: dict[tuple, set] = defaultdict(set)
-    cells: dict[tuple, list] = defaultdict(list)
+def uneven(rows: list[dict]) -> list[str]:
+    """What keeps a finished directory from comparing its arms on the same tasks and trials."""
+    trials: dict[str, set[str]] = defaultdict(set)
     for row in rows:
-        task, print_ = f"{row['repo']}/{row['task']}", row.get("fingerprint", {})
-        cells[task, row["arm"]].append(row["trial"])
-        for key in ("bench", "model", "claude", "run_budget", "timeout", "screening"):
-            seen[(key,)].add(json.dumps(print_.get(key)))
-        seen["version of arm", row["arm"]].add(print_.get("arm"))
-        seen["data of task", task].add(print_.get("task"))
-    for key, values in seen.items():
-        if len(values) > 1:
-            found.append(f"mixed {' '.join(key)}: {sorted(map(str, values))}")
-    names = sorted({arm for _, arm in cells} | set(arms))
-    want = list(range(1, (trials or max(max(c) for c in cells.values())) + 1))
-    for arm in names:
-        lost = [t for t in {t for t, _ in cells} if sorted(cells.get((t, arm), [])) != want]
-        if lost:
-            found.append(f"{arm}: {len(lost)} tasks without exactly {len(want)} trials")
-    return found
+        trials[row["arm"]].add(f"{row['repo']}/{row['task']}/{row['trial']}")
+    every = set().union(*trials.values())
+    return [
+        f"{arm}: {len(every - has)} runs of others" for arm, has in trials.items() if every - has
+    ]
 
 
 METRICS = {
@@ -108,16 +88,16 @@ def main() -> int:
     parser.add_argument("runs", type=Path)
     parser.add_argument("--baseline", nargs="+", default=["none", "claude-md"])
     parser.add_argument("--json", type=Path)
-    parser.add_argument("--arms", default="", help="the planned arms: a missing one is an error")
-    parser.add_argument("--trials", type=int, default=0, help="the planned trials of a task")
     parser.add_argument("--partial", action="store_true", help="show an unfinished experiment")
     opt = parser.parse_args()
-    rows = load(opt.runs)
-    if not rows:
-        raise SystemExit(f"no results under {opt.runs}")
-    if found := problems(rows, [a for a in opt.arms.split(",") if a], opt.trials):
-        print("NOT ONE COMPLETE EXPERIMENT:\n  " + "\n  ".join(found), file=sys.stderr)
-        if not opt.partial or any(line.startswith("mixed") for line in found):
+    rows, missing = plan.load(opt.runs)
+    if any(row["fingerprint"].get("screening") for row in rows):
+        raise SystemExit("screening runs only select tasks; they are not a result (Amendment 2)")
+    found = [f"{len(missing)} planned runs have no result, such as {missing[0]}"] if missing else []
+    found += uneven(rows)
+    if found:
+        print("NOT A COMPLETE EXPERIMENT:\n  " + "\n  ".join(found), file=sys.stderr)
+        if not (opt.partial and rows):
             return 1
     groups = {"all": rows}
     for split in sorted({r.get("split", "tuning") for r in rows}):

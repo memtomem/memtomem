@@ -20,6 +20,7 @@ from collections import Counter
 from pathlib import Path
 
 import mine
+import plan
 
 MAX_PROMPT = 6000
 MIN_COMMENT = 80
@@ -148,12 +149,12 @@ Verdicts = dict[str, dict[str, dict[int, bool]]]  # task -> arm -> trial -> pass
 
 def verdicts(runs: Path, repo: str) -> Verdicts:
     found: Verdicts = {}
-    for path in sorted((runs / repo).glob("*/*/*/result.json")):
-        row = json.loads(path.read_text("utf-8"))
+    for row in plan.load(runs)[0]:
         if not row["fingerprint"].get("screening"):
-            raise SystemExit(f"{path} was not made with --screening")
-        cell = found.setdefault(row["task"], {}).setdefault(row["arm"], {})
-        cell[row["trial"]] = row["grade"]["passed"]
+            raise SystemExit(f"{runs} was not made with --screening")
+        if row["repo"] == repo:
+            cell = found.setdefault(row["task"], {}).setdefault(row["arm"], {})
+            cell[row["trial"]] = row["grade"]["passed"]
     return found
 
 

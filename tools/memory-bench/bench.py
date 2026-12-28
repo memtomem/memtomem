@@ -28,6 +28,7 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import plan
 from arm_claude_mem import ClaudeMem
 from arm_mempalace import MemPalace
 from arms import AGENT_FILES, ARMS, Context, Setup, add_variant
@@ -514,7 +515,8 @@ def graded_tree(repo: Repo, task: dict, patch: bytes, box: Path, ws: Path, files
         except RuntimeError as exc:
             return f"patch did not apply: {exc}"
         # The agent's own tests, fixtures, conftest.py and pytest options take no part in the grade.
-        git("add", "-A", cwd=ws)
+        # -f: a patch can bring a .gitignore that would hide them from this step.
+        git("add", "-A", "-f", cwd=ws)
         names = git("diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD", cwd=ws).split(
             "\0"
         )
@@ -637,9 +639,9 @@ def digest(value: object) -> str:
 
 def fingerprint(repo: Repo, task: dict, arm_name: str, opt) -> dict:
     """Everything that can move a result. A run is reused only when all of it is the same."""
-    meta = {k: v for k, v in repo.meta.items() if k not in ("license", "split")}
-    patch = repo.dir / "answers" / task["id"] / "tests.patch"
-    inputs = [task, repo.answer(task["id"]), meta, repo.corpus_digest, file_digest([patch])]
+    meta = {k: v for k, v in repo.meta.items() if k != "license"}
+    patches = [repo.dir / "answers" / task["id"] / f"{name}.patch" for name in ("tests", "fix")]
+    inputs = [task, repo.answer(task["id"]), meta, repo.corpus_digest, file_digest(patches)]
     found = {"bench": BENCH_VERSION, "task": digest(inputs)}
     if arm_name in ARMS:
         found |= {"model": opt.model, "claude": opt.claude_version}
@@ -648,7 +650,7 @@ def fingerprint(repo: Repo, task: dict, arm_name: str, opt) -> dict:
     return found
 
 
-def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: int, opt) -> dict:
+def one_run(repo: Repo, task: dict, arm_name: str, trial: int, opt) -> dict:
     out = opt.out / repo.name / task["id"] / arm_name / str(trial)
     done = out / "result.json"
     print_ = fingerprint(repo, task, arm_name, opt)
@@ -682,14 +684,10 @@ def one_run(repo: Repo, foreign: list[dict], task: dict, arm_name: str, trial: i
             start = repo.checkout(task["base_sha"], ws, agent_files=arm.keep_agent_files)
             records = repo.visible(task)
             notes = threads(records)
-            others = [threads([r for r in foreign if r["date"] < t["cutoff"]]) for t in repo.tasks]
-            mine = [t["id"] for t in repo.tasks].index(task["id"])
             wanted = set(repo.answer(task["id"]).get("evidence", []))
             ctx = Context(
                 records=notes,
-                foreign=others[mine][: len(notes)],
                 records_all=repo.notes(),
-                foreign_all=versions(others),
                 evidence=[r for r in records if r["id"] in wanted],
                 workspace=ws,
                 state=state,
@@ -765,11 +763,6 @@ def cmd_run(opt) -> int:
     unknown = [a for a in arms if a not in ARMS and a not in ("fix", "noop")]
     if unknown:
         raise SystemExit(f"unknown arm {unknown}; known: {sorted(ARMS)} + fix, noop")
-    foreign = []
-    if opt.foreign:
-        foreign = load_jsonl(opt.foreign)
-    if "memtomem-foreign" in arms and not foreign:
-        raise SystemExit("--foreign <corpus.jsonl> is needed for memtomem-foreign")
     jobs = [
         (repo, task, arm, trial)
         for repo in repos.values()
@@ -779,6 +772,12 @@ def cmd_run(opt) -> int:
         for arm in arms
         for trial in range(1, opt.trials + 1)
     ]
+    if not jobs:
+        raise SystemExit("no task matches")
+    cells = {}
+    for repo, task, arm, trial in jobs:
+        cells[f"{repo.name}/{task['id']}/{arm}/{trial}"] = fingerprint(repo, task, arm, opt)
+    plan.add(opt.out, cells)
     # One task's arms run next to each other, in random order: drift in the service or the machine
     # hits them alike, and an unfinished batch still holds complete comparisons.
     rng = random.Random(opt.seed)
@@ -803,7 +802,7 @@ def cmd_run(opt) -> int:
             if stop:
                 counts["not run"] += 1
                 return
-        record = one_run(repo, foreign, task, arm, trial, opt)
+        record = one_run(repo, task, arm, trial, opt)
         verdict = "error" if "error" in record else "failed"
         if verdict == "failed" and record["grade"]["passed"]:
             verdict = "passed"
@@ -850,7 +849,6 @@ def main() -> int:
     )
     run.add_argument("--run-budget", type=float, default=1.0, help="cost cap of one run")
     run.add_argument("--timeout", type=int, default=TIMEOUT_S)
-    run.add_argument("--foreign", type=Path, help="corpus.jsonl of an unrelated repository")
     run.add_argument("--variant", action="append", default=[], help="label=<memtomem checkout>")
     run.add_argument("--claude", default="claude")
     run.add_argument("--seed", type=int, default=0)
