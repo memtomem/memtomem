@@ -125,6 +125,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **`mem_search` shows up to 2,000 characters of each match instead of 500, and the server
+  instructions tell agents to search before they change code.** A longer match now ends with the
+  number of characters left and the `mem_read` call that returns all of it; for a match from
+  another project, whose id `mem_read` does not resolve, it names `output_format="structured"`.
+  This covers the compact and verbose formats of `mem_search` and `mem_agent_search`. Ten long
+  matches come to about 21,000 characters, so pass a smaller `top_k` if your client cuts large
+  responses. In the verbose format, code fences inside a note no longer break the results after it.
+
 - **A question finds the notes that each hold part of its answer when keyword search runs alone.**
   Keyword search returned only the chunks that held every word of a query when there was one, so a
   chunk with all the words by chance hid the others. When no semantic search runs beside it, a
