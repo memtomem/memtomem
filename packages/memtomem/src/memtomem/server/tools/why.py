@@ -84,12 +84,14 @@ async def mem_why(
     # Where the client works comes first: binding from a linked worktree names the main
     # checkout, whose HEAD is another branch. A client without a directory, or with one outside
     # any repository, gets the bound project.
-    places = [client_cwd_of(app), app.bound_project_root, Path(os.getcwd())]
+    known = (client_cwd_of(app), app.bound_project_root)
+    # The server's own directory says nothing about the client's while either is known.
+    places = [place for place in known if place is not None] or [Path(os.getcwd())]
     answer = await asyncio.to_thread(
         service.explain,
         question,
         results,
-        *(place for place in places if place is not None),
+        *places,
         # Read after the search, which can fall back to another tokenizer.
         tokenizer=app.storage.fts_tokenizer_effective,
         hints=hints,
