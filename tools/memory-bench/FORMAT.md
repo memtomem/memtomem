@@ -35,8 +35,9 @@ Rules
 - Labels, tasks and tests are never edited in response to an arm's score.
 - `class = thread`: a maintainer's comment in the task's own issue, public before the fix PR was
   opened, settles something the hidden tests check. `cutoff` is the PR's creation time, `exclude`
-  holds the records of the PR and of the numbers in the label's `also_exclude`, not those of the
-  issue, and the prompt is the issue as first reported. For a screened task `evidence`
+  holds the records of the PR and of the numbers in the label's `also_exclude`; a linked issue is not
+  left out by itself. A screened task has no label and leaves out the PR only. The prompt is the
+  issue as first reported. For a screened task `evidence`
   is every maintainer's comment in the corpus from there and before the PR, also those of a
   reporting maintainer. The miner reads the first 100 comments of an issue and leaves out bots. That
   a comment settles a tested point is not checked by hand there: the screening measures it.
