@@ -237,7 +237,6 @@ def test_readiness_looks_where_the_loader_does(model_dir, tmp_path, monkeypatch)
         assert not present(model_dir)
         (model_dir / name).write_bytes(data)
 
-    monkeypatch.setattr(small, "MEMTOMEM_SMALL_HUB_REPO", "example/repo")
     monkeypatch.setattr(readiness, "MEMTOMEM_SMALL_HUB_REPO", "example/repo")
     monkeypatch.setattr(readiness, "MEMTOMEM_SMALL_HUB_REVISION", "abc")
     assert not present()
@@ -265,6 +264,28 @@ def test_the_readiness_route_reads_the_configured_directory(model_dir, complete:
     )
     assert component.cache_present is complete
     assert component.state == "loading"  # Never "downloading": it is local either way.
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_the_readiness_route_reports_a_download(tmp_path, monkeypatch, cached: bool) -> None:
+    from memtomem.web.routes.system import _component_for
+
+    monkeypatch.setenv("MEMTOMEM_FASTEMBED_CACHE", str(tmp_path))
+    if cached:
+        repo = "models--" + small.MEMTOMEM_SMALL_HUB_REPO.replace("/", "--")
+        snapshot = tmp_path / repo / "snapshots" / small.MEMTOMEM_SMALL_HUB_REVISION
+        snapshot.mkdir(parents=True)
+        for name in _FILES:
+            (snapshot / name).write_bytes(b"")
+    component = _component_for(
+        provider="onnx",
+        model=_NAME,
+        holder=SimpleNamespace(_model=None, _loading=True, _load_error=None),
+        enabled=True,
+        artifact_path="",
+    )
+    assert component.cache_present is cached
+    assert component.state == ("loading" if cached else "downloading")
 
 
 # -- chunk budget ------------------------------------------------------------

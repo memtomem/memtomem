@@ -194,7 +194,7 @@ def test_content_with_its_own_heading():
 # fails here until it is listed, which is the prompt to give it the check.
 WRITERS = {
     ("cli/agent_cmd.py", "_run_share"),
-    ("cli/memory.py", "_add"),
+    ("cli/memory.py", "_guard_entry"),
     ("cli/review_cmd.py", "_decide"),
     ("cli/shell.py", "_cmd_add"),
     ("integrations/langgraph.py", "add"),

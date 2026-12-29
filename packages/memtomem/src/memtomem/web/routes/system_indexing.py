@@ -762,7 +762,6 @@ async def add_memory(
     server_project_root=Depends(get_project_root),
     search_pipeline=Depends(get_search_pipeline),
 ) -> AddMemoryResponse:
-    from datetime import datetime, timezone
 
     from memtomem import privacy
 
@@ -810,6 +809,42 @@ async def add_memory(
             audit_context={"namespace": req.namespace},
         )
 
+    # ADR-0051: a repository that keeps one file per write also names each
+    # entry's author, in a tag the guard below has to read. The project is the
+    # one the target is resolved in further down; a lookup that fails here is
+    # left to that resolution, which answers it.
+    from memtomem.memory_scope import (
+        MemoryScopeError,
+        entry_file_exists_refusal,
+        project_tier_dir,
+    )
+    from memtomem.shared_entry import entry_confirmed, unconfirmed_entry, write_layout
+
+    shared_tier: Path | None = None
+    if req.scope == "project_shared":
+        from memtomem.runtime.project_context import _resolve_project_context_from_dirs
+
+        try:
+            shared_root = _resolve_project_context_from_dirs(config.indexing.project_memory_dirs)
+        except (OSError, RuntimeError, ValueError):
+            shared_root = None
+        shared_tier = project_tier_dir("project_shared", shared_root or Path(server_project_root))
+    try:
+        layout = await write_layout(
+            shared_tier,
+            scope=req.scope,
+            config=config,
+            named_file="file" if req.file else None,
+        )
+    except MemoryScopeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    author_notice = layout.notice(req.tags)
+    written = False  # Whether the entry may be on disk.
+    entry_tags = layout.tagged(req.tags)
+    retired = layout.refusal(req.content, req.title, entry_tags)
+    if retired is not None:
+        raise HTTPException(status_code=422, detail=retired)
+
     # Trust-boundary redaction guard. Mirrors MCP ``mem_add`` so the
     # same secret patterns block writes regardless of which surface
     # the agent or user came in through. ``force_unsafe`` is opt-in
@@ -822,7 +857,7 @@ async def add_memory(
 
     # An entry that leaves a fence open makes every later entry in the file
     # code inside it (#3618).
-    fence = entry_open_fence(req.content, req.title, req.tags)
+    fence = entry_open_fence(req.content, req.title, entry_tags)
     if fence is not None:
         raise HTTPException(
             status_code=422,
@@ -836,7 +871,7 @@ async def add_memory(
 
     # The entry as it is written: the title and tags go into the file too.
     guard = privacy.enforce_write_guard(
-        entry_guard_text(req.content, req.title, req.tags),
+        entry_guard_text(req.content, req.title, entry_tags),
         surface="web_api_add",
         force_unsafe=req.force_unsafe,
         scope=req.scope,
@@ -889,7 +924,6 @@ async def add_memory(
         base = require_user_base(config.indexing.memory_dirs, config.indexing.project_memory_dirs)
     else:
         from memtomem.memory_scope import (
-            MemoryScopeError,
             is_project_tier_registered,
             project_tier_registration_error,
             resolve_project_tier_write_dir,
@@ -947,18 +981,11 @@ async def add_memory(
         # namespace as soon as chunk merging joins two entries. The web surface
         # has no session-derived namespace, so unlike the CLI/MCP paths the
         # name is final here and needs no in-lock re-target.
-        from memtomem.memory_scope import MemoryScopeError, day_file_name, resolve_scope_target
-
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        # A repository on entry files (ADR-0051) gives the entry a file of its own.
         # Judged where it resolves (#2807): a link at the day file must not
         # carry the write past the scope Gate B was run for.
         try:
-            target = resolve_scope_target(
-                base,
-                day_file_name(req.namespace, config.namespace.default_namespace, date_str=date_str),
-                scope=req.scope,
-                project_memory_dirs=config.indexing.project_memory_dirs,
-            )
+            target = layout.target(base, req.namespace, config, scope=req.scope)
         except MemoryScopeError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -968,7 +995,7 @@ async def add_memory(
         async_writable_memory_file_lock,
     )
 
-    tags = req.tags or []
+    tags = entry_tags or []
     # Before the sidecar acquire below, which creates ``.<name>.lock`` next to
     # the target — a write into the very directory a read-only root exists to
     # keep memtomem out of. The in-lock gate stays as the authority on the
@@ -984,6 +1011,10 @@ async def add_memory(
         async with async_writable_memory_file_lock(
             target, resolved_append=True, timeout=_CRUD_SIDECAR_LOCK_BUDGET_S
         ):
+            try:
+                layout.recheck(target)
+            except MemoryScopeError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             # #2488: an excluded target would take the append and then re-index
             # to zeroed stats. Ahead of the overridable mix refusal.
             if index_engine.is_excluded(target):
@@ -1086,6 +1117,8 @@ async def add_memory(
             blocker = preflight.blocker("add", target.name, needs_valve=needs_valve)
             if blocker is not None:
                 raise index_blocked_http(blocker)
+            if judged.existed and not req.file and layout.entry_files:
+                raise HTTPException(status_code=409, detail=entry_file_exists_refusal(target))
             # Counted from the bytes the preflight judged, not a later read that
             # would follow a link put at the path since (#3289), and in the lines
             # a chunk's start_line counts: str.splitlines also breaks at \x0c
@@ -1101,6 +1134,7 @@ async def add_memory(
                     tags=tags,
                     judged=judged,
                 )
+                written = True
                 if cancelled is not None:
                     search_pipeline.invalidate_cache()
                     raise cancelled
@@ -1137,6 +1171,11 @@ async def add_memory(
             # harmless; skipping it once is not.
             if stats.mutated:
                 search_pipeline.invalidate_cache()
+            if layout.entry_files and not await entry_confirmed(
+                storage, appended.source, appended.text, stats
+            ):
+                # Not a 503: sending it again could save the entry twice.
+                raise HTTPException(status_code=500, detail=unconfirmed_entry(target, stats))
 
             # Apply tags only to newly appended chunks (so existing entries in
             # the same file are not polluted with the new entry's tags).
@@ -1197,13 +1236,20 @@ async def add_memory(
     except AppendLockError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TimeoutError as exc:
+        if layout.entry_files and written:
+            search_pipeline.invalidate_cache()
+            raise HTTPException(
+                status_code=500,
+                detail=unconfirmed_entry(target, None, "it timed out while it was indexed"),
+            ) from exc
         raise HTTPException(
             status_code=503, detail="Memory file is locked by another writer; try again."
         ) from exc
 
+    # Excluded or relinked while the entry was appended, or already open-fenced (#3632).
+    warnings = [w for w in (append_warning(stats, judged, appended), author_notice) if w]
     return AddMemoryResponse(
         file=str(target),
         indexed_chunks=stats.indexed_chunks,
-        # Excluded or relinked while the entry was appended, or already open-fenced (#3632).
-        warning=append_warning(stats, judged, appended),
+        warning=" ".join(warnings) or None,
     )

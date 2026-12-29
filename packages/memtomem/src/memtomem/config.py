@@ -1381,6 +1381,17 @@ class MaintenanceConfig(ConfigModel):
     experimental_duplicate_brief: bool = False
 
 
+class MemoryConfig(ConfigModel):
+    """Settings for the entries memtomem writes."""
+
+    # Who a write to a repository that keeps one file per entry is tagged as
+    # (``author:<value>``, ADR-0051). Empty, the default, takes ``git config
+    # user.name`` in that repository. Outside ``MUTABLE_FIELDS``: it names the
+    # person whose machine this is, so it is set in ``config.json`` or the
+    # environment, not by a tool call.
+    author: str = ""
+
+
 class SessionTraceConfig(ConfigModel):
     """Configuration for session command execution tracing."""
 
@@ -1471,6 +1482,7 @@ class Mem2MemConfig(BaseSettings):
     context_gateway: ContextGatewayConfig = Field(default_factory=ContextGatewayConfig)
     hooks: HooksConfig = Field(default_factory=HooksConfig)
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     session_trace: SessionTraceConfig = Field(default_factory=SessionTraceConfig)
 
     # Sections the loaders read, rejected and therefore ignored (#2385 item 3).
