@@ -788,12 +788,19 @@ def infrastructure_failure(record: dict) -> str:
 STORE_LOCK = threading.Lock()
 
 
+def lies_in(path: Path, folder: Path) -> bool:
+    """By identity, not spelling: on macOS /tmp/MemBench can be /tmp/membench."""
+    ups = (up for up in (path, *path.parents) if up.exists())
+    return folder.exists() and any(up.samefile(folder) for up in ups)
+
+
 def cmd_run(opt) -> int:
     # git and the tests run in other folders, where a relative path would point elsewhere.
     opt.data, opt.out = opt.data.resolve(), opt.out.resolve()
     # Below ROOT are folders that a server is shown, and workspaces that hiding would close.
+    ROOT.mkdir(parents=True, exist_ok=True)  # only a folder that exists can be compared
     for path in (opt.data, opt.out):
-        if ROOT.is_relative_to(path) or path.is_relative_to(ROOT):
+        if lies_in(ROOT, path) or lies_in(path, ROOT):
             raise SystemExit(f"--data and --out cannot hold {ROOT} or lie inside it: {path}")
     names = sorted(p.parent.name for p in opt.data.glob("*/repo.json"))
     if opt.repos:

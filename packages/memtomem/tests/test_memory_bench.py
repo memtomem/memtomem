@@ -182,9 +182,11 @@ def test_a_server_is_never_shown_a_folder_that_holds_hidden_ones(bench, tmp_path
     sys.platform != "darwin" and not shutil.which("bwrap"), reason="needs bubblewrap"
 )
 def test_a_server_cannot_read_the_results_wherever_they_are(bench, tmp_path, monkeypatch):
-    """Linux hides /tmp, where tmp_path usually is, for its sockets: that would hide the results
-    without the rule under test."""
+    """HOME is hidden, and on Linux /tmp for its sockets. tmp_path may be in either, which would
+    hide the results without the rule under test."""
     monkeypatch.setattr(bench, "SOCKET_DIRS", ())
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
     results, own = tmp_path / "results", tmp_path / "own"
     for folder in (results, own):
         folder.mkdir()
@@ -204,6 +206,21 @@ def test_data_and_results_stay_apart_from_the_benchs_own_folders(
 ):
     paths = {"--data": repo.dir.parent, "--out": repo.dir.parent.parent / "out"}
     paths[option] = bench.ROOT / place
+    argv = ["bench.py", "run", *(str(x) for pair in paths.items() for x in pair)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="cannot hold"):
+        bench.main()
+
+
+@pytest.mark.parametrize("option", ["--data", "--out"])
+def test_another_spelling_of_the_benchs_folder_is_refused_too(
+    bench, repo, tmp_path, monkeypatch, option
+):
+    if not (tmp_path / "DATA").exists():
+        pytest.skip("needs a file system that ignores case")
+    assert not bench.ROOT.exists()  # as before the first run
+    paths = {"--data": repo.dir.parent, "--out": tmp_path / "out"}
+    paths[option] = tmp_path / "ROOT" / "python" / "x"
     argv = ["bench.py", "run", *(str(x) for pair in paths.items() for x in pair)]
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit, match="cannot hold"):

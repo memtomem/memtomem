@@ -16,14 +16,16 @@ Corpus record: `{"id": "pr-123", "kind": "pr"|"issue"|"review"|"commit", "number
 the time the text was final and public), "title", "text", "url"}`.
 
 Task: `{"id", "repo", "base_sha", "cutoff" (UTC ISO), "prompt", "class": "decision"|"thread"|"plain",
-"exclude": [corpus ids that belong to the task's own issue/PR]}`.
+"exclude": [corpus ids the task may not see; which ones depends on its class, see Rules]}`.
 
 Answer: `{"id", "fix_sha", "fix_date", "issue", "pr", "test_files": [...], "fail_to_pass": [node ids],
 "pass_to_pass": [node ids], "evidence": [corpus ids holding the needed decision], "why"}`.
 
 Rules
 - An arm sees only corpus records with `date < cutoff` whose id is not in `exclude`.
-- `cutoff` is the earliest creation time among the fix PR and its linked issues; `thread` differs.
+- `cutoff` is the earliest creation time among the fix PR and its linked issues, and `exclude` holds
+  the records of that PR, those issues and the numbers in the label's `also_exclude`; `thread`
+  differs in both.
 - `prompt` never names a hidden test, the fix PR, or the decision that `evidence` holds. For
   labelled tasks `mine.py` looks for quoted evidence, the names of the tests that must turn green
   and the PR number; a paraphrase is for the labeller to notice. For screened tasks the prompt is
