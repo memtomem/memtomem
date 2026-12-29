@@ -145,6 +145,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Running `mm init` again keeps the ONNX model you already configured.** The English
+  and Korean-optimized presets, and `--provider onnx` without `--model`, wrote their own model over
+  the configured one, for example `multilingual-e5-small` over `bge-m3`. The store then held vectors of the old model, and the
+  wizard offered to delete them, with Yes as the default answer. The `embedding` settings now stay
+  as they are, also with `--fresh`, and `mm init` says which model it kept. Name a model with
+  `--provider onnx --model <name>`, or pick one in the Advanced wizard, to change it. When a model
+  you did not name would still replace stored vectors, for example because `config.json` was lost,
+  Enter now answers No.
+
 - **`mem_search` shows up to 2,000 characters of each match instead of 500, and the server
   instructions tell agents to search before they change code.** A longer match now ends with the
   number of characters left and the `mem_read` call that returns all of it; for a match from
