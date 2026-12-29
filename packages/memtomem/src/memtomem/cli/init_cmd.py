@@ -901,7 +901,8 @@ def _step_embedding(state: dict) -> None:
 
         if _onnx_available:
             click.secho(f"  Model '{scrub_text(model)}' selected.", fg="green")
-            click.echo("  It will be downloaded automatically on first indexing.")
+            if configured is None or model_choice != 0:
+                click.echo("  It will be downloaded automatically on first indexing.")
 
     elif choice == 3:
         provider = "ollama"
@@ -2481,7 +2482,9 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             else "  Delete all stored vectors and reset the vector index now?",
             # Enter deletes vectors only for a model the user named. A keyword-only
             # store has no vector table, so nothing can add one while this waits.
-            default=bool(state.get("_model_named")) or shown_stored["dimension"] == 0,
+            # The count is for a store whose recorded dimension is wrong.
+            default=bool(state.get("_model_named"))
+            or (shown_stored["dimension"] == 0 and vectors == 0),
         ):
             # Same stamp as ``mm embedding-reset --mode apply-current``: both
             # identity and policy come from the validated effective config, so
@@ -3983,7 +3986,7 @@ def _configured_onnx_embedding(config_path: Path, section: object) -> EmbeddingC
         )
     except (ConfigError, OSError, RuntimeError, ValueError):
         return None
-    if "embedding" in rejected_sections(cfg) or cfg.embedding.provider.strip().lower() != "onnx":
+    if "embedding" in rejected_sections(cfg) or cfg.embedding.provider.lower() != "onnx":
         return None
     return cfg.embedding
 
@@ -5567,8 +5570,8 @@ def _model_dimension(provider: str | None, model: str, fallback: int) -> int:
     default=False,
     help=(
         "Remove from config.json the wizard-untouched canonical settings that "
-        "differ from the built-in defaults. When a preset or --provider onnx runs "
-        "without --model, the embedding settings of a configured ONNX model stay. "
+        "differ from the built-in defaults. When an ONNX preset or --provider onnx "
+        "runs without --model, the embedding settings of a configured ONNX model stay. "
         "Does not remove user-added custom keys, credentials (api_key/secret, Langfuse "
         "keys), endpoints (base_url/url/host), protection settings (read_only_memory_dirs, "
         "index_masking_manifest_path), and several user-curated lists (exclude_patterns, "

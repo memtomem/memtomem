@@ -145,9 +145,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
-- **Running `mm init` again keeps the ONNX model you already configured.** A preset, or
-  `--provider onnx` without `--model`, wrote its own model over the configured one, for example
-  `multilingual-e5-small` over `bge-m3`. The store then held vectors of the old model, and the
+- **Running `mm init` again keeps the ONNX model you already configured.** The English
+  and Korean-optimized presets, and `--provider onnx` without `--model`, wrote their own model over
+  the configured one, for example `multilingual-e5-small` over `bge-m3`. The store then held vectors of the old model, and the
   wizard offered to delete them, with Yes as the default answer. The `embedding` settings now stay
   as they are, also with `--fresh`, and `mm init` says which model it kept. Name a model with
   `--provider onnx --model <name>`, or pick one in the Advanced wizard, to change it. When a model

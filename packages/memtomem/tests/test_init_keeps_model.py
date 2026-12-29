@@ -187,6 +187,21 @@ def test_an_onnx_config_without_a_model_stays_without_one(home) -> None:
     assert "Kept the configured" not in result.output
 
 
+def test_settings_beside_the_model_of_the_preset_are_kept_without_a_notice(home) -> None:
+    model = init_cmd.PRESETS["english"].model
+    embedding = {"provider": "onnx", "model": model, "dimension": 384, "threads": 3}
+    _save(home, embedding=embedding)
+    result = _init(home, "--preset", "english", "--fresh")
+    assert _saved(home)["embedding"] == embedding
+    assert "Kept the configured" not in result.output
+
+
+def test_a_provider_that_cannot_load_is_repaired(home) -> None:
+    _save(home, embedding={**BGE, "provider": " onnx "})
+    _init(home, "--preset", "english", "--fresh")
+    assert _saved(home)["embedding"]["provider"] == "onnx"
+
+
 def test_a_named_model_replaces_the_configured_one(home) -> None:
     _save(home, embedding=BGE)
     _init(home, "--provider", "onnx", "--model", "multilingual-e5-small", "--fresh")
@@ -311,6 +326,15 @@ def test_enter_still_adds_vectors_to_a_keyword_store(home, monkeypatch) -> None:
     assert _stored_model(path) == init_cmd.PRESETS["english"].model
 
 
+def test_enter_spares_vectors_that_the_recorded_dimension_denies(home, monkeypatch) -> None:
+    path = _seed(home, "bge-m3", 1024)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE _memtomem_meta SET value='0' WHERE key='embedding_dimension'")
+    defaults = _spy_on_reset(monkeypatch)
+    _init(home, answers=PICKER.format(notes=home / "notes", answer=""))
+    assert defaults == [False]
+
+
 def test_the_picker_keeps_the_model_and_asks_nothing(home, monkeypatch) -> None:
     path = _seed(home, "bge-m3", 1024)
     embedding = {"provider": "onnx", "model": "bge-m3", "dimension": 1024}
@@ -366,6 +390,8 @@ def test_enter_in_advanced_keeps_the_configured_model(
     assert result.exit_code == 0, result.output
     assert (state["model"], state["_model_named"]) == (model, named)
     assert ("[0] Keep the configured model" in result.output) is bool(configured)
+    kept = bool(configured) and not named
+    assert ("downloaded automatically" in result.output) is not kept
 
 
 @pytest.mark.parametrize(
