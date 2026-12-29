@@ -454,6 +454,12 @@ keys outside the canonical `Mem2MemConfig` shape. A timestamped backup
 (`config.json.bak-<unix-ts>`) is written before any drop so the
 previous state is recoverable.
 
+A preset, or `--provider onnx` alone, does not replace an ONNX model that
+`config.json` or `config.d/` already sets, because the store was indexed with
+it. `mm init` then leaves the `embedding` settings as they are, also with
+`--fresh`, and says which model it kept. To change the model, name it with
+`--provider onnx --model <name>` or pick it in the Advanced wizard.
+
 Changing the embedding model can leave settings that only fit the previous
 one, such as `embedding.onnx_variant` or `indexing.hard_max_chunk_tokens`.
 If the server could not use the result, `mm init` lists the settings that
