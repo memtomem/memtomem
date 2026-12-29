@@ -812,7 +812,8 @@ def _step_embedding(state: dict) -> None:
     state.get("_extras_warned_inline", set()).discard("onnx")
 
     api_key = ""
-    model_named = True
+    # Enter accepts what a menu offers; only another choice names a model.
+    model_named = False
 
     if choice == 1:
         # BM25-only mode: no embeddings, no external dependencies
@@ -872,7 +873,6 @@ def _step_embedding(state: dict) -> None:
         model_choice = nav_prompt(
             "  Select", type=click.IntRange(lowest, 5), default=default_choice
         )
-        # Enter accepts what was offered; it does not name a model.
         model_named = model_choice != default_choice
 
         models = {
@@ -944,6 +944,7 @@ def _step_embedding(state: dict) -> None:
 
                     models = {1: ("nomic-embed-text", 768), 2: ("bge-m3", 1024)}
                     model, dimension = models[model_choice]
+                    model_named = model_choice != 1
 
                     has_model = _ollama_has_model(model)
                     if has_model is None:
@@ -1011,6 +1012,7 @@ def _step_embedding(state: dict) -> None:
 
         models = {1: ("text-embedding-3-small", 1536), 2: ("text-embedding-3-large", 3072)}
         model, dimension = models[model_choice]
+        model_named = model_choice != 1
 
         api_key = nav_prompt("  OpenAI API key", hide_input=True)
         click.echo("  Testing API key...")
@@ -2013,8 +2015,9 @@ def _maybe_offer_embedding_reset(state: dict, *, interactive: bool) -> None:
     Detect the mismatch here and offer to reset so users don't see an opaque
     crash on their first ``mm web`` / MCP launch.
 
-    Interactive: prompt before the destructive reset (default=yes so the
-    wizard's common case flows forward without extra typing). Non-interactive
+    Interactive: prompt before the destructive reset. The default is yes for a
+    model the user named and for a keyword-only store that is getting its first
+    vectors, and no when a preset or a menu default chose the model. Non-interactive
     (``--non-interactive`` / piped stdin): print a loud warning pointing at the exact
     recovery command instead of guessing.
     """
@@ -2476,9 +2479,9 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
             "  Reset the vector index now?"
             if store_is_empty
             else "  Delete all stored vectors and reset the vector index now?",
-            # Enter deletes vectors only for a model the user named. A store without
-            # any (keyword search until now) loses nothing.
-            default=bool(state.get("_model_named")) or store_is_empty or vectors == 0,
+            # Enter deletes vectors only for a model the user named. A keyword-only
+            # store has no vector table, so nothing can add one while this waits.
+            default=bool(state.get("_model_named")) or shown_stored["dimension"] == 0,
         ):
             # Same stamp as ``mm embedding-reset --mode apply-current``: both
             # identity and policy come from the validated effective config, so
@@ -3987,17 +3990,10 @@ def _configured_onnx_embedding(config_path: Path, section: object) -> EmbeddingC
 
 def _saved_onnx_embedding() -> EmbeddingConfig | None:
     """:func:`_configured_onnx_embedding` for the config as it is on disk now."""
-    from memtomem.config import _read_config_file
     from memtomem.config_signature import _override_path
 
     path = _override_path()
-    try:
-        data = _read_config_file(path, optional=True).data
-    except OSError:
-        return None
-    return _configured_onnx_embedding(
-        path, data.get("embedding") if isinstance(data, dict) else None
-    )
+    return _configured_onnx_embedding(path, _read_init_base(path)[0].get("embedding"))
 
 
 _ROOT_LIST_FIELDS = ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs")
@@ -4520,7 +4516,7 @@ def _write_config_and_summary(
             # A section init writes into but cannot merge with starts over too.
             malformed = [
                 section
-                for section in init_data
+                for section in dict.fromkeys(("embedding", *init_data))
                 if section in existing and not isinstance(existing[section], dict)
             ]
             for section in malformed:
@@ -4686,7 +4682,7 @@ def _write_config_and_summary(
     if replaced_label:
         click.secho(
             f"  Kept the configured embedding model: {scrub_text(replaced_label)}. "
-            "To switch, add --provider onnx --model <name>.",
+            "To switch: mm init --provider onnx --model <name>",
             fg="yellow",
         )
     # Only once the config is saved, and before anything below can end the run (#4023).
@@ -5571,8 +5567,8 @@ def _model_dimension(provider: str | None, model: str, fallback: int) -> int:
     default=False,
     help=(
         "Remove from config.json the wizard-untouched canonical settings that "
-        "differ from the built-in defaults. A configured ONNX model keeps all its "
-        "embedding settings unless --model names another. "
+        "differ from the built-in defaults. When a preset or --provider onnx runs "
+        "without --model, the embedding settings of a configured ONNX model stay. "
         "Does not remove user-added custom keys, credentials (api_key/secret, Langfuse "
         "keys), endpoints (base_url/url/host), protection settings (read_only_memory_dirs, "
         "index_masking_manifest_path), and several user-curated lists (exclude_patterns, "

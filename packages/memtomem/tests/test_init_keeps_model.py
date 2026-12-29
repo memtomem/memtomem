@@ -8,6 +8,7 @@ of the wizard offers to delete them.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -18,6 +19,8 @@ import pytest
 from click.testing import CliRunner, Result
 
 from memtomem.cli import init_cmd
+
+from .test_init_embedding_switch_next_steps import _store_state
 
 pytest.importorskip("fastembed")
 
@@ -59,7 +62,7 @@ def _init(home: Path, *args: str, answers: str | None = None) -> Result:
     return result
 
 
-def _seed(home: Path, model: str, dimension: int, *, vector: bool = True) -> Path:
+def _seed(home: Path, model: str, dimension: int, *, vector: bool = True, **settings: Any) -> Path:
     """A store holding one chunk, as an earlier install left it."""
     from memtomem.config import EmbeddingConfig, StorageConfig, embedding_policy_fingerprint
     from memtomem.models import Chunk, ChunkMetadata
@@ -67,7 +70,7 @@ def _seed(home: Path, model: str, dimension: int, *, vector: bool = True) -> Pat
 
     path = home / ".memtomem/memtomem.db"
     provider = "onnx" if model else "none"
-    config = EmbeddingConfig(provider=provider, model=model, dimension=dimension)
+    config = EmbeddingConfig(provider=provider, model=model, dimension=dimension, **settings)
 
     async def seed() -> None:
         storage = SqliteBackend(
@@ -98,6 +101,13 @@ def _stored_model(path: Path) -> str:
     return row[0]
 
 
+def _assert_opens_unharmed() -> None:
+    """The next process finds the vector and no mismatch, with the config now on disk."""
+    mismatch, coverage = _store_state()
+    assert mismatch is None
+    assert (coverage["total"], coverage["with_dense"]) == (1, 1)
+
+
 @pytest.mark.parametrize("fresh", [(), ("--fresh",)], ids=["", "fresh"])
 @pytest.mark.parametrize(
     "args",
@@ -111,11 +121,40 @@ def _stored_model(path: Path) -> str:
     ids=" ".join,
 )
 def test_a_model_nobody_named_changes_no_embedding_setting(home, args, fresh) -> None:
+    _seed(home, "bge-m3", 1024, max_sequence_tokens=2048)
     _save(home, embedding=BGE)
     result = _init(home, *args, *fresh)
     assert _saved(home)["embedding"] == BGE
+    _assert_opens_unharmed()
+    assert "mm init --provider onnx --model <name>" in result.output
     assert "Kept the configured embedding model: bge-m3 (1024d)" in result.output
     assert "onnx/bge-m3 (1024d)" in result.output
+
+
+def test_quantized_weights_are_kept(home, monkeypatch) -> None:
+    from memtomem.embedding import profiles
+
+    weights = home / "weights"
+    weights.mkdir()
+    files = {"model.onnx": b"m", "tokenizer.json": b"t"}
+    for name, content in files.items():
+        (weights / name).write_bytes(content)
+    manifest = {
+        "schema": 1,
+        "model": "BAAI/bge-m3",
+        "precision": "int8",
+        "variant": "int8-arm64",
+        "files": {name: hashlib.sha256(content).hexdigest() for name, content in files.items()},
+    }
+    (weights / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(profiles.platform, "machine", lambda: "arm64")
+    quantized = {"onnx_variant": "int8-arm64", "onnx_artifact_path": str(weights)}
+    embedding = {"provider": "onnx", "model": "bge-m3", "dimension": 1024, **quantized}
+    _seed(home, "bge-m3", 1024, **quantized)
+    _save(home, embedding=embedding)
+    _init(home, "--preset", "english", "--fresh")
+    assert _saved(home)["embedding"] == embedding
+    _assert_opens_unharmed()
 
 
 def test_the_other_settings_of_the_preset_are_still_saved(home) -> None:
@@ -167,6 +206,16 @@ def test_a_model_from_a_fragment_is_kept_and_not_copied(home) -> None:
     (home / ".memtomem/config.d/m.json").write_text(json.dumps({"embedding": BGE}))
     _init(home, "--preset", "english")
     assert "embedding" not in _saved(home)
+
+
+def test_a_malformed_section_beside_a_fragment_is_backed_up_and_dropped(home) -> None:
+    (home / ".memtomem/config.d").mkdir()
+    (home / ".memtomem/config.d/m.json").write_text(json.dumps({"embedding": BGE}))
+    _save(home, embedding=5)
+    _init(home, "--preset", "english")
+    assert "embedding" not in _saved(home)
+    [backup] = (home / ".memtomem").glob("config.json.bak-*")
+    assert json.loads(backup.read_text(encoding="utf-8")) == {"embedding": 5}
 
 
 def test_an_unrelated_invalid_section_does_not_end_the_protection(home) -> None:
@@ -270,6 +319,23 @@ def test_the_picker_keeps_the_model_and_asks_nothing(home, monkeypatch) -> None:
     _init(home, answers=PICKER.format(notes=home / "notes", answer=""))
     assert defaults == []
     assert (_saved(home)["embedding"], _stored_model(path)) == (embedding, "bge-m3")
+    _assert_opens_unharmed()
+
+
+def test_going_back_to_another_preset_keeps_the_model(home) -> None:
+    _save(home, embedding=BGE)
+    _init(home, answers=f"3\nb\n2\n{home / 'notes'}\ny\n3\n")
+    assert _saved(home)["embedding"] == BGE
+
+
+def test_enter_does_not_reset_an_empty_store_that_can_hold_vectors(home, monkeypatch) -> None:
+    """Another process can add vectors to it while the question waits."""
+    path = _seed(home, "bge-m3", 1024)
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM chunks")
+    defaults = _spy_on_reset(monkeypatch)
+    _init(home, answers=PICKER.format(notes=home / "notes", answer=""))
+    assert defaults == [False]
 
 
 # -- Advanced ------------------------------------------------------------------
@@ -300,3 +366,49 @@ def test_enter_in_advanced_keeps_the_configured_model(
     assert result.exit_code == 0, result.output
     assert (state["model"], state["_model_named"]) == (model, named)
     assert ("[0] Keep the configured model" in result.output) is bool(configured)
+
+
+@pytest.mark.parametrize(
+    ("answers", "provider", "named"),
+    [
+        ("\n", "none", False),
+        ("3\n\n", "ollama", False),
+        ("3\n2\n", "ollama", True),
+        ("4\ny\n\nkey\n", "openai", False),
+        ("4\ny\n2\nkey\n", "openai", True),
+    ],
+)
+def test_a_menu_default_names_no_model(home, monkeypatch, answers, provider, named) -> None:
+    for name in ("_ollama_available", "_ollama_running"):
+        monkeypatch.setattr(init_cmd, name, lambda: True)
+    monkeypatch.setattr(init_cmd, "_ollama_has_model", lambda _model: True)
+    monkeypatch.setattr(init_cmd, "_test_openai_key", lambda _key: True)
+    state: dict[str, Any] = {}
+
+    @click.command()
+    def step() -> None:
+        init_cmd._step_embedding(state)
+
+    result = CliRunner().invoke(step, input=answers)
+    assert result.exit_code == 0, result.output
+    assert (state["provider"], state["_model_named"]) == (provider, named)
+
+
+@pytest.mark.parametrize("content", [b'{"embedding": ', b'{"a": "caf\xe9"}'], ids=["json", "utf8"])
+def test_advanced_goes_on_over_an_unreadable_config(home, content: bytes) -> None:
+    (home / ".memtomem/config.json").write_bytes(content)
+    assert init_cmd._saved_onnx_embedding() is None
+
+
+def test_advanced_keeps_the_model_to_the_end(home) -> None:
+    """Every step of the full wizard, with Enter wherever it offers a default."""
+    _seed(home, "bge-m3", 1024, max_sequence_tokens=2048)
+    _save(home, embedding=BGE)
+    # Provider ONNX, then the reranker, the memory directory and Enter for the rest.
+    answers = f"2\n\n\n{home / 'notes'}\ny\n" + "\n" * 12
+    args = ["--advanced", "--mcp", "skip"]
+    result = CliRunner().invoke(init_cmd.init, args, input=answers)
+    assert result.exit_code == 0, result.output
+    assert "Setup complete!" in result.output
+    assert _saved(home)["embedding"] == BGE
+    _assert_opens_unharmed()
