@@ -859,11 +859,11 @@ async def test_web_removal_survives_reindex(pair):
 
 
 @pytest.mark.parametrize(
-    "problem", ["stale", "missing", "missing_keeper", "rows", "same", "unknown"]
+    "problem", ["stale", "missing", "missing_keeper", "rows", "same", "unknown", "unknown_removed"]
 )
 async def test_web_refusal_never_deletes_an_index_row(pair, problem):
     comp, a, b, removed, kept = pair
-    keep_id = kept.id
+    remove_id, keep_id = removed.id, kept.id
     expected = 409
     if problem == "stale":
         b.write_text(_note("Router-Y"), encoding="utf-8")
@@ -881,14 +881,88 @@ async def test_web_refusal_never_deletes_an_index_row(pair, problem):
     elif problem == "unknown":
         keep_id = uuid4()
         expected = 404
+    elif problem == "unknown_removed":
+        remove_id = uuid4()
+        expected = 404
     files = [f for f in (a, b) if f.exists()]
     before = _snapshot(comp, *files)
-    response = await _web_remove(comp, removed.id, keep_id)
+    response = await _web_remove(comp, remove_id, keep_id)
     assert response.status_code == expected, response.text
+    detail = response.json()["detail"]
+    if expected == 404:
+        assert detail == "Chunk not found"
+    if problem in ("stale", "rows"):
+        assert "Reindex" in detail
+    assert str(a.parent) not in detail
+    assert "mem_dedup" not in detail and "mm index" not in detail
     assert _snapshot(comp, *files) == before
 
 
-async def test_web_removal_rechecks_the_keeper_and_rolls_back(pair, monkeypatch):
+async def test_web_locked_source_is_retryable(pair, monkeypatch):
+    from memtomem.context._atomic import _lock_path_for, async_file_lock
+    from memtomem.web.routes._errors import MEMORY_FILE_LOCKED_DETAIL
+
+    comp, a, b, removed, kept = pair
+    before = _snapshot(comp, a, b)
+    monkeypatch.setattr("memtomem.context._atomic._CRUD_SIDECAR_LOCK_BUDGET_S", 0.2)
+    async with async_file_lock(_lock_path_for(a.resolve()), timeout=5.0):
+        response = await _web_remove(comp, removed.id, kept.id)
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == MEMORY_FILE_LOCKED_DETAIL
+    assert _snapshot(comp, a, b) == before
+
+
+async def test_web_retryable_error_hides_internal_details(pair, monkeypatch):
+    from memtomem.errors import RetryableError
+
+    comp, a, b, removed, kept = pair
+    before = _snapshot(comp, a, b)
+
+    async def busy(*args):
+        raise RetryableError(f"internal detail {b}")
+
+    monkeypatch.setattr(dedup_decay, "_check_pair", busy)
+    response = await _web_remove(comp, removed.id, kept.id)
+    assert response.status_code == 503, response.text
+    detail = response.json()["detail"]
+    assert "try again" in detail
+    assert str(a.parent) not in detail and "internal detail" not in detail
+    assert _snapshot(comp, a, b) == before
+
+
+async def test_web_removal_returns_all_notices_without_mcp_bullets(pair, monkeypatch):
+    from dataclasses import replace
+
+    from memtomem.indexing.scope_guard import scope_held_notice
+    from memtomem.source_provenance import relinked_after_write_notice
+
+    comp, a, _, removed, kept = pair
+    index = comp.index_engine.index_file
+
+    async def with_notices(*args, **kwargs):
+        stats = await index(*args, **kwargs)
+        return replace(stats, relinked_files=1, scope_held=True)
+
+    monkeypatch.setattr(comp.index_engine, "index_file", with_notices)
+    response = await _web_remove(comp, removed.id, kept.id)
+    assert response.status_code == 200, response.text
+    assert response.json()["warning"].splitlines() == [
+        relinked_after_write_notice("delete", str(a)),
+        scope_held_notice("delete"),
+    ]
+    assert str(a) not in response.json()["warning"]
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+async def test_web_removal_rechecks_the_keeper_and_rolls_back(pair, monkeypatch, rollback_fails):
+    from memtomem.server.tools import memory_crud
+    from memtomem.tools.memory_writer import RestoreOutcome
+
+    if rollback_fails:
+        monkeypatch.setattr(
+            memory_crud, "restore_pre_image_quietly", lambda *_: RestoreOutcome.failed
+        )
+
     comp, a, b, removed, kept = pair
     original = _snapshot(comp, a)
     check = dedup_decay._check_pair
@@ -900,9 +974,15 @@ async def test_web_removal_rechecks_the_keeper_and_rolls_back(pair, monkeypatch)
 
     monkeypatch.setattr(dedup_decay, "_check_pair", change_after_check)
     response = await _web_remove(comp, removed.id, kept.id)
-    assert response.status_code == 409, response.text
-    assert "rolled back" in response.json()["detail"]
-    assert _snapshot(comp, a) == original
+    assert response.status_code == (500 if rollback_fails else 409), response.text
+    detail = response.json()["detail"]
+    assert str(a.parent) not in detail and "mem_dedup" not in detail
+    if rollback_fails:
+        assert "rollback failed" in detail
+        assert BODY not in a.read_text(encoding="utf-8")
+    else:
+        assert "rolled back" in detail
+        assert _snapshot(comp, a) == original
     assert b.read_text(encoding="utf-8") == _note("Router-Y")
 
 
@@ -926,12 +1006,21 @@ async def test_web_requires_a_visible_project_and_explicit_consent(
     monkeypatch.chdir(tmp_path)
     hidden = await _web_remove(comp, removed.id, kept.id, confirm_project_shared=True)
     assert hidden.status_code == 404, hidden.text
+    assert hidden.json()["detail"] == "Chunk not found"
     monkeypatch.chdir(project)
     refused = await _web_remove(comp, removed.id, kept.id)
     assert refused.status_code == 403, refused.text
     assert refused.json()["detail"]["detail"] == "blocked_project_shared"
+    assert "confirm_project_shared=True" not in refused.json()["detail"]["message"]
     assert _snapshot(comp, a, b) == before
+    confirmations = []
+    monkeypatch.setattr(
+        "memtomem.privacy.emit_project_shared_confirmation",
+        lambda **kwargs: confirmations.append(kwargs),
+    )
     confirmed = await _web_remove(comp, removed.id, kept.id, confirm_project_shared=True)
     assert confirmed.status_code == 200, confirmed.text
+    assert [c["mechanism"] for c in confirmations] == ["request"]
+    assert confirmations[0]["surface"] == "web_api_dedup_remove"
     assert BODY not in a.read_text(encoding="utf-8")
     assert b.read_text(encoding="utf-8") == _note("Router-X")

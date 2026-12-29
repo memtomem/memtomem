@@ -12,7 +12,8 @@ from memtomem.runtime.components import Components
 from memtomem.search.dedup import parse_scan_cursor
 from memtomem.server.context import AppContext
 from memtomem.server.tools.dedup_decay import remove_duplicate
-from memtomem.server.tools.memory_crud import SHARED_DELETE_REFUSAL, ChunkDeletion
+from memtomem.server.tools.memory_crud import ChunkDeletion
+from memtomem.tools.memory_writer import RestoreOutcome
 from memtomem.web.deps import (
     get_config,
     get_dedup_scanner,
@@ -21,6 +22,7 @@ from memtomem.web.deps import (
     get_search_pipeline,
     get_storage,
 )
+from memtomem.web.routes._errors import MEMORY_FILE_LOCKED_DETAIL
 from memtomem.web.schemas import (
     DedupCandidateOut,
     DedupRemoveRequest,
@@ -135,6 +137,48 @@ async def merge_duplicates(
     return MergeResponse(deleted=deleted, kept_id=body.keep_id)
 
 
+# Only fixed web details cross this boundary. The MCP explanations can contain
+# absolute paths, command names and the exception that triggered a rollback.
+_REMOVAL_ERRORS = {
+    "not_found": (404, "Chunk not found"),
+    "locked": (503, MEMORY_FILE_LOCKED_DETAIL),
+    "moving": (503, "The source file is being moved. Refresh and try again."),
+    "stale": (
+        409,
+        "The index may be out of date. No lines were removed. "
+        "Reindex both files and scan for duplicates again.",
+    ),
+    "refused": (
+        409,
+        "The safety checks blocked removal. Review both files and scan for duplicates again.",
+    ),
+    RestoreOutcome.restored: (
+        409,
+        "Removal failed and was rolled back. Check both files and scan for duplicates again.",
+    ),
+    RestoreOutcome.failed: (
+        500,
+        "Removal failed and the rollback failed too. "
+        "Lines may be missing from the source file. Check the file and server log before retrying.",
+    ),
+    RestoreOutcome.source_replaced: (
+        409,
+        "The source file was replaced during removal. The replacement was left untouched. "
+        "Check both files and reindex before retrying.",
+    ),
+    RestoreOutcome.source_removed: (
+        503,
+        "The source file was removed or moved during removal. It was not recreated. "
+        "Check for a moved copy before retrying.",
+    ),
+    RestoreOutcome.restored_unverified: (
+        503,
+        "Removal failed. The original contents were written back, "
+        "but the restored file's identity could not be verified. Check both files before retrying.",
+    ),
+}
+
+
 @router.post("/remove", response_model=DeleteResponse)
 async def remove_duplicate_from_file(
     body: DedupRemoveRequest,
@@ -161,19 +205,22 @@ async def remove_duplicate_from_file(
             str(body.keep_id),
             body.confirm_project_shared,
             surface=surface,
+            mechanism="request",
         )
     except RetryableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503, detail="Removal is temporarily unavailable. Please try again."
+        ) from exc
     if isinstance(result, ChunkDeletion):
-        return DeleteResponse(deleted=1, warning=result.notices.removeprefix("\n- ") or None)
-    if result == SHARED_DELETE_REFUSAL:
+        return DeleteResponse(deleted=1, warning="\n".join(result.notices) or None)
+    if result.kind == "confirmation":
         raise HTTPException(
             status_code=403,
-            detail={"detail": "blocked_project_shared", "surface": surface, "message": result},
+            detail={
+                "detail": "blocked_project_shared",
+                "surface": surface,
+                "message": "Confirm deletion of this shared project memory to proceed.",
+            },
         )
-    if result in (
-        f"Error: chunk {body.keep_id} not found.",
-        f"Error: chunk {body.remove_id} not found.",
-    ):
-        raise HTTPException(status_code=404, detail="Chunk not found")
-    raise HTTPException(status_code=409, detail=result.removeprefix("Error: "))
+    status, detail = _REMOVAL_ERRORS[result.kind]
+    raise HTTPException(status_code=status, detail=detail)

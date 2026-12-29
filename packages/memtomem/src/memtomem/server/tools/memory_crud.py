@@ -12,7 +12,7 @@ import stat
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, ParamSpec, TypeVar, cast
 from uuid import UUID
 
 import anyio
@@ -194,6 +194,24 @@ def _degraded_source_error(chunk_id: str) -> str:
         "could not be locked; nothing was changed. Restore the directory (or "
         "reindex) and retry."
     )
+
+
+@dataclass(frozen=True)
+class ChunkFailure:
+    """Keep the MCP explanation separate from the outcome a web caller can disclose."""
+
+    message: str
+    kind: (
+        Literal["refused", "not_found", "locked", "moving", "confirmation", "stale"]
+        | RestoreOutcome
+    ) = "refused"
+
+    def __str__(self) -> str:
+        return self.message
+
+    @classmethod
+    def not_found(cls, chunk_id: str) -> ChunkFailure:
+        return cls(f"Error: chunk {chunk_id} not found.", "not_found")
 
 
 def _rollback_error(
@@ -477,10 +495,10 @@ async def _write_layout(
 @asynccontextmanager
 async def _locked_chunk(
     app: AppContext, uid: UUID, chunk_id: str, *, rewrite_guard: bool = True
-) -> AsyncIterator[tuple[Chunk | None, str | None, bool]]:
+) -> AsyncIterator[tuple[Chunk | None, ChunkFailure | None, bool]]:
     """Yield ``(chunk, None, cross_process_held)`` with the source file's L1+L2
     locks held and the chunk re-fetched fresh under them, or
-    ``(None, error_message, cross_process_held)``.
+    ``(None, failure, cross_process_held)``.
 
     ``rewrite_guard=False`` leaves out :func:`_scope_loss_refusal`, for a caller
     that may only remove the row and asks it itself before any rewrite.
@@ -534,7 +552,7 @@ async def _locked_chunk(
     boundary = caller_boundary(app)
     chunk = await app.storage.get_chunk(uid, exclude_withheld=True)
     if chunk is None or not in_boundary(chunk, boundary):
-        yield None, f"Error: chunk {chunk_id} not found.", False
+        yield None, ChunkFailure.not_found(chunk_id), False
         return
     source_file = chunk.metadata.source_file
     stored = chunk.metadata
@@ -551,12 +569,12 @@ async def _locked_chunk(
         # per-chunk gates in the tool bodies still decide the mutation itself;
         # this one only keeps a refusal from leaving a file behind.
         if app.index_engine.is_read_only_source(source_file):
-            yield None, f"Error: {SOURCE_READ_ONLY_DETAIL}", False
+            yield None, ChunkFailure(f"Error: {SOURCE_READ_ONLY_DETAIL}"), False
             return
         # Here for the same two reasons: no sidecar beside a file memtomem was
         # only asked to read, and each path the loop re-keys onto is judged.
         if not app.index_engine.is_managed_source(source_file, stored):
-            yield None, f"Error: {UNMANAGED_SOURCE_DETAIL}", False
+            yield None, ChunkFailure(f"Error: {UNMANAGED_SOURCE_DETAIL}"), False
             return
         key = AppContext.memory_file_lock_key(source_file)
         try:
@@ -575,7 +593,7 @@ async def _locked_chunk(
                             raise
                         raise RetryableError(_WRITER_BUSY_NOTHING_CHANGED) from exc
                     if fresh is None or not in_boundary(fresh, boundary):
-                        yield None, f"Error: chunk {chunk_id} not found.", cross_process_held
+                        yield None, ChunkFailure.not_found(chunk_id), cross_process_held
                         return
                     if AppContext.memory_file_lock_key(fresh.metadata.source_file) == key:
                         refusal = (
@@ -584,7 +602,7 @@ async def _locked_chunk(
                             else None
                         )
                         if refusal is not None:
-                            yield None, refusal, cross_process_held
+                            yield None, ChunkFailure(refusal), cross_process_held
                             return
                         yield fresh, None, cross_process_held
                         return
@@ -595,14 +613,21 @@ async def _locked_chunk(
         except TimeoutError:
             yield (
                 None,
-                (
+                ChunkFailure(
                     f"Error: chunk {chunk_id} source file is locked by another process "
-                    "(migration in flight?); retry."
+                    "(migration in flight?); retry.",
+                    "locked",
                 ),
                 False,
             )
             return
-    yield None, f"Error: chunk {chunk_id} source file is being moved concurrently; retry.", False
+    yield (
+        None,
+        ChunkFailure(
+            f"Error: chunk {chunk_id} source file is being moved concurrently; retry.", "moving"
+        ),
+        False,
+    )
 
 
 _WRITER_BUSY_NOTHING_CHANGED = "the store's writer is busy; nothing was changed. Retry."
@@ -762,7 +787,7 @@ async def _changed_append_refusal(
     return refusal
 
 
-def _rewrite_notices(op: str, stats: IndexingStats, source_file: Path) -> str:
+def _rewrite_notices(op: str, stats: IndexingStats, source_file: Path) -> tuple[str, ...]:
     """The lines a completed rewrite adds when its re-index did not index the file."""
     notices = []
     if stats.relinked_files:
@@ -771,6 +796,10 @@ def _rewrite_notices(op: str, stats: IndexingStats, source_file: Path) -> str:
         notices.append(scope_held_notice(op))
     if stats.excluded_files:
         notices.append(excluded_after_write_notice(op))
+    return tuple(notices)
+
+
+def _mcp_bullets(notices: tuple[str, ...]) -> str:
     return "".join(f"\n- {notice}" for notice in notices)
 
 
@@ -815,7 +844,7 @@ async def _mutate_file_and_reindex(
     stored: ChunkMetadata | None = None,
     postcheck: _Postcheck | None = None,
     replacement: EntryReplacement | None = None,
-) -> tuple[IndexingStats | None, str | None]:
+) -> tuple[IndexingStats | None, ChunkFailure | None]:
     """Backup-read → ``mutate`` → incremental re-index, rolling back on failure.
 
     ``mutate=None`` is for a chunk stored ``source_read_only`` (#3793): every
@@ -882,17 +911,17 @@ async def _mutate_file_and_reindex(
     from memtomem.tools.memory_mutation import rewrite_valve_text
 
     if app.index_engine.is_excluded(source_file):
-        return None, f"Error: {EXCLUDED_SOURCE_DETAIL}"
+        return None, ChunkFailure(f"Error: {EXCLUDED_SOURCE_DETAIL}")
     # Likewise before any write, and asked of the config rather than the stored
     # ``source_read_only``: the per-chunk gates in ``mem_edit`` / ``mem_delete``
     # cannot speak for a file indexed before its root was declared read-only,
     # whose chunks still carry the flag unset.
     if app.index_engine.is_read_only_source(source_file):
-        return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+        return None, ChunkFailure(f"Error: {SOURCE_READ_ONLY_DETAIL}")
     # The writer's own copy of the check ``_locked_chunk`` makes before it
     # locks, so a caller that reaches this function another way still refuses.
     if not app.index_engine.is_managed_source(source_file, stored):
-        return None, f"Error: {UNMANAGED_SOURCE_DETAIL}"
+        return None, ChunkFailure(f"Error: {UNMANAGED_SOURCE_DETAIL}")
     # Spanned from before the awaits below: a session that ends during the
     # re-index would otherwise lose the flag, and one that starts would
     # inherit a mutation that happened in its predecessor.
@@ -902,19 +931,21 @@ async def _mutate_file_and_reindex(
         except FileNotFoundError:
             # A missing source stays visible under ``retain_missing_dirs`` (#2833);
             # nothing has been read or written yet.
-            return None, f"Error: {SOURCE_MISSING_DETAIL}"
+            return None, ChunkFailure(f"Error: {SOURCE_MISSING_DETAIL}")
         except SourcePathChangedError:
             # A directory on the key's path replaced since ``rewrite_refusal``
             # checked it: nothing it led to is judged or held (#3806). Ahead of the
             # read-only arm, as ``rewrite_refusal`` answers a relink ahead of it.
-            return None, f"Error: {path_changed_detail(source_file.name, op=f'mem_{op}')}"
+            return None, ChunkFailure(
+                f"Error: {path_changed_detail(source_file.name, op=f'mem_{op}')}"
+            )
         except OSError as exc:
             # A chunk stored read-only whose source cannot be read is refused as
             # it was before it was diagnosed (#3793); a write still raises.
             if mutate is None:
-                return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+                return None, ChunkFailure(f"Error: {SOURCE_READ_ONLY_DETAIL}")
             if isinstance(exc, UnsupportedSourceError):
-                return None, f"Error: {exc}"
+                return None, ChunkFailure(f"Error: {exc}")
             raise
         preflight = await asyncio.to_thread(
             app.index_engine.preflight_mutation,
@@ -930,22 +961,24 @@ async def _mutate_file_and_reindex(
             if rejection.held:
                 await flag_untracked_write(app, provenance_session_id)
             app.search_pipeline.invalidate_cache()
-            return None, rejection.mutation_detail(
-                f"mem_{op}", outcome="not_written", surface="mcp"
+            return None, ChunkFailure(
+                rejection.mutation_detail(f"mem_{op}", outcome="not_written", surface="mcp")
             )
         if preflight.relinked:
             if await app.index_engine.hold_relinked_mutation(source_file, preflight):
                 await flag_untracked_write(app, provenance_session_id)
         blocker = preflight.blocker(f"mem_{op}", source_file.name, needs_valve=force_unsafe)
         if blocker is not None:
-            return None, blocker
+            return None, ChunkFailure(blocker)
         if mutate is None:
             try:
                 await asyncio.to_thread(explain_read_only_span, pre_image.data)
             except NonLfLineBreakError as exc:
-                return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
+                return None, ChunkFailure(
+                    f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
+                )
             except StoredReadOnlyError:
-                return None, f"Error: {SOURCE_READ_ONLY_DETAIL}"
+                return None, ChunkFailure(f"Error: {SOURCE_READ_ONLY_DETAIL}")
             raise AssertionError("explain_read_only_span returned")
         mutation_completed = False
         cancelled = None
@@ -953,12 +986,12 @@ async def _mutate_file_and_reindex(
             try:
                 return await replacement.run(pre_image, source_path), None
             except SourceChangedError as exc:
-                return None, f"Error: {exc}"
+                return None, ChunkFailure(f"Error: {exc}")
             except Exception as exc:
                 refusal = _unwritten_refusal(exc, op)
                 if refusal is None:
                     raise
-                return None, refusal
+                return None, ChunkFailure(refusal)
             finally:
                 if replacement.changed:
                     app.search_pipeline.invalidate_cache()
@@ -1012,7 +1045,7 @@ async def _mutate_file_and_reindex(
             return stats, None
         except Exception as exc:
             if not mutation_completed and (refusal := _unwritten_refusal(exc, op)) is not None:
-                return None, refusal
+                return None, ChunkFailure(refusal)
             if isinstance(exc, SourceChangedError) and not mutation_completed:
                 # The write refused before putting a byte on disk (#2367), so there
                 # is nothing of ours to undo — and restoring anyway would be the
@@ -1039,7 +1072,9 @@ async def _mutate_file_and_reindex(
                         app.search_pipeline.invalidate_cache()
                         if isinstance(exc, RetryableError):
                             raise
-                        return None, _rollback_error(op, source_file, exc, outcome, reconciled=True)
+                        return None, ChunkFailure(
+                            _rollback_error(op, source_file, exc, outcome, reconciled=True), outcome
+                        )
                 if restore_cancelled is not None:
                     app.search_pipeline.invalidate_cache()
                     with anyio.CancelScope(shield=True):
@@ -1059,9 +1094,10 @@ async def _mutate_file_and_reindex(
                 from memtomem.tools.memory_mutation import outcome_after_restore
 
                 app.search_pipeline.invalidate_cache()
-                return None, exc.mutation_detail(
+                detail = exc.mutation_detail(
                     f"mem_{op}", outcome=outcome_after_restore(outcome), surface="mcp"
                 )
+                return None, ChunkFailure(detail, outcome)
             reconciled = True
             held = False
             try:
@@ -1116,9 +1152,10 @@ async def _mutate_file_and_reindex(
                 # the caller never learns what actually happened to its file. Those say
                 # so in the result string.
                 raise
-            return None, _rollback_error(
+            detail = _rollback_error(
                 op, source_file, exc, outcome, reconciled=reconciled, held=held
             )
+            return None, ChunkFailure(detail, outcome)
 
 
 _UNRESOLVED_SPELLING_ERROR = (
@@ -2335,7 +2372,7 @@ async def mem_edit(
     # line range reflects any concurrent CRUD write (issue #1570).
     async with _locked_chunk(app, uid, chunk_id) as (chunk, lock_err, cross_process_held):
         if lock_err:
-            return lock_err
+            return str(lock_err)
         if not cross_process_held:
             # #2346: the source's directory was gone when L2 was taken, so this
             # span holds only the in-process layer — and this branch rewrites
@@ -2463,7 +2500,7 @@ async def mem_edit(
             replacement=replacement,
         )
         if mutate_err:
-            return mutate_err
+            return str(mutate_err)
         assert stats is not None
         if replacement is not None and replacement.stats is not None:
             return (
@@ -2471,13 +2508,13 @@ async def mem_edit(
                 f"- Replaces {meta.source_file}, which stays in the repository as one line "
                 "so that other changes to it merge\n"
                 f"- Re-indexed: {replacement.stats.indexed_chunks} chunks"
-            ) + _rewrite_notices("edit", stats, meta.source_file)
+            ) + _mcp_bullets(_rewrite_notices("edit", stats, meta.source_file))
 
         return (
             f"Memory updated in {meta.source_file}\n"
             f"- Lines {meta.start_line}-{meta.end_line} replaced\n"
             f"- Re-indexed: {stats.indexed_chunks} chunks"
-        ) + _rewrite_notices("edit", stats, meta.source_file)
+        ) + _mcp_bullets(_rewrite_notices("edit", stats, meta.source_file))
 
 
 SHARED_DELETE_REFUSAL = (
@@ -2486,8 +2523,13 @@ SHARED_DELETE_REFUSAL = (
 
 
 def _gate_b_refusal(
-    meta: ChunkMetadata, chunk_id: str, confirm_project_shared: bool, *, surface: str
-) -> str | None:
+    meta: ChunkMetadata,
+    chunk_id: str,
+    confirm_project_shared: bool,
+    *,
+    surface: str,
+    mechanism: Literal["param", "request"] = "param",
+) -> ChunkFailure | None:
     """ADR-0011 Gate B for a chunk delete, and its consent audit when it passes."""
     from memtomem import privacy
 
@@ -2501,10 +2543,10 @@ def _gate_b_refusal(
             f"{surface} rejected project_shared chunk without confirmation",
             extra={"chunk_id": chunk_id, "scope": inferred_scope},
         )
-        return SHARED_DELETE_REFUSAL
+        return ChunkFailure(SHARED_DELETE_REFUSAL, "confirmation")
     privacy.emit_project_shared_confirmation(
         surface=surface,
-        mechanism="param",
+        mechanism=mechanism,
         action="delete",
         audit_context={"chunk_id": chunk_id},
     )
@@ -2559,7 +2601,8 @@ async def _delete_row_of_missing_source(
     confirm_project_shared: bool,
     *,
     surface: str,
-) -> str:
+    mechanism: Literal["param", "request"],
+) -> ChunkDeletion | ChunkFailure:
     """Remove the row of a chunk whose source file is missing; the source is not written (#2842).
 
     Runs under the source's locks. The checks that decide the delete read the
@@ -2579,27 +2622,31 @@ async def _delete_row_of_missing_source(
             # Resolved here, not before the wait: a project tier unregistered
             # meanwhile puts the caller outside a project its row still names.
             if fresh is None or not in_boundary(fresh, caller_boundary(app)):
-                return f"Error: chunk {chunk_id} not found."
+                return ChunkFailure.not_found(chunk_id)
             if str(fresh.metadata.source_file) != str(source_file):
                 raise RetryableError(
                     f"chunk {chunk_id} moved to another source file while it was deleted; "
                     "nothing was deleted. Retry."
                 )
             if app.index_engine.is_read_only_source(source_file):
-                return f"Error: {SOURCE_READ_ONLY_DETAIL}"
+                return ChunkFailure(f"Error: {SOURCE_READ_ONLY_DETAIL}")
             if not app.index_engine.is_managed_source(source_file, fresh.metadata):
-                return f"Error: {UNMANAGED_SOURCE_DETAIL}"
+                return ChunkFailure(f"Error: {UNMANAGED_SOURCE_DETAIL}")
             refusal = _gate_b_refusal(
-                fresh.metadata, chunk_id, confirm_project_shared, surface=surface
+                fresh.metadata,
+                chunk_id,
+                confirm_project_shared,
+                surface=surface,
+                mechanism=mechanism,
             )
             if refusal is not None:
                 return refusal
             deleted = await app.storage.delete_chunks([chunk.id], finalize_emptied=True)
         if not deleted:
-            return f"Error: chunk {chunk_id} not found."
+            return ChunkFailure.not_found(chunk_id)
         app.search_pipeline.invalidate_cache()
         await flag_untracked_write(app, provenance_session_id)
-    return (
+    return ChunkDeletion(
         f"Memory deleted from the index: chunk {chunk_id}\n"
         f"- Source file {source_file} was missing and was left untouched"
     )
@@ -2607,13 +2654,13 @@ async def _delete_row_of_missing_source(
 
 @dataclass(frozen=True)
 class ChunkDeletion:
-    """A completed file rewrite, distinct from a refusal or rollback message."""
+    """A completed deletion and its path-free notices."""
 
     message: str
-    notices: str
+    notices: tuple[str, ...] = ()
 
     def __str__(self) -> str:
-        return self.message + self.notices
+        return self.message + _mcp_bullets(self.notices)
 
 
 async def _delete_chunk(
@@ -2623,14 +2670,15 @@ async def _delete_chunk(
     confirm_project_shared: bool,
     *,
     surface: str = "mem_delete",
-    precheck: Callable[[Chunk], Awaitable[str | _Postcheck]] | None = None,
+    mechanism: Literal["param", "request"] = "param",
+    precheck: Callable[[Chunk], Awaitable[ChunkFailure | _Postcheck]] | None = None,
     index_only_if_missing: bool = False,
     explain_read_only: bool = False,
-) -> str | ChunkDeletion:
+) -> ChunkFailure | ChunkDeletion:
     """Remove one chunk's lines from its file and re-index it: ``mem_delete``'s chunk branch.
 
     ``precheck`` runs under the file's locks, after every gate and before the
-    pre-image read, on the fresh chunk; a string it returns is the refusal and
+    pre-image read, on the fresh chunk; a failure it returns is the refusal and
     nothing past it runs. Otherwise it returns a check to run between the
     rewrite and re-index. ``mem_dedup_remove`` uses it to recheck the keeper.
     ``surface`` names the tool in the consent audit and its log line.
@@ -2662,29 +2710,36 @@ async def _delete_chunk(
         if index_only_if_missing:
             missing, refusal = await _source_missing_for_delete(chunk, chunk_id, cross_process_held)
             if refusal is not None:
-                return refusal
+                return ChunkFailure(refusal)
             if missing:
                 return await _delete_row_of_missing_source(
-                    app, chunk, chunk_id, confirm_project_shared, surface=surface
+                    app,
+                    chunk,
+                    chunk_id,
+                    confirm_project_shared,
+                    surface=surface,
+                    mechanism=mechanism,
                 )
             # The guard ``_locked_chunk`` left out for this caller, asked under
             # the same locks on the same row, before anything below rewrites.
             refusal = await _scope_loss_refusal(app, chunk, chunk_id)
             if refusal is not None:
-                return refusal
+                return ChunkFailure(refusal)
         if not cross_process_held:
             # See ``mem_edit``: this branch removes the chunk's lines from
             # the file, so it may not run on a span that took no
             # cross-process lock (#2346).
-            return _degraded_source_error(chunk_id)
+            return ChunkFailure(_degraded_source_error(chunk_id))
         meta = chunk.metadata
         if meta.redaction_count or (meta.source_read_only and not explain_read_only):
-            return f"Error: {SOURCE_READ_ONLY_DETAIL}"
+            return ChunkFailure(f"Error: {SOURCE_READ_ONLY_DETAIL}")
         # Confirm gate on the fresh chunk: a migrate could have re-scoped
         # it while we waited for the lock (see mem_edit for the rationale).
-        refusal = _gate_b_refusal(meta, chunk_id, confirm_project_shared, surface=surface)
-        if refusal is not None:
-            return refusal
+        gate = _gate_b_refusal(
+            meta, chunk_id, confirm_project_shared, surface=surface, mechanism=mechanism
+        )
+        if gate is not None:
+            return gate
         try:
             # An entry file in a repository that opted in is retired, and a part
             # of one is not deleted (ADR-0051).
@@ -2703,9 +2758,9 @@ async def _delete_chunk(
                 deletes=True,
             )
         except MemoryScopeError as exc:
-            return f"Error: {exc}"
+            return ChunkFailure(f"Error: {exc}")
         postcheck = await precheck(chunk) if precheck is not None else None
-        if isinstance(postcheck, str):
+        if isinstance(postcheck, ChunkFailure):
             return postcheck
         stats, mutate_err = await _mutate_file_and_reindex(
             app,

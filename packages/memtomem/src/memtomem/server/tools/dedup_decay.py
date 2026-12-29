@@ -7,7 +7,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 from memtomem._display import chunk_preview, escaped
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from memtomem.indexing.engine import IndexEngine
     from memtomem.models import Chunk, ChunkTopology
     from memtomem.search.dedup import DedupCandidate, DedupCoverage
-    from memtomem.server.tools.memory_crud import ChunkDeletion
+    from memtomem.server.tools.memory_crud import ChunkDeletion, ChunkFailure
 
 
 #: The most pairs one ``mem_dedup_scan`` call returns.
@@ -537,7 +537,7 @@ def _removal_problem(
 
 async def _check_pair(
     app: AppContext, keep_uuid: UUID, keep_id: str, removed: Chunk
-) -> str | Callable[[], Awaitable[None]]:
+) -> ChunkFailure | Callable[[], Awaitable[None]]:
     """Return a refusal or the check to run after removing the lines (#3425).
 
     Both checks run under the removed file's locks. Each reads files, holds,
@@ -545,19 +545,23 @@ async def _check_pair(
     and a DB-only writer would not take one anyway.
     """
     from memtomem.indexing.source_receipt import receipt_as_stored, state_as_stored
+    from memtomem.server.tools.memory_crud import ChunkFailure
     from memtomem.storage.base import WRITER_WAIT_S
+
+    def stale(role: str, key: str, problem: str) -> ChunkFailure:
+        return ChunkFailure(_refusal(role, key, problem, _REINDEX_REMEDY), "stale")
 
     boundary = caller_boundary(app)
     async with _busy_is_retryable():
         keeper = await app.storage.get_chunk(keep_uuid, exclude_withheld=True, read_writer=True)
     if keeper is None or not in_boundary(keeper, boundary):
-        return f"Error: chunk {keep_id} not found."
+        return ChunkFailure.not_found(keep_id)
     for role, member in (("removed", removed), ("kept", keeper)):
         refusal = await asyncio.to_thread(_entry_files_refusal, role, member)
         if refusal is not None:
-            return refusal
+            return ChunkFailure(refusal)
     if await asyncio.to_thread(_one_file, removed, keeper):
-        return _same_file_refusal(removed, keeper)
+        return ChunkFailure(_same_file_refusal(removed, keeper))
     kept_key = str(keeper.metadata.source_file)
     keys = [("removed", str(removed.metadata.source_file)), ("kept", kept_key)]
     storage = cast("SqliteBackend", app.storage)
@@ -565,41 +569,38 @@ async def _check_pair(
     async with _busy_is_retryable(), app.storage.transaction(wait=WRITER_WAIT_S):
         current = await app.storage.get_chunk(keep_uuid, exclude_withheld=True, read_writer=True)
         if current is None or not in_boundary(current, boundary):
-            return f"Error: chunk {keep_id} not found."
+            return ChunkFailure.not_found(keep_id)
         if str(current.metadata.source_file) != kept_key:
             raise RetryableError(
                 "the kept member moved while it was checked; no lines were removed. Retry."
             )
         reads = await asyncio.to_thread(_read_members, keys)
         if isinstance(reads, str):
-            return reads
+            return ChunkFailure(reads)
         if (reads[0]["device"], reads[0]["inode"]) == (reads[1]["device"], reads[1]["inode"]):
-            return _same_file_refusal(removed, keeper)
+            return ChunkFailure(_same_file_refusal(removed, keeper))
         db = storage._get_db()
         for (role, key), read in zip(keys, reads, strict=True):
             if await app.storage.is_source_held(Path(key)):
-                return _refusal(role, key, "is held by the index", _HELD_REMEDY)
+                return ChunkFailure(_refusal(role, key, "is held by the index", _HELD_REMEDY))
             receipt = receipt_as_stored(db, key)
             if receipt is None:
-                return _refusal(role, key, "has no index receipt", _REINDEX_REMEDY)
+                return stale(role, key, "has no index receipt")
             if not receipt[2]:
                 # Written by code that did not mark its receipts, which includes
                 # every version that could file one under another source's key
                 # with that source's rows certified (#3991, #4002).
-                return _refusal(
+                return stale(
                     role,
                     key,
                     "has an index receipt from a version that did not mark its receipts, "
                     "so it cannot be relied on",
-                    _REINDEX_REMEDY,
                 )
             if read["content_hash"] != receipt[0]:
-                return _refusal(role, key, "changed since it was indexed", _REINDEX_REMEDY)
+                return stale(role, key, "changed since it was indexed")
             rows = state_as_stored(db, key, dimension)
             if rows is None or rows[0] != receipt[1]:
-                return _refusal(
-                    role, key, "has stored rows that differ from its last index", _REINDEX_REMEDY
-                )
+                return stale(role, key, "has stored rows that differ from its last index")
             if role == "kept":
                 kept_read, kept_receipt, kept_rows = read, receipt, rows
         original = await storage.list_chunks_by_source(
@@ -616,7 +617,7 @@ async def _check_pair(
         original,
     )
     if problem:
-        return (
+        return ChunkFailure(
             f"Error: mem_dedup_remove refused: {problem}; no lines were removed. "
             "Review both files and edit the source manually if needed."
         )
@@ -731,33 +732,41 @@ async def mem_dedup_remove(
 
 
 async def remove_duplicate(
-    app: AppContext, remove_id: str, keep_id: str, confirm_project_shared: bool, *, surface: str
-) -> str | ChunkDeletion:
+    app: AppContext,
+    remove_id: str,
+    keep_id: str,
+    confirm_project_shared: bool,
+    *,
+    surface: str,
+    mechanism: Literal["param", "request"] = "param",
+) -> ChunkFailure | ChunkDeletion:
     """Run the same locked checks, rewrite and rollback for MCP and Maintenance."""
-    from memtomem.server.tools.memory_crud import _delete_chunk
+    from memtomem.server.tools.memory_crud import ChunkFailure, _delete_chunk
 
     try:
         remove_uuid = UUID(remove_id)
         keep_uuid = UUID(keep_id)
     except ValueError as exc:
-        return f"Error: invalid chunk ID format: {exc}"
+        return ChunkFailure(f"Error: invalid chunk ID format: {exc}")
     if remove_uuid == keep_uuid:
-        return "Error: remove_id and keep_id are the same chunk; no lines were removed."
+        return ChunkFailure(
+            "Error: remove_id and keep_id are the same chunk; no lines were removed."
+        )
     if not isinstance(app.storage, SqliteBackend):
-        return "Error: mem_dedup_remove needs the SQLite storage backend."
+        return ChunkFailure("Error: mem_dedup_remove needs the SQLite storage backend.")
     boundary = caller_boundary(app)
     keeper = await app.storage.get_chunk(keep_uuid, exclude_withheld=True)
     if keeper is None or not in_boundary(keeper, boundary):
-        return f"Error: chunk {keep_id} not found."
+        return ChunkFailure.not_found(keep_id)
     removed = await app.storage.get_chunk(remove_uuid, exclude_withheld=True)
     if (
         removed is not None
         and in_boundary(removed, boundary)
         and await asyncio.to_thread(_one_file, removed, keeper)
     ):
-        return _same_file_refusal(removed, keeper)
+        return ChunkFailure(_same_file_refusal(removed, keeper))
 
-    async def precheck(chunk: Chunk) -> str | Callable[[], Awaitable[None]]:
+    async def precheck(chunk: Chunk) -> ChunkFailure | Callable[[], Awaitable[None]]:
         return await _check_pair(app, keep_uuid, keep_id, chunk)
 
     return await _delete_chunk(
@@ -766,6 +775,7 @@ async def remove_duplicate(
         remove_id,
         confirm_project_shared,
         surface=surface,
+        mechanism=mechanism,
         precheck=precheck,
     )
 
