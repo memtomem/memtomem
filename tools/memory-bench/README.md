@@ -23,8 +23,9 @@ python3.12 tools/memory-bench/report.py runs/a
 ```
 
 `--budget` starts no run that could take the total past it. It counts the runs of one command: a
-command that resumes starts again at zero. `--run-budget` caps one run. The data layout and the
-task rules are in `FORMAT.md`; `mine.py` builds the data from a GitHub repository.
+command that resumes starts again at zero. `--run-budget` caps one run. `--data` and `--out` must
+lie outside the bench's own folder (`MEMBENCH_ROOT`, by default `/tmp/membench`). The data layout
+and the task rules are in `FORMAT.md`; `mine.py` builds the data from a GitHub repository.
 
 `run` first writes `plan.json`: every task, arm and trial it was asked for, with the settings, the
 version of each arm and a digest of each task's data. The report shows a comparison only when the

@@ -252,8 +252,10 @@ class Memtomem(RepoInstructions):
         )
         log = done.stdout + done.stderr
         # ``mm index`` also exits 1 when the redaction guard refuses some notes; those stay out,
-        # and task_store() fails on any other note that is missing.
-        if done.returncode and not ("index" in args and refused_notes(log)):
+        # and task_store() fails on any other note that is missing. Any other code, such as that
+        # of a signal, is a failure even after the refusals were printed.
+        refused = done.returncode == 1 and "index" in args and refused_notes(log)
+        if done.returncode and not refused:
             raise RuntimeError(f"{args[-3:]}: {done.stdout[-800:]}{done.stderr[-800:]}")
         return log
 
