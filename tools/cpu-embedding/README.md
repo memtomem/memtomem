@@ -34,6 +34,33 @@ CPU kernels. FP16/O4 is not a CPU default; INT4 and an OpenVINO backend are out
 of scope. The manually dispatched `CPU ONNX smoke` workflow performs real FP32
 inference on macOS, Ubuntu and Windows; a workflow file is not a passing CI run.
 
+## memtomem-embed-small on other platforms
+
+`platform_check.py` compares this model's vectors between platforms. The `small` jobs of
+the `CPU ONNX smoke` workflow run its `embed` command on Linux, Windows and macOS and
+upload one `.npz` per cell. The jobs do not apply the drift limits: they have no reference.
+Make the reference in the locked environment of an Apple silicon Mac, download every
+artifact of one run, and compare:
+
+```
+python tools/cpu-embedding/platform_check.py embed --cell reference-macos-arm64 --output /tmp/ref
+gh run download <run-id> --dir /tmp/artifacts
+python tools/cpu-embedding/platform_check.py compare --reference /tmp/ref/reference-macos-arm64.npz --results /tmp/artifacts --commit <full commit id of the run>
+```
+
+The comparison fails above 0.002 cosine distance for any text, above 0.001 on average, or
+with fewer than 118 of 120 queries finding the same note in the reference index. The
+fixture holds notes written for this check. It measures drift, not search quality. A cell
+listed as not tested has no artifact: look at the run to see whether its job failed.
+
+Query latency on a laptop, on mains power with other programs closed (the wheel comes from
+`uv build --package memtomem --wheel`; set `MEMTOMEM_FASTEMBED_CACHE` to a temporary
+directory to keep the model out of your cache):
+
+```
+uv run --isolated --no-project --python 3.12 --with "<wheel>[onnx]" python tools/cpu-embedding/platform_check.py latency
+```
+
 ## Reproduce
 
 Use the project environment for inference. In an isolated export environment,
