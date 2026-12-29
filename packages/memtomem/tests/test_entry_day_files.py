@@ -486,9 +486,11 @@ OLDER = "a03fb638c"
 @pytest.fixture(scope="module")
 def older_source(tmp_path_factory):
     """The last commit before the layout, taken from this repository's history."""
-    here = Path(__file__).resolve().parent
+    # From tests/ Git can apply that path prefix to the source tree and
+    # return an empty archive, leaving the subprocess to import today's build.
+    repo_root = Path(__file__).resolve().parents[3]
     archive = subprocess.run(
-        ["git", "-C", str(here), "archive", f"{OLDER}:packages/memtomem/src"],
+        ["git", "-C", str(repo_root), "archive", f"{OLDER}:packages/memtomem/src"],
         capture_output=True,
         check=False,
     )
