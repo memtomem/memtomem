@@ -489,6 +489,7 @@ class TestMemAddCoreCallSiteLabels:
         assert set(labels) == {
             "add",
             "agent_share",
+            "batch_add",
             "candidate_review",
             "consolidate_apply",
             "decision_record",

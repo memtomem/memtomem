@@ -20,6 +20,8 @@ from urllib.parse import urlparse
 
 import pytest
 
+from .conftest import goto_after_i18n_init
+
 pytestmark = pytest.mark.browser
 
 
@@ -266,7 +268,7 @@ def test_ui_smoke_matrix(page, mode: str, viewport: tuple[int, int]) -> None:
     _install_smoke_stubs(page, mode)
 
     with _web_server(mode) as base_url:
-        page.goto(base_url, wait_until="domcontentloaded")
+        goto_after_i18n_init(page, base_url, lang="en")
         page.wait_for_selector(".tab-nav .tab-btn", timeout=5_000)
 
         expected_tabs = [
@@ -318,9 +320,17 @@ def test_ui_smoke_matrix(page, mode: str, viewport: tuple[int, int]) -> None:
             assert page.locator(".home-layout").evaluate("el => el.scrollWidth === el.clientWidth")
             page.locator("#lang-toggle").click()
             page.wait_for_function("() => document.documentElement.lang === 'ko'")
+            # ``lang`` changes before the fetch, and a failed fetch leaves English
+            # on screen, so wait for a translated word before measuring.
+            page.wait_for_function(
+                "() => document.getElementById('home-search-go').textContent === '검색'"
+            )
             assert page.locator(".home-layout").evaluate("el => el.scrollWidth === el.clientWidth")
             page.locator("#lang-toggle").click()
             page.wait_for_function("() => document.documentElement.lang === 'en'")
+            page.wait_for_function(
+                "() => document.getElementById('home-search-go').textContent === 'Search'"
+            )
 
         page.locator('.tab-btn[data-tab="search"]').focus()
         before_history = page.evaluate("() => history.length")
@@ -536,6 +546,9 @@ def test_direct_hash_entry_populates_header_stats(page, route: str) -> None:
     _install_error_capture(page)
     _install_smoke_stubs(page, "prod")
 
+    # The stats below are read in English, whatever the browser's language is.
+    page.add_init_script("localStorage.setItem('m2m-lang', 'en')")
+
     with _web_server("prod") as base_url:
         page.goto(f"{base_url}/{route}", wait_until="domcontentloaded")
         page.wait_for_function(
@@ -561,7 +574,7 @@ def test_hash_history_back_forward_keeps_url_tab_and_panel_in_sync(page) -> None
     _install_smoke_stubs(page, "prod")
 
     with _web_server("prod") as base_url:
-        page.goto(f"{base_url}/#search", wait_until="domcontentloaded")
+        goto_after_i18n_init(page, f"{base_url}/#search", lang="en")
         page.wait_for_selector('.tab-btn[data-tab="search"].active')
         page.click('.tab-btn[data-tab="sources"]')
         page.wait_for_selector('.tab-btn[data-tab="sources"].active')
@@ -590,7 +603,7 @@ def test_reset_panel_counts_every_stored_chunk(page) -> None:
     stats_queries: list[str] = []
 
     with _web_server("prod") as base_url:
-        page.goto(f"{base_url}/#settings", wait_until="domcontentloaded")
+        goto_after_i18n_init(page, f"{base_url}/#settings", lang="en")
         page.on(
             "request",
             lambda request: (

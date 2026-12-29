@@ -552,6 +552,10 @@ async def _check_pair(
         keeper = await app.storage.get_chunk(keep_uuid, exclude_withheld=True, read_writer=True)
     if keeper is None or not in_boundary(keeper, boundary):
         return f"Error: chunk {keep_id} not found."
+    for role, member in (("removed", removed), ("kept", keeper)):
+        refusal = await asyncio.to_thread(_entry_files_refusal, role, member)
+        if refusal is not None:
+            return refusal
     if await asyncio.to_thread(_one_file, removed, keeper):
         return _same_file_refusal(removed, keeper)
     kept_key = str(keeper.metadata.source_file)
@@ -642,6 +646,28 @@ async def _check_pair(
     return recheck
 
 
+def _entry_files_refusal(role: str, member: Chunk) -> str | None:
+    """Why a shared memory of a repository on entry files cannot be a member (ADR-0051).
+
+    Two people who each remove the other's keeper change two files there, so Git
+    merges it and both copies are gone without a word.
+    """
+    from memtomem.memory_scope import MemoryScopeError, uses_entry_files
+
+    source_file = member.metadata.source_file
+    try:
+        if not uses_entry_files(source_file, member.metadata.scope or "user"):
+            return None
+    except MemoryScopeError as exc:
+        return f"Error: {exc}"
+    return _refusal(
+        role,
+        str(source_file),
+        "is a shared memory of a repository that keeps one file per memory",
+        "Read both members and delete the one you do not want with mem_delete.",
+    )
+
+
 def _one_file(a: Chunk, b: Chunk) -> bool:
     """One stored key, or two spellings of one file judged by its identity (#3408).
 
@@ -686,7 +712,8 @@ async def mem_dedup_remove(
     validity, namespace, scope, project root, retrieval context and frontmatter.
     Refuses if either file contains ]: (a possible reference definition) or if
     a preview changes another chunk. Read both files first: these checks cannot
-    prove equivalent meaning. The kept member is checked again just after the
+    prove equivalent meaning. Shared memories of a repository that keeps one file
+    per memory are refused: use mem_delete. The kept member is checked again just after the
     write, and a failed recheck triggers rollback. The kept file is unlocked and
     can change after the recheck.
 

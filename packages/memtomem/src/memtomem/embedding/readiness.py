@@ -245,16 +245,17 @@ def model_snapshot_present(cache_dir: Path, model_id: str, artifact_path: str = 
     """Return True iff a complete fastembed snapshot for ``model_id`` exists.
 
     Resolves the repository, revision and model files the loader will use:
-    the pinned ones for E5, MiniLM, EmbeddingGemma 2 and the GTE reranker, else
-    fastembed's catalog entry (``sources.hf``, ``model_file``,
+    the pinned ones for E5, MiniLM, EmbeddingGemma 2, ``memtomem-embed-small`` and
+    the GTE reranker, else fastembed's catalog entry (``sources.hf``, ``model_file``,
     ``additional_files``), else the model id with a flat or nested
     ``model.onnx``. With ``HF_HUB_OFFLINE`` set, a catalog model is also
     present when the directory fastembed unpacks its GCS tarball to is
     complete (#2594); pinned models never reach it. Only the default fp32
     load is described; an int8 variant loads from its local artifact path,
     which this probe does not see. ``memtomem-embed-small`` is looked for in
-    *artifact_path* (``embedding.onnx_artifact_path``) when it loads from there. See the module docstring for the cases
-    where this differs from what fastembed loads.
+    *artifact_path* (``embedding.onnx_artifact_path``) when it loads from there.
+    See the module docstring for the cases where this differs from what fastembed
+    loads.
 
     Filesystem and catalog errors propagate; the readiness endpoint catches
     them and reports the cache as absent.
