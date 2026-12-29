@@ -568,6 +568,7 @@ it on, the reasons a session does not join, and stopping a daemon.
 mm init                                # preset picker; `--advanced` opens the full 10-step wizard (b: back, q: quit)
 mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; needs a .git, and refuses unless Git ignores the directory and tracks no spelling alias of it under .memtomem)
 mm mem init --scope project_shared --confirm-project-shared   # same for the shared tier, which needs .git or pyproject.toml (memories written there land in git-tracked files)
+mm mem init --scope project_shared --entry-files --confirm-project-shared   # also keep one file per shared memory in this repository, so branches merge (see the team guide)
 mm mem init --dry-run                  # report the root, tier, registration and .gitignore state without writing (--json for one object)
 mm mem rescan --scope user             # read-only privacy re-scan of stored user-scope chunks (exit 1 on findings)
 mm mem rescan-files                    # read-only scan of historical imported/fetched/session files

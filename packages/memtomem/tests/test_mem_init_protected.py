@@ -145,6 +145,66 @@ def test_project_below_a_protected_directory(
     assert _load().indexing.read_only_memory_dirs == [Path(WORK)]
 
 
+@pytest.mark.parametrize(
+    ("also", "reason"),
+    [
+        (None, "tier_protected"),
+        ("broken marker", "entry_files_blocked"),
+        ("ignored marker", "entry_files_overruled"),
+    ],
+)
+def test_entry_files_setup_is_refused_before_it_writes(
+    home: Path, project: Path, also: str | None, reason: str
+) -> None:
+    """Both forms name the same reason, also when the setup itself cannot work either."""
+    _save(home, {"read_only_memory_dirs": ["~/work"]})
+    if also == "ignored marker":
+        (project / ".gitignore").write_text(".memtomem/shared-memory.json\n", encoding="utf-8")
+    if also == "broken marker":
+        marker = project / ".memtomem" / "shared-memory.json"
+        marker.parent.mkdir()
+        marker.write_text("{", encoding="utf-8")
+    before = _tree(home)
+    dry = _mm("project_shared", "--entry-files", "--dry-run", "--json")
+    run = _mm("project_shared", "--entry-files")
+    assert _tree(home) == before
+    refusal = json.loads(dry.stdout)["refusal"]
+    assert refusal["reason"] == reason
+    assert run.exit_code == 1
+    assert f"Error: {refusal['message']}" in run.stderr
+
+
+@pytest.mark.parametrize("arrives", ["newer marker", "ignore rule"])
+def test_entry_files_setup_reads_again_before_it_writes(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch, arrives: str
+) -> None:
+    """Another process can change the setup after the command's first look at it."""
+    marker = project / ".memtomem" / "shared-memory.json"
+    newer = '{"layout": "entry-files", "version": 2}'
+    check = mem_cmd._check_registration
+
+    def meanwhile(tier_dir: Path) -> tuple[bool, str | None]:
+        if arrives == "newer marker":
+            marker.parent.mkdir()
+            marker.write_text(newer, encoding="utf-8")
+        else:
+            (project / ".gitignore").write_text(".memtomem/\n", encoding="utf-8")
+        return check(tier_dir)
+
+    _save(home, {})
+    monkeypatch.setattr(mem_cmd, "_check_registration", meanwhile)
+    run = _mm("project_shared", "--entry-files")
+    assert run.exit_code == 1, run.output
+    if arrives == "newer marker":
+        assert marker.read_text(encoding="utf-8") == newer
+    else:
+        assert not marker.exists() and "the setup was not written" in run.stderr
+    assert not (project / ".gitattributes").exists()
+    assert not is_project_tier_registered(
+        project / ".memtomem" / "memories", _load().indexing.project_memory_dirs
+    )
+
+
 def test_protected_directory_inside_the_tier(home: Path, project: Path, scope: str) -> None:
     inside = project / ".memtomem" / TIERS[scope] / "frozen"
     _save(home, {"read_only_memory_dirs": [str(inside)]})

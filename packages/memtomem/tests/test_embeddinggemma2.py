@@ -190,6 +190,19 @@ def test_offline_never_goes_online(tmp_path, pins, hub, monkeypatch) -> None:
     assert hub == [True]
 
 
+@pytest.mark.parametrize("cached", ["nothing", "one file short"])
+def test_an_offline_miss_names_the_repository_and_no_path(
+    tmp_path, pins, hub, monkeypatch, cached
+) -> None:
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    if cached != "nothing":
+        _write(_snapshot_dir(tmp_path), {k: v for k, v in pins.items() if k != _FILES[0]})
+    with pytest.raises(FileNotFoundError, match=eg.EMBEDDINGGEMMA2_MODEL) as missed:
+        eg.embeddinggemma2_snapshot(tmp_path)
+    assert "HF_HUB_OFFLINE is set" in str(missed.value)
+    assert str(tmp_path) not in str(missed.value)
+
+
 def test_a_directory_in_place_of_a_file_is_not_downloaded_again(tmp_path, pins, hub) -> None:
     _write(_snapshot_dir(tmp_path), {k: v for k, v in pins.items() if k != _FILES[0]})
     (_snapshot_dir(tmp_path) / _FILES[0]).mkdir(parents=True)

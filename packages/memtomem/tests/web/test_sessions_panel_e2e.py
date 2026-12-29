@@ -21,6 +21,7 @@ from contextlib import contextmanager
 
 import pytest
 
+from .conftest import goto_after_i18n_init
 from .test_ui_smoke_matrix import _api_payload
 
 pytestmark = pytest.mark.browser
@@ -101,7 +102,7 @@ def _install_stubs(page) -> None:
 
 
 def _open_sessions_panel(page, base_url: str) -> None:
-    page.goto(base_url, wait_until="domcontentloaded")
+    goto_after_i18n_init(page, base_url, lang="en")
     page.wait_for_selector(".tab-nav .tab-btn", timeout=5_000)
     page.locator('.tab-btn[data-tab="settings"]').click()
     nav = page.locator('#tab-settings .settings-nav-btn[data-section="harness-sessions"]')

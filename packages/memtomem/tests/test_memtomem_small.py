@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,10 +148,9 @@ def test_exactly_the_two_shipped_files_are_pinned() -> None:
     assert tuple(small.MEMTOMEM_SMALL_SHA256) == _FILES
 
 
-def test_no_directory_and_no_repository_says_what_to_do(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(small, "MEMTOMEM_SMALL_HUB_REPO", None)
-    with pytest.raises(ValueError, match="embedding.onnx_artifact_path to a local directory"):
-        small.memtomem_small_snapshot("")
+def test_the_download_is_pinned_to_a_commit() -> None:
+    assert small.MEMTOMEM_SMALL_HUB_REPO == "memtomem/memtomem-embed-small"
+    assert re.fullmatch(r"[0-9a-f]{40}", small.MEMTOMEM_SMALL_HUB_REVISION)
 
 
 @pytest.mark.parametrize("name", _FILES)
@@ -176,10 +176,9 @@ def test_a_pipe_in_place_of_a_file_is_not_opened(model_dir: Path, monkeypatch) -
         small.memtomem_small_snapshot(str(model_dir))
 
 
-def test_a_decided_repository_is_downloaded_and_checked(
+def test_without_a_directory_the_files_are_downloaded_and_checked(
     model_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The two constants are all that hosting needs."""
     import huggingface_hub
 
     calls: list[bool] = []
@@ -205,20 +204,39 @@ def test_a_decided_repository_is_downloaded_and_checked(
         small.memtomem_small_snapshot("")
 
 
+@pytest.mark.parametrize("failure", [OSError, FileNotFoundError, ValueError, ImportError])
+async def test_a_failed_download_says_what_to_do_and_shows_no_path(
+    tmp_path, monkeypatch, failure: type[Exception]
+) -> None:
+    def fail(*_: Any) -> Path:
+        raise failure(f"{tmp_path}/models--x/snapshots/y/tokenizer.json")
+
+    monkeypatch.setenv("MEMTOMEM_FASTEMBED_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(profiles, "pinned_snapshot", fail)
+    monkeypatch.setattr("onnxruntime.__version__", "1.24.4")
+    with pytest.raises(ValueError, match="embedding.onnx_artifact_path") as refused:
+        profiles.resolve_tokenizer(small.MEMTOMEM_SMALL_TOKENIZER)
+    assert failure.__name__ in str(refused.value) and str(tmp_path) not in str(refused.value)
+    assert type(refused.value.__cause__) is failure
+
+    embedder = _embedder("")
+    with pytest.raises(EmbeddingError) as unloaded:
+        await embedder.embed_query("alpha")
+    assert unloaded.value.public_message == embedder._load_error == str(refused.value)
+    await embedder.close()
+
+
 def test_readiness_looks_where_the_loader_does(model_dir, tmp_path, monkeypatch) -> None:
     def present(artifact: Path | str = "") -> bool:
         return readiness.model_snapshot_present(tmp_path, _NAME, str(artifact))
 
-    monkeypatch.setattr(small, "MEMTOMEM_SMALL_HUB_REPO", None)
     assert present(model_dir)
-    assert not present()
     for name in _FILES:
         data = (model_dir / name).read_bytes()
         (model_dir / name).unlink()
         assert not present(model_dir)
         (model_dir / name).write_bytes(data)
 
-    monkeypatch.setattr(small, "MEMTOMEM_SMALL_HUB_REPO", "example/repo")
     monkeypatch.setattr(readiness, "MEMTOMEM_SMALL_HUB_REPO", "example/repo")
     monkeypatch.setattr(readiness, "MEMTOMEM_SMALL_HUB_REVISION", "abc")
     assert not present()
@@ -227,7 +245,7 @@ def test_readiness_looks_where_the_loader_does(model_dir, tmp_path, monkeypatch)
     for name in _FILES:
         (snapshot / name).write_bytes(b"")
     assert present()
-    # A configured directory is what loads, published or not.
+    # A configured directory is what loads, whatever the cache holds.
     assert not present(tmp_path / "elsewhere")
 
 
@@ -246,6 +264,28 @@ def test_the_readiness_route_reads_the_configured_directory(model_dir, complete:
     )
     assert component.cache_present is complete
     assert component.state == "loading"  # Never "downloading": it is local either way.
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_the_readiness_route_reports_a_download(tmp_path, monkeypatch, cached: bool) -> None:
+    from memtomem.web.routes.system import _component_for
+
+    monkeypatch.setenv("MEMTOMEM_FASTEMBED_CACHE", str(tmp_path))
+    if cached:
+        repo = "models--" + small.MEMTOMEM_SMALL_HUB_REPO.replace("/", "--")
+        snapshot = tmp_path / repo / "snapshots" / small.MEMTOMEM_SMALL_HUB_REVISION
+        snapshot.mkdir(parents=True)
+        for name in _FILES:
+            (snapshot / name).write_bytes(b"")
+    component = _component_for(
+        provider="onnx",
+        model=_NAME,
+        holder=SimpleNamespace(_model=None, _loading=True, _load_error=None),
+        enabled=True,
+        artifact_path="",
+    )
+    assert component.cache_present is cached
+    assert component.state == ("loading" if cached else "downloading")
 
 
 # -- chunk budget ------------------------------------------------------------
@@ -275,12 +315,19 @@ def test_chunks_are_budgeted_with_its_own_tokenizer(model_dir: Path) -> None:
         validate_budget_configuration(config)
 
 
-def test_startup_without_a_directory_stops_with_the_remedy() -> None:
+def test_startup_without_a_directory_asks_for_the_published_files(
+    model_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from memtomem.chunking.bounded import validate_budget_configuration
 
-    config = _full()  # Loads, so that ``mm config`` can still show and fix it.
-    with pytest.raises(ValueError, match="embedding.onnx_artifact_path"):
-        validate_budget_configuration(config)
+    asked: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        profiles,
+        "pinned_snapshot",
+        lambda repo, revision, pins, cache: asked.append((repo, revision)) or model_dir,
+    )
+    validate_budget_configuration(_full())
+    assert set(asked) == {(small.MEMTOMEM_SMALL_HUB_REPO, small.MEMTOMEM_SMALL_HUB_REVISION)}
 
 
 def test_a_foreign_tokenizer_or_prefix_is_refused(model_dir: Path) -> None:
@@ -290,12 +337,12 @@ def test_a_foreign_tokenizer_or_prefix_is_refused(model_dir: Path) -> None:
         _full(str(model_dir), chunk_input_prefix="")
 
 
-def test_init_checks_the_directory(model_dir: Path) -> None:
+def test_init_checks_the_directory_and_downloads_nothing(model_dir: Path, monkeypatch) -> None:
     from memtomem.cli.init_cmd import _validate_runtime_embedding_and_budget
 
+    monkeypatch.setattr(profiles, "pinned_snapshot", lambda *_: pytest.fail("downloaded"))
     _validate_runtime_embedding_and_budget(_full(str(model_dir)))
-    with pytest.raises(ValueError, match="embedding.onnx_artifact_path"):
-        _validate_runtime_embedding_and_budget(_full())
+    _validate_runtime_embedding_and_budget(_full())
     (model_dir / "model.onnx").unlink()
     with pytest.raises(ValueError, match="has no model.onnx"):
         _validate_runtime_embedding_and_budget(_full(str(model_dir)))
@@ -409,7 +456,6 @@ async def test_an_oversized_passage_is_refused_and_a_query_truncated(session, ca
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"onnx_artifact_path": ""}, "is not published for download yet"),
         ({"dimension": 768}, "dimension=384"),
         ({"max_sequence_tokens": 0}, "max_sequence_tokens=512"),
     ],

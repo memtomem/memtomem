@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -90,7 +90,7 @@ def _open_global(page) -> None:
 def test_global_section_renders_inventory_and_drift(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_global(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_global(page)
     page.wait_for_selector(".ctx-global-row", timeout=4_000)
 
@@ -117,7 +117,7 @@ def test_global_leaf_pull_opens_user_tier_modal(page, mm_web_url: str) -> None:
         "**/pull-preview**",
         lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(_PREVIEW)),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_global(page)
     page.wait_for_selector(".ctx-global-pull-btn", timeout=4_000)
 
@@ -135,7 +135,7 @@ def test_global_leaf_pull_opens_user_tier_modal(page, mm_web_url: str) -> None:
 def test_global_rows_relocalize_on_langchange_without_refetch(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     calls = _stub_global(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_global(page)
     page.wait_for_selector(".ctx-global-badge--differs", timeout=4_000)
 
@@ -164,7 +164,7 @@ def test_cold_gateway_open_flags_drift_on_nav_dot(page, mm_web_url: str) -> None
     without rendering the section body (nav-only)."""
     install_default_stubs(page)
     _stub_global(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.evaluate("() => activateTab('context-gateway')")  # lands on Overview, not Global
 
     page.wait_for_function(
@@ -232,7 +232,7 @@ def test_user_pull_from_global_refreshes_section(page, mm_web_url: str) -> None:
             route.fulfill(status=200, content_type="application/json", body=json.dumps({}))
 
     page.route("**/api/context/skills/reviewer**", _pull_handler)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_global(page)
     page.wait_for_selector(".ctx-global-pull-btn", timeout=4_000)
 
@@ -251,7 +251,7 @@ def test_user_pull_from_global_refreshes_section(page, mm_web_url: str) -> None:
 def test_global_section_a11y(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_global(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_global(page)
     page.wait_for_selector(".ctx-global-row", timeout=4_000)
 

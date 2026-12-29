@@ -71,6 +71,9 @@ guides are organized by outcome rather than by feature name.
 
 - **[Context Gateway](context-gateway.md)** — keep one Store of Skills,
   Commands, and Subagents and push it to supported AI runtimes.
+- **[Share project memory through git](team-shared-memory.md)**
+  ([한국어](team-shared-memory-ko.md)) — set a repository up so that memories
+  saved on different branches merge without a conflict.
 - **[Multi-device sync](multi-device-sync.md)** — sync markdown memories
   across your own machines with a private git repository.
 
