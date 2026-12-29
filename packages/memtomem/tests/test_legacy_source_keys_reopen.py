@@ -1390,7 +1390,10 @@ async def test_policy_parent_without_chunks_in_a_third_unicode_form(config) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("order", ["BA", "AB", "BC"])
 @pytest.mark.parametrize("force", [False, True])
-async def test_split_repeated_body_rebuilds_at_final_lines(config, order, force) -> None:
+@pytest.mark.parametrize("extract_entities", [False, True])
+async def test_split_repeated_body_rebuilds_at_final_lines(
+    config, order, force, extract_entities
+) -> None:
     comp = await _open(config)
     try:
         comp.index_engine._config.min_chunk_tokens = 0
@@ -1430,6 +1433,15 @@ async def test_split_repeated_body_rebuilds_at_final_lines(config, order, force)
             "VALUES ('fact','entity','has','wings',?,'now','1')",
             (b,),
         )
+        # A scan can find entities that regex extraction cannot reproduce.
+        comp.index_engine._config.extract_entities = extract_entities
+        db.executemany(
+            "INSERT INTO chunk_entities(chunk_id,entity_type,entity_value,confidence,position,created_at) "
+            "VALUES (?, 'person', ?, 0.85, 2, 'now')",
+            [(a, "Alice"), (b, "Bob")],
+        )
+        entity_sql = "SELECT * FROM chunk_entities ORDER BY id"
+        entities = [tuple(row) for row in db.execute(entity_sql)]
         db.commit()
         path.write_text(sections(order), encoding="utf-8")
         stats = await comp.index_engine.index_file(path, force=force)
@@ -1455,6 +1467,7 @@ async def test_split_repeated_body_rebuilds_at_final_lines(config, order, force)
             ]
             == b
         )
+        assert [tuple(row) for row in db.execute(entity_sql)] == entities
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert len(await comp.storage.bm25_search("body")) == 2
     finally:
@@ -1524,5 +1537,64 @@ async def test_incomplete_rebuild_restores_legacy_rows_and_links(config, monkeyp
         assert _chunk_id(comp, key) == original
         assert db.execute("SELECT source_id FROM chunk_links").fetchone()[0] == original
         assert _reason(comp, legacy) is None
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force", [False, True])
+async def test_split_mixed_namespaces_refuse_implicit_rebuild(config, force) -> None:
+    from memtomem.indexing.namespace_resolver import NamespaceMixedUnderForceError
+
+    comp = await _open(config)
+    try:
+        engine = comp.index_engine
+        engine._config.min_chunk_tokens = 0
+        path = _note(config, "café.md", "first")
+        other = path.with_name("other.md")
+        path.write_text("## A\n\nfirst body\n", encoding="utf-8")
+        other.write_text("## B\n\nsecond body\n", encoding="utf-8")
+        assert (await engine.index_file(path, namespace="work")).indexed_chunks == 1
+        assert (await engine.index_file(other, namespace="personal")).indexed_chunks == 1
+        key = norm_path(path)
+        legacy = _nfd(key)
+        _move_key(comp, norm_path(other), legacy)
+        path.write_text("## A\n\nfirst body\n\n## B\n\nsecond body\n", encoding="utf-8")
+        sql = "SELECT id,source_file,namespace FROM chunks ORDER BY namespace"
+        before = [tuple(row) for row in _db(comp).execute(sql)]
+        assert [(k, ns) for _, k, ns in before] == [(legacy, "personal"), (key, "work")]
+        with pytest.raises(NamespaceMixedUnderForceError, match="personal, work"):
+            await engine.index_file(path, force=force)
+        assert [tuple(row) for row in _db(comp).execute(sql)] == before
+    finally:
+        await close_components(comp)
+
+
+@pytest.mark.asyncio
+async def test_rebuild_extracts_entities_only_for_new_content(config) -> None:
+    comp = await _open(config)
+    try:
+        engine = comp.index_engine
+        engine._config.min_chunk_tokens = 0
+        engine._config.extract_entities = True
+        path = _note(config, "café.md", "first")
+        key = await _indexed(comp, path)
+        original = _chunk_id(comp, key)
+        _move_key(comp, key, _nfd(key))
+        db = _db(comp)
+        db.execute(
+            "INSERT INTO chunk_entities(chunk_id,entity_type,entity_value,created_at) "
+            "VALUES (?, 'concept', 'scan result', 'now')",
+            (original,),
+        )
+        db.commit()
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write("\n## Added\n\nWe use Python for this project.\n")
+        stats = await engine.index_file(path)
+        assert not stats.errors, stats
+        assert stats.indexed_chunks == 2
+        entities = dict(db.execute("SELECT entity_value,chunk_id FROM chunk_entities"))
+        assert entities["scan result"] == original
+        assert entities["Python"] != original
     finally:
         await close_components(comp)

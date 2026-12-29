@@ -21,6 +21,7 @@ import errno
 import os
 import stat as stat_module
 import sys
+import unicodedata
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -249,6 +250,37 @@ async def test_a_descriptor_that_cannot_be_named_reads_unbound(
 
 
 # ---- what the binding must not change ----------------------------------------------
+
+
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize("collision", [False, True])
+async def test_folded_nfd_read_without_an_inode(
+    components, engine, memory_dir, monkeypatch, collision
+):
+    nfc = memory_dir / "café.md"
+    nfd = memory_dir / unicodedata.normalize("NFD", nfc.name)
+    nfd.write_text(_A, encoding="utf-8")
+    if nfc.exists():
+        pytest.skip("volume folds Unicode forms")
+    key = norm_path(nfd)
+    assert key == str(nfc.resolve())
+    _inodeless(monkeypatch, nfd)
+    if collision:
+        nfc.write_text(_B, encoding="utf-8")
+        lstat = os.lstat
+
+        def inodeless_lstat(path, *args, **kwargs):
+            info = lstat(path, *args, **kwargs)
+            return _NoInode(info) if path == key else info
+
+        monkeypatch.setattr(os, "lstat", inodeless_lstat)
+        with pytest.raises(SourceRelinkedError):
+            await engine.index_file(nfd)
+        assert not _contents_under(components.storage, key)
+    else:
+        stats = await engine.index_file(nfd)
+        assert not stats.errors
+        assert _contents_under(components.storage, key)
 
 
 async def test_a_plain_source_is_indexed_without_inodes(

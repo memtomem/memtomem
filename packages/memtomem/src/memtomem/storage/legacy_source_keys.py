@@ -695,8 +695,8 @@ def preserve_rebuilt_chunks(db: sqlite3.Connection, ids: list[str]) -> Callable[
     """Save state for matched IDs before their DELETE cascades, under the writer lock.
 
     Stale IDs have already been deleted normally. The caller reinserts the
-    matched IDs with their final positions before calling restore. FTS, vectors
-    and extracted entities follow the ordinary indexing path.
+    matched IDs with their final positions before calling restore. Rebuild
+    FTS and vectors normally, but retain entities from earlier scans.
     """
     args = (json.dumps(ids),)
     personal = db.execute(
@@ -707,6 +707,11 @@ def preserve_rebuilt_chunks(db: sqlite3.Connection, ids: list[str]) -> Callable[
     history = db.execute(
         "SELECT id,chunk_id,action,query_hash,created_at FROM access_log "
         "WHERE chunk_id IN (SELECT value FROM json_each(?))",
+        args,
+    ).fetchall()
+    entities = db.execute(
+        "SELECT id,chunk_id,entity_type,entity_value,confidence,position,created_at "
+        "FROM chunk_entities WHERE chunk_id IN (SELECT value FROM json_each(?))",
         args,
     ).fetchall()
     relations = db.execute(
@@ -736,6 +741,11 @@ def preserve_rebuilt_chunks(db: sqlite3.Connection, ids: list[str]) -> Callable[
         db.executemany(
             "INSERT INTO access_log(id,chunk_id,action,query_hash,created_at) VALUES (?,?,?,?,?)",
             history,
+        )
+        db.executemany(
+            "INSERT INTO chunk_entities(id,chunk_id,entity_type,entity_value,confidence,position,created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            entities,
         )
         db.executemany(
             "INSERT INTO chunk_relations(source_id,target_id,relation_type,created_at) VALUES (?,?,?,?)",

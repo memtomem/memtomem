@@ -144,8 +144,14 @@ def verify_pinned_files(root: Path, pins: Mapping[str, str]) -> None:
         _verify_file(path, info.st_mtime_ns, info.st_size, expected)
 
 
-def pinned_snapshot(repo: str, revision: str, pins: Mapping[str, str], cache_dir: Path) -> Path:
-    """The pinned files of a Hub revision, from a complete cache, else downloaded."""
+def pinned_snapshot(
+    repo: str, revision: str, pins: Mapping[str, str], cache_dir: Path | None
+) -> Path:
+    """The pinned files of a Hub revision, from a complete cache, else downloaded.
+
+    ``None`` is the default cache directory. It is created only once ``huggingface_hub``
+    is known to be installed, so a directory error never hides the install guidance.
+    """
     try:
         import huggingface_hub  # noqa: F401
     except ModuleNotFoundError as exc:
@@ -155,8 +161,11 @@ def pinned_snapshot(repo: str, revision: str, pins: Mapping[str, str], cache_dir
 
         raise missing_onnx_dependency(exc.name) from exc
 
-    from memtomem.embedding.fastembed_cache import fastembed_offline
+    from memtomem.embedding.fastembed_cache import fastembed_offline, resolve_fastembed_cache_dir
     from memtomem.embedding.hub_locks import prepare_hub_locks
+
+    if cache_dir is None:
+        cache_dir = resolve_fastembed_cache_dir()
 
     def snapshot(*, local_files_only: bool) -> Path:
         from huggingface_hub import snapshot_download

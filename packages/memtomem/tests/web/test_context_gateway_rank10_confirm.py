@@ -21,7 +21,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -97,7 +97,7 @@ def test_section_sync_confirm_names_artifact_count(page, mm_web_url: str) -> Non
     """Clicking section Sync names the canonical count in the confirm dialog."""
     install_default_stubs(page)
     _stub_skills_list(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#settings-ctx-skills .ctx-sync-btn[data-type='skills']").click()
@@ -143,7 +143,7 @@ def test_section_sync_confirm_shows_impact_and_overwrite_warning(page, mm_web_ur
             ),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#settings-ctx-skills .ctx-sync-btn[data-type='skills']").click()
@@ -182,7 +182,7 @@ def _run_push_runtime_selection_flow(page, mm_web_url: str) -> None:
         ]
     )
     page.route("**/api/context/skills/sync**", lambda route: route.fulfill(json=next(replies)))
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
     push = page.locator("#settings-ctx-skills .ctx-sync-btn")
     _switch_skills_tier(page, "user")
@@ -262,7 +262,7 @@ def test_import_confirm_names_destination_and_dry_run_preview(page, mm_web_url: 
     # Registered AFTER the list stub so the more-specific /import URL wins
     # (last-route-wins); the list stub still serves the bare /skills GET.
     page.route("**/api/context/skills/import**", _import_handler)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#settings-ctx-skills .ctx-import-btn[data-type='skills']").click()
@@ -316,7 +316,7 @@ def test_import_confirm_counts_only_canonical_exists_as_already_exist(
             body=json.dumps(_IMPORT_PREVIEW_DEDUP_ONLY),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#settings-ctx-skills .ctx-import-btn[data-type='skills']").click()
@@ -342,7 +342,7 @@ def test_import_confirm_falls_back_when_preview_fails(page, mm_web_url: str) -> 
         "**/api/context/skills/import**",
         lambda r: r.fulfill(status=503, content_type="application/json", body=json.dumps({})),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#settings-ctx-skills .ctx-import-btn[data-type='skills']").click()
@@ -410,7 +410,7 @@ def test_portal_sync_confirm_names_project(page, mm_web_url: str) -> None:
             body=json.dumps({"project_root": "/fake", "runtimes": []}),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-context-gateway").click()
     # ADR-0026 D-F flip: Simple is the default and hides the section nav on the
     # Overview — switch to Advanced so the Projects nav button is clickable.
@@ -457,7 +457,7 @@ def test_section_sync_lock_timeout_skip_toasts_warning_not_success(page, mm_web_
             ),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#settings-ctx-skills .ctx-sync-btn[data-type='skills']").click()
@@ -507,7 +507,7 @@ def test_section_sync_target_conflict_skip_toasts_warning_not_success(
             ),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#settings-ctx-skills .ctx-sync-btn[data-type='skills']").click()

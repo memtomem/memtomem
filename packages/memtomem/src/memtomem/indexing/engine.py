@@ -53,7 +53,14 @@ from memtomem.indexing.differ import DiffResult, compute_diff
 from memtomem.indexing.append_attribution import AppendRegion, Attribution, attribute_append
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
-from memtomem.memory_scope import project_tier_dir, project_tier_is_relinked
+from memtomem.memory_scope import (
+    holds_retired_line,
+    keeps_entry_file,
+    project_tier_dir,
+    project_tier_is_relinked,
+    retired_entry_text,
+)
+from memtomem.shared_entry import stamp_entry_metadata
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats, stored_namespace
 from memtomem.session_provenance import chunk_context
 from memtomem.storage.base import WRITER_WAIT_S
@@ -336,7 +343,8 @@ def _check_fold_collision(source_key: str, expected: os.stat_result) -> None:
         return
     except OSError as exc:
         raise SourceRelinkedError("Cannot check folded source for a collision; retry") from exc
-    if not os.path.samestat(expected, dest):
+    # Two zero inodes on the same volume cannot establish identity.
+    if not expected.st_ino or not os.path.samestat(expected, dest):
         raise SourceRelinkedError("Folded source path names a different file; retry")
 
 
@@ -723,6 +731,7 @@ class IndexFileResult(_IndexFileBase, total=False):
     # True when the source was held instead of re-indexed because its project
     # rows would have changed scope or project root (#2923).
     scope_held: bool
+    retired_with_text: bool
     # True on the three returns after which the file's stored chunks describe
     # the content this call read: the committed write, the receipt hit, and the
     # emptied file whose rows were removed. Aggregated into
@@ -1230,6 +1239,7 @@ class IndexEngine:
             chunks_missing_vectors=missing_vectors,
             mutated=unreported_mutations or any(r.get("mutated", False) for r in file_results),
             scope_held=any(r.get("scope_held", False) for r in file_results),
+            retired_files_with_text=sum(bool(r.get("retired_with_text")) for r in file_results),
             unreported_mutations=unreported_mutations,
         )
 
@@ -1361,6 +1371,7 @@ class IndexEngine:
         exempt: bool = False,
         projection: IndexProjection | None = None,
         decision_path: Path | None = None,
+        entry_file: bool | None = None,
     ) -> list[Chunk]:
         """Chunk ``content`` exactly as indexing would, post-processing included.
 
@@ -1410,6 +1421,10 @@ class IndexEngine:
         points out of it. Left out, ``decision_path`` is taken here from
         ``file_path``, so a caller that hands over the same spelling the indexer
         was handed, with the filesystem as it was then, gets the same answer.
+
+        ``entry_file`` is what ``_index_file`` read of the repository's marker
+        (:func:`keeps_entry_file`). The receipt records that answer, so a marker
+        that changes during the pass must not give the chunks another one.
         """
         from memtomem.indexing.privacy_projection import IndexProjection
 
@@ -1421,7 +1436,17 @@ class IndexEngine:
         elif projection is None:
             _, _, _, projection = self._gate_inputs(decision_path, content)
         content = projection.content
+        if entry_file is None:
+            entry_file = keeps_entry_file(
+                decision_path, self._resolve_scope(decision_path, resolved=True)[0]
+            )
+        if entry_file and holds_retired_line(content):
+            # ADR-0051: a replaced or deleted shared memory, whatever else a merge
+            # left in the file. The caller drops its rows as for an empty file.
+            return []
         chunks = self._chunk_projected_content(file_path, content)
+        if entry_file:
+            stamp_entry_metadata(chunks, content)
         if projection.redaction_count:
             for chunk in chunks:
                 # Keep whatever retrieval text the chunker produced. On the
@@ -2342,6 +2367,7 @@ class IndexEngine:
             chunks_missing_vectors=await self._count_missing_vectors(self._unchanged_ids([result])),
             mutated=result.get("mutated", False),
             scope_held=result.get("scope_held", False),
+            retired_files_with_text=int(result.get("retired_with_text", False)),
             excluded_files=1 if result.get("excluded") else 0,
             relinked_files=1 if result.get("relinked") else 0,
             current_files=1 if result.get("current") else 0,
@@ -3369,14 +3395,17 @@ class IndexEngine:
         )
         source_key = fold_path_form(str(decision_path))
         folded = source_key != str(decision_path)
-        expected_read = stat_result if aliases or folded else None
+        # Rebuilding stored aliases requires a verifiable inode. For an NFD-only
+        # source without one, the bound read still checks the resolved path and
+        # the collision check below requires the NFC entry to be absent.
+        expected_read = stat_result if aliases or (folded and stat_result.st_ino) else None
 
         def check_read_source() -> None:
             _require_same_source(file_path, source_key, expected=expected_read)
             if folded:
                 _check_fold_collision(source_key, stat_result)
 
-        if expected_read is not None:
+        if aliases or folded:
             check_read_source()
         if not _same_resolution(decision_path, guard_path):
             raise SourceRelinkedError("Source path changed after exclusion check; retry")
@@ -3509,7 +3538,8 @@ class IndexEngine:
             alias_namespaces=alias_namespaces,
             source_key=source_key,
             resolved_roots=resolved_roots,
-            force=force,
+            # A Unicode rebuild rewrites every chunk even on a plain pass.
+            force=force or bool(aliases),
             reassign=reassign_namespaces,
             new_source_namespace=new_source_namespace,
         )
@@ -3551,6 +3581,8 @@ class IndexEngine:
         stored_scopes = self._stored_scope_rows(aliases or (source_key,), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
+        # ADR-0051, read once for the receipt, the chunks and the result.
+        entry_file = keeps_entry_file(decision_path, scope_val)
         receipt_policy = ""
         # Hash the text directly. ``digest()`` exists for structured policy
         # payloads and pushes its argument through ``json.dumps`` first, which
@@ -3574,6 +3606,11 @@ class IndexEngine:
         ):
             receipt_policy = digest(
                 {
+                    # Only for a file named like an entry file in a tier that
+                    # keeps them (ADR-0051): whether the retired line counts
+                    # there depends on the repository's marker, which is not in
+                    # the file. Every other receipt is what it was.
+                    **({"entry_files": True} if entry_file else {}),
                     "version": 2,  # Stored state pins content_hash in place of the chunk body.
                     # Code identity. Without it a receipt hit returns before
                     # ``chunk_content`` ever runs, so a chunker fix shipped in
@@ -3689,6 +3726,7 @@ class IndexEngine:
             exempt=masking_exempt,
             projection=projection,
             decision_path=decision_path,
+            entry_file=entry_file,
         )
         chunk_ms = (time.monotonic() - index_started) * 1000
 
@@ -3753,7 +3791,7 @@ class IndexEngine:
             # collapse, and refusing here would strand its rows as
             # permanently searchable content for a file with no content.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
-                if expected_read is not None:
+                if aliases or folded:
                     check_read_source()
                 if isinstance(self._storage, SqliteBackend):
                     self._storage.check_source_aliases(source_key, aliases or {})
@@ -3774,6 +3812,9 @@ class IndexEngine:
                 "errors": [],
                 "mutated": deleted > 0,
                 "current": True,
+                "retired_with_text": entry_file
+                and holds_retired_line(content)
+                and bool(retired_entry_text(content)),
             }
 
         if ns_decision.reason == "mixed_force_refused":
@@ -3781,7 +3822,7 @@ class IndexEngine:
             # absolute path goes to the log and stays out of the raised message:
             # the web complete event forwards bulk error strings verbatim.
             logger.error(
-                "Refusing forced re-index of %s: chunks span namespaces %s",
+                "Refusing full re-index of %s: chunks span namespaces %s",
                 file_path,
                 ", ".join(sorted(ns_decision.stored)),
             )
@@ -4010,7 +4051,7 @@ class IndexEngine:
             # during the embedding or the writer wait as their own refusal.
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
-            if expected_read is not None:
+            if aliases or folded:
                 check_read_source()
             if isinstance(self._storage, SqliteBackend):
                 self._storage.check_source_aliases(source_key, aliases or {})
@@ -4077,17 +4118,15 @@ class IndexEngine:
                         ]
                     else:
                         persisted_upserts = list(diff_result.to_upsert)
-                # Entities are rewritten with the chunk, inside the same
-                # transaction (#2145). Before this, ``chunk_entities`` was
-                # written only by ``mem_entity_scan``, so it was empty on a
-                # default install and decayed after a scan: an in-place chunk
-                # UPDATE leaves the old rows describing content that is gone,
-                # and a delete cascades them away with nothing to restore them.
-                # Extraction here is the regex path only — stdlib ``re``, no
-                # model, no I/O — so it is free next to the embedding call this
-                # same write already paid for.
-                if persisted_upserts:
-                    await self._extract_entities_for(persisted_upserts)
+                # Reinserted matches already have their original entities,
+                # including scan results that regex extraction would erase.
+                to_extract = (
+                    [c for c in persisted_upserts if str(c.id) not in existing_state]
+                    if aliases
+                    else persisted_upserts
+                )
+                if to_extract:
+                    await self._extract_entities_for(to_extract)
             if carried_sources:
                 await self._carry_summary_coverage(
                     file_path, new_chunks, hash_matched, persisted_upserts, carried_sources
@@ -4418,6 +4457,7 @@ class IndexEngine:
             }
             any_mutated = False
             any_scope_held = False
+            retired_with_text = 0
             all_errors: list[str] = []
             retryable_errors: list[str] = []
             blocked_paths: list[str] = []
@@ -4546,6 +4586,7 @@ class IndexEngine:
                 agg["blocked_project_shared"] += result.get("blocked_project_shared", 0)
                 any_mutated = any_mutated or result.get("mutated", False)
                 any_scope_held = any_scope_held or result.get("scope_held", False)
+                retired_with_text += bool(result.get("retired_with_text"))
                 if result.get("exempted"):
                     agg["exempted"] += 1
                     exempted_paths.append(str(fp))
@@ -4598,6 +4639,7 @@ class IndexEngine:
                 "blocked_project_shared_files": agg["blocked_project_shared"],
                 "mutated": any_mutated,
                 "scope_held": any_scope_held,
+                "retired_files_with_text": retired_with_text,
                 "namespaces_preserved_against_rules": tally.preserved_against_rules,
                 "namespaces_reassigned": tally.reassigned,
                 "namespace_moves": list(tally.summary()),

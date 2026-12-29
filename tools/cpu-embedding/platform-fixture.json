@@ -1,0 +1,727 @@
+{
+ "schema": 1,
+ "passages": [
+  {
+   "id": "ko-p00",
+   "text": "운영 데이터베이스 백업은 매일 새벽 3시에 시작하고, 끝나면 복원 시험을 한 번 한다."
+  },
+  {
+   "id": "ko-p01",
+   "text": "사무실 출입 카드를 잃어버리면 총무팀에 바로 알리고 임시 카드를 받는다. 재발급에는 이틀이 걸린다."
+  },
+  {
+   "id": "ko-p02",
+   "text": "결제 서버의 인증서는 4월 12일에 만료된다. 만료 2주 전에 새 인증서로 바꾸기로 했다."
+  },
+  {
+   "id": "ko-p03",
+   "text": "회의록은 회의가 끝난 날 안에 올리고, 결정 사항은 맨 위에 따로 적는다."
+  },
+  {
+   "id": "ko-p04",
+   "text": "신규 입사자 노트북은 첫 출근 사흘 전까지 준비한다. 메모리는 32GB 이상으로 주문한다."
+  },
+  {
+   "id": "ko-p05",
+   "text": "검색 결과가 느려진 원인은 색인 파일이 네트워크 드라이브에 있었기 때문이다. 로컬 디스크로 옮기니 해결됐다."
+  },
+  {
+   "id": "ko-p06",
+   "text": "제주 워크숍은 6월 둘째 주로 정했고 숙소는 바다 근처로 예약했다."
+  },
+  {
+   "id": "ko-p07",
+   "text": "고객 문의가 오면 한 시간 안에 첫 답변을 보낸다. 해결이 늦어지면 진행 상황을 하루에 한 번 알린다."
+  },
+  {
+   "id": "ko-p08",
+   "text": "화분은 월요일과 목요일에 물을 준다. 겨울에는 일주일에 한 번이면 충분하다."
+  },
+  {
+   "id": "ko-p09",
+   "text": "배포는 금요일 오후에 하지 않는다. 급한 수정이면 두 사람이 함께 확인하고 올린다."
+  },
+  {
+   "id": "ko-p10",
+   "text": "1월 1일 창고 점검: 온도 10도, 습도 11퍼센트, 담당 1조. 2월 8일 창고 점검: 온도 23도, 습도 40퍼센트, 담당 2조. 3월 15일 창고 점검: 온도 36도, 습도 69퍼센트, 담당 3조. 4월 22일 창고 점검: 온도 49도, 습도 18퍼센트, 담당 4조. 5월 1일 창고 점검: 온도 22도, 습도 47퍼센트, 담당 5조. 6월 8일 창고 점검: 온도 35도, 습도 76퍼센트, 담당 1조."
+  },
+  {
+   "id": "ko-p11",
+   "text": "1월 1일 버스 10번 노선 승객 11명, 지연 1분. 2월 8일 버스 23번 노선 승객 40명, 지연 2분. 3월 15일 버스 36번 노선 승객 69명, 지연 3분. 4월 22일 버스 49번 노선 승객 18명, 지연 4분. 5월 1일 버스 22번 노선 승객 47명, 지연 5분. 6월 8일 버스 35번 노선 승객 76명, 지연 1분. 7월 15일 버스 48번 노선 승객 25명, 지연 2분. 8월 22일 버스 21번 노선 승객 54명, 지연 3분. 9월 1일 버스 34번 노선 승객 83명, 지연 4분. 10월 8일 버스 47번 노선 승객 32명, 지연 5분. 11월 15일 버스 20번 노선 승객 61명, 지연 1분. 12월 22일 버스 33번 노선 승객 90명, 지연 2분. 1월 1일 버스 46번 노선 승객 39명, 지연 3분. 2월 8일 버스 19번 노선 승객 68명, 지연 4분. 3월 15일 버스 32번 노선 승객 17명, 지연 5분. 4월 22일 버스 45번 노선 승객 46명, 지연 1분. 5월 1일 버스 18번 노선 승객 75명, 지연 2분. 6월 8일 버스 31번 노선 승객 24명, 지연 3분. 7월 15일 버스 44번 노선 승객 53명, 지연 4분. 8월 22일 버스 17번 노선 승객 82명, 지연 5분. 9월 1일 버스 30번 노선 승객 31명, 지연 1분. 10월 8일 버스 43번 노선 승객 60명, 지연 2분. 11월 15일 버스 16번 노선 승객 89명, 지연 3분. 12월 22일 버스 29번 노선 승객 38명, 지연 4분. 1월 1일 버스 42번 노선 승객 67명, 지연 5분."
+  },
+  {
+   "id": "ja-p00",
+   "text": "経費の申請は毎月25日までに出してください。領収書の写真も一緒に添付します。"
+  },
+  {
+   "id": "ja-p01",
+   "text": "会議室の予約は三十分単位です。使わなくなったら必ず取り消してください。"
+  },
+  {
+   "id": "ja-p02",
+   "text": "ログの保存期間は九十日です。それより古いものは自動で圧縮して別の倉庫に移します。"
+  },
+  {
+   "id": "ja-p03",
+   "text": "新しい検索機能は来月の初めに一部の利用者だけに公開し、問題がなければ全員に広げる。"
+  },
+  {
+   "id": "ja-p04",
+   "text": "駅から事務所までは歩いて八分です。雨の日は地下道を通ると濡れません。"
+  },
+  {
+   "id": "ja-p05",
+   "text": "電話の当番は週ごとに交代します。交代は月曜日の朝九時です。"
+  },
+  {
+   "id": "ja-p06",
+   "text": "パスワードは紙に書かず、管理ツールに保存する。共有するときも同じツールを使う。"
+  },
+  {
+   "id": "ja-p07",
+   "text": "試験環境のデータは毎週日曜日に消えるので、必要なものは別の場所に写しておく。"
+  },
+  {
+   "id": "ja-p08",
+   "text": "猫の予防接種は十月に受けた。次は一年後で、同じ病院に予約する。"
+  },
+  {
+   "id": "ja-p09",
+   "text": "翻訳の確認は二人で行い、専門用語は用語集に合わせる。"
+  },
+  {
+   "id": "ja-p10",
+   "text": "1月1日の水質検査:水温10度、濁り11、担当は1班。 2月8日の水質検査:水温23度、濁り40、担当は2班。 3月15日の水質検査:水温36度、濁り69、担当は3班。 4月22日の水質検査:水温49度、濁り18、担当は4班。 5月1日の水質検査:水温22度、濁り47、担当は5班。 6月8日の水質検査:水温35度、濁り76、担当は1班。 7月15日の水質検査:水温48度、濁り25、担当は2班。"
+  },
+  {
+   "id": "ja-p11",
+   "text": "1月1日の図書館:貸出10冊、返却11冊、延滞1件。 2月8日の図書館:貸出23冊、返却40冊、延滞2件。 3月15日の図書館:貸出36冊、返却69冊、延滞3件。 4月22日の図書館:貸出49冊、返却18冊、延滞4件。 5月1日の図書館:貸出22冊、返却47冊、延滞5件。 6月8日の図書館:貸出35冊、返却76冊、延滞1件。 7月15日の図書館:貸出48冊、返却25冊、延滞2件。 8月22日の図書館:貸出21冊、返却54冊、延滞3件。 9月1日の図書館:貸出34冊、返却83冊、延滞4件。 10月8日の図書館:貸出47冊、返却32冊、延滞5件。 11月15日の図書館:貸出20冊、返却61冊、延滞1件。 12月22日の図書館:貸出33冊、返却90冊、延滞2件。 1月1日の図書館:貸出46冊、返却39冊、延滞3件。 2月8日の図書館:貸出19冊、返却68冊、延滞4件。 3月15日の図書館:貸出32冊、返却17冊、延滞5件。 4月22日の図書館:貸出45冊、返却46冊、延滞1件。 5月1日の図書館:貸出18冊、返却75冊、延滞2件。 6月8日の図書館:貸出31冊、返却24冊、延滞3件。 7月15日の図書館:貸出44冊、返却53冊、延滞4件。 8月22日の図書館:貸出17冊、返却82冊、延滞5件。 9月1日の図書館:貸出30冊、返却31冊、延滞1件。 10月8日の図書館:貸出43冊、返却60冊、延滞2件。 11月15日の図書館:貸出16冊、返却89冊、延滞3件。"
+  },
+  {
+   "id": "zh-p00",
+   "text": "仓库盘点安排在每个季度的最后一个星期五，当天不接收新的货物。"
+  },
+  {
+   "id": "zh-p01",
+   "text": "如果接口返回429，说明请求太多，应当等待一分钟后再重试。"
+  },
+  {
+   "id": "zh-p02",
+   "text": "新同事的培训一共三天，第一天介绍产品，后两天练习处理客户的问题。"
+  },
+  {
+   "id": "zh-p03",
+   "text": "打印机没有墨的时候，请到三楼的储物柜拿备用墨盒，并在表格上登记。"
+  },
+  {
+   "id": "zh-p04",
+   "text": "手机应用的崩溃是因为图片太大，占满了内存。现在上传之前会先压缩图片。"
+  },
+  {
+   "id": "zh-p05",
+   "text": "合同需要两位经理签字，扫描件保存五年。"
+  },
+  {
+   "id": "zh-p06",
+   "text": "春节期间客服只在上午工作，紧急问题请发邮件。"
+  },
+  {
+   "id": "zh-p07",
+   "text": "我们决定不使用外部的统计服务，因为用户的数据不能离开公司的服务器。"
+  },
+  {
+   "id": "zh-p08",
+   "text": "跑步计划是每周三次，每次五公里，周末休息。"
+  },
+  {
+   "id": "zh-p09",
+   "text": "旧版本的配置文件会在升级时自动转换，原来的文件会保留一份副本。"
+  },
+  {
+   "id": "zh-p10",
+   "text": "1月1日工厂巡检:机器10号,转速11,异常1次。 2月8日工厂巡检:机器23号,转速40,异常2次。 3月15日工厂巡检:机器36号,转速69,异常3次。 4月22日工厂巡检:机器49号,转速18,异常4次。 5月1日工厂巡检:机器22号,转速47,异常5次。 6月8日工厂巡检:机器35号,转速76,异常1次。 7月15日工厂巡检:机器48号,转速25,异常2次。"
+  },
+  {
+   "id": "zh-p11",
+   "text": "1月1日食堂:午餐10份,晚餐11份,剩余1份。 2月8日食堂:午餐23份,晚餐40份,剩余2份。 3月15日食堂:午餐36份,晚餐69份,剩余3份。 4月22日食堂:午餐49份,晚餐18份,剩余4份。 5月1日食堂:午餐22份,晚餐47份,剩余5份。 6月8日食堂:午餐35份,晚餐76份,剩余1份。 7月15日食堂:午餐48份,晚餐25份,剩余2份。 8月22日食堂:午餐21份,晚餐54份,剩余3份。 9月1日食堂:午餐34份,晚餐83份,剩余4份。 10月8日食堂:午餐47份,晚餐32份,剩余5份。 11月15日食堂:午餐20份,晚餐61份,剩余1份。 12月22日食堂:午餐33份,晚餐90份,剩余2份。 1月1日食堂:午餐46份,晚餐39份,剩余3份。 2月8日食堂:午餐19份,晚餐68份,剩余4份。 3月15日食堂:午餐32份,晚餐17份,剩余5份。 4月22日食堂:午餐45份,晚餐46份,剩余1份。 5月1日食堂:午餐18份,晚餐75份,剩余2份。 6月8日食堂:午餐31份,晚餐24份,剩余3份。 7月15日食堂:午餐44份,晚餐53份,剩余4份。 8月22日食堂:午餐17份,晚餐82份,剩余5份。 9月1日食堂:午餐30份,晚餐31份,剩余1份。 10月8日食堂:午餐43份,晚餐60份,剩余2份。 11月15日食堂:午餐16份,晚餐89份,剩余3份。 12月22日食堂:午餐29份,晚餐38份,剩余4份。 1月1日食堂:午餐42份,晚餐67份,剩余5份。 2月8日食堂:午餐15份,晚餐16份,剩余1份。"
+  },
+  {
+   "id": "en-p00",
+   "text": "The quarterly report is due on the tenth. Finance needs the raw numbers two days earlier."
+  },
+  {
+   "id": "en-p01",
+   "text": "We picked the smaller venue because the larger one had no wheelchair access."
+  },
+  {
+   "id": "en-p02",
+   "text": "Bread dough rests overnight in the fridge, then bakes for forty minutes at 230 degrees."
+  },
+  {
+   "id": "en-p03",
+   "text": "Customers on the old plan keep their price until they change something about the subscription."
+  },
+  {
+   "id": "en-p04",
+   "text": "The leak in the server room came from the air conditioner, not the roof. A tray now catches the water."
+  },
+  {
+   "id": "en-p05",
+   "text": "Interview feedback goes in on the same day, before anyone talks about the candidate."
+  },
+  {
+   "id": "en-p06",
+   "text": "The bike needs a new chain every three thousand kilometres. The last change was in May."
+  },
+  {
+   "id": "en-p07",
+   "text": "Support tickets about billing go to Dana's queue first, everything else is shared."
+  },
+  {
+   "id": "en-p08",
+   "text": "Our style guide asks for short sentences and no idioms, since many readers use a second language."
+  },
+  {
+   "id": "en-p09",
+   "text": "The garden sensor reports soil moisture every hour and sends an alert below twenty percent."
+  },
+  {
+   "id": "en-p10",
+   "text": "Tide log 1/1: high water at 10 past, 11 cm, observer 1. Tide log 2/8: high water at 23 past, 40 cm, observer 2. Tide log 3/15: high water at 36 past, 69 cm, observer 3. Tide log 4/22: high water at 49 past, 18 cm, observer 4. Tide log 5/1: high water at 22 past, 47 cm, observer 5. Tide log 6/8: high water at 35 past, 76 cm, observer 1. Tide log 7/15: high water at 48 past, 25 cm, observer 2. Tide log 8/22: high water at 21 past, 54 cm, observer 3. Tide log 9/1: high water at 34 past, 83 cm, observer 4."
+  },
+  {
+   "id": "en-p11",
+   "text": "Orchard row 10, 1/1: 11 kg picked, 1 crates damaged. Orchard row 23, 2/8: 40 kg picked, 2 crates damaged. Orchard row 36, 3/15: 69 kg picked, 3 crates damaged. Orchard row 49, 4/22: 18 kg picked, 4 crates damaged. Orchard row 22, 5/1: 47 kg picked, 5 crates damaged. Orchard row 35, 6/8: 76 kg picked, 1 crates damaged. Orchard row 48, 7/15: 25 kg picked, 2 crates damaged. Orchard row 21, 8/22: 54 kg picked, 3 crates damaged. Orchard row 34, 9/1: 83 kg picked, 4 crates damaged. Orchard row 47, 10/8: 32 kg picked, 5 crates damaged. Orchard row 20, 11/15: 61 kg picked, 1 crates damaged. Orchard row 33, 12/22: 90 kg picked, 2 crates damaged. Orchard row 46, 1/1: 39 kg picked, 3 crates damaged. Orchard row 19, 2/8: 68 kg picked, 4 crates damaged. Orchard row 32, 3/15: 17 kg picked, 5 crates damaged. Orchard row 45, 4/22: 46 kg picked, 1 crates damaged. Orchard row 18, 5/1: 75 kg picked, 2 crates damaged. Orchard row 31, 6/8: 24 kg picked, 3 crates damaged. Orchard row 44, 7/15: 53 kg picked, 4 crates damaged. Orchard row 17, 8/22: 82 kg picked, 5 crates damaged. Orchard row 30, 9/1: 31 kg picked, 1 crates damaged. Orchard row 43, 10/8: 60 kg picked, 2 crates damaged. Orchard row 16, 11/15: 89 kg picked, 3 crates damaged. Orchard row 29, 12/22: 38 kg picked, 4 crates damaged. Orchard row 42, 1/1: 67 kg picked, 5 crates damaged."
+  },
+  {
+   "id": "code-p00",
+   "text": "`retry_after` is in seconds, not milliseconds. Passing 5000 made the worker sleep for over an hour."
+  },
+  {
+   "id": "code-p01",
+   "text": "def chunked(items, size): yields lists of at most `size` items; the last one may be shorter."
+  },
+  {
+   "id": "code-p02",
+   "text": "SQLite raises `database is locked` when two writers overlap. Set `PRAGMA busy_timeout = 5000` on every connection."
+  },
+  {
+   "id": "code-p03",
+   "text": "fix(auth): refresh the token before it expires, because the clock of the client can be 30 seconds behind."
+  },
+  {
+   "id": "code-p04",
+   "text": "The Docker image grew to 2 GB because the build cache was copied. Add `.cache/` to `.dockerignore`."
+  },
+  {
+   "id": "code-p05",
+   "text": "`git rebase --onto main feature~3 feature` moves only the last three commits to main."
+  },
+  {
+   "id": "code-p06",
+   "text": "const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };"
+  },
+  {
+   "id": "code-p07",
+   "text": "On Windows, `open(path)` uses the local code page. Always pass `encoding=\"utf-8\"`."
+  },
+  {
+   "id": "code-p08",
+   "text": "The flaky test compared floats with `==`. It now uses `math.isclose` with a relative tolerance of 1e-9."
+  },
+  {
+   "id": "code-p09",
+   "text": "Kubernetes killed the pod with exit code 137, which means it went over its memory limit."
+  },
+  {
+   "id": "code-p10",
+   "text": "2026-01-01T01:10:00Z INFO build=11 status=ok duration_ms=1011 2026-02-08T02:23:00Z INFO build=40 status=ok duration_ms=2340 2026-03-15T03:36:00Z INFO build=69 status=ok duration_ms=3669 2026-04-22T04:49:00Z INFO build=18 status=ok duration_ms=4918 2026-05-01T05:22:00Z INFO build=47 status=ok duration_ms=2247 2026-06-08T01:35:00Z INFO build=76 status=ok duration_ms=3576"
+  },
+  {
+   "id": "code-p11",
+   "text": "GET /api/items/1011 501 11ms cache=MISS shard=1 GET /api/items/2340 502 40ms cache=MISS shard=8 GET /api/items/3669 503 69ms cache=MISS shard=15 GET /api/items/4918 504 18ms cache=MISS shard=22 GET /api/items/2247 505 47ms cache=MISS shard=1 GET /api/items/3576 501 76ms cache=MISS shard=8 GET /api/items/4825 502 25ms cache=MISS shard=15 GET /api/items/2154 503 54ms cache=MISS shard=22 GET /api/items/3483 504 83ms cache=MISS shard=1 GET /api/items/4732 505 32ms cache=MISS shard=8 GET /api/items/2061 501 61ms cache=MISS shard=15 GET /api/items/3390 502 90ms cache=MISS shard=22 GET /api/items/4639 503 39ms cache=MISS shard=1 GET /api/items/1968 504 68ms cache=MISS shard=8 GET /api/items/3217 505 17ms cache=MISS shard=15 GET /api/items/4546 501 46ms cache=MISS shard=22 GET /api/items/1875 502 75ms cache=MISS shard=1 GET /api/items/3124 503 24ms cache=MISS shard=8 GET /api/items/4453 504 53ms cache=MISS shard=15 GET /api/items/1782 505 82ms cache=MISS shard=22 GET /api/items/3031 501 31ms cache=MISS shard=1 GET /api/items/4360 502 60ms cache=MISS shard=8 GET /api/items/1689 503 89ms cache=MISS shard=15 GET /api/items/2938 504 38ms cache=MISS shard=22"
+  }
+ ],
+ "queries": [
+  {
+   "id": "ko-q00a",
+   "text": "백업은 언제 실행되나"
+  },
+  {
+   "id": "ko-q00b",
+   "text": "복원 시험은 얼마나 자주 하지"
+  },
+  {
+   "id": "ko-q01a",
+   "text": "출입 카드 분실했을 때"
+  },
+  {
+   "id": "ko-q01b",
+   "text": "카드 재발급 기간"
+  },
+  {
+   "id": "ko-q02a",
+   "text": "인증서 만료일"
+  },
+  {
+   "id": "ko-q02b",
+   "text": "결제 서버 인증서 교체 시점"
+  },
+  {
+   "id": "ko-q03a",
+   "text": "회의록 작성 규칙"
+  },
+  {
+   "id": "ko-q03b",
+   "text": "결정된 내용은 어디에 쓰나"
+  },
+  {
+   "id": "ko-q04a",
+   "text": "입사자 장비 사양"
+  },
+  {
+   "id": "ko-q04b",
+   "text": "노트북은 언제까지 준비해야 해"
+  },
+  {
+   "id": "ko-q05a",
+   "text": "검색이 왜 느렸지"
+  },
+  {
+   "id": "ko-q05b",
+   "text": "색인 위치를 옮긴 이유"
+  },
+  {
+   "id": "ko-q06a",
+   "text": "워크숍 날짜"
+  },
+  {
+   "id": "ko-q06b",
+   "text": "숙소 예약한 곳"
+  },
+  {
+   "id": "ko-q07a",
+   "text": "고객 응대 기준 시간"
+  },
+  {
+   "id": "ko-q07b",
+   "text": "처리가 늦어질 때 할 일"
+  },
+  {
+   "id": "ko-q08a",
+   "text": "화분 물 주는 요일"
+  },
+  {
+   "id": "ko-q08b",
+   "text": "겨울철 식물 관리"
+  },
+  {
+   "id": "ko-q09a",
+   "text": "금요일에 배포해도 되나"
+  },
+  {
+   "id": "ko-q09b",
+   "text": "긴급 수정 절차"
+  },
+  {
+   "id": "ko-q10a",
+   "text": "창고 온도 점검 기록"
+  },
+  {
+   "id": "ko-q10b",
+   "text": "창고 습도는 몇 퍼센트였나"
+  },
+  {
+   "id": "ko-q11a",
+   "text": "버스 노선별 승객 수"
+  },
+  {
+   "id": "ko-q11b",
+   "text": "버스 지연 기록"
+  },
+  {
+   "id": "ja-q00a",
+   "text": "経費申請の締め切り"
+  },
+  {
+   "id": "ja-q00b",
+   "text": "領収書はどうする"
+  },
+  {
+   "id": "ja-q01a",
+   "text": "会議室を予約する単位"
+  },
+  {
+   "id": "ja-q01b",
+   "text": "予約を使わないとき"
+  },
+  {
+   "id": "ja-q02a",
+   "text": "ログは何日残るか"
+  },
+  {
+   "id": "ja-q02b",
+   "text": "古いログの行き先"
+  },
+  {
+   "id": "ja-q03a",
+   "text": "検索機能の公開予定"
+  },
+  {
+   "id": "ja-q03b",
+   "text": "段階的に公開する理由"
+  },
+  {
+   "id": "ja-q04a",
+   "text": "事務所への行き方"
+  },
+  {
+   "id": "ja-q04b",
+   "text": "雨の日の道順"
+  },
+  {
+   "id": "ja-q05a",
+   "text": "当番の交代はいつ"
+  },
+  {
+   "id": "ja-q05b",
+   "text": "電話を担当する順番"
+  },
+  {
+   "id": "ja-q06a",
+   "text": "パスワードの保管方法"
+  },
+  {
+   "id": "ja-q06b",
+   "text": "パスワードを共有したい"
+  },
+  {
+   "id": "ja-q07a",
+   "text": "試験環境が初期化される曜日"
+  },
+  {
+   "id": "ja-q07b",
+   "text": "消えると困るデータの扱い"
+  },
+  {
+   "id": "ja-q08a",
+   "text": "猫のワクチン"
+  },
+  {
+   "id": "ja-q08b",
+   "text": "次の接種の予定"
+  },
+  {
+   "id": "ja-q09a",
+   "text": "訳文をチェックする人数"
+  },
+  {
+   "id": "ja-q09b",
+   "text": "専門用語のそろえ方"
+  },
+  {
+   "id": "ja-q10a",
+   "text": "水質検査の記録"
+  },
+  {
+   "id": "ja-q10b",
+   "text": "水温の測定結果"
+  },
+  {
+   "id": "ja-q11a",
+   "text": "図書館の貸出冊数"
+  },
+  {
+   "id": "ja-q11b",
+   "text": "延滞の件数"
+  },
+  {
+   "id": "zh-q00a",
+   "text": "什么时候盘点仓库"
+  },
+  {
+   "id": "zh-q00b",
+   "text": "盘点当天能收货吗"
+  },
+  {
+   "id": "zh-q01a",
+   "text": "接口请求过多怎么办"
+  },
+  {
+   "id": "zh-q01b",
+   "text": "重试之前要等多久"
+  },
+  {
+   "id": "zh-q02a",
+   "text": "新人培训多长时间"
+  },
+  {
+   "id": "zh-q02b",
+   "text": "培训第一天的内容"
+  },
+  {
+   "id": "zh-q03a",
+   "text": "备用墨盒放在哪里"
+  },
+  {
+   "id": "zh-q03b",
+   "text": "打印机没墨了"
+  },
+  {
+   "id": "zh-q04a",
+   "text": "应用为什么崩溃"
+  },
+  {
+   "id": "zh-q04b",
+   "text": "上传图片前做什么处理"
+  },
+  {
+   "id": "zh-q05a",
+   "text": "合同由谁签字"
+  },
+  {
+   "id": "zh-q05b",
+   "text": "合同扫描件保存年限"
+  },
+  {
+   "id": "zh-q06a",
+   "text": "春节客服时间"
+  },
+  {
+   "id": "zh-q06b",
+   "text": "假期遇到紧急问题"
+  },
+  {
+   "id": "zh-q07a",
+   "text": "为什么不用外部统计服务"
+  },
+  {
+   "id": "zh-q07b",
+   "text": "用户数据可以传到外面吗"
+  },
+  {
+   "id": "zh-q08a",
+   "text": "每周跑几次步"
+  },
+  {
+   "id": "zh-q08b",
+   "text": "跑步的距离"
+  },
+  {
+   "id": "zh-q09a",
+   "text": "升级后旧配置怎么处理"
+  },
+  {
+   "id": "zh-q09b",
+   "text": "原来的配置文件还在吗"
+  },
+  {
+   "id": "zh-q10a",
+   "text": "工厂机器巡检记录"
+  },
+  {
+   "id": "zh-q10b",
+   "text": "机器转速是多少"
+  },
+  {
+   "id": "zh-q11a",
+   "text": "食堂每天的午餐数量"
+  },
+  {
+   "id": "zh-q11b",
+   "text": "食堂剩余多少份"
+  },
+  {
+   "id": "en-q00a",
+   "text": "When is the quarterly report due"
+  },
+  {
+   "id": "en-q00b",
+   "text": "deadline for sending numbers to finance"
+  },
+  {
+   "id": "en-q01a",
+   "text": "why did we choose that venue"
+  },
+  {
+   "id": "en-q01b",
+   "text": "accessible meeting place"
+  },
+  {
+   "id": "en-q02a",
+   "text": "how long to bake the bread"
+  },
+  {
+   "id": "en-q02b",
+   "text": "resting time for the dough"
+  },
+  {
+   "id": "en-q03a",
+   "text": "do existing customers pay more"
+  },
+  {
+   "id": "en-q03b",
+   "text": "what happens to the old plan"
+  },
+  {
+   "id": "en-q04a",
+   "text": "source of the water leak"
+  },
+  {
+   "id": "en-q04b",
+   "text": "what was dripping near the servers"
+  },
+  {
+   "id": "en-q05a",
+   "text": "when to write interview notes"
+  },
+  {
+   "id": "en-q05b",
+   "text": "rules for discussing candidates"
+  },
+  {
+   "id": "en-q06a",
+   "text": "how often to replace the chain"
+  },
+  {
+   "id": "en-q06b",
+   "text": "last bicycle maintenance"
+  },
+  {
+   "id": "en-q07a",
+   "text": "who handles billing tickets"
+  },
+  {
+   "id": "en-q07b",
+   "text": "how support requests are assigned"
+  },
+  {
+   "id": "en-q08a",
+   "text": "writing style rules"
+  },
+  {
+   "id": "en-q08b",
+   "text": "why avoid idioms"
+  },
+  {
+   "id": "en-q09a",
+   "text": "soil moisture alert level"
+  },
+  {
+   "id": "en-q09b",
+   "text": "how often does the sensor report"
+  },
+  {
+   "id": "en-q10a",
+   "text": "tide measurements"
+  },
+  {
+   "id": "en-q10b",
+   "text": "height of the high water"
+  },
+  {
+   "id": "en-q11a",
+   "text": "apples picked per row"
+  },
+  {
+   "id": "en-q11b",
+   "text": "damaged crates in the orchard"
+  },
+  {
+   "id": "code-q00a",
+   "text": "worker sleeps too long after retry"
+  },
+  {
+   "id": "code-q00b",
+   "text": "unit of retry_after"
+  },
+  {
+   "id": "code-q01a",
+   "text": "split a list into batches"
+  },
+  {
+   "id": "code-q01b",
+   "text": "helper that yields chunks"
+  },
+  {
+   "id": "code-q02a",
+   "text": "fix database is locked error"
+  },
+  {
+   "id": "code-q02b",
+   "text": "sqlite two processes writing"
+  },
+  {
+   "id": "code-q03a",
+   "text": "token expires too early"
+  },
+  {
+   "id": "code-q03b",
+   "text": "clock skew in authentication"
+  },
+  {
+   "id": "code-q04a",
+   "text": "why is the docker image so large"
+  },
+  {
+   "id": "code-q04b",
+   "text": "exclude build cache from container"
+  },
+  {
+   "id": "code-q05a",
+   "text": "move last commits to another branch"
+  },
+  {
+   "id": "code-q05b",
+   "text": "rebase only some commits"
+  },
+  {
+   "id": "code-q06a",
+   "text": "javascript delay function until typing stops"
+  },
+  {
+   "id": "code-q06b",
+   "text": "debounce helper"
+  },
+  {
+   "id": "code-q07a",
+   "text": "garbled text when reading a file on windows"
+  },
+  {
+   "id": "code-q07b",
+   "text": "default file encoding"
+  },
+  {
+   "id": "code-q08a",
+   "text": "test fails randomly on float comparison"
+  },
+  {
+   "id": "code-q08b",
+   "text": "compare floating point numbers"
+  },
+  {
+   "id": "code-q09a",
+   "text": "meaning of exit code 137"
+  },
+  {
+   "id": "code-q09b",
+   "text": "pod killed out of memory"
+  },
+  {
+   "id": "code-q10a",
+   "text": "build log with durations"
+  },
+  {
+   "id": "code-q10b",
+   "text": "successful builds"
+  },
+  {
+   "id": "code-q11a",
+   "text": "http server errors on the items endpoint"
+  },
+  {
+   "id": "code-q11b",
+   "text": "cache misses per request"
+  }
+ ]
+}

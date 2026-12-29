@@ -25,7 +25,7 @@ import time
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -163,7 +163,7 @@ def _stub_portal_sync(page) -> dict:
 
 
 def _open_portal(page, mm_web_url: str) -> None:
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-context-gateway").click()
     # ADR-0026 D-F flip: Simple is the default and hides the section nav on the
     # Overview — switch to Advanced so the Projects nav button is clickable.
