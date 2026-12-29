@@ -358,19 +358,25 @@ class TestBackendInitialize:
             db.close()
 
 
-def test_source_span_migration_keeps_legacy_evidence_unknown_and_fences_old_writers(monkeypatch):
-    """#2371: upgrade never stamps a current file's evidence on an old index row."""
+@pytest.mark.parametrize(
+    ("column", "old_version"),
+    [("source_span_hash", 1), ("section_start_line", 3)],
+)
+def test_migration_keeps_legacy_evidence_unknown_and_fences_old_writers(
+    monkeypatch, column, old_version
+):
+    """Only re-indexing can establish the span hash (#2371) or section start (#3003)."""
     from memtomem.storage import sqlite_schema
 
     db = _connect_with_vec()
     try:
         _create_tables(db)
-        db.execute("ALTER TABLE chunks DROP COLUMN source_span_hash")
+        db.execute(f"ALTER TABLE chunks DROP COLUMN {column}")
         db.execute(
             "INSERT INTO chunks(id, content, content_hash, source_file, created_at, updated_at) "
             "VALUES ('old-id', 'old-body', 'hash', '/never/read.md', '2026-01-01', '2026-01-01')"
         )
-        _seed_schema_version(db, "1")
+        _seed_schema_version(db, str(old_version))
         before = db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone()
         _create_tables(db)
         after = db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone()
@@ -380,7 +386,7 @@ def test_source_span_migration_keeps_legacy_evidence_unknown_and_fences_old_writ
         _create_tables(db)  # Idempotent, still no evidence manufactured.
         assert db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone() == after
         changes = db.total_changes
-        monkeypatch.setattr(sqlite_schema, "SCHEMA_VERSION", 1)
+        monkeypatch.setattr(sqlite_schema, "SCHEMA_VERSION", old_version)
         with pytest.raises(SchemaDowngradeError):
             _create_tables(db)
         assert db.total_changes == changes

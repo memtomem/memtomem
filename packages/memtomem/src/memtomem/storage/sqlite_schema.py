@@ -113,7 +113,9 @@ _UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
 # envelope and DOES require a bump.
 # Older writers cannot maintain source_span_hash alongside line ranges (#2371),
 # and older readers cannot hide held/pending source chunks (#2498).
-SCHEMA_VERSION = 3
+# Schema 3 writers update line ranges on hash matches without moving
+# section_start_line, leaving a plausible but stale section coordinate (#3003).
+SCHEMA_VERSION = 4
 
 _SCHEMA_VERSION_KEY = "schema_version"
 SCHEMA_MIGRATED_AT_KEY = "schema_migrated_at"
