@@ -181,8 +181,12 @@ def test_a_server_is_never_shown_a_folder_that_holds_hidden_ones(bench, tmp_path
 @pytest.mark.skipif(
     sys.platform != "darwin" and not shutil.which("bwrap"), reason="needs bubblewrap"
 )
-def test_a_server_cannot_read_the_results_wherever_they_are(bench, tmp_path):
-    """tmp_path is outside HOME, the bench root and, on macOS, /tmp."""
+def test_a_server_cannot_read_the_results_wherever_they_are(bench, tmp_path, monkeypatch):
+    """HOME is hidden, and on Linux /tmp for its sockets. tmp_path may be in either, which would
+    hide the results without the rule under test."""
+    monkeypatch.setattr(bench, "SOCKET_DIRS", ())
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
     results, own = tmp_path / "results", tmp_path / "own"
     for folder in (results, own):
         folder.mkdir()
@@ -192,12 +196,32 @@ def test_a_server_cannot_read_the_results_wherever_they_are(bench, tmp_path):
     )
     assert read([results], own).stdout == b"x"
     assert read([results], results).stdout == b""
-    if sys.platform == "darwin":  # Linux hides all of /tmp, where tmp_path may be
-        assert read([], results).stdout == b"x"  # it is this rule that hides them
+    assert read([], results).stdout == b"x"  # it is this rule that hides them
 
 
-def test_the_results_cannot_hold_the_workspaces(bench, repo, monkeypatch):
-    argv = ["bench.py", "run", "--data", str(repo.dir.parent), "--out", str(bench.ROOT.parent)]
+@pytest.mark.parametrize("option", ["--data", "--out"])
+@pytest.mark.parametrize("place", ["..", ".", "python/x", "cache/tools/x", "work", "runs"])
+def test_data_and_results_stay_apart_from_the_benchs_own_folders(
+    bench, repo, monkeypatch, option, place
+):
+    paths = {"--data": repo.dir.parent, "--out": repo.dir.parent.parent / "out"}
+    paths[option] = bench.ROOT / place
+    argv = ["bench.py", "run", *(str(x) for pair in paths.items() for x in pair)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="cannot hold"):
+        bench.main()
+
+
+@pytest.mark.parametrize("option", ["--data", "--out"])
+def test_another_spelling_of_the_benchs_folder_is_refused_too(
+    bench, repo, tmp_path, monkeypatch, option
+):
+    if not (tmp_path / "DATA").exists():
+        pytest.skip("needs a file system that ignores case")
+    assert not bench.ROOT.exists()  # as before the first run
+    paths = {"--data": repo.dir.parent, "--out": tmp_path / "out"}
+    paths[option] = tmp_path / "ROOT" / "python" / "x"
+    argv = ["bench.py", "run", *(str(x) for pair in paths.items() for x in pair)]
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit, match="cannot hold"):
         bench.main()
@@ -557,6 +581,34 @@ def test_the_miner_keeps_test_settings_given_by_hand(mined, meta, by_hand):
     assert mine.test_env(again, repo.dir / "tree", box)["X"] == f"{repo.dir}/tree/x"
 
 
+def test_closed_prs_are_kept_with_their_whole_threads(mined, monkeypatch):
+    """A long thread is fetched again. The file must hold that version, not the first page."""
+    mine, repo, args = mined
+    args.closed_prs = True
+
+    def pull(number, *reviews, more=False):
+        head = {"number": number, "title": "t", "url": "u", "body": "b", "authorAssociation": ""}
+        head |= {"createdAt": "2026-11-01T00:00:00Z", "timelineItems": {"nodes": []}}
+        page = {"pageInfo": {"hasNextPage": False}, "nodes": []}
+        nodes = [
+            {"databaseId": n, "body": "r", "url": "u", "createdAt": head["createdAt"]}
+            | {"authorAssociation": "MEMBER", "comments": page}
+            for n in reviews
+        ]
+        return head | {
+            "comments": page,
+            "reviews": {"pageInfo": {"hasNextPage": more}, "nodes": nodes},
+        }
+
+    fetched = {",states:MERGED": [pull(1, 10)], ",states:CLOSED": [pull(2, 20, more=True)], "": []}
+    monkeypatch.setattr(mine, "fetch_all", lambda repo, field, fields, extra, size: fetched[extra])
+    again = {"data": {"repository": {"p0": pull(2, 20, 21)}}}
+    monkeypatch.setattr(mine, "run", lambda cmd: json.dumps(again))
+    mine.cmd_corpus(repo, args)
+    (closed,) = mine.read_jsonl(repo.work / "closed.jsonl")
+    assert [r["databaseId"] for r in closed["reviews"]["nodes"]] == [20, 21]
+
+
 @pytest.mark.parametrize("extra", [[], [8]])
 def test_a_thread_task_leaves_out_what_its_label_names(mined, monkeypatch, extra):
     mine, repo, args = mined
@@ -592,20 +644,19 @@ def test_a_repository_name_matches_in_any_case(bench):
     assert not mine.same("Textualize/rich", "Textualize/textual")
 
 
-def test_build_applies_the_cap(bench, tmp_path):
+def _build(screen, tmp_path: Path, bodies: dict[int, str | None]) -> Path:
+    """``build`` over one screenable issue per number. Returns the repository's folder."""
     from types import SimpleNamespace
 
-    screen = importlib.import_module("screen")
     folder, work = tmp_path / "demo", tmp_path / "work"
     folder.mkdir()
     work.mkdir()
     day = lambda n: f"2026-11-{n:02}T00:00:00Z"  # noqa: E731
-    numbers = range(1, 46)
     rows: dict[str, list[dict]] = {k: [] for k in ("prs", "issues", "candidates", "validated")}
     corpus = []
-    for n in numbers:
+    for n, body in bodies.items():
         said = {"databaseId": n, "createdAt": day(2), "author": {"login": "keeper"}}
-        issue = {"number": n, "title": "t", "body": "b", "createdAt": day(1)}
+        issue = {"number": n, "title": "t", "body": body, "createdAt": day(1)}
         issue |= {"comments": {"nodes": [said]}, "timelineItems": {"nodes": []}}
         rows["issues"].append(issue | {"author": {"login": "me"}})
         rows["prs"].append({"number": n + 100, "createdAt": day(5)})
@@ -619,6 +670,19 @@ def test_build_applies_the_cap(bench, tmp_path):
     screen.mine.write_jsonl(folder / "corpus.jsonl", corpus)
     repo = SimpleNamespace(name="demo", dir=folder, work=work, git_bytes=lambda *a: b"")
     screen.cmd_build(repo, None)
+    return folder
+
+
+def test_an_issue_without_a_body_is_asked_by_its_title(bench, tmp_path):
+    folder = _build(importlib.import_module("screen"), tmp_path, {1: None})
+    task = json.loads((folder / "tasks" / "demo-1.json").read_text())
+    assert task["prompt"] == "Please fix this issue in the repository.\n\nt"
+
+
+def test_build_applies_the_cap(bench, tmp_path):
+    screen = importlib.import_module("screen")
+    numbers = range(1, 46)
+    folder = _build(screen, tmp_path, dict.fromkeys(numbers, "b"))
     want = sorted(screen.capped([f"demo-{n}" for n in numbers]))
     assert len(want) == 40
     assert sorted(p.stem for p in (folder / "tasks").glob("*.json")) == want
@@ -690,6 +754,12 @@ def test_a_selection_keeps_the_environment_of_the_whole_set(bench, screening):
     rows = _screened("a", [False] * 3, [True] * 3) + _screened("b", [True], [True])
     assert screening(rows) == ["a"]
     assert bench.Repo(screening.into, "r").env_commit() == "base of b"
+
+
+def test_a_given_environment_commit_needs_no_task(repo):
+    assert repo.tasks == []
+    repo.meta["env_commit"] = "given"
+    assert repo.env_commit() == "given"
 
 
 @pytest.mark.parametrize("change", ["prompt", "patch", "records", "task gone"])
@@ -776,9 +846,11 @@ def test_a_note_missing_for_another_reason_fails_the_store(bench, tmp_path, monk
         assert not (full / ".ready").exists()  # so that the next call indexes again
 
 
-@pytest.mark.parametrize("refused", [True, False])
+@pytest.mark.parametrize(
+    ("code", "refused"), [(1, True), (1, False), (2, True), (-9, True), (137, True)]
+)
 def test_an_index_that_failed_is_not_taken_for_one_with_refusals(
-    bench, tmp_path, monkeypatch, refused
+    bench, tmp_path, monkeypatch, code, refused
 ):
     import arms
 
@@ -786,12 +858,12 @@ def test_an_index_that_failed_is_not_taken_for_one_with_refusals(
     arm = arms.MemtomemBm25()
     monkeypatch.setattr(arm, "python", lambda ctx: "python")
     monkeypatch.setattr(
-        subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, log, "")
+        subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, code, log, "")
     )
-    if refused:
+    if refused and code == 1:
         assert arm.run(None, tmp_path, "-c", "code", "index", "notes") == log
     else:
-        with pytest.raises(RuntimeError, match="disk full"):
+        with pytest.raises(RuntimeError, match="a.md" if refused else "disk full"):
             arm.run(None, tmp_path, "-c", "code", "index", "notes")
 
 

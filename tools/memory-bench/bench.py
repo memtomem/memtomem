@@ -178,8 +178,9 @@ class Repo:
         A selection of the tasks names the one of the whole set, because an older commit can
         install less than the tests of a newer one need.
         """
-        newest = max(self.tasks, key=lambda t: (t["cutoff"], t["id"]))
-        return self.meta.get("env_commit") or newest["base_sha"]
+        if given := self.meta.get("env_commit"):
+            return given
+        return max(self.tasks, key=lambda t: (t["cutoff"], t["id"]))["base_sha"]
 
     def venv(self) -> Path:
         """One test environment per repository, built from repo.json ``setup``."""
@@ -787,11 +788,20 @@ def infrastructure_failure(record: dict) -> str:
 STORE_LOCK = threading.Lock()
 
 
+def lies_in(path: Path, folder: Path) -> bool:
+    """By identity, not spelling: on macOS /tmp/MemBench can be /tmp/membench."""
+    ups = (up for up in (path, *path.parents) if up.exists())
+    return folder.exists() and any(up.samefile(folder) for up in ups)
+
+
 def cmd_run(opt) -> int:
     # git and the tests run in other folders, where a relative path would point elsewhere.
     opt.data, opt.out = opt.data.resolve(), opt.out.resolve()
-    if any(ROOT.is_relative_to(path) for path in (opt.data, opt.out)):
-        raise SystemExit(f"--data and --out are hidden from the agent and cannot hold {ROOT}")
+    # Below ROOT are folders that a server is shown, and workspaces that hiding would close.
+    ROOT.mkdir(parents=True, exist_ok=True)  # only a folder that exists can be compared
+    for path in (opt.data, opt.out):
+        if lies_in(ROOT, path) or lies_in(path, ROOT):
+            raise SystemExit(f"--data and --out cannot hold {ROOT} or lie inside it: {path}")
     names = sorted(p.parent.name for p in opt.data.glob("*/repo.json"))
     if opt.repos:
         names = [n for n in names if n in opt.repos.split(",")]
