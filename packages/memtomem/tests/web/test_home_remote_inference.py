@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -36,7 +36,7 @@ def _open_home(page, mm_web_url: str, endpoints: list[dict[str, object]]) -> Non
         "**/api/inference-endpoints",
         lambda r: _ok(r, {"endpoints": endpoints, "not_covered": NOT_COVERED}),
     )
-    page.goto(f"{mm_web_url}/#home")
+    goto_after_i18n_init(page, f"{mm_web_url}/#home", lang="en")
 
 
 def test_remote_endpoints_are_listed(page, mm_web_url: str) -> None:
@@ -75,7 +75,7 @@ def test_revisiting_home_picks_up_a_config_changed_elsewhere(page, mm_web_url: s
     payload: dict[str, object] = {"endpoints": [], "not_covered": NOT_COVERED}
     install_default_stubs(page)
     page.route("**/api/inference-endpoints", lambda r: _ok(r, payload))
-    page.goto(f"{mm_web_url}/#home")
+    goto_after_i18n_init(page, f"{mm_web_url}/#home", lang="en")
     page.wait_for_function("() => _homeInference !== null")
     block = page.locator("#home-inference-info")
     assert block.is_hidden()

@@ -19,7 +19,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -100,7 +100,7 @@ def _open_wiki(page) -> None:
 def test_wiki_section_renders_list_without_control_bar(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_wiki(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
 
     names = page.eval_on_selector_all(
@@ -116,7 +116,7 @@ def test_wiki_section_renders_list_without_control_bar(page, mm_web_url: str) ->
 def test_wiki_detail_loads_diff_and_lint_on_click(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_wiki(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
 
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
@@ -167,7 +167,7 @@ def test_wiki_override_seed_in_dev_mode(page, mm_web_url: str) -> None:
 
     page.route("**/api/wiki/**/override", _seed)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
 
@@ -211,7 +211,7 @@ def test_wiki_install_action_in_dev_mode(page, mm_web_url: str) -> None:
 
     page.route("**/api/context/skills/alpha/install**", _install)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
     page.wait_for_selector("#wiki-install-btn", timeout=5_000)
@@ -260,7 +260,7 @@ def test_wiki_force_update_confirms(page, mm_web_url: str) -> None:
 
     page.route("**/api/context/skills/alpha/update**", _update)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.evaluate("() => { window.showConfirm = async () => true; }")  # accept overwrite
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
@@ -314,7 +314,7 @@ def test_wiki_override_edit_in_dev_mode(page, mm_web_url: str) -> None:
 
     page.route("**/api/wiki/**/override**", _override)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
 
@@ -368,7 +368,7 @@ def test_wiki_override_edit_conflict_banner(page, mm_web_url: str) -> None:
 
     page.route("**/api/wiki/**/override**", _override)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
     page.wait_for_selector("#wiki-override-edit-btn", timeout=5_000)
@@ -416,7 +416,7 @@ def test_wiki_canonical_edit_in_dev_mode(page, mm_web_url: str) -> None:
 
     page.route("**/api/wiki/**/canonical**", _canonical)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
 
@@ -464,7 +464,7 @@ def test_wiki_canonical_edit_conflict_banner(page, mm_web_url: str) -> None:
 
     page.route("**/api/wiki/**/canonical**", _canonical)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
     page.wait_for_selector("#wiki-canonical-edit-btn", timeout=5_000)
@@ -533,7 +533,7 @@ def test_wiki_commit_happy_path(page, mm_web_url: str) -> None:
 
     page.route("**/api/wiki/**/commit**", _commit)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
     page.wait_for_selector("#wiki-canonical-edit-btn", timeout=5_000)
@@ -580,7 +580,7 @@ def test_wiki_commit_stale_head_refreshes(page, mm_web_url: str) -> None:
 
     page.route("**/api/wiki/**/commit**", _commit)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
     page.locator("#wiki-list .wiki-item[data-name='alpha']").click()
     page.wait_for_selector("#wiki-canonical-edit-btn", timeout=5_000)
@@ -616,7 +616,7 @@ def test_wiki_scope_chip_renders_and_localizes(page, mm_web_url: str) -> None:
     * the English default reads "Global wiki" and Korean "전역 위키"."""
     install_default_stubs(page)
     _stub_wiki(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_wiki(page)
 
     chip = page.locator("#settings-ctx-wiki .wiki-scope-chip")

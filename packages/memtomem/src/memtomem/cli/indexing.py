@@ -358,6 +358,10 @@ async def _index(
         restored=agg["namespaces_restored_from_name"],
         undecoded=agg["day_file_names_undecoded"],
     )
+    if agg["retired_files_with_text"]:
+        from memtomem.memory_scope import retired_text_note
+
+        click.echo(f"  {retired_text_note(agg['retired_files_with_text'])}")
     print_missing_vector_advisory(
         chunks_missing_vectors=agg["chunks_missing_vectors"],
         force_hint=f"mm index --force {resolved}",

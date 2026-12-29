@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 # Marks every test here as browser-dependent: the root conftest auto-skips
 # ``@pytest.mark.browser`` when Chromium/pytest-playwright is absent (the CI
@@ -149,7 +149,7 @@ def _stub_portal(page):
 
 
 def _open_portal(page, mm_web_url: str) -> None:
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-context-gateway").click()
     # ADR-0026 D-F flip: Simple is the default and hides the section nav on the
     # Overview — switch to Advanced so the Projects nav button is clickable.
@@ -254,7 +254,7 @@ def test_provider_filter_sets_deeplink_and_filters_rows(page, mm_web_url: str) -
 def test_runtime_deeplink_applies_filter_on_mount(page, mm_web_url: str) -> None:
     _stub_portal(page)
     # Land directly on a ``?runtime=claude`` URL — the filter applies on mount.
-    page.goto(f"{mm_web_url}/?runtime=claude")
+    goto_after_i18n_init(page, f"{mm_web_url}/?runtime=claude", lang="en")
     page.locator("#tabbtn-context-gateway").click()
     # ADR-0026 D-F flip: Simple is the default and hides the section nav on the
     # Overview — switch to Advanced so the Projects nav button is clickable.
