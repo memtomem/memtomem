@@ -21,7 +21,7 @@ def find_repository(start: Path) -> Repository | None:
     """The repository around *start*, or ``None`` outside a Git working tree.
 
     Raises:
-        HistoryError: when Git itself cannot be run.
+        HistoryError: when Git cannot be run, or refuses the repository.
     """
 
     def ask(*args: str) -> str | None:
@@ -29,7 +29,7 @@ def find_repository(start: Path) -> Repository | None:
             # Git ends the path with one line feed. Any other white space belongs to the name.
             return os.fsdecode(git(start, "rev-parse", *args, timeout=20)).removesuffix("\n")
         except HistoryError as exc:
-            if exc.__cause__ is not None:
+            if exc.__cause__ is not None or "safe.directory" in str(exc):
                 raise
             return None
 

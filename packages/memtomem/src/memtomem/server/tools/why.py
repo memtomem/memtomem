@@ -36,7 +36,7 @@ async def mem_why(
     looks unneeded, or choosing between approaches. It finds memories like
     mem_search and quotes up to three commits whose messages match. Works in
     any Git repository, also without memories. Read-only for memories and the
-    repository, no model call.
+    repository. The history is searched without a model.
 
     Args:
         question: A question that names the function, file, option or behaviour,
@@ -81,14 +81,17 @@ async def mem_why(
         project_context_root=_resolve_project_context_root(app, scope=scope),
         origin="mcp",
     )
-    # The repository is where the client works. A bound server was started elsewhere.
-    start = app.bound_project_root or client_cwd_of(app) or Path(os.getcwd())
+    # Where the client works comes first: binding from a linked worktree names the main
+    # checkout, whose HEAD is another branch. A client without a directory, or with one outside
+    # any repository, gets the bound project.
+    places = [client_cwd_of(app), app.bound_project_root, Path(os.getcwd())]
     answer = await asyncio.to_thread(
         service.explain,
         question,
         results,
-        start,
-        tokenizer=tokenizer,
+        *(place for place in places if place is not None),
+        # Read after the search, which can fall back to another tokenizer.
+        tokenizer=app.storage.fts_tokenizer_effective,
         hints=hints,
     )
     if output_format == "structured":

@@ -2,7 +2,8 @@
 
 The reason for a piece of code is often in the message of the commit that made it so, and
 nowhere in the tree. ``mm why`` searches the memories like ``mm search`` and then ranks the
-commit messages for the question. No model is called and nothing leaves the computer.
+commit messages for the question. That half calls no model and no network; the memories are
+searched with whatever is configured for them.
 """
 
 from __future__ import annotations
@@ -61,18 +62,17 @@ class Why:
 def explain(
     question: str,
     results: Sequence[SearchResult],
-    start: Path,
-    *,
+    *places: Path,
     tokenizer: str = "unicode61",
     hints: Iterable[str] = (),
 ) -> Why:
     """Add matching commits to search *results*. Blocks on Git and SQLite.
 
-    *start* is the directory the question is asked from.
+    *places* are the directories the question may be about; the first in a repository counts.
     """
     why = Why(question, results, hints=list(hints))
     try:
-        repo = find_repository(start)
+        repo = next((found for place in places if (found := find_repository(place))), None)
         if repo is None:
             why.hints.append("not in a Git repository, so there is no history to look through")
         else:

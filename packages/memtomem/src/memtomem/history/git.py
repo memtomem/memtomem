@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess  # nosec B404
 from pathlib import Path
 
 from memtomem.errors import Mem2MemError
+
+logger = logging.getLogger(__name__)
 
 _DROPPED_GIT_VARIABLES = (
     "GIT_DIR",
@@ -41,6 +44,14 @@ def git(root: Path, *args: str, stdin: bytes | None = None, timeout: float = 300
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise HistoryError(f"git {args[0]} could not be run ({type(exc).__name__})") from exc
     if done.returncode != 0:
-        detail = done.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise HistoryError(f"git {args[0]} failed: {detail[0] if detail else 'no message'}")
+        # Git's own message can hold paths of this computer, and the caller shows this one to
+        # an agent, so it goes to the log.
+        detail = done.stderr.decode("utf-8", "replace").strip()
+        logger.debug("git %s failed (%d): %s", args[0], done.returncode, detail)
+        if "dubious ownership" in detail:
+            raise HistoryError(
+                "Git does not trust this repository, because another user owns it "
+                "(see safe.directory in `git help config`)"
+            )
+        raise HistoryError(f"git {args[0]} failed with exit code {done.returncode}")
     return bytes(done.stdout)

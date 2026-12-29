@@ -59,12 +59,13 @@ def _spans(text: str) -> list[_Span]:
     found = sorted([*_guarded(text), *_private_keys(text), *_tokens(text)])
     found += _announced(text, found)
     merged: list[_Span] = []
-    for start, end in sorted(found):
+    # Stretched first: the rest of a wrapped token can reach into the next one.
+    for start, end in sorted((start, _wrapped_end(text, end)) for start, end in found):
         if merged and start < merged[-1][1]:
             merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
         elif end > start:
             merged.append((start, end))
-    return [(start, _wrapped_end(text, end)) for start, end in merged] if merged else merged
+    return merged
 
 
 _WRAPPED = re.compile(r"\\?\n[ \t>|]*([A-Za-z0-9+/_-]{4,200}={0,2})(?=[\s)\]\"'`.,;]|$)")
@@ -99,7 +100,7 @@ _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _WORD = re.compile(r"[A-Z]?[a-z]{3,}|(?<![A-Z])[A-Z]{4,}(?=[_=.])")
 # ``MODEL_SHA256``, ``search.top_k``, ``storage/helpers.py:471``.
 _NAME = re.compile(
-    r"[A-Z]{3,}[A-Z0-9]*(?:_[A-Z0-9]+)+|[a-z_]{3,40}[a-z0-9_]*(?:[./][a-z_][a-z0-9_]*)+(?::\d+)?"
+    r"[A-Z]{3}[A-Z0-9]*+(?:_[A-Z0-9]++)++|[a-z_]{3}[a-z0-9_]*+(?:[./][a-z_][a-z0-9_]*+)++(?::\d+)?"
     r"|[\w./-]+\.(?:py|md|js|ts)(?::\d+)?"
 )
 _SEPARATORS = "-_/+.=~%"
@@ -195,15 +196,32 @@ def _line_end(text: str, at: int) -> int:
 # ── 2. Known tokens and private keys ──────────────────────────────────
 
 _PEM = re.compile(
-    r"-*(BEGIN|END)[\s\\]+(?:[A-Z0-9]{2,12}[\s\\]+){0,3}?PRIVATE[\s\\]+KEY(?:[\s\\]+BLOCK)?-*",
+    r"(?<!-)-*+(BEGIN|END)[\s\\]++(?:[A-Z0-9]{2,12}[\s\\]++){0,3}?PRIVATE[\s\\]++KEY"
+    r"(?:[\s\\]++BLOCK)?-*+",
     re.IGNORECASE,
 )
-_PEM_LINE = re.compile(
-    r"\n(?:[ \t>|+*#-]*(?:[A-Za-z0-9+/=\\]{16,}|(?:Proc-Type|DEK-Info|Version|Comment):[^\n]*)?"
-    r"[ \t\"',\\]*(?=\n|$))"
-)
-_PEM_BODY_LINE = re.compile(r"[ \t>|+*#\"'-]*[A-Za-z0-9+/=\\]{4,}[ \t\"',\\]*")
+_PEM_BODY = re.compile(r"[A-Za-z0-9+/=\\]++")
+_PEM_FIELD = re.compile(r"(?:Proc-Type|DEK-Info|Version|Comment):")
 _MAX_PEM = 20_000
+
+
+# A key is pasted into quotes, diffs, lists and strings, which put these around its lines.
+_PEM_MARGIN = " \t>|+*#-\"',\\"
+
+
+def _key_line(line: str, least: int) -> bool:
+    """Whether a line holds only a piece of a key, or a field of its header.
+
+    Without a pattern for the margins: ``+`` and the backslash are in a key too, and a pattern
+    that may take them either way takes quadratic time on a line of them.
+    """
+    if _PEM_FIELD.match(line.lstrip(_PEM_MARGIN)):
+        return True
+    for left in (_PEM_MARGIN.replace("+", ""), _PEM_MARGIN):
+        body = line.lstrip(left).rstrip(" \t\"',")
+        if len(body) >= least and _PEM_BODY.fullmatch(body):
+            return True
+    return False
 
 
 def _private_keys(text: str) -> Iterator[_Span]:
@@ -222,13 +240,17 @@ def _private_keys(text: str) -> Iterator[_Span]:
                 done = closing.end()
             else:
                 done = _line_end(text, done)
-                while (line := _PEM_LINE.match(text, done)) and line.end() > done:
-                    done = line.end()
+                while text[done : done + 1] == "\n":
+                    end = _line_end(text, done + 1)
+                    line = text[done + 1 : end]
+                    if line.strip(_PEM_MARGIN) and not _key_line(line, 16):
+                        break
+                    done = end
         else:
             start = text.rfind("\n", 0, start) + 1
             while start:
                 above = text.rfind("\n", 0, start - 1) + 1
-                if not _PEM_BODY_LINE.fullmatch(text, above, start - 1):
+                if not _key_line(text[above : start - 1], 4):
                     break
                 start = above
         yield start, done
@@ -543,7 +565,8 @@ _NOWHERE = (1 << 62, 1 << 62)
 _HEADING = re.compile(
     "|".join((*_PASSWORD_WORDS[:7], *_PASSWORD_WORDS[11:], "token", "secret", "key"))
 )
-_RULE = re.compile(r"\n[ \t]*\|?[ \t:|-]*-[ \t:|-]*(?=\n)")
+# Possessive, and the dash looked for afterwards: backtracking in a long line took cubic time.
+_RULE = re.compile(r"\n[ \t:|-]++(?=\n)")
 
 
 def _columns(text: str, lowered: str) -> Iterator[_Span]:
@@ -551,6 +574,8 @@ def _columns(text: str, lowered: str) -> Iterator[_Span]:
     at = 0
     while rule := _RULE.search(text, at):
         at = rule.end()
+        if "-" not in rule[0]:
+            continue
         heading = lowered[lowered.rfind("\n", 0, rule.start()) + 1 : rule.start()]
         secret = [i for i, cell in enumerate(heading.split("|")) if _HEADING.search(cell)]
         while secret and text[at : at + 1] == "\n":

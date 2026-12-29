@@ -21,6 +21,7 @@ import memtomem.config as _cfg
 from memtomem.cli import _bootstrap, cli
 from memtomem.history import why
 from memtomem.history.commits import Commit, cleaned, searchable
+from memtomem.history.git import HistoryError, git
 from memtomem.history.repository import find_repository
 from memtomem.server.tool_registry import ACTIONS
 from memtomem.storage import fts_tokenizer
@@ -158,10 +159,37 @@ def test_outside_a_repository(
 
 
 @pytest.mark.parametrize(
-    "args", [(" ",), ("q", "--scope", "User"), ("q", "-n", "a,b*"), ("q", "--top-k", "0")]
+    ("args", "code", "message"),
+    [
+        ((" ",), 1, "the question is empty"),
+        (("q", "--scope", "User"), 1, "invalid --scope value 'User'"),
+        (("q", "-n", "a,b*"), 1, "invalid --namespace value 'a,b*'"),
+        (("q", "--top-k", "0"), 2, "Invalid value for '--top-k'"),
+    ],
 )
-def test_bad_arguments_fail_like_mm_search(project: Path, args: tuple[str, ...]) -> None:
-    assert mm("why", *args).exit_code in (1, 2)
+def test_bad_arguments_are_refused_by_name(
+    project: Path, args: tuple[str, ...], code: int, message: str
+) -> None:
+    result = mm("why", *args)
+    assert result.exit_code == code
+    assert message in result.output
+
+
+def test_what_git_says_about_paths_is_not_repeated(
+    home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit(project, f"Read settings before the store\n\n{REASON}")
+    # Git's own switch for its tests: every repository belongs to somebody else.
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    answer = why.explain("why are settings read before the store", [], project)
+    assert answer.history == []
+    [hint] = answer.hints
+    assert "another user owns it" in hint and str(project) not in hint
+
+    monkeypatch.delenv("GIT_TEST_ASSUME_DIFFERENT_OWNER")
+    with pytest.raises(HistoryError) as failed:
+        git(project, "rev-parse", "--verify", "no-such-revision")
+    assert "exit code" in str(failed.value) and "no-such-revision" not in str(failed.value)
 
 
 def test_a_linked_worktree_sees_its_own_history(project: Path, tmp_path: Path) -> None:
@@ -490,6 +518,18 @@ async def test_the_action_answers_from_the_clients_repository(
         await info.fn(question="settings before the store", output_format="structured")
     )
     assert REASON in data["history"][0]["text"]
+    # A client in a linked worktree is on another branch than the main checkout it bound.
+    linked = tmp_path / "linked"
+    _git(root, "worktree", "add", "-q", "-b", "other", str(linked))
+    commit(linked, "Teach the parser about the ocelot\n\nOnly this branch has it.")
+    app.bound_project_root, app.client_cwd = root, linked
+    assert "about the ocelot" in await info.fn(question="parser ocelot")
+    # Without a directory in a repository, the bound project answers.
+    app.client_cwd = tmp_path
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    text = await info.fn(question="settings before the store, parser ocelot")
+    assert REASON in text and "about the ocelot" not in text
+
     for bad in ({"question": " "}, {"question": "q", "top_k": 0}, {"question": "q", "scope": "x"}):
         assert (await info.fn(**bad)).startswith("Error: ")
     assert (await info.fn(question="q", output_format="xml")).startswith("Error: ")

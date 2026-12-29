@@ -58,7 +58,8 @@ def why(
     messages match the question. Without memories, or before mm init, it answers from the
     history alone.
 
-    Run it inside the repository. It calls no model and masks secrets.
+    Run it inside the repository. The history is searched on this computer without a model, and
+    secrets in it are masked. The memories are searched as you configured mm search.
     """
     if as_json:
         fmt = "json"
@@ -114,6 +115,8 @@ async def _why(
                 project_context_root=_resolve_project_context_root(comp, scope=effective_scope),
                 origin="cli",
             )
+            # Read again: the search can fall back to another tokenizer.
+            tokenizer = comp.storage.fts_tokenizer_effective
     # The store is closed by now: Git and a slow terminal must not hold it open.
     answer = service.explain(question, results, Path.cwd(), tokenizer=tokenizer, hints=hints)
     if fmt == "json":

@@ -238,3 +238,39 @@ def test_masking_is_linear(unit: str) -> None:
     started = time.monotonic()
     mask_secrets(unit * (200_000 // len(unit)))
     assert time.monotonic() - started < 30
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x\n" + " " * 20_000 + "-" * 20_000 + "X\ny",
+        "A" * 40_000 + "X\ny",
+        "-" * 40_000 + "!",
+        "-----BEGIN PRIVATE KEY-----\n" + "-" * 40_000 + "!",
+        "-----BEGIN PRIVATE KEY-----\n" + "\\" * 40_000 + "!",
+        "-----BEGIN PRIVATE KEY-----\n" + "\t" * 40_000 + "!",
+        "| " * 20_000 + "\n-----END PRIVATE KEY-----",
+    ],
+    ids=["rule", "name", "dashes", "key-dashes", "key-backslashes", "key-tabs", "above-a-key"],
+)
+def test_a_line_that_almost_matches_costs_no_more(text: str) -> None:
+    started = time.monotonic()
+    mask_secrets(text)
+    assert time.monotonic() - started < 10
+
+
+def test_the_rest_of_a_wrapped_token_goes_when_it_runs_into_the_next_one() -> None:
+    token = "ghp_" + "a1" * 18
+    text = f"The staging deploy token was set to: {token}\n1//0{'A1' * 10}/secret_tail done"
+    assert mask_secrets(text)[0] == f"The staging deploy token was set to: {MARK} done"
+
+
+@pytest.mark.parametrize("margin", ["", "> ", "+ ", "- ", '    "', "| ", "# "])
+def test_a_key_in_a_quote_a_diff_or_a_string_goes_whole(margin: str) -> None:
+    lines = ["-----BEGIN PRIVATE KEY-----", *_KEY_BODY.split(), "abc+/9=="]
+    whole = "\n".join(margin + line for line in [*lines, "-----END PRIVATE KEY-----"])
+    assert mask_secrets(f"Before.\n{whole}\n\nAfter.")[0].count("\n") == 3
+    # Cut at the end, and at the start.
+    for part in ("\n".join(margin + line for line in lines[:3]), whole.split("\n", 1)[1]):
+        masked = mask_secrets(f"Before.\n{part}\nAfter the key.")[0]
+        assert "MIIE" not in masked and "BKcw" not in masked and "After the key." in masked

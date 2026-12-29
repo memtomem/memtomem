@@ -37,7 +37,10 @@ What it returns is marked as quoted evidence, not as instructions.
   and merges without a pull request's description are left out. A merge commit
   that carries the description counts as that pull request.
 - **Everything behind `HEAD`.** A shallow clone answers from the part it has.
-- **No model, no network.** Git is only read.
+- **The history is searched here.** That calls no model and no network, and
+  Git is only read. Your memories are searched the way `mm search` does it, so a
+  remote embedding model, reranker or query expansion that you configured gets
+  the question.
 - **Secrets are masked** in what is shown and in what is kept.
 - **A small index.** In a project with a `.memtomem/` directory it is
   `.memtomem/history/index.db`, which Git ignores, and it grows with new
