@@ -111,6 +111,7 @@ def build_fresh_config(
     strict_overrides: bool = True,
     quiet: bool = False,
     validate_profile: bool = True,
+    _override_snapshot: _ConfigFileSnapshot | None = None,
 ) -> Mem2MemConfig:
     """Replay the canonical config load path.
 
@@ -162,6 +163,9 @@ def build_fresh_config(
     layers, so diagnostics can display invalid file settings. Construction-time
     environment validation is unchanged. Runtime readers must retain the default.
 
+    ``_override_snapshot`` is ``config.json`` as the caller already read it, for
+    one that migrates later and must compare with exactly what was loaded.
+
     In a shared daemon, a relative configured path raises
     :class:`~memtomem.config.RelativeConfigPathError` here, so every rebuild a
     running server performs (handshake, first initialization, root
@@ -173,6 +177,7 @@ def build_fresh_config(
         strict_overrides=strict_overrides,
         quiet=quiet,
         validate_profile=validate_profile,
+        _override_snapshot=_override_snapshot,
     )
     _config_module.check_relative_config_paths(cfg)
     return cfg
@@ -297,7 +302,7 @@ def _build_config(
             and not _config_module._migrate_auto_discover_once(cfg, override)
         ):
             # config.json may have changed since it was read above, so *cfg* may
-            # hold old values. Load what is there now; the next load migrates.
+            # hold old values. Load what is there now; a later load migrates.
             return _build_config(
                 strict_fragments=strict_fragments,
                 strict_overrides=strict_overrides,

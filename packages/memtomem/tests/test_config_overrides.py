@@ -2587,6 +2587,33 @@ def test_config_set_keeps_an_edit_saved_while_its_migration_waits(
     assert saved["search"]["rrf_k"] == 7
 
 
+def test_config_set_migrates_the_file_content_it_loaded(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit that is there only while the config is built must not be saved."""
+    first, passing = migration.root / "A", migration.root / "passing"
+    before = migration.write(memory_dirs=[first]).decode()
+    real_build = config_signature.build_fresh_config
+    pending = [None]
+
+    def build(**kwargs: object) -> Mem2MemConfig:
+        if not pending:
+            return real_build(**kwargs)
+        pending.pop()
+        migration.write(memory_dirs=[passing])
+        config = real_build(**kwargs)
+        write_new_revision(migration.path, before)
+        return config
+
+    monkeypatch.setattr(config_signature, "build_fresh_config", build)
+
+    result = CliRunner().invoke(cli, ["config", "set", "search.rrf_k", "7"])
+
+    assert result.exit_code == 0, result.output
+    saved = [Path(d).expanduser() for d in migration.saved()["memory_dirs"]]
+    assert saved == [first, migration.plans, migration.codex]
+
+
 def test_migration_reads_a_hidden_protection_from_the_file_it_loaded(
     migration: _Migration, monkeypatch: pytest.MonkeyPatch
 ) -> None:

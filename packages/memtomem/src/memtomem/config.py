@@ -4263,7 +4263,7 @@ def _migrate_auto_discover_once(config: Mem2MemConfig, snapshot: _ConfigFileSnap
     *snapshot* is the ``config.json`` that *config* was loaded from. Returns
     False when the file may have changed since: the result was computed from
     the old content, so neither the file nor *config* gets it, and a caller that
-    can should load again. The next load migrates (#4570).
+    can should load again. A later load migrates a file that is still there (#4570).
 
     Brand-new installs (no ``config.json`` yet) skip migration: the wizard
     is the only path that adds provider dirs there. The flag's deprecated
@@ -4377,8 +4377,8 @@ def _persist_auto_discover_migration(
     """Write the migration result to ``config.json`` atomically.
 
     ``stale``: the file is no longer the *snapshot* that *memory_dirs* was
-    computed from, or a held lock kept that from being checked. The holder may
-    have saved an edit already. The whole file is compared, because the
+    computed from, or a held lock or a failed read kept that from being checked.
+    The holder may have saved an edit already. The whole file is compared, because the
     ``embedding`` section decides which ``config.d`` values are accepted.
     ``unsaved``: the file is unchanged, but it cannot be used or the write
     failed. Both are logged and left for the next load to retry.
@@ -4399,10 +4399,17 @@ def _persist_auto_discover_migration(
     try:
         with _config_write_lock(config_path, timeout=_MIGRATION_LOCK_BUDGET_S):
             current = _read_config_under_lock(config_path)
-            if not current.exists or current.error is not None or current.data != snapshot.data:
+            if current.error is not None:
+                _log.warning(
+                    "Skipped the auto_discover migration: %s %s",
+                    config_path,
+                    current.unusable_reason(),
+                )
+                return "stale"
+            if not current.exists or current.data != snapshot.data:
                 _log.warning(
                     "Skipped the auto_discover migration: %s changed while it was running; "
-                    "will retry next config load",
+                    "a later config load retries",
                     config_path,
                 )
                 return "stale"

@@ -169,10 +169,15 @@ def config_set(key: str, value: str) -> None:
     # Inspect without writes or final profile validation: the requested edit
     # may be precisely what repairs an invalid late-selected profile.
     try:
-        # Read before the build: an edit in between then only delays the migration.
+        # One read for the build and the migration below, which checks that the
+        # file is still the one the config came from.
         snapshot = _read_config_file(_override_path(), optional=True)
         cfg = build_fresh_config(
-            migrate=False, strict_overrides=False, quiet=True, validate_profile=False
+            migrate=False,
+            strict_overrides=False,
+            quiet=True,
+            validate_profile=False,
+            _override_snapshot=snapshot,
         )
         egress_before = _EgressSnapshot.of(cfg)
         proposal = cfg.model_copy(deep=True)
