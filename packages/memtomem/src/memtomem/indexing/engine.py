@@ -2537,7 +2537,7 @@ class IndexEngine:
         force: bool = False,
         reassign: bool = False,
         new_source_namespace: str | None = None,
-        alias_namespaces: tuple[str, ...] = (),
+        aliases: Mapping[str, StoredSpelling] | None = None,
     ) -> NamespaceDecision:
         """Resolve ``file_path``'s namespace and record why (issue #2061).
 
@@ -2547,8 +2547,8 @@ class IndexEngine:
         | plain or ``force`` | one, unanimous | preserved |
         | plain or ``force`` | none, day-file name decodes | the name's namespace (ADR-0043) |
         | plain or ``force`` | none | ``new_source_namespace`` if given, else rules → auto_ns → default |
-        | plain (no force) | several | rules — only the *changed* chunks move, which is the pre-existing ADR-0032 ambiguity |
-        | ``force`` | several | refused (:class:`NamespaceMixedUnderForceError`) — force rewrites *every* row, so one namespace would swallow the rest |
+        | incremental (no force or rebuild) | several | rules — only the *changed* chunks move, which is the pre-existing ADR-0032 ambiguity |
+        | ``force`` or Unicode rebuild | several | refused (:class:`NamespaceMixedUnderForceError`) — rewriting *every* row would collapse the namespaces |
         | ``reassign`` | any | rules, deliberately overwriting what is stored |
 
         ``new_source_namespace`` is the session-inheritance slot (#2104). A
@@ -2574,13 +2574,28 @@ class IndexEngine:
         """
         if explicit_ns is not None:
             return NamespaceDecision(target=explicit_ns, reason="explicit")
+        from memtomem.storage import sqlite_helpers
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
         try:
+            # Indexing supplies the pre-read snapshot. A preview needs the same
+            # key and namespace set before a caller pins an explicit namespace.
+            if (
+                source_key is None
+                and sqlite_helpers.FOLDS_UNICODE_FORMS
+                and isinstance(self._storage, SqliteBackend)
+            ):
+                source_key = norm_path(file_path)
+                aliases = await self._storage.source_alias_snapshot(source_key)
             source = file_path if source_key is None else Path(source_key)
             stored = tuple(
                 await self._storage.namespaces_for_source(source, as_stored=source_key is not None)
             )
-            if alias_namespaces:
-                stored = tuple(sorted(set(stored).union(alias_namespaces)))
+            if aliases:
+                alias_namespaces = {
+                    row[2] for spelling in aliases.values() for row in spelling.rows
+                }
+                stored = tuple(sorted(set(stored) | alias_namespaces))
         except Exception as exc:
             raise NamespaceResolutionError(
                 f"could not read the stored namespace for {file_path}: {exc}"
@@ -2622,13 +2637,14 @@ class IndexEngine:
             )
             return NamespaceDecision(target=target, stored=stored, reason=reason)
 
-        if len(stored) > 1 and force:
+        # A Unicode rebuild rewrites every current chunk even on a plain pass.
+        if len(stored) > 1 and (force or aliases):
             return NamespaceDecision(target=ruled, stored=stored, reason="mixed_force_refused")
 
         if not stored:
             return self._unstored_namespace_decision(file_path, ruled, new_source_namespace)
 
-        # Several namespaces, no ``force``: only the changed chunks take this.
+        # An incremental pass writes only the changed chunks.
         return NamespaceDecision(target=ruled, stored=stored, reason="resolved")
 
     def _unstored_namespace_decision(
@@ -3529,17 +3545,13 @@ class IndexEngine:
         )
         from memtomem.storage.sqlite_backend import SqliteBackend
 
-        alias_namespaces = tuple(
-            row[2] for spelling in (aliases or {}).values() for row in spelling.rows
-        )
         ns_decision = await self._namespace_decision(
             decision_path,
             namespace,
-            alias_namespaces=alias_namespaces,
+            aliases=aliases,
             source_key=source_key,
             resolved_roots=resolved_roots,
-            # A Unicode rebuild rewrites every chunk even on a plain pass.
-            force=force or bool(aliases),
+            force=force,
             reassign=reassign_namespaces,
             new_source_namespace=new_source_namespace,
         )
@@ -3553,7 +3565,12 @@ class IndexEngine:
         # its scope must not take the receipt shortcut: an unchanged pass while
         # the tier was unregistered records a receipt under the new scope, and
         # reusing it would count as the clean pass that lifts the hold.
-        from memtomem.indexing.scope_guard import ScopeChange, scope_change, scope_change_detail
+        from memtomem.indexing.scope_guard import (
+            ScopeChange,
+            key_spellings,
+            scope_change,
+            scope_change_detail,
+        )
         from memtomem.storage.source_holds import SCOPE_LOST_HOLD
 
         #
@@ -3578,7 +3595,10 @@ class IndexEngine:
         _require_same_source(file_path, source_key)
         if aliases and source_key != hold_key:
             raise RetryableError("Source spelling changed during re-index. Retry the current file.")
-        stored_scopes = self._stored_scope_rows(aliases or (source_key,), db=scope_db)
+        # An unverified NFD entry can still contain project memory. Consult it
+        # for scope refusal without granting permission to hold or delete it.
+        scope_keys = [*key_spellings(source_key), *(aliases or ())]
+        stored_scopes = self._stored_scope_rows(scope_keys, db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
         # ADR-0051, read once for the receipt, the chunks and the result.
@@ -3832,18 +3852,25 @@ class IndexEngine:
             # exception type itself, which names the file in the log above.
             # Each sentence is pinned by a test. The last one is worded after
             # ``print_missing_vector_advisory``, whose remedy leads back here.
+            operation = (
+                "a forced re-index" if force else "rebuilding this file under one Unicode spelling"
+            )
             raise NamespaceMixedUnderForceError(
                 f"chunks span several namespaces "
-                f"({', '.join(sorted(ns_decision.stored))}) and a forced re-index "
+                f"({', '.join(sorted(ns_decision.stored))}) and {operation} "
                 "would put every current chunk in one namespace, so this file was "
                 "skipped. To do that on purpose, run "
                 "`mm index --force --namespace <name> <file>`, or "
                 "`mm index --reassign-namespaces <file>` to use the namespace the "
                 "current rules give. With embeddings enabled, a successful run of "
-                "either command also re-embeds the file. A forced re-index that "
-                "keeps the namespaces apart needs a separate file for each. A plain "
-                "`mm index <file>` does not restore missing vectors for chunks it "
-                "reports as unchanged."
+                "either command also re-embeds the file. "
+                + (
+                    "A forced re-index that keeps the namespaces apart needs a separate "
+                    "file for each. A plain `mm index <file>` does not restore missing "
+                    "vectors for chunks it reports as unchanged."
+                    if force
+                    else "To keep the namespaces apart, use a separate file for each."
+                )
             )
 
         # Always run hash-aware diff: ``compute_diff`` reuses existing chunk

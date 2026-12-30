@@ -14,7 +14,6 @@ they write, so the refusal reaches the caller with nothing changed.
 
 from __future__ import annotations
 
-import sys
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from pathlib import Path, PurePosixPath
 
 from memtomem._runtime_paths import _hint_quote
 from memtomem.indexing.privacy_gate import RemedySurface
+from memtomem.storage import sqlite_helpers
 from memtomem.storage.sqlite_helpers import fold_path_form
 
 PROJECT_SCOPES = frozenset({"project_shared", "project_local"})
@@ -142,7 +142,7 @@ def key_spellings(key: str) -> list[str]:
     keep their NFD key, which a lookup by the folded key does not find.
     """
     spellings = [key]
-    if sys.platform == "darwin":
+    if sqlite_helpers.FOLDS_UNICODE_FORMS:
         nfd = unicodedata.normalize("NFD", key)
         if nfd != key:
             spellings.append(nfd)

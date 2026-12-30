@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 import pytest
+from fastapi.routing import iter_route_contexts
 from httpx import ASGITransport, AsyncClient
 
 from memtomem.web.app import (
@@ -150,30 +151,16 @@ def _iter_api_routes(app):
     """Yield ``(path, methods)`` for every *mounted* route, flattening the
     router-inclusion tree.
 
-    This is the one helper that knows fastapi's route-container shape so the
-    tier/mode drift guards below don't have to. Through fastapi 0.136
-    ``app.routes`` is a flat list of ``APIRoute``s, each carrying its full
-    ``.path`` and ``.methods``. fastapi 0.137 turned ``include_router`` into a
-    tree of internal ``_IncludedRouter`` nodes whose leaves are reached via
-    ``effective_candidates()`` — included routes no longer appear as flat
-    ``APIRoute``s (FastAPI's docs now call ``router.routes`` an internal
-    detail). We duck-type both shapes and keep walking the *actual* registered
-    routes — including ``include_in_schema=False`` ones such as the ``/api``
-    catch-all — rather than the narrower OpenAPI projection (which would also
-    drop a hidden tiered route silently).
+    This is the one helper that knows how fastapi keeps its routes, so the
+    tier/mode drift guards below don't have to. Since fastapi 0.137 an included
+    router stays a node of its own in ``app.routes``, and what that node holds
+    changed again in 0.168.5. ``iter_route_contexts`` is the walk fastapi's own
+    OpenAPI builder uses. It also yields ``include_in_schema=False`` routes such
+    as the ``/api`` catch-all, which the OpenAPI document leaves out.
     """
-
-    def walk(routes):
-        for route in routes:
-            candidates = getattr(route, "effective_candidates", None)
-            if callable(candidates):  # fastapi>=0.137 _IncludedRouter node
-                yield from walk(candidates())
-                continue
-            path = getattr(route, "path", None)
-            if isinstance(path, str):
-                yield path, set(getattr(route, "methods", None) or ())
-
-    yield from walk(app.routes)
+    for route in iter_route_contexts(app.routes):
+        if isinstance(route.path, str):
+            yield route.path, set(route.methods or ())
 
 
 def _api_routes(app) -> dict[str, set[str]]:

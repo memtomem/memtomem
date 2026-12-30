@@ -13,6 +13,7 @@ import os
 import shutil
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -274,6 +275,56 @@ async def test_a_legacy_nfd_key_is_judged_and_held(
     assert not stats.errors and not stats.scope_held
     assert _hold_reason(comp, nfd_key) is None
     assert _hold_reason(comp, str(target)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize("mount", ["nfd_only", "zero_inode"])
+async def test_unverified_legacy_key_still_protects_project_scope(
+    bm25_only_components, tmp_path: Path, monkeypatch, mount
+) -> None:
+    comp, _ = bm25_only_components
+    _root, local, _shared = _project(tmp_path, "proj")
+    comp.config.indexing.project_memory_dirs = [local]
+    comp.index_engine._config.min_chunk_tokens = 0
+    target = await _indexed_note(comp, local, "café.md")
+    key = str(target)
+    legacy = unicodedata.normalize("NFD", key)
+    db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (legacy, key))
+    db.commit()
+    sql = "SELECT id,source_file,scope,project_root FROM chunks ORDER BY id"
+    before = [tuple(row) for row in db.execute(sql)]
+    assert len(before) == 2
+    assert all(row[1:3] == (legacy, "project_local") for row in before)
+
+    comp.config.indexing.project_memory_dirs = []
+    if mount == "nfd_only":
+        temporary = target.rename(local / "temporary.md")
+        target = Path(legacy)
+        temporary.rename(target)
+    target.write_text(_NOTE + "\n## Added\n\nprivate falcon addition\n", encoding="utf-8")
+    # Simulate the two mounts even on APFS, where both spellings resolve.
+    info = target.stat()
+    lstat = os.lstat
+
+    def mount_lstat(path, *args, **kwargs):
+        if path == legacy:
+            if mount == "zero_inode":
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=0)
+            return info
+        if path == key and mount == "nfd_only":
+            raise FileNotFoundError(key)
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", mount_lstat)
+    stats = await comp.index_engine.index_file(target, force=False)
+    assert _user_rows(comp) == 0
+    assert stats.errors and "no longer registered" in stats.errors[0]
+    assert [tuple(row) for row in db.execute(sql)] == before
+    # A spelling we cannot verify is evidence for refusal only.
+    assert not stats.scope_held
+    assert _hold_reason(comp, legacy) is None
 
 
 @pytest.mark.asyncio

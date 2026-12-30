@@ -1147,6 +1147,10 @@ async def test_live_reindex_preserves_identity_and_namespace_then_empties(config
         legacy = _nfd(key)
         original = _chunk_id(comp, key)
         _move_key(comp, key, legacy)
+        preview = await comp.index_engine.namespace_decision_for(path)
+        assert preview.reason == "preserved"
+        assert preview.target == "work"
+        assert await comp.index_engine.effective_namespace_for(path) == "work"
         stats = await comp.index_engine.index_file(path, force=True)
         assert not stats.errors, stats
         assert _chunk_id(comp, key) == original
@@ -1215,6 +1219,7 @@ async def test_live_reindex_rolls_back_legacy_rebuild_and_release_on_write_error
         path.write_text("## Note\n\ntwoheron lives here\n", encoding="utf-8")
 
         async def fail(*args, **kwargs):
+            assert not _keys(comp, key, legacy)
             raise ValueError("failed chunk write")
 
         monkeypatch.setattr(comp.storage, "upsert_chunks", fail)
@@ -1563,8 +1568,14 @@ async def test_split_mixed_namespaces_refuse_implicit_rebuild(config, force) -> 
         sql = "SELECT id,source_file,namespace FROM chunks ORDER BY namespace"
         before = [tuple(row) for row in _db(comp).execute(sql)]
         assert [(k, ns) for _, k, ns in before] == [(legacy, "personal"), (key, "work")]
-        with pytest.raises(NamespaceMixedUnderForceError, match="personal, work"):
+        with pytest.raises(NamespaceMixedUnderForceError, match="personal, work") as exc:
             await engine.index_file(path, force=force)
+        if not force:
+            assert "forced re-index" not in str(exc.value).lower()
+            assert "--namespace" in str(exc.value)
+        preview = await engine.namespace_decision_for(path, force=force)
+        assert preview.reason == "mixed_force_refused"
+        assert preview.stored == ("personal", "work")
         assert [tuple(row) for row in _db(comp).execute(sql)] == before
     finally:
         await close_components(comp)
@@ -1593,6 +1604,10 @@ async def test_rebuild_extracts_entities_only_for_new_content(config) -> None:
         stats = await engine.index_file(path)
         assert not stats.errors, stats
         assert stats.indexed_chunks == 2
+        rows = db.execute("SELECT id,source_file FROM chunks").fetchall()
+        assert len(rows) == 2
+        assert {row[1] for row in rows} == {key}
+        assert original in {row[0] for row in rows}
         entities = dict(db.execute("SELECT entity_value,chunk_id FROM chunk_entities"))
         assert entities["scan result"] == original
         assert entities["Python"] != original
