@@ -844,20 +844,27 @@ async def _web_remove(comp, removed, kept, **options):
         )
 
 
-def _set_embedding_mismatch(comp, monkeypatch):
-    mismatch = {"stored": {"model": "old"}, "configured": {"model": "new"}}
+def _set_embedding_mismatch(comp, monkeypatch, *, changed_while_open=False):
+    mismatch = {
+        "stored": {"model": "old"},
+        "configured": {"model": "new"},
+        "changed_while_open": changed_while_open,
+    }
     monkeypatch.setattr(type(comp.storage), "embedding_mismatch", property(lambda _: mismatch))
 
 
 @pytest.mark.parametrize("surface", ["web", "mcp"])
-async def test_embedding_mismatch_refuses_before_rewrite(pair, monkeypatch, surface):
+@pytest.mark.parametrize("changed_while_open", [False, True])
+async def test_embedding_mismatch_refuses_before_rewrite(
+    pair, monkeypatch, surface, changed_while_open
+):
     from unittest.mock import Mock
 
     from memtomem.tools import memory_writer
 
     comp, a, b, removed, kept = pair
     before = _snapshot(comp, a, b)
-    _set_embedding_mismatch(comp, monkeypatch)
+    _set_embedding_mismatch(comp, monkeypatch, changed_while_open=changed_while_open)
     rewrite = Mock(wraps=memory_writer.remove_lines)
     monkeypatch.setattr(memory_writer, "remove_lines", rewrite)
 
@@ -867,35 +874,49 @@ async def test_embedding_mismatch_refuses_before_rewrite(pair, monkeypatch, surf
         detail = response.json()["detail"]
         assert "embedding" in detail.lower() and str(a.parent) not in detail
     else:
-        result = await _remove(comp, removed.id, kept.id)
-        assert result.startswith("Error:") and "embedding" in result.lower(), result
+        detail = await _remove(comp, removed.id, kept.id)
+        assert detail.startswith("Error:") and "embedding" in detail.lower(), detail
+    assert "reset" not in detail.lower() and "apply-current" not in detail
     rewrite.assert_not_called()
     assert _snapshot(comp, a, b) == before
 
 
-@pytest.mark.parametrize("failure", ["errors", "no_work", "late_mismatch"])
+@pytest.mark.parametrize("failure", ["errors", "no_work", "late_mismatch", "withheld"])
 async def test_web_removal_rolls_back_if_the_row_survives(pair, monkeypatch, failure):
     from memtomem.models import IndexingStats
+    from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD
 
     comp, a, b, removed, kept = pair
     before = _snapshot(comp, a, b)
     index = comp.index_engine.index_file
+    row_hidden = False
 
     async def skip_rewrite_index(*args, **kwargs):
+        nonlocal row_hidden
         if failure == "late_mismatch":
             # The real indexer now refuses both the rewrite and the rollback pass.
             _set_embedding_mismatch(comp, monkeypatch)
         elif kwargs.get("written_source"):
+            if failure == "withheld":
+                await comp.storage.hold_source(a, REDACTION_BLOCKED_HOLD)
+                row_hidden = (
+                    await comp.storage.get_chunk(removed.id, exclude_withheld=True) is None
+                    and await comp.storage.get_chunk(removed.id) is not None
+                )
             errors = () if failure == "no_work" else (f"internal error at {a}",)
             return IndexingStats(0, 0, 0, 0, 0, 0.0, errors=errors)
         return await index(*args, **kwargs)
 
     monkeypatch.setattr(comp.index_engine, "index_file", skip_rewrite_index)
     response = await _web_remove(comp, removed.id, kept.id)
+    if failure == "withheld":
+        # A failed assertion inside index_file would itself trigger rollback.
+        assert row_hidden
     assert response.status_code == (500 if failure == "late_mismatch" else 409), response.text
     detail = response.json()["detail"]
     assert str(a.parent) not in detail and "internal error" not in detail
     assert ("index" if failure == "late_mismatch" else "rolled back") in detail
+    assert BODY.strip() not in detail
     assert _snapshot(comp, a, b) == before
 
 
