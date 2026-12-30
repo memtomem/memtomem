@@ -44,8 +44,9 @@ async def mem_surface(
     """For hooks: one short note that bears on a prompt or an edit, or nothing.
 
     Returns the JSON that a Claude Code hook prints. Most calls return ``{}``,
-    and so does every failure. To ask something yourself, use ``why`` or
-    ``mem_search``. Reads only, and records nothing.
+    and so does a failure, except that commits are still tried when the memories
+    cannot be searched. To ask something yourself, use ``why`` or ``mem_search``.
+    Writes nothing to the store; the server remembers what a session was shown.
 
     Args:
         event: "UserPromptSubmit" (with prompt) or "PreToolUse" (with path, old_text and new_text)
@@ -70,6 +71,7 @@ async def mem_surface(
     except Exception:  # A hook must never get in the way of the work.
         logger.warning("Looking for something to show failed", exc_info=True)
         return NOTHING
+    # Only now: while this one waited, other sessions can have pushed the record of it out.
     seen = _seen_in(session)
     note = next((note for note in notes if note.key not in seen), None)
     if note is None:
@@ -124,8 +126,7 @@ async def _for_prompt(app: AppContext, prompt: str) -> list[Note]:
     if surface is None:
         return []
     memories = await _memories(app, prompt[:1_500])
-    note = await asyncio.to_thread(surface.for_prompt, prompt, memories)
-    return [note] if note else []
+    return await asyncio.to_thread(surface.for_prompt, prompt, memories)
 
 
 async def _for_edit(app: AppContext, path: str, old_text: str, new_text: str) -> list[Note]:
@@ -147,7 +148,10 @@ async def _for_edit(app: AppContext, path: str, old_text: str, new_text: str) ->
 
 
 async def _memories(app: AppContext, query: str) -> list[tuple[str, str, str]]:
-    """The memories a search would return. It is not recorded: nobody searched."""
+    """The memories a search would return. It is not recorded: nobody searched.
+
+    A failed search counts as no memories: the history can still have something to say.
+    """
     from memtomem.errors import SearchDeadlineExceeded
     from memtomem.history.why import _heading, search_query
     from memtomem.runtime.project_context import _resolve_project_context_root
@@ -166,5 +170,8 @@ async def _memories(app: AppContext, query: str) -> list[tuple[str, str, str]]:
             deadline_ms=_SEARCH_MS,
         )
     except SearchDeadlineExceeded:
+        return []
+    except Exception:
+        logger.warning("Searching the memories failed", exc_info=True)
         return []
     return [(str(r.chunk.id), _heading(r), r.chunk.content) for r in results]
