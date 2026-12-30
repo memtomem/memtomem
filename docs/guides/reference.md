@@ -244,7 +244,7 @@ Actions marked † have no individual tool at all and are reachable only through
 | `relations` | yes | `link`, `related`, `unlink` |
 | `schedule` | yes | `schedule_delete`, `schedule_list`, `schedule_register`, `schedule_run_now` |
 | `scratch` | yes | `scratch_get`, `scratch_promote`, `scratch_set` |
-| `search` | no | `ask`, `expand`, `increment_access`†, `why` |
+| `search` | no | `ask`, `expand`, `increment_access`†, `surface`†, `why` |
 | `sessions` | yes | `project_bind`, `session_end`, `session_list`, `session_start` |
 | `tags` | yes | `auto_tag`, `tag_delete`, `tag_list`, `tag_merge`, `tag_rename` |
 | `verification` | no | `verify_code` |
