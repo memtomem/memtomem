@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
@@ -72,8 +73,7 @@ ASKED = "why does retryBudget wait for the Retry-After header of an overloaded g
 
 
 def test_a_question_about_the_code_gets_the_commit_that_explains_it(project: Path) -> None:
-    note = surface(project).for_prompt(ASKED)
-    assert note is not None
+    [note] = surface(project).for_prompt(ASKED)
     assert "Honor Retry-After in retryBudget" in note.text and "overloaded" in note.text
     assert len(note.text) <= NOTE_CHARS + 10
 
@@ -90,16 +90,16 @@ def test_a_question_about_the_code_gets_the_commit_that_explains_it(project: Pat
     ],
 )
 def test_most_prompts_get_nothing(project: Path, prompt: str) -> None:
-    assert surface(project).for_prompt(prompt) is None
+    assert surface(project).for_prompt(prompt) == []
 
 
 def test_a_memory_goes_before_a_commit_and_has_to_fit_like_one(project: Path) -> None:
     fits = ("1", "Gateway", "retryBudget waits for Retry-After, or the overloaded gateway dies.")
     other = ("2", "Colours", "The button of the window is blue because the brand is.")
-    found = surface(project).for_prompt(ASKED, [other, fits])
-    assert found is not None and found.key == "memory:1" and found.source == "memory"
-    found = surface(project).for_prompt(ASKED, [other])
-    assert found is not None and found.key.startswith("commit:")
+    memory, commit = surface(project).for_prompt(ASKED, [other, fits])
+    assert memory.key == "memory:1" and memory.source == "memory"
+    assert surface(project).for_prompt(ASKED, [other]) == [commit]
+    assert commit.key.startswith("commit:")
 
 
 LONG_QUESTION = (
@@ -109,23 +109,29 @@ LONG_QUESTION = (
 
 
 @pytest.mark.parametrize(
-    ("prompt", "paragraphs"),
+    ("prompt", "paragraphs", "limit"),
     [
         # Two words of seven are a fair share of the prompt, and too little in all.
-        (ASKED, ("retryBudget wait", "overloaded gateway")),
+        (ASKED, ("retryBudget wait", "overloaded gateway"), "_SHOWN_MASS"),
         # Three words are enough in all, and a small share of so long a prompt.
-        (LONG_QUESTION, ("retryBudget overloaded gateway", "ignored header burst")),
+        (LONG_QUESTION, ("retryBudget overloaded gateway", "ignored header burst"), "_SHOWN_SHARE"),
     ],
-    ids=["mass", "share"],
 )
 def test_a_memory_that_does_not_fit_as_shown_leaves_room_for_the_commit(
-    project: Path, prompt: str, paragraphs: tuple[str, ...]
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+    paragraphs: tuple[str, ...],
+    limit: str,
 ) -> None:
     # Each paragraph fills a note, so what is shown never holds the words of two.
     filler = "plain filler sentence about colours and shapes " * 7
     scattered = ("1", "Notes", "\n\n".join(f"{words} {filler}" for words in paragraphs))
-    found = surface(project).for_prompt(prompt, [scattered])
-    assert found is not None and found.key.startswith("commit:")
+    [note] = surface(project).for_prompt(prompt, [scattered])
+    assert note.key.startswith("commit:")
+    # The memory fits as a whole, and nothing but this limit keeps it out.
+    monkeypatch.setattr(f"memtomem.history.surface.{limit}", 0.0)
+    assert surface(project).for_prompt(prompt, [scattered])[0].key == "memory:1"
 
 
 def test_a_young_history_says_nothing_about_prompts(tmp_path: Path) -> None:
@@ -133,7 +139,7 @@ def test_a_young_history_says_nothing_about_prompts(tmp_path: Path) -> None:
     root.mkdir()
     _git(root, "init", "-q")
     _git(root, "commit", "-q", "--allow-empty", "-m", f"Honor Retry-After\n\n{REASON}")
-    assert surface(root).for_prompt(ASKED) is None
+    assert surface(root).for_prompt(ASKED) == []
 
 
 def test_an_edit_gets_the_reason_for_the_lines_it_replaces(project: Path) -> None:
@@ -258,6 +264,29 @@ async def test_a_memory_seen_before_makes_way_for_the_commit(
     assert (await action.call(**ask))["systemMessage"].startswith("memtomem: memory: ")
     assert (await action.call(**ask))["systemMessage"].startswith("memtomem: commit:")
     assert await action.call(**ask) == {}
+
+
+async def test_two_prompts_at_once_do_not_cost_the_second_its_note(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = 0
+    both = asyncio.Event()
+
+    async def memories(*_: Any) -> list[tuple[str, str, str]]:
+        nonlocal asked
+        asked += 1
+        if asked == 2:
+            both.set()
+        await both.wait()
+        return [
+            ("1", "Gateway", "retryBudget waits for Retry-After, or the gateway is overloaded.")
+        ]
+
+    monkeypatch.setattr(action.tool, "_memories", memories)
+    ask = {"event": "UserPromptSubmit", "prompt": ASKED, "session": "a"}
+    said = await asyncio.gather(action.call(**ask), action.call(**ask))
+    shown = sorted(one.get("systemMessage", "")[:17] for one in said)
+    assert shown == ["memtomem: commit:", "memtomem: memory:"]
 
 
 async def test_a_note_is_remembered_when_its_session_is_dropped_meanwhile(

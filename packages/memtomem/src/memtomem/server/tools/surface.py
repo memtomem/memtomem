@@ -56,7 +56,7 @@ async def mem_surface(
         session: Identifies the session, in which each note is shown once
     """
     kinds: dict[str, Callable[[AppContext], Awaitable[list[Note]]]] = {
-        "UserPromptSubmit": lambda app: _for_prompt(app, prompt, frozenset(_seen.get(session, ()))),
+        "UserPromptSubmit": lambda app: _for_prompt(app, prompt),
         "PreToolUse": lambda app: _for_edit(app, path, old_text, new_text),
     }
     if event not in kinds:
@@ -117,7 +117,7 @@ async def _surface(app: AppContext) -> Surface | None:
     return await asyncio.to_thread(find)
 
 
-async def _for_prompt(app: AppContext, prompt: str, seen: frozenset[str]) -> list[Note]:
+async def _for_prompt(app: AppContext, prompt: str) -> list[Note]:
     # Too short to say what it is about, or a command of the client.
     if len(prompt.strip()) < 15 or prompt.lstrip().startswith("/"):
         return []
@@ -125,8 +125,7 @@ async def _for_prompt(app: AppContext, prompt: str, seen: frozenset[str]) -> lis
     if surface is None:
         return []
     memories = await _memories(app, prompt[:1_500])
-    note = await asyncio.to_thread(surface.for_prompt, prompt, memories, seen)
-    return [note] if note else []
+    return await asyncio.to_thread(surface.for_prompt, prompt, memories)
 
 
 async def _for_edit(app: AppContext, path: str, old_text: str, new_text: str) -> list[Note]:

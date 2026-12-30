@@ -18,7 +18,7 @@ import re
 import sqlite3
 import threading
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -141,23 +141,17 @@ class Surface(_History):
     def top(self) -> Path:
         return self._repo.top
 
-    def for_prompt(
-        self,
-        prompt: str,
-        memories: Sequence[tuple[str, str, str]] = (),
-        seen: Collection[str] = (),
-    ) -> Note | None:
-        """The one note that fits *prompt*, or ``None``, which is the usual answer.
+    def for_prompt(self, prompt: str, memories: Sequence[tuple[str, str, str]] = ()) -> list[Note]:
+        """What fits *prompt*, best first: a memory, a commit, both, or usually nothing.
 
         *memories* are search results as (id, title, text). A memory goes before a commit: it
-        was written to be read again. One whose key is in *seen*, or whose excerpt does not
-        fit, makes way for the commit.
+        was written to be read again.
         """
         prompt = prompt[:_MAX_PROMPT]
         head = head_commit(self._repo.top)
         terms = self._terms(prompt)
         if head is None or len(terms) < 2:
-            return None
+            return []
 
         def read(db: sqlite3.Connection) -> list[Said]:
             words = _Words(db)
@@ -171,36 +165,27 @@ class Surface(_History):
             }
             named = bool(names_in(prompt))
 
-            def as_shown(found: Said | None) -> list[Said]:
+            fitting = []
+            for found in (
+                self._fitting_memory(memories, weights, names, named),
+                self._fitting_commit(db, prompt, weights, names, named),
+            ):
                 if found is None:
-                    return []
+                    continue
                 # A long text gathers ordinary words from all over. What is shown has to fit too.
                 shown = _short(found.title, found.text, prompt)
                 overlap = self._overlaps_with([shown], weights, names).get(0)
-                if overlap is None or overlap.mass < _SHOWN_MASS or overlap.share < _SHOWN_SHARE:
-                    return []
-                return [replace(found, title="", text=shown)]
+                if overlap and overlap.mass >= _SHOWN_MASS and overlap.share >= _SHOWN_SHARE:
+                    fitting.append(replace(found, title="", text=shown))
+            return fitting
 
-            memory = self._fitting_memory(memories, weights, names, named)
-            if memory is not None and memory.ref in seen:
-                memory = None
-            return as_shown(memory) or as_shown(
-                self._fitting_commit(db, prompt, weights, names, named)
-            )
-
-        found = self._with_index(head, read)
-        if not found:
-            return None
-        said = found[0]
-        shared = said.date  # Of a memory: the words, see ``_fitting_memory``.
-        if said.ref.startswith("memory:"):
-            return Note(said.ref, "memory", said.text, shared)
-        return Note(
-            said.ref,
-            f"{said.ref}, {said.date}",
-            said.text,
-            "it is about what you asked",
-        )
+        return [
+            # Of a memory, the date holds why it is shown, see ``_fitting_memory``.
+            Note(said.ref, "memory", said.text, said.date)
+            if said.ref.startswith("memory:")
+            else Note(said.ref, f"{said.ref}, {said.date}", said.text, "it is about what you asked")
+            for said in self._with_index(head, read)
+        ]
 
     def _fitting_memory(
         self,
