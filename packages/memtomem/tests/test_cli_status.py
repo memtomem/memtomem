@@ -914,6 +914,7 @@ Runtime context
 ---------------
 CWD:             {cwd_display}
 Project root:    (none registered for CWD)
+Keyword search:  unicode61
 User sources:    1
   - {Path("~") / ".memtomem" / "memories"}
 Project sources: 1
@@ -979,7 +980,13 @@ class TestStatusJson:
             "rerank": {"enabled": False, "provider": "fastembed"},
             "remote_endpoints": [],
         }
-        assert set(data["runtime"]) == {"cwd", "project_context_root", "project_context_source"}
+        assert set(data["runtime"]) == {
+            "cwd",
+            "project_context_root",
+            "project_context_source",
+            "keyword_tokenizer",
+        }
+        assert data["runtime"]["keyword_tokenizer"] == "unicode61"
         assert data["runtime"]["cwd"] == str(Path.cwd().resolve())
         assert data["index"]["total_chunks"] == 42
         assert data["index"]["dense_coverage"] == {
