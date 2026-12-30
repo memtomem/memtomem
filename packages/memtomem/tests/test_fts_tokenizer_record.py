@@ -657,6 +657,24 @@ class TestIdentity:
         module.__version__ = "0.27.0"
         assert fts_tokenizer.tokenizer_identity("kiwipiepy") == "kiwipiepy 0.26"
 
+    def test_the_version_is_known_before_the_instance_is_shared(self, monkeypatch) -> None:
+        """Another thread that saw the instance first would record no version."""
+        shared_before_version = []
+
+        class _Module:
+            Kiwi = _FakeKiwi
+
+            @property
+            def __version__(self) -> str:
+                shared_before_version.append(fts_tokenizer._kiwi_instance is not None)
+                return "0.26.3"
+
+        monkeypatch.setitem(sys.modules, "kiwipiepy", _Module())
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        assert fts_tokenizer.usable_tokenizer("kiwipiepy") == "kiwipiepy"
+        assert shared_before_version == [False]
+        assert fts_tokenizer.tokenizer_identity("kiwipiepy") == "kiwipiepy 0.26"
+
 
 async def test_a_writer_that_waited_for_the_lock_sees_the_other_writers_rows(
     open_store, tmp_path
