@@ -185,18 +185,25 @@ def _emit_context(event: str, context: str) -> None:
     print(json.dumps(payload, ensure_ascii=False))
 
 
-def _session_start() -> None:
+def _missing_mm() -> str:
+    """What to tell about ``mm``, or "" when the pinned one is there."""
     executable, version = _mm_probe(refresh=True)
     if executable and version == CORE_VERSION:
-        return
+        return ""
     if not executable:
-        detail = (
+        return (
             "Install the optional automation dependency with "
             f"`uv tool install --python 3.12 memtomem=={CORE_VERSION}`."
         )
-    else:
-        detail = f"memtomem automation requires mm {CORE_VERSION}; found {version or 'an unknown version'}."
-    _emit_context("SessionStart", detail)
+    return (
+        f"memtomem automation requires mm {CORE_VERSION}; found {version or 'an unknown version'}."
+    )
+
+
+def _session_start() -> None:
+    detail = _missing_mm()
+    if detail:
+        _emit_context("SessionStart", detail)
 
 
 def _user_prompt(payload: dict[str, Any], mm: str) -> None:
@@ -270,10 +277,17 @@ def _quiet_on() -> bool:
 
 def _quiet(event: str, payload: dict[str, Any]) -> None:
     """Run quiet memory for *event*, then index edits without making the hook wait for ``mm``."""
-    if event != "Stop":  # which has nothing to save or show
+    # A response without the mark has nothing to save, and most have none.
+    if event != "Stop" or "Saved for later:" in str(payload.get("last_assistant_message")):
         import quiet_memory
 
         output = quiet_memory.handle(event, payload, str(_data_dir()), _log)
+        if output and event == "SessionStart":
+            # A hook prints one JSON object, and what mm lacks may have to go into it.
+            answer = json.loads(output)
+            said = answer.get("hookSpecificOutput", {}).get("additionalContext", "")
+            _emit_context(event, "\n\n".join(filter(None, [said, _missing_mm()])))
+            return
         if output:
             # Bytes, so a Windows console encoding cannot refuse the text.
             sys.stdout.buffer.write(output.encode("utf-8") + b"\n")

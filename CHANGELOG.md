@@ -52,7 +52,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   options or `/config`. With the option off, the plugin does start a short process for each `git`
   command Claude runs, which exits without doing anything. When on, it saves short notes from the
   messages of commits Claude makes. A commit typed `test:` or `docs:` gets one only when its
-  message gives a reason. Each note is a Markdown file under
+  message gives a reason. It also asks Claude to end a reply with a line `Saved for later: ...` when
+  you settle something that no commit will say, and saves that line. Each note is a Markdown file under
   `~/.memtomem/quiet-memory/<project>/`, which `mm search` does not see. While it is on, the
   search on every prompt is replaced by a local lookup that adds nothing unless rare words, names,
   files or code lines match, and never more than 500 characters. A diff that Claude reads with git is

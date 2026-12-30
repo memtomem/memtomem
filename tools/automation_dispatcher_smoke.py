@@ -244,7 +244,8 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     )
     quiet.script = launcher
     here = {"cwd": str(quiet.cwd)}
-    assert quiet.event("SessionStart", session_id="a", **here) == ""
+    asked = _context(quiet.event("SessionStart", session_id="a", **here), "SessionStart")
+    assert "Saved for later:" in asked, asked
     assert quiet.new_calls() == [["--version"]]
 
     code = 'def parse_header(raw_bytes):\n    return raw_bytes.decode("latin-1").split(":")\n'
@@ -268,6 +269,11 @@ def _run_quiet_memory(quiet: Scenario) -> None:
     files = sorted((home / ".memtomem" / "quiet-memory").glob("*/*.md"))
     assert len(files) == 1, files
     assert _wait_for_calls(quiet, 1) == [["index", "--flush"]]  # and never the notes
+
+    settled = "Done.\n\nSaved for later: retry_limit in retry.py stays at 3, or shutdown hangs."
+    said = quiet.event("Stop", session_id="a", last_assistant_message=settled, **here)
+    assert "saved a decision from the conversation" in json.loads(said)["systemMessage"], said
+    assert _wait_for_calls(quiet, 1) == [["index", "--flush"]]
 
     ask = {"prompt": "parse_header in http_header.py returns the wrong accents", **here}
     shown = quiet.event("UserPromptSubmit", session_id="b", **ask)
@@ -295,10 +301,10 @@ def _run_quiet_memory(quiet: Scenario) -> None:
         assert completed.returncode == 0 and completed.stderr == b"", completed.stderr
         return completed.stdout.decode("utf-8")
 
-    assert "1 saved memory" in command("list")
-    assert "Undone: 1 memory" in command("undo", "all")
+    assert "2 saved memories" in command("list")
+    assert "Undone: 2 memories" in command("undo", "all")
     assert quiet.event("UserPromptSubmit", session_id="d", **ask) == ""
-    assert "Restored: 1 memory" in command("restore")
+    assert "Restored: 2 memories" in command("restore")
     assert reason in quiet.event("UserPromptSubmit", session_id="d", **ask)
     assert quiet.hook_log() == "", quiet.hook_log()
 

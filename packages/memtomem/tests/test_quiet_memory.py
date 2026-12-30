@@ -811,7 +811,7 @@ def test_linked_worktree_shares_the_project_and_a_forged_one_does_not(
     assert qm.find_project(str(forged))[1] == os.path.realpath(forged)
 
 
-def test_a_response_never_becomes_a_note(box: Sandbox) -> None:
+def test_a_response_without_the_mark_never_becomes_a_note(box: Sandbox) -> None:
     for text in (
         "The root cause was a stale lock in `take_lock`.",
         "We decided to keep `retry_limit` at 3 so that shutdown stays short.",
@@ -820,6 +820,59 @@ def test_a_response_never_becomes_a_note(box: Sandbox) -> None:
         assert box.hook("Stop", last_assistant_message=text) == {}
     assert box.files() == []
     assert not (box.data / "quiet").exists()
+
+
+_SETTLED = "`take_lock` in lock.py never waits, because a waiting hook would freeze the prompt."
+
+
+def _marked(text: str) -> str:
+    return f"Done, the tests pass.\n\nSaved for later: {text}"
+
+
+def test_a_line_claude_marks_becomes_a_note(box: Sandbox) -> None:
+    out = box.hook("Stop", last_assistant_message=_marked(_SETTLED))
+    assert "saved a decision from the conversation" in out["systemMessage"]
+    assert "hookSpecificOutput" not in out  # which would keep Claude going
+    [note] = box.files()
+    assert _SETTLED in note.read_text(encoding="utf-8")
+    assert "source: a conversation" in box.run("list")
+    # A later session gets it, the one that settled it does not, and the same line saves nothing.
+    ask = "Should take_lock in lock.py wait a little when the lock is taken?"
+    assert _SETTLED in box.ask(ask, "s2") and _SETTLED not in box.ask(ask, "s1")
+    assert box.hook("Stop", last_assistant_message=_marked(_SETTLED)) == {}
+    assert "Undone: 1 memory" in box.run("undo", "all")
+    assert box.hook("Stop", last_assistant_message=_marked(_SETTLED)) == {}
+    assert box.files() == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"I would write:\n```\nSaved for later: {_SETTLED}\n```\nand nothing else.",
+        f"The line starts with `Saved for later:` and then says {_SETTLED}",
+        "Saved for later: nothing",
+        "Saved for later:",
+    ],
+    ids=["quoted", "mentioned", "too-short", "empty"],
+)
+def test_only_a_marked_line_of_its_own_is_saved(box: Sandbox, text: str) -> None:
+    assert box.hook("Stop", last_assistant_message=text) == {}
+    assert box.files() == []
+
+
+def test_a_settled_line_with_a_secret_is_refused_aloud(box: Sandbox) -> None:
+    token = "ghp_" + "a1B2" * 9
+    out = box.hook("Stop", last_assistant_message=_marked(f"deploys sign in with {token} for now."))
+    assert "did not save" in out["systemMessage"] and token not in json.dumps(out)
+    assert box.files() == [] and token not in box.log()
+
+
+def test_the_start_of_a_session_asks_for_the_line_and_names_a_missing_mm(box: Sandbox) -> None:
+    out = box.hook("SessionStart")["hookSpecificOutput"]["additionalContext"]
+    assert out.startswith(qm.ASK_FOR_SETTLED) and "uv tool install" in out
+    assert len(qm.ASK_FOR_SETTLED) <= qm.MAX_CONTEXT_CHARS
+    # The dispatcher looks for the mark before it loads the module.
+    assert f'"{qm.SETTLED_MARK}"' in _DISPATCHER.read_text(encoding="utf-8")
 
 
 def test_a_prompt_never_becomes_a_note(box: Sandbox) -> None:

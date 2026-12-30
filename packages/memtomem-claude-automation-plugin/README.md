@@ -48,8 +48,8 @@ when automatic context injection or file indexing is not desired.
 
 ## Quiet memory (off by default)
 
-Quiet memory saves decisions and fixes from the messages of the commits Claude makes,
-and shows Claude one only when it matches the current work. Installing or upgrading the plugin does not
+Quiet memory saves decisions and fixes from the messages of the commits Claude makes
+and what you settle in the conversation, and shows Claude one only when it matches the current work. Installing or upgrading the plugin does not
 turn it on.
 
 Turn it on once: set **Quiet memory** when Claude Code asks for the plugin's
@@ -62,6 +62,7 @@ While it is on, the search on every prompt stops and this happens instead:
 | When | What is saved |
 | :- | :- |
 | Claude runs `git commit` | One or two sentences of the commit message, unless it is routine (a merge, a version bump, a very short title), with the commit's files, the names it touched and hashes of the lines it added |
+| You settle something that no commit will say: a decision, a rejected approach, a rule or a correction | The line that Claude ends its reply with, `Saved for later: ...` |
 
 Every commit that the checkout gained while Claude's command ran is taken, at most the
 newest eight, when both the author and the committer are the user the repository is
@@ -72,8 +73,12 @@ its sha, so one made there with `-F file` or `--amend --no-edit` through a shell
 variable can be missed. Commits that a merge, rebase, cherry-pick or pull made are
 not, and neither are commits made in the background or by a command that then failed.
 A commit typed `test:` or `docs:` gets a note only when its message gives a reason.
-Decisions that no commit message states are missed. No note is made from what you type
-or Claude answers: a rule that Claude should always follow belongs in `CLAUDE.md`.
+
+At the start of a session Claude is asked, in under 500 characters, to write that line
+when you settle something. Only a line that starts with `Saved for later:` is saved, at
+most three of one reply. Nothing else that you type or Claude answers becomes a note.
+Claude leaves some decisions out, and a rule that it should always follow still belongs
+in `CLAUDE.md`.
 
 A note is shown when your prompt shares enough rare words, names or file names with it.
 A prompt made mostly of words that none of the project's notes know needs more. When the

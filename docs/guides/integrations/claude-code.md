@@ -367,8 +367,8 @@ may be an older system Python: it needs Python 3.8 or newer, while `mm` itself
 needs Python 3.12 or newer, which its install command asks uv for.
 
 The plugin also has an option called **Quiet memory**, off by default. It saves
-decisions and fixes from the messages of commits as Markdown files, and
-replaces the prompt search with one that stays silent unless a note matches the
+decisions and fixes from the messages of commits, and what you settle in the
+conversation, as Markdown files, and replaces the prompt search with one that stays silent unless a note matches the
 current work. The
 [plugin README](../../../packages/memtomem-claude-automation-plugin/README.md#quiet-memory-off-by-default)
 says how to turn it on, what it saves, and how to undo it.
