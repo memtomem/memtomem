@@ -868,6 +868,10 @@ def test_a_settled_line_with_a_secret_is_refused_aloud(box: Sandbox) -> None:
 
 
 def test_the_start_of_a_session_asks_for_the_line_and_names_a_missing_mm(box: Sandbox) -> None:
+    # This event looks for ``mm`` again, and CI has one.
+    empty = box.home / "empty"
+    empty.mkdir()
+    box.env["PATH"] = str(empty)
     out = box.hook("SessionStart")["hookSpecificOutput"]["additionalContext"]
     assert out.startswith(qm.ASK_FOR_SETTLED) and "uv tool install" in out
     assert len(qm.ASK_FOR_SETTLED) <= qm.MAX_CONTEXT_CHARS
