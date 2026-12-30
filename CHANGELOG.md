@@ -256,6 +256,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The types of a C# file with `namespace Demo;` are recognised again with tree-sitter-c-sharp
+  0.25 (#4514).** The `code` extra sets no upper bound, so new installations already have that
+  version. It puts the types inside the namespace node, and every chunk of such a file lost its
+  class name. Short neighbouring types are still merged into one chunk under the file name, as
+  before. The next `mm index` corrects files that were indexed this way; `--force` is not needed.
+  The lockfile moves to 0.25.1.
+
 - **The `budget` check of `mm memory doctor` ends the lines of `MEMORY.md` where Claude Code does
   (#4538).** Blank lines at either end no longer count, so an index of 200 lines followed by blank
   ones is within the 200-line cap. A Unicode line separator, form feed, vertical tab or lone CR no longer
