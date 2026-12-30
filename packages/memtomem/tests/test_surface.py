@@ -228,7 +228,7 @@ def action(project: Path, components: Any, monkeypatch: pytest.MonkeyPatch) -> A
     async def initialized(_ctx: Any) -> Any:
         return app
 
-    monkeypatch.setattr(tool, "_get_app_initialized", initialized)
+    monkeypatch.setattr(tool, "_get_app_initialized_apart", initialized)
     monkeypatch.setattr(tool, "_SECONDS", 60)
     tool._seen.clear()
 
@@ -357,6 +357,18 @@ async def test_a_file_of_another_repository_is_not_read(action: Any, tmp_path: P
             event="PreToolUse", path=path, old_text="    waitForHeader(retryBudget)", new_text=""
         )
         assert said == {}
+
+
+async def test_a_server_that_starts_slowly_does_not_hold_a_hook_up(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def starting(_ctx: Any) -> Any:
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(action.tool, "_get_app_initialized_apart", starting)
+    monkeypatch.setattr(action.tool, "_SECONDS", 0.01)
+    async with asyncio.timeout(5):
+        assert await action.call(event="UserPromptSubmit", prompt=ASKED) == {}
 
 
 async def test_a_failure_or_a_slow_answer_shows_nothing(

@@ -18,6 +18,7 @@ from memtomem._store_identity import resolve_store_path as resolve_store_path
 from memtomem.config import Mem2MemConfig, RelativeConfigPathError
 from memtomem.config_signature import Signature, build_fresh_config, current_signature
 from memtomem.constants import validate_namespace
+from memtomem.server.background import bg_task_error_cb
 
 if TYPE_CHECKING:
     from memtomem._instance_registry import HeldBarrier, RegisteredInstance
@@ -252,6 +253,9 @@ class AppContext:
     # so ``close()`` can cancel an in-flight warmup *before* components
     # shut down under it. ``from_components`` contexts leave it ``None``.
     _warmup_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+    # The initialization that ``wait_initialized`` runs apart from its caller.
+    # On the owner only. ``close()`` cancels it, as it does the warmup.
+    _init_task: asyncio.Task[Components] | None = field(default=None, init=False, repr=False)
     # Held instance-registry sentinel (#1935); populated only when
     # ``register_server_instance`` is set and storage init succeeded.
     _instance_registration: RegisteredInstance | None = field(default=None, init=False, repr=False)
@@ -897,6 +901,35 @@ class AppContext:
             finally:
                 self._init_in_flight = False
 
+    async def wait_initialized(self) -> None:
+        """``ensure_initialized`` for a caller that may stop waiting (#4611).
+
+        Cancelling ``ensure_initialized`` rolls back what it has built, so a
+        caller with a time limit shorter than the initialization would start it
+        again on each call and never see it finish. Here it runs in a task of
+        its own: a caller that gives up leaves it running, and the next one
+        joins it. Its failure is logged, reaches whoever still waits, and does
+        not keep a later call from trying again.
+        """
+        owner = self._runtime_owner or self
+        task = owner._init_task
+        if task is None or task.done():
+            task = asyncio.create_task(owner.ensure_initialized(), name="memtomem-init")
+            task.add_done_callback(bg_task_error_cb)
+            owner._init_task = task
+        # ``wait`` leaves the task alone when this caller is cancelled.
+        await asyncio.wait({task})
+        if task.cancelled():
+            # Not this caller's cancellation, so it must not look like one.
+            raise RuntimeError("the server closed while it was starting")
+        components = task.result()
+        if owner is not self:
+            # As in ``ensure_initialized``: this connection's copies.
+            self.config = owner.config
+            self.webhook_manager = owner.webhook_manager
+            self._components = components
+            self._watcher = owner._watcher
+
     async def recover_from_degraded(self) -> None:
         """Start the background loops a degraded startup skipped (#2181).
 
@@ -1470,22 +1503,24 @@ class AppContext:
         first_cancel: asyncio.CancelledError | None = None
 
         # Cancel an in-flight warmup first so it can't race the component
-        # teardown below (loading a model into a closing embedder). The
+        # teardown below (loading a model into a closing embedder), and an
+        # initialization nobody waits for, which rolls itself back. The
         # shielded wait blocks until the loader *thread* settles —
         # ``_warm_one`` waits for its executor future on cancellation,
         # since a thread can't be interrupted — and survives external
         # cancellation of ``close()`` itself (deferred, not swallowed).
-        # The task body swallows its own errors, so no result is read.
-        if self._warmup_task is not None:
-            task = self._warmup_task
+        # Both log their own errors, so no result is read.
+        started = {task for task in (self._warmup_task, self._init_task) if task is not None}
+        for task in started:
             task.cancel()
-            while not task.done():
-                try:
-                    await asyncio.shield(asyncio.wait({task}))
-                except asyncio.CancelledError as exc:
-                    if first_cancel is None:
-                        first_cancel = exc
-            self._warmup_task = None
+        while any(not task.done() for task in started):
+            try:
+                await asyncio.shield(asyncio.wait(started))
+            except asyncio.CancelledError as exc:
+                if first_cancel is None:
+                    first_cancel = exc
+        self._warmup_task = None
+        self._init_task = None
 
         # Recovery starts whose own cleanup failed (#2181) are stopped first:
         # they are the ones nothing else references, and a retry may have
@@ -1566,6 +1601,17 @@ async def _get_app_initialized(ctx: CtxType) -> AppContext:
     """
     app = _get_app(ctx)
     await app.ensure_initialized()
+    return app
+
+
+async def _get_app_initialized_apart(ctx: CtxType) -> AppContext:
+    """``_get_app_initialized`` for a handler with a time limit of its own.
+
+    A handler that stops waiting leaves the initialization running, see
+    :meth:`AppContext.wait_initialized`.
+    """
+    app = _get_app(ctx)
+    await app.wait_initialized()
     return app
 
 
