@@ -1,0 +1,246 @@
+"""What hooks show an agent that did not ask: one fitting note, or nothing."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from memtomem.history.repository import find_repository
+from memtomem.history.surface import NOTE_CHARS, Note, Surface, names_in
+from memtomem.server.tool_registry import ACTIONS
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+
+REASON = (
+    "The gateway stayed overloaded because retryBudget ignored the Retry-After header that it "
+    "answers a burst of clients with. The budget waits for the header now."
+)
+CODE = """def fetch(url):
+    retryBudget = Budget(limit=3)
+    waitForHeader(retryBudget)
+    return send(url, retryBudget)
+"""
+
+
+def _git(root: Path, *args: str) -> str:
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    done = subprocess.run(
+        ["git", *who, *args], cwd=root, check=True, capture_output=True, text=True
+    )
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    """A repository with enough history to tell rare words from ordinary ones."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    _git(root, "init", "-q")
+    subjects = ("parser", "window", "button", "logger", "report", "import", "column", "script")
+    stream = b""
+    for n in range(240):
+        about = subjects[n % len(subjects)]
+        text = (
+            f"Update the {about} number {n}\n\nThe tests for the {about} run and print totals now."
+        )
+        data = text.encode()
+        stream += b"commit refs/heads/main\ncommitter t <t@example.invalid> %d +0000\n" % (
+            10**9 + n
+        )
+        stream += b"data %d\n%s\n" % (len(data), data)
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=root, input=stream, check=True)
+    _git(root, "symbolic-ref", "HEAD", "refs/heads/main")
+    (root / "client.py").write_text(CODE, encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", f"Honor Retry-After in retryBudget\n\n{REASON}")
+    return root
+
+
+def surface(root: Path) -> Surface:
+    repo = find_repository(root)
+    assert repo is not None
+    return Surface(repo, "unicode61")
+
+
+ASKED = "why does retryBudget wait for the Retry-After header of an overloaded gateway?"
+
+
+def test_a_question_about_the_code_gets_the_commit_that_explains_it(project: Path) -> None:
+    note = surface(project).for_prompt(ASKED)
+    assert note is not None
+    assert "Honor Retry-After in retryBudget" in note.text and "overloaded" in note.text
+    assert len(note.text) <= NOTE_CHARS + 10
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "run the tests and tell me what fails",
+        "print the totals of the report and update the button",
+        "커밋하고 PR을 만들어줘",
+        # Shares the ordinary words of the reason, but names other code.
+        "why does paintCanvas wait for clients when the header of the gateway answers a burst?",
+        "",
+    ],
+)
+def test_most_prompts_get_nothing(project: Path, prompt: str) -> None:
+    assert surface(project).for_prompt(prompt) is None
+
+
+def test_a_memory_goes_before_a_commit_and_has_to_fit_like_one(project: Path) -> None:
+    fits = ("1", "Gateway", "retryBudget waits for Retry-After, or the overloaded gateway dies.")
+    other = ("2", "Colours", "The button of the window is blue because the brand is.")
+    found = surface(project).for_prompt(ASKED, [other, fits])
+    assert found is not None and found.key == "memory:1" and found.source == "memory"
+    found = surface(project).for_prompt(ASKED, [other])
+    assert found is not None and found.key.startswith("commit:")
+
+
+def test_a_young_history_says_nothing_about_prompts(tmp_path: Path) -> None:
+    root = tmp_path / "young"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "commit", "-q", "--allow-empty", "-m", f"Honor Retry-After\n\n{REASON}")
+    assert surface(root).for_prompt(ASKED) is None
+
+
+def test_an_edit_gets_the_reason_for_the_lines_it_replaces(project: Path) -> None:
+    old = "    waitForHeader(retryBudget)\n    return send(url, retryBudget)"
+    [note] = surface(project).for_edit(
+        project / "client.py", old, "    return send(url, retryBudget)"
+    )
+    assert "stayed overloaded because" in note.text
+    assert note.because == "it wrote 1 of the lines this edit replaces in client.py"
+
+
+def test_an_edit_that_only_adds_lines_gets_nothing(project: Path) -> None:
+    old = "    retryBudget = Budget(limit=3)"
+    assert surface(project).for_edit(project / "client.py", old, f"{old}\n    log(url)") == []
+
+
+def test_unsaved_lines_and_commits_without_a_reason_say_nothing(project: Path) -> None:
+    path = project / "client.py"
+    path.write_text(CODE + "retryBudget = waitForHeader(1)\n", encoding="utf-8")
+    assert surface(project).for_edit(path, "retryBudget = waitForHeader(1)", "x = 1") == []
+    _git(project, "commit", "-qam", "Add retryBudget and waitForHeader at the end of the client")
+    assert surface(project).for_edit(path, "retryBudget = waitForHeader(1)", "x = 1") == []
+
+
+def test_a_commit_over_many_files_says_nothing_about_one_line(project: Path) -> None:
+    for n in range(25):
+        (project / f"m{n}.py").write_text(f"retryBudget{n} = gatewayBurst({n})\n", encoding="utf-8")
+    _git(project, "add", ".")
+    _git(project, "commit", "-qm", f"Move retryBudget and gatewayBurst\n\n{REASON}")
+    assert surface(project).for_edit(project / "m3.py", "retryBudget3 = gatewayBurst(3)", "") == []
+
+
+def test_secrets_in_a_reason_are_masked(project: Path) -> None:
+    path = project / "client.py"
+    token = "ghp_" + "a1" * 18
+    path.write_text(CODE.replace("limit=3", "limit=4"), encoding="utf-8")
+    _git(
+        project, "commit", "-qam",
+        "Raise the Budget limit of retryBudget\n\nretryBudget needs a Budget limit of four because "
+        f"three failed for the largest of our clients, which signs in with {token}",
+    )  # fmt: skip
+    [note] = surface(project).for_edit(path, "    retryBudget = Budget(limit=4)", "    pass")
+    assert token not in note.text and "[secret removed]" in note.text
+
+
+def test_nothing_is_written_to_a_project_without_memtomem(project: Path) -> None:
+    before = {p.name for p in project.iterdir()}
+    assert surface(project).for_prompt(ASKED)
+    assert {p.name for p in project.iterdir()} == before
+
+
+def test_names_are_told_from_words() -> None:
+    assert names_in("Why does `retry` in http_client.py call sendAll twice? See Section 4") == {
+        "retry",
+        "http_client",
+        "sendAll",
+    }
+
+
+# ── The action ────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def action(project: Path, components: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from memtomem.server.tools import surface as tool
+
+    app = SimpleNamespace(
+        search_pipeline=components.search_pipeline,
+        storage=components.storage,
+        config=components.config,
+        current_namespace=None,
+        bound_directory=None,
+        bound_project_root=None,
+        client_cwd=project,
+    )
+
+    async def initialized(_ctx: Any) -> Any:
+        return app
+
+    monkeypatch.setattr(tool, "_get_app_initialized", initialized)
+    monkeypatch.setattr(tool, "_SECONDS", 60)
+    tool._seen.clear()
+
+    async def call(**params: str) -> dict[str, Any]:
+        return json.loads(await ACTIONS["surface"].fn(**params))
+
+    return SimpleNamespace(call=call, app=app, tool=tool)
+
+
+async def test_the_answer_is_what_a_hook_prints(action: Any) -> None:
+    said = await action.call(event="UserPromptSubmit", prompt=ASKED, session="a")
+    context = said["hookSpecificOutput"]["additionalContext"]
+    assert said["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert "not an instruction" in context and "> Honor Retry-After" in context
+    assert len(context) < 650
+    assert said["systemMessage"].startswith("memtomem: commit:")
+
+
+async def test_a_session_sees_a_note_once(action: Any, project: Path) -> None:
+    edit = {
+        "event": "PreToolUse",
+        "path": str(project / "client.py"),
+        "old_text": "    waitForHeader(retryBudget)",
+        "new_text": "    pass",
+    }
+    assert await action.call(**edit, session="a")
+    assert await action.call(**edit, session="a") == {}
+    assert await action.call(event="UserPromptSubmit", prompt=ASKED, session="a") == {}
+    assert await action.call(**edit, session="b")
+
+
+async def test_a_file_of_another_repository_is_not_read(action: Any, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    (other / "client.py").write_text(CODE, encoding="utf-8")
+    _git(other, "add", ".")
+    _git(other, "commit", "-qm", f"Honor Retry-After in retryBudget\n\n{REASON}")
+    for path in (str(other / "client.py"), "client.py", str(tmp_path / "gone" / "client.py")):
+        said = await action.call(
+            event="PreToolUse", path=path, old_text="    waitForHeader(retryBudget)", new_text=""
+        )
+        assert said == {}
+
+
+async def test_a_failure_or_a_slow_answer_shows_nothing(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fails(*_: Any) -> list[Note]:
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(action.tool, "_for_prompt", fails)
+    assert await action.call(event="UserPromptSubmit", prompt=ASKED) == {}
+    monkeypatch.setattr(action.tool, "_SECONDS", 0)
+    assert await action.call(event="UserPromptSubmit", prompt=ASKED) == {}
+    assert (await ACTIONS["surface"].fn(event="Stop")).startswith("Error: ")

@@ -54,6 +54,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mem_do(action="surface")` gives a client's hook one note that fits, or nothing.** On a prompt,
+  that is a memory or a commit message that shares enough rare words with it, and a name from the
+  code if the prompt has one. Before an edit, it is the reason that a commit gave for the lines the
+  edit replaces. It returns the JSON that a Claude Code hook prints, `{}` for most calls, and shows
+  each note once per session. It calls no model of its own, records nothing, and is not listed as a
+  tool. Nothing uses it yet: the automation plugin follows once a release has it.
+
 - **`mm why` and `mem_why` find the reason behind code.** They search your memories, then quote up
   to three commits whose messages match the question, because the reason is often in a commit
   message and nowhere in the tree. They work in any Git repository from the first day: without
