@@ -85,7 +85,11 @@ on your `PATH`, run them as `uvx --from 'memtomem==<version>' mm doctor …`.
 2. Let running indexing commands finish, then restart those processes, each with
    `search.tokenizer` set to `kiwipiepy`.
 3. On each MCP server, check status: it must show `search.tokenizer` as `kiwipiepy`, with
-   neither `tokenizer_fallback` nor `tokenizer_switch_pending`. A `kiwipiepy` setting that
+   neither `tokenizer_fallback` nor `tokenizer_switch_pending`. After memtomem 0.8.0 it also
+   shows the version after `Keyword search:`, such as `kiwipiepy 0.26`. That must be the same
+   on every server, and `mm web`, `mm shell` and applications need that version too, because
+   another minor version splits some words differently
+   ([how to align them](configuration.md#rebuild-the-keyword-index)). A `kiwipiepy` setting that
    was never saved is lost on restart, and the warning with it, so check the tokenizer as
    well as the warnings.
 4. Rebuild the keyword index once, from one of those servers, through an MCP client
@@ -93,8 +97,9 @@ on your `PATH`, run them as `uvx --from 'memtomem==<version>' mm doctor …`.
    `mem_do(action="config", params={"key": "search.tokenizer", "value": "kiwipiepy"})`.
    Its reply should say `FTS index rebuilt with kiwipiepy`.
    `mm config set search.tokenizer kiwipiepy` does the same only where that `mm` has the
-   `korean` extra and opens the same store (same config, environment and working
-   directory).
+   `korean` extra, shows the same version in `mm status` and opens the same store (same
+   config, environment and working directory), and where no environment variable sets the
+   tokenizer: with one, the command can remove the saved setting.
 
 Steps 1–3 alone are not enough. A repaired server tokenizes the query with Kiwi, so it
 can now miss the notes the fallback indexed, the other way round from before. Only the

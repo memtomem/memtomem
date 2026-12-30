@@ -2565,10 +2565,10 @@ def _echo_rebuild_after_check(state: dict) -> None:
 
 
 def _recorded_fts_tokenizers(db_path: Path) -> frozenset[str] | None:
-    """The tokenizers the store records for its keyword index; ``None`` when unknown.
+    """The tokenizers the store records for its keyword index, as the store reads them.
 
-    Read-only and best effort: any failure is unknown, and unknown never
-    causes a rebuild.
+    Read-only and best effort: any failure is ``None``, which never causes a
+    rebuild.
     """
     from memtomem.storage.fts_tokenizer_record import read_fts_tokenizers
     from memtomem.storage.sqlite_helpers import sqlite_file_uri
@@ -2599,6 +2599,8 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     from memtomem.cli.config_cmd import _fresh_effective_config, _rebuild_fts
     from memtomem.config import _override_path
     from memtomem.errors import ConfigError, EmbeddingDimensionMismatchError
+    from memtomem.storage.fts_tokenizer import tokenizer_identity
+    from memtomem.storage.fts_tokenizer_record import compare_fts_tokenizers
 
     # The rebuild below acts on this snapshot after the vector-reset prompt,
     # which can stay open indefinitely. Another process (``mm config set``, the
@@ -2698,8 +2700,11 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
     # config_after, so the comparison below covers the time both take.
     unchanged = before == (str(db_path), effective)
     recorded = _recorded_fts_tokenizers(db_path) if unchanged and not active_db_lost else None
-    known_stale = recorded is not None and recorded != {effective}
-    can_rebuild = known_stale and _tokenizer_loads(effective)
+    # Loaded before the comparison: only the loaded analyser knows its version,
+    # and the installed package can already be another one (#4602).
+    can_rebuild = bool(recorded) and _tokenizer_loads(effective)
+    identity = tokenizer_identity(effective)
+    known_stale = compare_fts_tokenizers(recorded, identity) == "mismatch"
 
     config_after = _config_file_bytes(_override_path)
     config_changed = _UNREADABLE in (config_before, config_after) or config_after != config_before
@@ -2725,9 +2730,7 @@ def _reconcile_indexes(state: dict, before: tuple[str, str] | None) -> None:
                 fg="yellow",
             )
             return
-        click.echo(
-            f"  The keyword (FTS) index was written with {written}; search uses {effective}."
-        )
+        click.echo(f"  The keyword (FTS) index was written with {written}; search uses {identity}.")
 
     if config_changed:
         retry = _cli_command(state, f"config set search.tokenizer {state['tokenizer']}")

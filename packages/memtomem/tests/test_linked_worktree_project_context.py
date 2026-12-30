@@ -46,6 +46,7 @@ from memtomem.server.tools.project_bind import mem_project_bind
 from memtomem.server.tools.search import mem_search
 from memtomem.server.tools.status_config import collect_status_report, mem_status
 from memtomem.server.tools.update_coverage import mem_update_coverage
+from memtomem.server.tools.why import mem_why
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs a git binary")
 
@@ -541,6 +542,32 @@ async def test_bind_from_a_worktree_binds_the_main_checkout_and_says_so(
         ]
     assert await bind(outside, main) == [f"Project root already bound: {main}"]
     assert outside.bound_project_root == main
+
+
+@pytest.mark.asyncio
+async def test_why_reads_the_branch_of_the_worktree_that_was_bound(
+    outside: AppContext, main: Path, tier: Path, sibling: Path
+) -> None:
+    """A server of its own has no ``client_cwd``: only the bind says where the client is."""
+    outside.config.indexing.project_memory_dirs = [tier]
+    message = "Teach the parser about the lynx\n\nOnly the main checkout has it."
+    run("commit", "-q", "--allow-empty", "-m", message, cwd=main)
+    message = "Teach the parser about the ocelot\n\nOnly this branch has it."
+    run("commit", "-q", "--allow-empty", "-m", message, cwd=sibling)
+    assert outside.client_cwd is None
+
+    async def ask() -> str:
+        return await mem_why(question="parser ocelot lynx", ctx=StubCtx(outside))
+
+    await bind(outside, main)
+    assert "about the ocelot" not in await ask()
+    # Bound again from the worktree: the root stays, the branch is another.
+    await bind(outside, sibling / "src")
+    assert outside.bound_project_root == main
+    assert "about the ocelot" in await ask()
+    # The worktree was removed: the bound project answers.
+    run("worktree", "remove", "--force", str(sibling), cwd=main)
+    assert "about the lynx" in await ask()
 
 
 @pytest.mark.asyncio

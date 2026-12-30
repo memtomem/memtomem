@@ -155,8 +155,8 @@ sequenceDiagram
 
 ## MCP Tools at a Glance
 
-memtomem provides **97 MCP tools**. The table below is a curated selection
-grouped by task; all 97 are listed in
+memtomem provides **98 MCP tools**. The table below is a curated selection
+grouped by task; all 98 are listed in
 [Available MCP Tools](mcp-clients.md#available-mcp-tools).
 
 | Category | Tools | What they do |
@@ -167,7 +167,7 @@ grouped by task; all 97 are listed in
 | **Namespace** | `mem_ns_list/set/get/assign/update/rename/delete` | Organize memories into groups |
 | **Maintenance** | `mem_dedup_scan/merge`, `mem_decay_scan/expire`, `mem_auto_tag` | Keep the index clean |
 | **Data** | `mem_export`, `mem_import` | Backup and restore |
-| **Ask** | `mem_ask` | Natural-language Q&A over indexed memories: builds a cited prompt for the calling agent to answer, so no answer-generating LLM is required |
+| **Ask** | `mem_ask`, `mem_why` | Natural-language Q&A over indexed memories: builds a cited prompt for the calling agent to answer, so no answer-generating LLM is required. `mem_why` finds the reason behind code in memories and Git history |
 | **Health** | `mem_watchdog`, `mem_cleanup_orphans`, `mem_verify_code` | System health checks, orphan cleanup, and whether the code that memories cite is still there |
 | **Relations** | `mem_link`, `mem_unlink`, `mem_related` | Cross-reference links between chunks |
 | **Working Memory** | `mem_scratch_set/get/promote` | Ephemeral key-value scratch space |
@@ -244,7 +244,7 @@ Actions marked † have no individual tool at all and are reachable only through
 | `relations` | yes | `link`, `related`, `unlink` |
 | `schedule` | yes | `schedule_delete`, `schedule_list`, `schedule_register`, `schedule_run_now` |
 | `scratch` | yes | `scratch_get`, `scratch_promote`, `scratch_set` |
-| `search` | no | `ask`, `expand`, `increment_access`† |
+| `search` | no | `ask`, `expand`, `increment_access`†, `why` |
 | `sessions` | yes | `project_bind`, `session_end`, `session_list`, `session_start` |
 | `tags` | yes | `auto_tag`, `tag_delete`, `tag_list`, `tag_merge`, `tag_rename` |
 | `verification` | no | `verify_code` |

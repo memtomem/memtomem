@@ -176,6 +176,9 @@ class AppContext:
     # used in place of the cwd by ``_resolve_project_context_root`` (#2920).
     # Set at most once and never cleared, so no operation can see two roots.
     bound_project_root: Path | None = field(default=None, init=False)
+    # The directory that ``mem_project_bind`` was last given for that root. It can be in a
+    # linked worktree, where Git's HEAD is another than in the root. Memory never reads it.
+    bound_directory: Path | None = field(default=None, init=False)
     # The working directory of the client on this connection, for a server
     # whose own working directory is not that client's. An absolute directory
     # with symlinks already resolved: whoever sets it resolves it, and no
