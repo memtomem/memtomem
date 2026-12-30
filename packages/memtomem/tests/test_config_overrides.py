@@ -14,7 +14,8 @@ import logging
 import re
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,7 @@ from memtomem.config import (
     env_bindings_for,
     load_config_d,
     load_config_overrides,
+    save_config_overrides,
 )
 from memtomem.config_signature import build_fresh_config
 
@@ -2441,3 +2443,179 @@ class TestAssignSectionFields:
             warnings.simplefilter("error")
             assign_section_fields(cfg.rerank, {"oversample": 3.0})
         assert cfg.rerank.oversample == 3.0
+
+
+# -- the migration and an edit saved while it waits for the lock (#4570) -------
+
+
+def _while_waiting(
+    monkeypatch: pytest.MonkeyPatch, edit: Callable[[], object], *, still_held: bool = False
+) -> None:
+    """Run *edit* when the migration asks for the lock, as a holder does before it lets go.
+
+    With *still_held* the holder keeps the lock for longer than the migration waits.
+    """
+    real_lock = _cfg._config_write_lock
+    pending = [edit]
+
+    @contextmanager
+    def lock(path: Path, *, timeout: float | None = None) -> Iterator[None]:
+        if pending:
+            pending.pop()()
+            if still_held:
+                raise TimeoutError
+        with real_lock(path, timeout=timeout):
+            yield
+
+    monkeypatch.setattr(_cfg, "_config_write_lock", lock)
+
+
+def _dirs(config: Mem2MemConfig) -> list[Path]:
+    return [Path(d).expanduser() for d in config.indexing.memory_dirs]
+
+
+@pytest.mark.parametrize("still_held", [False, True], ids=["released", "timeout"])
+def test_migration_keeps_an_edit_saved_while_it_waits(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch, still_held: bool
+) -> None:
+    first, second = migration.root / "A", migration.root / "B"
+    migration.write(memory_dirs=[first])
+    edited = json.dumps(
+        {"indexing": {"memory_dirs": [str(first), str(second)]}, "search": {"rrf_k": 7}}
+    )
+    _while_waiting(
+        monkeypatch, lambda: write_new_revision(migration.path, edited), still_held=still_held
+    )
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert migration.path.read_text(encoding="utf-8") == edited
+    assert _dirs(config) == [first, second]
+    assert config.search.rrf_k == 7
+    # A save of the whole config writes what is in memory.
+    save_config_overrides(config)
+    assert [Path(d).expanduser() for d in migration.saved()["memory_dirs"]] == [first, second]
+
+    # The next load migrates the edited file.
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+    expected = [first, second, migration.plans, migration.codex]
+    assert _dirs(config) == expected
+    assert [Path(d).expanduser() for d in migration.saved()["memory_dirs"]] == expected
+    assert migration.saved()["auto_discover"] is False
+
+
+@pytest.mark.parametrize("other", [{}, {"search": None}], ids=["usable", "unsavable"])
+def test_migration_respects_a_protection_saved_while_it_waits(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch, other: dict[str, None]
+) -> None:
+    migration.write()
+    edited = json.dumps({"indexing": {"read_only_memory_dirs": [str(migration.plans)]}, **other})
+    _while_waiting(monkeypatch, lambda: write_new_revision(migration.path, edited))
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert migration.path.read_text(encoding="utf-8") == edited
+    assert migration.plans not in _dirs(config)
+    assert config.indexing.read_only_memory_dirs == [migration.plans]
+
+
+@pytest.mark.parametrize("loaded", ["{}", '{"indexing": {"max_chunk_tokens": 900}}'])
+def test_migration_does_not_recreate_a_deleted_config(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch, loaded: str
+) -> None:
+    migration.path.write_text(loaded, encoding="utf-8")
+    _while_waiting(monkeypatch, migration.path.unlink)
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert not migration.path.exists()
+    assert config == build_fresh_config(migrate=False)
+
+
+def test_migration_follows_a_model_change_that_rejects_a_fragment(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model decides whether the fragment's section, and so its list, is accepted."""
+    custom = migration.root / "custom"
+    (migration.fragments / "10.json").write_text(
+        json.dumps({"indexing": {"memory_dirs": [str(custom)], "max_chunk_tokens": 320}}),
+        encoding="utf-8",
+    )
+    e5 = {"provider": "onnx", "model": "multilingual-e5-small", "dimension": 384}
+    migration.path.write_text(json.dumps({"embedding": e5}), encoding="utf-8")
+    assert custom in _dirs(build_fresh_config(migrate=False))
+    edited = json.dumps({"embedding": {"provider": "none"}})
+    _while_waiting(monkeypatch, lambda: write_new_revision(migration.path, edited))
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert migration.path.read_text(encoding="utf-8") == edited
+    assert custom not in _dirs(config)
+
+
+def test_migration_leaves_a_layered_config_as_loaded_when_the_file_changed(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``load_config_overrides`` cannot load the caller's own layers again."""
+    first = migration.root / "A"
+    loaded = json.loads(migration.write(memory_dirs=[first]))
+    expected = Mem2MemConfig()
+    load_config_overrides(expected, migrate=False)
+    edited = json.dumps({**loaded, "search": {"rrf_k": 7}})
+    _while_waiting(monkeypatch, lambda: write_new_revision(migration.path, edited))
+
+    config = Mem2MemConfig()
+    load_config_overrides(config)
+
+    assert migration.path.read_text(encoding="utf-8") == edited
+    assert config == expected
+    assert config.indexing.model_fields_set == expected.indexing.model_fields_set
+
+
+def test_config_set_keeps_an_edit_saved_while_its_migration_waits(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = migration.root / "A", migration.root / "B"
+    migration.write(memory_dirs=[first])
+    _while_waiting(monkeypatch, lambda: migration.write(memory_dirs=[first, second]))
+
+    result = CliRunner().invoke(cli, ["config", "set", "search.rrf_k", "7"])
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads(migration.path.read_text(encoding="utf-8"))
+    assert [Path(d).expanduser() for d in saved["indexing"]["memory_dirs"]] == [first, second]
+    assert saved["search"]["rrf_k"] == 7
+
+
+def test_migration_reads_a_hidden_protection_from_the_file_it_loaded(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second read could see the protection gone, and the read under the lock see it back."""
+    protected = migration.write(read_only_memory_dirs=[migration.plans])
+    monkeypatch.setenv(_PROTECTED_VAR, "[]")
+    snapshot = _cfg._read_config_file(migration.path)
+    config = build_fresh_config(migrate=False)
+    write_new_revision(migration.path, "{}")
+    _while_waiting(monkeypatch, lambda: write_new_revision(migration.path, protected.decode()))
+
+    assert _cfg._migrate_auto_discover_once(config, snapshot) is True
+
+    assert _dirs(config)[-1] == migration.codex
+    assert migration.plans not in _dirs(config)
+
+
+def test_migration_applies_in_memory_when_only_the_write_fails(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = migration.write()
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(_cfg, "_atomic_write_json", refuse)
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert migration.path.read_bytes() == before
+    assert _dirs(config)[-2:] == [migration.plans, migration.codex]
+    assert config.indexing.auto_discover is False

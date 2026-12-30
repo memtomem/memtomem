@@ -241,9 +241,13 @@ def _build_config(
 
     ``_environ`` replays the layers under that environment in place of the
     process's, for the ``MEMTOMEM_*`` settings: the values the config starts
-    from, and which file values a variable holds back. It cannot be combined
-    with ``migrate``: :func:`load_config_overrides` refuses the pair.
+    from, and which file values a variable holds back. ``migrate`` writes
+    ``config.json`` and may load the files again, so it cannot be combined with
+    given inputs.
     """
+    given = (_environ, _override_snapshot, _fragment_snapshots, embedding_context)
+    if migrate and any(value is not None for value in given):
+        raise ValueError("a build from given inputs cannot migrate config.json")
     # Writers supply the target file already read under its write lock.
     # This also avoids consulting the default file for an explicit config_path.
     override = None
@@ -281,12 +285,25 @@ def _build_config(
     if include_overrides:
         load_config_overrides(
             cfg,
-            migrate=migrate,
+            migrate=False,
             strict=strict_overrides,
             indexing_profile_context=profile_context,
             _snapshot=override,
             _environ=_environ,
         )
+        if (
+            migrate
+            and override is not None
+            and not _config_module._migrate_auto_discover_once(cfg, override)
+        ):
+            # config.json may have changed since it was read above, so *cfg* may
+            # hold old values. Load what is there now; the next load migrates.
+            return _build_config(
+                strict_fragments=strict_fragments,
+                strict_overrides=strict_overrides,
+                quiet=quiet,
+                validate_profile=validate_profile,
+            )
     if embedding_context is not None:
         cfg.embedding = rebase_embedding(embedding_context, cfg.embedding)
     from memtomem.embedding.profiles import apply_e5_defaults, fill_e5_defaults
