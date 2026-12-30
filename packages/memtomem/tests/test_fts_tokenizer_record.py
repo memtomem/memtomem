@@ -15,6 +15,7 @@ import json
 import sqlite3
 import sys
 import threading
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -31,6 +32,7 @@ from memtomem.storage import fts_tokenizer, sqlite_backend
 from memtomem.storage.sqlite_backend import SqliteBackend
 
 _KIND = "keyword_index_tokenizer_mismatch"
+_UNKNOWN = "keyword_index_tokenizer_unknown"
 _UNI, _KIWI = frozenset({"unicode61"}), frozenset({"kiwipiepy"})
 
 
@@ -41,11 +43,12 @@ class _FakeKiwi:
 
 @pytest.fixture(autouse=True)
 def kiwi(monkeypatch):
-    """Kiwi works; ``kiwi(False)`` makes it fail to import, as the loader records it."""
+    """Kiwi works, without a version unless one is given; ``kiwi(False)`` fails to import."""
 
-    def _set(works: bool) -> None:
+    def _set(works: bool, version: str | None = None) -> None:
         monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", _FakeKiwi() if works else None)
         monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", not works)
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_version", version if works else None)
         _installed(works)
 
     def _installed(found: bool) -> None:
@@ -170,7 +173,7 @@ class TestUnknown:
 
         await store.upsert_chunks([_chunk("b.md")])
         assert _raw(store) is None
-        assert await store.keyword_index_tokenizers() is None
+        assert await store.keyword_index_tokenizers() == frozenset()
         store.set_fts_tokenizer("kiwipiepy")
         assert _kinds(await _report(store)) == []
 
@@ -318,13 +321,14 @@ class TestTheRecordSharesTheTransaction:
 
     @pytest.mark.parametrize("existing", [True, False], ids=["update", "insert"])
     async def test_rows_kept_after_a_caught_failure_are_recorded(
-        self, open_store, existing
+        self, open_store, existing, kiwi
     ) -> None:
         """The vectors fail after the keyword rows; the caller commits anyway."""
+        kiwi(True, "0.25.1")
         store = await open_store("kiwipiepy")
         note = _chunk("a.md")
         await store.upsert_chunks([note])
-        store.set_fts_tokenizer("unicode61")
+        kiwi(True, "0.26.0")
         broken = note if existing else _chunk("b.md")
         broken.embedding = [0.1, 0.2, 0.3]
         async with store.transaction():
@@ -332,11 +336,12 @@ class TestTheRecordSharesTheTransaction:
                 await store.upsert_chunks([broken])
         rows = store._get_db().execute("SELECT count(*) FROM chunks_fts").fetchone()[0]
         assert rows == (1 if existing else 2)
-        assert await store.keyword_index_tokenizers() == _UNI | _KIWI
+        assert _raw(store) == "kiwipiepy 0.25,kiwipiepy 0.26"
 
     async def test_a_redone_pass_records_the_tokenizer_that_won(
-        self, open_store, monkeypatch
+        self, open_store, monkeypatch, kiwi
     ) -> None:
+        kiwi(True, "0.26.0")
         store = await open_store("unicode61")
         await store.upsert_chunks([_chunk("a.md")])
         real, used = fts_tokenizer.tokenize_for_fts, []
@@ -349,7 +354,7 @@ class TestTheRecordSharesTheTransaction:
         monkeypatch.setattr(fts_tokenizer, "tokenize_for_fts", _switching)
         await store.rebuild_fts()
         assert used == ["unicode61", "kiwipiepy"]
-        assert await store.keyword_index_tokenizers() == _KIWI
+        assert _raw(store) == "kiwipiepy 0.26"
 
 
 class TestWithoutKiwi:
@@ -457,6 +462,218 @@ class TestTheWarning:
         monkeypatch.setattr(store, "keyword_index_tokenizers", failing)
         assert _kinds(await _report(store)) == []
         failing.assert_awaited_once()
+
+
+class TestKiwiVersions:
+    """Another minor version of kiwipiepy is another tokenizer (#4602)."""
+
+    async def test_both_versions_are_recorded_and_a_rebuild_settles_it(
+        self, open_store, kiwi
+    ) -> None:
+        kiwi(True, "0.25.1")
+        store = await open_store("kiwipiepy")
+        await store.upsert_chunks([_chunk("a.md")])
+        assert _raw(store) == "kiwipiepy 0.25"
+        assert _kinds(await _report(store)) == []
+
+        kiwi(True, "0.26.0")
+        report = await _report(store)
+        (warning,) = [w for w in report["warnings"] if w["kind"] == _KIND]
+        assert warning["recorded"] == ["kiwipiepy 0.25"]
+        assert "tokenizes with kiwipiepy 0.26, but" in warning["detail"]
+        assert report["runtime"]["keyword_tokenizer"] == "kiwipiepy 0.26"
+        assert "Keyword search:  kiwipiepy 0.26" in render_status_report(report)
+
+        await store.upsert_chunks([_chunk("b.md")])
+        assert _raw(store) == "kiwipiepy 0.25,kiwipiepy 0.26"
+        await store.rebuild_fts()
+        assert _raw(store) == "kiwipiepy 0.26"
+        assert _kinds(await _report(store)) == []
+
+        # The process still on 0.25 now sees it, which is true.
+        kiwi(True, "0.25.1")
+        assert _kinds(await _report(store)) == [_KIND]
+
+    async def test_two_processes_on_one_store_each_see_the_truth(self, open_store, kiwi) -> None:
+        old, new = await open_store("kiwipiepy"), await open_store("kiwipiepy")
+
+        async def _seen() -> list[list[str]]:
+            kiwi(True, "0.25.1")
+            kinds = [_kinds(await _report(old))]
+            kiwi(True, "0.26.0")
+            return [*kinds, _kinds(await _report(new))]
+
+        kiwi(True, "0.25.1")
+        await old.upsert_chunks([_chunk("a.md")])
+        assert await _seen() == [[], [_KIND]]
+        await new.upsert_chunks([_chunk("b.md")])
+        assert await _seen() == [[_KIND], [_KIND]]
+        await new.rebuild_fts()
+        assert await _seen() == [[_KIND], []]
+        kiwi(True, "0.25.1")
+        await old.rebuild_fts()
+        assert _raw(old) == "kiwipiepy 0.25"
+        assert await _seen() == [[], [_KIND]]
+
+    async def test_a_switch_late_in_the_report_does_not_split_it(
+        self, open_store, kiwi, monkeypatch
+    ) -> None:
+        kiwi(True, "0.26.0")
+        monkeypatch.setattr(status_config, "_PREFIX_INDEX_NOTICE_MIN_CHUNKS", 0)
+        store = await open_store("kiwipiepy")
+        await store.upsert_chunks([_chunk("a.md")])
+
+        async def _switched_meanwhile() -> bool:
+            store.set_fts_tokenizer("unicode61")
+            return False
+
+        monkeypatch.setattr(store, "keyword_index_is_legacy", _switched_meanwhile)
+        report = await _report(store, "kiwipiepy")
+        assert store.fts_tokenizer == "unicode61"
+        assert _kinds(report) == []
+        assert report["runtime"]["keyword_tokenizer"] == "kiwipiepy 0.26"
+
+    async def test_an_updated_row_counts_as_written(self, open_store, kiwi) -> None:
+        kiwi(True, "0.25.1")
+        store = await open_store("kiwipiepy")
+        chunk = _chunk("a.md")
+        await store.upsert_chunks([chunk])
+        kiwi(True, "0.26.0")
+        await store.upsert_chunks([chunk])
+        assert _raw(store) == "kiwipiepy 0.25,kiwipiepy 0.26"
+
+    async def test_a_patch_version_is_the_same_tokenizer(self, open_store, kiwi) -> None:
+        kiwi(True, "0.26.0")
+        store = await open_store("kiwipiepy")
+        await store.upsert_chunks([_chunk("a.md")])
+        kiwi(True, "0.26.4")
+        await store.upsert_chunks([_chunk("b.md")])
+        assert _raw(store) == "kiwipiepy 0.26"
+        assert _kinds(await _report(store)) == []
+
+    @pytest.mark.parametrize(
+        ("record", "local", "expected"),
+        [
+            (None, "0.26.0", [_UNKNOWN]),
+            # Without a version nothing would tell the user when it is settled.
+            (None, None, []),
+            ("kiwipiepy", "0.26.0", []),
+            ("kiwipiepy 0.26", None, []),
+            ("kiwipiepy,kiwipiepy 0.26", "0.26.0", []),
+            ("kiwipiepy,kiwipiepy 0.25", "0.26.0", [_KIND]),
+            ("kiwipiepy,unicode61", None, [_KIND]),
+            ("kiwipiepy 0.26.1", "0.26.0", []),
+        ],
+    )
+    async def test_what_an_incomplete_record_calls_for(
+        self, open_store, kiwi, record, local, expected
+    ) -> None:
+        store = await open_store("kiwipiepy")
+        await store.upsert_chunks([_chunk("a.md")])
+        _sql(store, "DELETE FROM _memtomem_meta WHERE key='fts_tokenizers'")
+        if record is not None:
+            _sql(store, f"INSERT INTO _memtomem_meta VALUES ('fts_tokenizers', '{record}')")
+        kiwi(True, local)
+        assert _kinds(await _report(store)) == expected
+
+        await store.rebuild_fts()
+        assert _kinds(await _report(store)) == []
+
+    async def test_the_notice_does_not_return_after_a_rebuild_without_a_version(
+        self, open_store, kiwi, monkeypatch
+    ) -> None:
+        """The metadata has a version, the loaded module gives none."""
+        store = await open_store("kiwipiepy")
+        await store.upsert_chunks([_chunk("a.md")])
+        _sql(store, "DELETE FROM _memtomem_meta WHERE key='fts_tokenizers'")
+        monkeypatch.setattr(fts_tokenizer, "distribution_version", lambda _name: "0.26.0")
+
+        def _fresh_process() -> None:
+            monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+
+        _fresh_process()
+        assert _kinds(await _report(store)) == [_UNKNOWN]
+        kiwi(True)
+        await store.rebuild_fts()
+        _fresh_process()
+        assert _kinds(await _report(store)) == []
+
+    @pytest.mark.parametrize("configured", ["unicode61", "kiwipiepy"])
+    async def test_a_unicode61_backend_is_not_asked(self, open_store, kiwi, configured) -> None:
+        store = await open_store("unicode61")
+        await store.upsert_chunks([_chunk("a.md")])
+        _sql(store, "DELETE FROM _memtomem_meta WHERE key='fts_tokenizers'")
+        kiwi(True, "0.26.0")
+        assert _UNKNOWN not in _kinds(await _report(store, configured))
+
+    async def test_a_pending_switch_comes_first(self, open_store, kiwi) -> None:
+        store = await open_store("kiwipiepy")
+        await store.upsert_chunks([_chunk("a.md")])
+        _sql(store, "DELETE FROM _memtomem_meta WHERE key='fts_tokenizers'")
+        kiwi(True, "0.26.0")
+        assert _kinds(await _report(store, "unicode61")) == ["tokenizer_switch_pending"]
+
+
+class TestIdentity:
+    @pytest.mark.parametrize(
+        ("version", "expected"),
+        [
+            ("0.26.0", "kiwipiepy 0.26"),
+            ("1.0rc1", "kiwipiepy 1.0"),
+            ("0.26", "kiwipiepy 0.26"),
+            ("dev", "kiwipiepy"),
+            ("", "kiwipiepy"),
+            (None, "kiwipiepy"),
+            ((0, 26, 0), "kiwipiepy"),
+        ],
+    )
+    def test_the_loaded_version_wins_over_the_installed_one(
+        self, kiwi, monkeypatch, version, expected
+    ) -> None:
+        monkeypatch.setattr(fts_tokenizer, "distribution_version", lambda _name: "9.9.9")
+        kiwi(True, version)
+        assert fts_tokenizer.tokenizer_identity("kiwipiepy") == expected
+        assert fts_tokenizer.tokenizer_identity("unicode61") == "unicode61"
+
+    def test_before_loading_it_is_the_installed_version(self, monkeypatch) -> None:
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        monkeypatch.setattr(fts_tokenizer, "distribution_version", lambda _name: "0.26.0")
+        assert fts_tokenizer.tokenizer_identity("kiwipiepy") == "kiwipiepy 0.26"
+        assert fts_tokenizer._kiwi_instance is None
+
+    def test_a_package_without_metadata_has_no_version(self, monkeypatch) -> None:
+        def _missing(name: str) -> str:
+            raise PackageNotFoundError(name)
+
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        monkeypatch.setattr(fts_tokenizer, "distribution_version", _missing)
+        assert fts_tokenizer.tokenizer_identity("kiwipiepy") == "kiwipiepy"
+
+    def test_the_loader_keeps_the_version_of_the_module_it_loaded(self, monkeypatch) -> None:
+        module = SimpleNamespace(Kiwi=_FakeKiwi, __version__="0.26.3")
+        monkeypatch.setitem(sys.modules, "kiwipiepy", module)
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        assert fts_tokenizer.usable_tokenizer("kiwipiepy") == "kiwipiepy"
+        module.__version__ = "0.27.0"
+        assert fts_tokenizer.tokenizer_identity("kiwipiepy") == "kiwipiepy 0.26"
+
+    def test_the_version_is_known_before_the_instance_is_shared(self, monkeypatch) -> None:
+        """Another thread that saw the instance first would record no version."""
+        shared_before_version = []
+
+        class _Module:
+            Kiwi = _FakeKiwi
+
+            @property
+            def __version__(self) -> str:
+                shared_before_version.append(fts_tokenizer._kiwi_instance is not None)
+                return "0.26.3"
+
+        monkeypatch.setitem(sys.modules, "kiwipiepy", _Module())
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        assert fts_tokenizer.usable_tokenizer("kiwipiepy") == "kiwipiepy"
+        assert shared_before_version == [False]
+        assert fts_tokenizer.tokenizer_identity("kiwipiepy") == "kiwipiepy 0.26"
 
 
 async def test_a_writer_that_waited_for_the_lock_sees_the_other_writers_rows(

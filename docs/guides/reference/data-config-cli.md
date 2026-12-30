@@ -421,11 +421,11 @@ uptime probes and dashboards can pattern-match on the keys:
 
 | Key | Description |
 |-----|-------------|
-| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`), `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to), `keyword_index_tokenizer_mismatch` (the store's keyword index was [written with a tokenizer](../configuration.md#rebuild-the-keyword-index) other than the one this process uses; not shown beside `tokenizer_fallback`) and `keyword_index_no_prefix_index` (a store of 10,000 chunks or more whose keyword index has no [prefix index](../configuration.md#prefix-index-of-the-keyword-table)). Consumers must tolerate unknown kinds. |
+| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`), `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to), `keyword_index_tokenizer_mismatch` (the store's keyword index was [written with a tokenizer](../configuration.md#rebuild-the-keyword-index) other than the one this process uses; not shown beside `tokenizer_fallback`), `keyword_index_tokenizer_unknown` (search uses a `kiwipiepy` whose version is known, and the store has keyword rows but no record of what wrote them; not shown beside another tokenizer entry) and `keyword_index_no_prefix_index` (a store of 10,000 chunks or more whose keyword index has no [prefix index](../configuration.md#prefix-index-of-the-keyword-table)). Consumers must tolerate unknown kinds. |
 | `stored` / `configured` | Present for embedding-mismatch entries; echoes the DB vs runtime provider/model/dimension. |
 | `chunks` | Present for embedding-mismatch and `keyword_index_no_prefix_index` entries; chunk rows in the store. |
 | `configured` / `active` | On tokenizer entries: `search.tokenizer`, and the backend's effective tokenizer when the report was collected — the tokenizer it is set to, except `unicode61` once a `kiwipiepy` backend has fallen back in that process. |
-| `recorded` | On `keyword_index_tokenizer_mismatch` only: the tokenizers that have written to the keyword index since it was last empty or rebuilt. |
+| `recorded` | On `keyword_index_tokenizer_mismatch` only: the tokenizers that have written to the keyword index since it was last empty or rebuilt. `kiwipiepy` comes with its minor version, such as `kiwipiepy 0.26`, or without one if it is not known. |
 | `live` | On `tokenizer_switch_pending` only: the tokenizer the backend is set to; the warning is emitted when it differs from `configured`. |
 | `vectors` | Present for embedding-mismatch entries; raw `chunks_vec` rows the reset drops, orphans included (`0` when the table is absent, `null` when the count is unavailable). |
 | `detail` | Optional human-readable context; for embedding-mismatch entries, what the reset destroys and whether `mm index --force <path>` must follow. |
@@ -502,7 +502,7 @@ The complete v0.8.0 top-level command catalog is grouped below. Run `mm
 | Organization and automation | `tags`, `agent`, `session`, `activity`, `schedule`, `watchdog` |
 | Retrieval quality | `quality` |
 | Import and synchronization | `collection`, `ingest`, `context`, `wiki`, `sync-doctor` |
-| Interfaces and utilities | `web`, `shell`, `serve` |
+| Interfaces and utilities | `why`, `web`, `shell`, `serve` |
 
 For CI, use the exit code of `mm status --json` first. A successful report
 exits 0. A failure the command recognizes still prints JSON, a single
@@ -825,6 +825,9 @@ mm watchdog history <check>            # show historical results for a check
 mm ingest claude-memory --source PATH  # index Claude Code auto-memory
 mm ingest gemini-memory --source PATH  # index Gemini CLI memory
 mm ingest codex-memory --source PATH   # index Codex CLI memory
+
+# The reason behind code (see ../why.md)
+mm why "why is ..."                    # memories, and commits whose messages match
 
 # Utilities
 mm shell                               # interactive REPL

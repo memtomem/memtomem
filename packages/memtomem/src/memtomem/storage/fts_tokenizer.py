@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+from importlib.metadata import PackageNotFoundError, version as distribution_version
 
 _log = logging.getLogger(__name__)
 
@@ -57,6 +58,9 @@ TOKENIZERS = ("unicode61", "kiwipiepy")
 # The loaded analyser, shared by every backend that tokenizes with kiwipiepy:
 # it is expensive to build and holds no per-database state.
 _kiwi_instance = None
+# Its version, read from the module it came from. The package on disk can be
+# upgraded under a running process, which goes on with what it loaded.
+_kiwi_version: str | None = None
 
 # Set once ``kiwipiepy`` fails to import. Import availability belongs to the
 # process (one ``sys.path``), and it is sticky like the fallback it reports
@@ -85,14 +89,18 @@ def effective_tokenizer(name: str) -> str:
 
 def _get_kiwi():
     """Lazy-load the shared Kiwi instance; ``None`` if kiwipiepy cannot be imported."""
-    global _kiwi_instance, _kiwi_unavailable
+    global _kiwi_instance, _kiwi_unavailable, _kiwi_version
     if _kiwi_unavailable:
         return None
     if _kiwi_instance is None:
         try:
+            import kiwipiepy
             from kiwipiepy import Kiwi
 
-            _kiwi_instance = Kiwi()
+            kiwi = Kiwi()
+            # Before the instance: another thread that sees one also reads its version.
+            _kiwi_version = getattr(kiwipiepy, "__version__", None)
+            _kiwi_instance = kiwi
             _log.info("kiwipiepy tokenizer loaded successfully")
         except ImportError:
             _log.warning(
@@ -115,6 +123,28 @@ def usable_tokenizer(name: str) -> str:
     if name == "kiwipiepy" and _get_kiwi() is None:
         return "unicode61"
     return name
+
+
+def tokenizer_identity(name: str) -> str:
+    """*name* as the keyword index records it: ``kiwipiepy`` with its minor version (#4602).
+
+    Another minor version of kiwipiepy brings another model and splits some
+    words differently; a patch version did not where it was measured. Without a
+    readable version it is the bare name, which stands for "version unknown". Before the
+    analyser is loaded the version is that of the installed package. Never
+    imports kiwipiepy; pass :func:`usable_tokenizer`'s answer for rows written.
+    """
+    if name != "kiwipiepy":
+        return name
+    if _kiwi_instance is not None:
+        version = _kiwi_version
+    else:
+        try:
+            version = distribution_version("kiwipiepy")
+        except PackageNotFoundError:
+            version = None
+    minor = re.match(r"\d+\.\d+", version) if isinstance(version, str) else None
+    return f"{name} {minor[0]}" if minor else name
 
 
 def _kiwi_tokenize(text: str) -> list[str]:
