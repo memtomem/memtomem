@@ -787,14 +787,17 @@ table again and fills it from the stored chunks.
 Status (`mem_status` or `mm status`) reports `keyword_index_no_prefix_index` for such a store
 once it holds 10,000 chunks or more, counting every chunk in the store. A smaller store gains
 less from the rebuild and is not told. The notice is not shown while the same report has a
-`tokenizer_fallback`, `tokenizer_switch_pending` or `keyword_index_tokenizer_mismatch` warning.
+`tokenizer_fallback`, `tokenizer_switch_pending`, `keyword_index_tokenizer_mismatch` or
+`keyword_index_tokenizer_unknown` warning.
 
 To add it, [rebuild the keyword index](#rebuild-the-keyword-index).
 
 ### Rebuild the keyword index
 
 Every process writes keyword rows with its own `search.tokenizer`. When two processes use one
-store with different tokenizers, each can miss the notes the other one indexed.
+store with different tokenizers, each can miss the notes the other one indexed. Two minor versions
+of `kiwipiepy`, such as 0.25 and 0.26, are different tokenizers too: each splits some Korean words
+its own way. Two patch versions are treated as the same.
 
 From the release after 0.8.0, the store records which tokenizers have written to its keyword index
 since it was last empty or rebuilt. Status reports `keyword_index_tokenizer_mismatch` when they are
@@ -803,14 +806,18 @@ out, because that warning's remedy already ends in a rebuild. No warning does no
 index is consistent:
 
 - A store that already held notes when it was upgraded has no record until its index is rebuilt, or
-  is emptied and written again.
+  is emptied and written again. Status reports `keyword_index_tokenizer_unknown` for it if search
+  uses a `kiwipiepy` whose version it can tell. With `unicode61` it says nothing.
+- Rows that a `kiwipiepy` process wrote while it could not load kiwipiepy are recorded as
+  `unicode61`.
 - memtomem 0.8.0 and earlier do not update the record. After one of them writes to the store or
   rebuilds its index, the warning can be missing or wrong until a rebuild on a later release.
 - `mm web` has no status report. What it writes shows up in the status of your MCP servers, but one
   that only searches with another tokenizer is not reported.
 
-`mm init` rebuilds the index of the active database when that record names another tokenizer, even
-if the run changes no setting. That replaces the index for every process, but it does not change
+`mm init` rebuilds the index of the active database when that record names another tokenizer or
+another minor version of `kiwipiepy`, even if the run changes no setting. Without a record it does
+not. That replaces the index for every process, but it does not change
 what the others tokenize with: the steps below cover them too. If `kiwipiepy` is set but cannot be
 loaded where `mm init` runs, a run that changes neither the database nor the tokenizer leaves the
 index as it is. A run that changes either still rebuilds, with `unicode61`, and says so.
@@ -832,13 +839,21 @@ To rebuild:
      `MEMTOMEM_SEARCH` JSON object, in its environment. Either overrides the file. An MCP server
      can also get them from a `.env` file, as described at the top of this page.
    - For `kiwipiepy`, give it the `korean` extra
-     ([how to do that for each agent](korean-keyword-search.md#one-server-per-host)).
+     ([how to do that for each agent](korean-keyword-search.md#one-server-per-host)), and the same
+     minor version of kiwipiepy everywhere, `mm web` and embedding applications included. A `uvx` server gets the newest version when its
+     environment is built and then reuses that environment. While every client is closed,
+     `uv cache clean kiwipiepy kiwipiepy-model` and `uv cache prune` make the next start build it
+     again. A `uv tool` installation, which `uvx` can reuse, keeps its version until you run
+     `uv tool upgrade memtomem`, which also moves its dependencies. If `Keyword search:` shows `kiwipiepy` without a version,
+     that process cannot tell which one it runs: compare the installed packages instead.
 3. Start those processes again and check `mem_status` on each MCP server. Each must show the same
-   store, the tokenizer from step 1 as `search.tokenizer`, and neither `tokenizer_fallback` nor
-   `tokenizer_switch_pending`. `keyword_index_tokenizer_mismatch` can still be there until the
-   rebuild. A clean `mm status` in a shell says nothing about the servers.
-4. Skip this step if a tokenizer repair already rebuilt the index on a release later than 0.8.0,
-   its reply passes step 5, and no process has written to the store with another tokenizer since.
+   store, the tokenizer from step 1 as `search.tokenizer`, the same text after `Keyword search:`
+   (a `kiwipiepy` without a version is compared by its installed package, as in step 2), and neither `tokenizer_fallback` nor `tokenizer_switch_pending`.
+   `keyword_index_tokenizer_mismatch` or `keyword_index_tokenizer_unknown` can still be there until
+   the rebuild. A clean `mm status` in a shell says nothing about the servers.
+4. For `unicode61`, skip this step if a tokenizer repair already rebuilt the index on a release later
+   than 0.8.0, its reply passes step 5, and no process has written to the store with another
+   tokenizer since. For `kiwipiepy` do not skip it: the reply does not name the version.
    Rely on that reply: `keyword_index_no_prefix_index` can be absent for other reasons.
 
    Otherwise rebuild once, from one of those servers through an MCP client that permits `mem_do`
@@ -855,7 +870,8 @@ To rebuild:
 5. Read the reply. It must say `FTS index rebuilt with` the tokenizer from step 1, with no
    fallback warning. Then check `mem_status` on each MCP server again. If one still shows
    `keyword_index_tokenizer_mismatch`, first repeat step 3 for that server. If it passes, a process
-   with another tokenizer has written since: go back to step 2.
+   with another tokenizer or kiwipiepy version has written since, or this server got another
+   kiwipiepy version after the rebuild: go back to step 2.
 
 A running `mm web` also rebuilds on `POST /api/fts-rebuild`, with the tokenizer configured there,
 and returns the outcome in `tokenizer` and `warning`. It accepts requests from this machine only,

@@ -235,6 +235,7 @@ _KNOWN_MENTIONS = Counter(
     {
         ("indexing/source_receipt.py", "state_as_stored"): 1,
         ("storage/fts_tokenizer_record.py", "fts_index_is_empty"): 1,
+        ("storage/fts_tokenizer_record.py", "read_fts_tokenizers"): 1,
         ("storage/legacy_source_keys.py", "_move"): 1,
         ("storage/mixins/eval_cases.py", "read_fts_fingerprint_rows"): 1,
         ("storage/orphan_gc.py", "sweep_orphan_project_root"): 1,
