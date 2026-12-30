@@ -33,6 +33,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -40,7 +41,8 @@ from click.testing import CliRunner
 
 from helpers import set_home
 
-NOTE_GATEWAY = "결제 게이트웨이는 카나리 배포를 사용합니다."
+# kiwipiepy 0.25 and 0.26 split these words alike; after ``결제`` they did not (#4602).
+NOTE_GATEWAY = "게이트웨이는 카나리 배포를 사용합니다."
 NOTE_HEARD = "회의 내용을 들었습니다."
 NOTES = (NOTE_GATEWAY, NOTE_HEARD)
 
@@ -2273,6 +2275,96 @@ class TestConfigMissingOrUnreadableBeforeReconcile:
 # ---------------------------------------------------------------------------
 
 
+def _kiwi_recorded() -> str:
+    """How the installed kiwipiepy is recorded: with its minor version (#4602)."""
+    major, minor = version("kiwipiepy").split(".")[:2]
+    return f"kiwipiepy {major}.{minor}"
+
+
+class TestAnotherKiwiVersion:
+    """The same tokenizer by name, and an index another minor version wrote (#4602)."""
+
+    @staticmethod
+    def _korean_store(home: Path, record: str | None) -> Store:
+        store = _minimal_store_with_notes(home)
+        assert _mm("config", "set", "search.tokenizer", "kiwipiepy").exit_code == 0
+        store.set_record(record)
+        return store
+
+    def test_an_index_of_another_minor_version_is_rebuilt_once(self, home: Path) -> None:
+        store = self._korean_store(home, "kiwipiepy 0.1")
+
+        result = store.init("--preset", "korean", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        said = f"written with kiwipiepy 0.1; search uses {_kiwi_recorded()}."
+        assert said in result.output
+        assert f"{REBUILT} kiwipiepy ({len(NOTES)} chunks)" in result.output
+        assert store.record() == _kiwi_recorded()
+
+        again = store.init("--preset", "korean", "--provider", "none")
+        assert again.exit_code == 0, again.output
+        assert "index was" not in again.output
+        assert store.record() == _kiwi_recorded()
+
+    def test_a_kiwi_that_fails_to_import_is_reported_for_another_version(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from memtomem.storage import fts_tokenizer
+
+        store = self._korean_store(home, "kiwipiepy 0.1")
+        before = store.fts_terms()
+        package = tmp_path / "broken" / "kiwipiepy"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("raise ImportError('broken')\n", encoding="utf-8")
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+        monkeypatch.delitem(sys.modules, "kiwipiepy", raising=False)
+        monkeypatch.syspath_prepend(str(package.parent))
+
+        result = store.init("--preset", "korean", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert "written with kiwipiepy 0.1, and kiwipiepy cannot be loaded" in " ".join(
+            result.output.split()
+        )
+        assert (store.fts_terms(), store.record()) == (before, "kiwipiepy 0.1")
+
+    @pytest.mark.parametrize("record", [None, "kiwipiepy", "kiwipiepy 0.1.2", "mixed"])
+    def test_an_index_of_an_unknown_version_is_left_alone(
+        self, home: Path, record: str | None
+    ) -> None:
+        if record == "mixed":
+            record = f"kiwipiepy,{_kiwi_recorded()}"
+        store = self._korean_store(home, record)
+
+        result = store.init("--preset", "korean", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert "index was" not in result.output
+        assert REBUILT not in result.output
+        assert store.record() == record
+
+    @pytest.mark.parametrize(("loaded", "rebuilds"), [("0.7.9", False), ("0.8.0", True)])
+    def test_the_loaded_version_decides_not_the_installed_one(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, loaded: str, rebuilds: bool
+    ) -> None:
+        import kiwipiepy
+
+        from memtomem.storage import fts_tokenizer
+
+        store = self._korean_store(home, "kiwipiepy 0.7")
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_version", None)
+        monkeypatch.setattr(kiwipiepy, "__version__", loaded)
+
+        result = store.init("--preset", "korean", "--provider", "none")
+
+        assert result.exit_code == 0, result.output
+        assert (REBUILT in result.output) is rebuilds
+        assert store.record() == f"kiwipiepy {loaded[:3]}"
+
+
 class TestKnownMismatchIsRepaired:
     """The run changes neither the database nor the tokenizer, so before the
     record nothing told init that the index was stale."""
@@ -2286,7 +2378,7 @@ class TestKnownMismatchIsRepaired:
         data = json.loads(path.read_text(encoding="utf-8"))
         data["search"]["tokenizer"] = "unicode61"
         path.write_text(json.dumps(data), encoding="utf-8")
-        assert store.record() == "kiwipiepy"
+        assert store.record() == _kiwi_recorded()
         assert store.search_hits(QUERY_GATEWAY) == 0
         return store
 
@@ -2296,7 +2388,7 @@ class TestKnownMismatchIsRepaired:
         result = store.init("--preset", "english", "--provider", "none")
 
         assert result.exit_code == 0, result.output
-        assert "index was written with kiwipiepy; search uses unicode61." in result.output
+        assert f"written with {_kiwi_recorded()}; search uses unicode61." in result.output
         assert f"{REBUILT} unicode61 ({len(NOTES)} chunks)" in result.output
         assert store.search_hits(QUERY_GATEWAY) == 1
         assert store.record() == "unicode61"
@@ -2309,14 +2401,15 @@ class TestKnownMismatchIsRepaired:
         store = self._stale_store(home)
         added = _mm("add", "새 게이트웨이는 내일 엽니다.", "--json")
         assert added.exit_code == 0, added.output
-        assert store.record() == "kiwipiepy,unicode61"
+        assert store.record() == f"{_kiwi_recorded()},unicode61"
         # Only the note written with the tokenizer that searches.
         assert store.search_hits(QUERY_GATEWAY) == 1
 
         result = store.init("--preset", "english", "--provider", "none")
 
         assert result.exit_code == 0, result.output
-        assert "written with kiwipiepy and unicode61; search uses unicode61." in result.output
+        written = f"written with {_kiwi_recorded()} and unicode61; search uses unicode61."
+        assert written in result.output
         assert store.record() == "unicode61"
         assert store.search_hits(QUERY_GATEWAY) == 2
 
@@ -2359,7 +2452,7 @@ class TestKnownMismatchIsRepaired:
             failed = store.init("--preset", "english", "--provider", "none")
         assert failed.exit_code == 1
         assert "simulated rebuild failure" in failed.output
-        assert (store.fts_terms(), store.record()) == (before, "kiwipiepy")
+        assert (store.fts_terms(), store.record()) == (before, _kiwi_recorded())
 
         result = store.init("--preset", "english", "--provider", "none")
 
