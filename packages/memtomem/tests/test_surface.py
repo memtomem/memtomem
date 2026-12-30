@@ -401,13 +401,15 @@ async def test_the_start_goes_on_after_a_hook_gave_up_and_serves_the_next_one(
 
     monkeypatch.setattr(tool, "_SECONDS", 0.05)
     try:
-        assert await ask() == {}
-        assert await ask() == {}
+        for _ in range(2):
+            assert await ask() == {}
+            assert starts == 1 and app._init_task is not None and not app._init_task.done()
         opened.set()
         monkeypatch.setattr(tool, "_SECONDS", 60)
         assert (await ask())["systemMessage"].startswith("memtomem: commit:")
         assert starts == 1
     finally:
+        opened.set()
         app._owns_components = False  # The fixture closes them.
         await app.close()
 

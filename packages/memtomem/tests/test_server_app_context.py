@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import gc
+from collections.abc import Sequence
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -683,7 +685,7 @@ async def _settle() -> None:
         await asyncio.sleep(0)
 
 
-async def _open_and_reap(tasks: list[asyncio.Task[Components]], *gates: asyncio.Event) -> None:
+async def _open_and_reap(tasks: Sequence[asyncio.Task[Any]], *gates: asyncio.Event) -> None:
     """Open every gate and wait the tasks out, whatever they end with.
 
     For a ``finally``: when an assertion fails mid-test, a task still parked
@@ -921,7 +923,7 @@ async def test_close_ends_an_initialization_that_nobody_waits_for(
     assert ended == ["rolled back"]
     assert ctx._init_task is None and ctx._components is None
     # The one that still waits gets an error, not a cancellation that nobody asked of it.
-    with pytest.raises(RuntimeError, match="closed while it was starting"):
+    with pytest.raises(RuntimeError, match="the server is closing"):
         await waiting
 
 
@@ -957,21 +959,58 @@ async def test_a_failure_after_everybody_gave_up_is_logged_and_tried_again(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_initialization_still_gives_a_connection_the_new_webhooks(
+async def test_a_connection_that_closed_meanwhile_gets_nothing_back(
     fake_components: Components,
 ) -> None:
-    owner = AppContext(config=fake_components.config, webhook_manager=MagicMock())
+    owner = AppContext(config=fake_components.config)
     connection = AppContext.from_runtime_owner(owner)
-    replacement = MagicMock()
+    finish = asyncio.Event()
 
-    async def create(_config: Mem2MemConfig, **_kwargs: object) -> Components:
-        owner.webhook_manager = replacement  # As the config rebuild does before it.
-        raise RuntimeError("the store is locked")
+    async def slow_create(_config: Mem2MemConfig, **_kwargs: object) -> Components:
+        await finish.wait()
+        return fake_components
 
-    with patch("memtomem.server.component_factory.create_components", side_effect=create):
-        with pytest.raises(RuntimeError, match="the store is locked"):
-            await connection.wait_initialized()
-    assert connection.webhook_manager is replacement
+    with patch(
+        "memtomem.server.component_factory.create_components", side_effect=slow_create
+    ) as create:
+        waiting = asyncio.create_task(connection.wait_initialized())
+        await _settle()
+        await connection.close()
+        finish.set()
+        with pytest.raises(RuntimeError, match="the server is closing"):
+            await waiting
+
+    assert connection._components is None and connection._watcher is None
+    assert owner._components is fake_components  # The other connections have it.
+    assert create.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_close_while_the_watcher_starts_closes_the_open_store_once(
+    fake_components: Components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store is open and published by then, so both the rollback and
+    ``close()`` could close it."""
+    gated = _GatedWatcher()
+    monkeypatch.setattr("memtomem.indexing.watcher.FileWatcher", lambda *_a, **_k: gated)
+    closed: list[Components] = []
+
+    async def fake_close(comp: Components) -> TeardownResult:
+        await asyncio.sleep(0)
+        closed.append(comp)
+        return TeardownResult(storage_closed=True, cancelled=None)
+
+    monkeypatch.setattr("memtomem.server.component_factory.close_components", fake_close)
+    ctx = AppContext(config=fake_components.config)
+    with patch("memtomem.server.component_factory.create_components", return_value=fake_components):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(ctx.wait_initialized(), 0.01)
+        assert gated.entered.is_set() and ctx._components is fake_components
+        await ctx.close()
+
+    assert closed == [fake_components]
+    gated.stop.assert_awaited_once()
+    assert ctx._components is None and ctx._init_task is None
 
 
 @pytest.mark.asyncio
@@ -995,11 +1034,13 @@ async def test_no_initialization_starts_once_close_has_begun(
         "memtomem.server.component_factory.create_components", return_value=fake_components
     ) as create:
         closing = asyncio.create_task(owner.close())
-        await asyncio.sleep(0)
-        with pytest.raises(RuntimeError, match="the server is closing"):
-            await ctx.wait_initialized()
-        settled.set()
-        await closing
+        try:
+            await asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="the server is closing"):
+                await ctx.wait_initialized()
+        finally:
+            await _open_and_reap([closing], settled)
+        assert closing.exception() is None
         await ctx.close()
         with pytest.raises(RuntimeError, match="the server is closing"):
             await ctx.wait_initialized()
@@ -1040,12 +1081,14 @@ async def test_close_waits_for_warmup_and_initialization_though_it_is_cancelled(
         tasks = [ctx._warmup_task, ctx._init_task]
 
         closing = asyncio.create_task(ctx.close())
-        for message in ("first", "second"):
-            await asyncio.sleep(0)
-            closing.cancel(message)
-        await asyncio.sleep(0.01)
-        assert not closing.done()  # The rollback is not over.
-        settled.set()
+        try:
+            for message in ("first", "second"):
+                await asyncio.sleep(0)
+                closing.cancel(message)
+            await _settle()
+            assert not closing.done()  # The rollback is not over.
+        finally:
+            await _open_and_reap([closing], settled)
         with pytest.raises(asyncio.CancelledError, match="first"):
             await closing
         await ctx.close()

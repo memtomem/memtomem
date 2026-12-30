@@ -921,21 +921,14 @@ class AppContext:
             task = asyncio.create_task(owner.ensure_initialized(), name="memtomem-init")
             task.add_done_callback(bg_task_error_cb)
             owner._init_task = task
-        try:
-            # ``wait`` leaves the task alone when this caller is cancelled.
-            await asyncio.wait({task})
-        finally:
-            # As in ``ensure_initialized``: this connection's copies, also when
-            # the initialization fails after it has replaced them.
-            self.config = owner.config
-            self.webhook_manager = owner.webhook_manager
-        if task.cancelled():
+        # ``wait`` leaves the task alone when this caller is cancelled.
+        await asyncio.wait({task})
+        if self._closing or owner._closing or task.cancelled():
             # Not this caller's cancellation, so it must not look like one.
-            raise RuntimeError("the server closed while it was starting")
-        components = task.result()
-        if owner is not self:
-            self._components = components
-            self._watcher = owner._watcher
+            raise RuntimeError("the server is closing")
+        task.result()
+        # Initialized by now, so this returns soon. A connection gets its copies there.
+        await self.ensure_initialized()
 
     async def recover_from_degraded(self) -> None:
         """Start the background loops a degraded startup skipped (#2181).

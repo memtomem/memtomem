@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 NOTHING = "{}"
-#: A hook holds the agent up. What is not known by then is not shown.
+#: A hook holds the agent up. What is not known by then is not shown. A query that SQLite is
+#: running then is still waited for, since it cannot be stopped.
 _SECONDS = 1.5
 _SEARCH_MS = 800
 _MEMORIES = 5
