@@ -129,6 +129,7 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
         if root == bound or (
             resolved.is_relative_to(bound) and (root is None or bound.is_relative_to(root))
         ):
+            app.bound_directory = resolved
             return (
                 f"Project root already bound: {one_line_path(bound)}"
                 f"{_worktree_line(resolved, bound)}"
@@ -174,6 +175,7 @@ async def mem_project_bind(project_root: str, ctx: CtxType = None) -> str:
             f"start the server outside it to bind {one_line_path(root)}."
         )
     app.bound_project_root = root
+    app.bound_directory = resolved
     return (
         f"Bound project root: {one_line_path(root)}{_worktree_line(resolved, root)}\n"
         "Project-scoped memory now resolves against it for the rest of this server process."

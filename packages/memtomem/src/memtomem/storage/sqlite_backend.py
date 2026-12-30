@@ -2421,7 +2421,9 @@ class SqliteBackend(
                 # these rows. A chunk without its sidecar row matched nothing.
                 if fts_updates.rowcount > 0:
                     note_fts_rows_written(
-                        db, _fts.usable_tokenizer(tokenizer), index_was_empty=False
+                        db,
+                        _fts.tokenizer_identity(_fts.usable_tokenizer(tokenizer)),
+                        index_was_empty=False,
                     )
                 vec_updates = [(c, rowid) for c, rowid in to_update if c.embedding]
                 if vec_updates and self._has_vec_table:
@@ -2560,7 +2562,9 @@ class SqliteBackend(
                     )
                     # Before the vectors, for the reason given at the update.
                     note_fts_rows_written(
-                        db, _fts.usable_tokenizer(tokenizer), index_was_empty=fts_was_empty
+                        db,
+                        _fts.tokenizer_identity(_fts.usable_tokenizer(tokenizer)),
+                        index_was_empty=fts_was_empty,
                     )
                     if vec_inserts and self._has_vec_table:
                         db.executemany(
@@ -3596,7 +3600,10 @@ class SqliteBackend(
                         cursor.close()
                     if tokenizer == self._fts_tokenizer:
                         replace_fts_tokenizers(
-                            conn, _fts.usable_tokenizer(tokenizer) if total else None
+                            conn,
+                            _fts.tokenizer_identity(_fts.usable_tokenizer(tokenizer))
+                            if total
+                            else None,
                         )
                         conn.commit()
                         return total
@@ -3759,7 +3766,7 @@ class SqliteBackend(
         return stored is not None and " ".join(stored.split()) == LEGACY_CHUNKS_FTS_STORED_SQL
 
     async def keyword_index_tokenizers(self) -> frozenset[str] | None:
-        """The tokenizers known to have written the keyword index, or ``None`` (#3404).
+        """The tokenizers known to have written the keyword index (#3404).
 
         See :func:`read_fts_tokenizers`. Read from the store on every call:
         another process can change it.

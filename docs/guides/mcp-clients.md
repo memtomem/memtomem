@@ -554,6 +554,7 @@ Runtime context
 ---------------
 CWD:             ~/my-project
 Project root:    ~/my-project
+Keyword search:  unicode61
 User sources:    4
   - ~/.memtomem/memories
   - Claude project memories (3 dirs)
@@ -609,7 +610,7 @@ The groups below are task groups for reading, not the category names that
 | **CRUD** | `mem_add`, `mem_edit`, `mem_delete`, `mem_batch_add`, `mem_add_redaction_stats` |
 | **Indexing** | `mem_index` (file/directory indexing, optional `auto_tag`) |
 | **Meta** | `mem_do` (routes to all registered actions, supports aliases — including `schedule_register`, `schedule_list`, `schedule_run_now`, `schedule_delete` for cron jobs) |
-| **Ask** | `mem_ask` (natural-language Q&A over indexed memories; optional `as_of`, `scope`) |
+| **Ask** | `mem_ask` (natural-language Q&A over indexed memories; optional `as_of`, `scope`), `mem_why` (why code is the way it is: memories, and the commits whose messages match) |
 | **Namespace** | `mem_ns_list`, `mem_ns_set`, `mem_ns_get`, `mem_ns_assign`, `mem_ns_update`, `mem_ns_rename`, `mem_ns_delete` |
 | **Tags** | `mem_tag_list`, `mem_tag_rename`, `mem_tag_merge`, `mem_tag_delete`, `mem_auto_tag` |
 | **Cross-ref** | `mem_link`, `mem_unlink`, `mem_related` |
@@ -642,7 +643,7 @@ The groups below are task groups for reading, not the category names that
 
 \* Exposed as an individual tool only under `MEMTOMEM_TOOL_MODE=full`, or when `MEMTOMEM_EXTRA_TOOLS` names it. The actions stay reachable in `core` and `standard` mode through the dispatcher — `mem_do(action="config", params={...})`, `mem_do(action="embedding_reset", params={...})`, `mem_do(action="reset", params={...})` — and the CLI equivalents are `mm config`, `mm embedding-reset`, and `mm reset`.
 
-> **Tool mode**: Set `MEMTOMEM_TOOL_MODE` to `core` (9 names, default), `standard` (39 names), or `full` (97 names) to control how many tools are exposed. In `core` mode, use `mem_do(action="...", params={...})` to access any non-core action. Fewer tools = less context usage for AI agents. `MEMTOMEM_EXTRA_TOOLS` names registered tools a deployment exposes individually on top of its mode (see [Configuration](configuration.md#tool-mode)).
+> **Tool mode**: Set `MEMTOMEM_TOOL_MODE` to `core` (9 names, default), `standard` (39 names), or `full` (98 names) to control how many tools are exposed. In `core` mode, use `mem_do(action="...", params={...})` to access any non-core action. Fewer tools = less context usage for AI agents. `MEMTOMEM_EXTRA_TOOLS` names registered tools a deployment exposes individually on top of its mode (see [Configuration](configuration.md#tool-mode)).
 
 `mem_candidate_propose(content, source, source_ref, idempotency_key)` lets an
 external agent submit a review candidate without writing durable memory.

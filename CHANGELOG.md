@@ -7,6 +7,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Upgrading
 
+- **A store that uses `kiwipiepy` needs one rebuild of its keyword index (#4602).** kiwipiepy
+  0.26 splits some Korean words differently from 0.25, and a new installation or a newly built
+  `uvx` environment gets it. On 1,500 Korean chunks, three-word queries that need every word found their own
+  chunk in 95.3% of the cases with 0.25, in 93.1% with 0.26 on an index from 0.25, and in 96.9%
+  after a rebuild. For a store that holds notes from 0.8.0 or earlier, `mem_status` reports
+  `keyword_index_tokenizer_unknown` until the rebuild. Give
+  every process that uses the store the same kiwipiepy minor version, then follow
+  [the rebuild steps](docs/guides/configuration.md#rebuild-the-keyword-index).
+
 - **Opening a store upgrades it to SQLite schema 4 (#3003).** Older versions that support
   schema 3 or earlier will refuse to open it afterward. Stop older processes and upgrade all
   clients that share the store, including MCP servers, before opening it. This prevents older
@@ -54,10 +63,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   on. Upgrade every process that opens the store, then rebuild its keyword index as
   [the configuration guide](docs/guides/configuration.md#japanese-and-chinese-text-in-the-keyword-index)
   describes. Until then, chunks indexed earlier match a query only as typed, and one that matches
-  part of a query can give way to a newly indexed chunk that matches all of it. Stores set to
-  `kiwipiepy`, and stores with only Korean or English notes, need nothing.
+  part of a query can give way to a newly indexed chunk that matches all of it. Stores with
+  only Korean or English notes do not need it for this. A store set to `kiwipiepy` needs one
+  for the reason above.
 
 ### Added
+
+- **`mm why` and `mem_why` find the reason behind code.** They search your memories, then quote up
+  to three commits whose messages match the question, because the reason is often in a commit
+  message and nowhere in the tree. They work in any Git repository from the first day: without
+  memories, and for `mm why` also before `mm init`. The history is searched on your computer without
+  a model, Git is only read, and secrets in the quoted text are masked. The memories are searched
+  with what you configured for `mm search`. Agents reach it as `mem_do(action="why",
+  params={"question": "..."})`; `full` mode now has 98 tools. See [Ask why](docs/guides/why.md).
 
 - **Shared project memory can merge without conflicts.** `mm mem init --scope project_shared
   --entry-files` sets a repository up to keep one file per shared memory. After that, `mem_add`,
@@ -88,7 +106,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   it rebuilt the index only in a run that changed the database or the tokenizer, so a rebuild that
   was skipped or failed was not retried by running it again. When neither changes, it now reads the
   store's record of the tokenizers that wrote the index and rebuilds if they are not exactly the
-  one search uses. If `kiwipiepy` is configured but cannot be loaded, such a run leaves the index as
+  one search uses. Two minor versions of `kiwipiepy` count as two tokenizers. If `kiwipiepy` is
+  configured but cannot be loaded, such a run leaves the index as
   it is and says to run init again once it can. A store without a record is left alone, as before.
 
 - **Status says when a store's keyword index was written with another tokenizer (#3404).** Two
@@ -96,18 +115,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   keyword rows, and each can miss the other's notes without any warning. The store now records which
   tokenizers have written to its keyword index since it was last empty or rebuilt, and `mem_status`
   and `mm status` report `keyword_index_tokenizer_mismatch` when they are not exactly the one the
-  process uses. It is not shown beside `tokenizer_fallback`, whose remedy already ends in a
+  process uses. `kiwipiepy` is recorded with its minor version (#4602), and every report shows after
+  `Keyword search:` what the process itself uses. It is not shown beside `tokenizer_fallback`, whose remedy already ends in a
   rebuild. Nothing is refused or rebuilt on its own; the warning points to
   [the rebuild steps](docs/guides/configuration.md#rebuild-the-keyword-index). A store that already
   holds notes has no record until its index is rebuilt, or is emptied and written again, and
-  earlier releases do not update the record.
+  earlier releases do not update the record. If search uses `kiwipiepy`, such a store reports
+  `keyword_index_tokenizer_unknown`.
 
 - **Status says when a large store's keyword index has no prefix index (#4428).** `mem_status`
   and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks or more
   that still has the keyword table from before the prefix index, and point to the rebuild steps
   in [Prefix index of the keyword table](docs/guides/configuration.md#prefix-index-of-the-keyword-table).
-  It is not shown beside a `tokenizer_fallback`, `tokenizer_switch_pending` or
-  `keyword_index_tokenizer_mismatch` warning, whose remedies rebuild the index anyway.
+  It is not shown beside a `tokenizer_fallback`, `tokenizer_switch_pending`,
+  `keyword_index_tokenizer_mismatch` or `keyword_index_tokenizer_unknown` warning, whose remedies rebuild the index anyway.
 
 - **`mm memory verify` and `mem_verify_code` tell you which memories cite code that is no longer
   there.** They read file citations such as `src/a.py`, `src/a.py:10-20` and `src/a.py::name` out

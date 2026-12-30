@@ -269,6 +269,7 @@ Runtime context
 ---------------
 CWD:             ~/my-project
 Project root:    ~/my-project
+Keyword search:  unicode61
 User sources:    4
   - ~/.memtomem/memories
   - Claude project memories (3 dirs)
