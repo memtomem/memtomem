@@ -41,7 +41,9 @@ What it returns is marked as quoted evidence, not as instructions.
   Git is only read. Your memories are searched the way `mm search` does it, so a
   remote embedding model, reranker or query expansion that you configured gets
   the question.
-- **Secrets are masked** in what is shown and in what is kept.
+- **Secrets are masked** in what is shown and in what is kept. Of a message that
+  holds a private key, or a YAML block under a name such as `password`, only the
+  first line is left.
 - **A small index.** In a project with a `.memtomem/` directory it is
   `.memtomem/history/index.db`, which Git ignores, and it grows with new
   commits. You can delete it at any time. Elsewhere nothing is written, and the

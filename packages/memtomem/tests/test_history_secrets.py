@@ -10,7 +10,7 @@ import pytest
 from memtomem import privacy
 from memtomem.history.secrets import MARK, mask_secrets
 
-_KEY_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n"
+_BEGIN, _END = (f"-----{word} PRIVATE KEY-----" for word in ("BEGIN", "END"))
 
 
 @pytest.mark.parametrize(
@@ -46,8 +46,6 @@ _KEY_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\
         ("the passphrase is 'say \\'horse\\' battery' now", "battery"),
         ('the passphrase is \\"that\'s horse battery\\" now', "battery"),
         ("CI used sk-ant-oat01-" + "Zz9_" * 10, "Zz9_"),
-        (f"-----BEGIN PRIVATE KEY-----\n{_KEY_BODY}-----END PRIVATE KEY-----\nnext", "MIIE"),
-        (f"> -----BEGIN RSA PRIVATE KEY-----\n> {_KEY_BODY}\nnext words here", "VJTUt9Us"),
         ('log {\\"password\\": \\"hunter2\\"}', "hunter2"),
         ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N", "dozj"),
     ],
@@ -95,6 +93,7 @@ _MORE = [
     "I reset the root password to zebraFish77",
     "use zebraFish77 as the password",
     "log in with bob and zebraFish77",
+    "login alice123: zebra-Fish77",
     "credentials are admin / zebraFish77",
     'the passphrase is "correct horse battery staple"',
     "**Password**: `zebraFish77`",
@@ -231,6 +230,7 @@ def test_addresses_are_masked_and_lookalikes_are_not() -> None:
         ),
         *("-----BEGIN PRIVATE KEY-----\n", "-----END PRIVATE KEY-----\n", "| password |\n|---|\n"),
         "aB3dE is the password ",
+        *("END PRIVATE KEY ", "a: |\n", "ghp_a1a1a1a1a1a1a1\\\n"),
     ],
 )
 def test_masking_is_linear(unit: str) -> None:
@@ -250,8 +250,13 @@ def test_masking_is_linear(unit: str) -> None:
         "-----BEGIN PRIVATE KEY-----\n" + "\\" * 40_000 + "!",
         "-----BEGIN PRIVATE KEY-----\n" + "\t" * 40_000 + "!",
         "| " * 20_000 + "\n-----END PRIVATE KEY-----",
+        "BEGIN" + " " * 40_000 + "!",
+        "|key" * 100_000 + "|\n|---|\n" + "|foo" * 100_000 + "|",
+        "login|abc123|" * 32_000,
+        "ghp_a1a1a1a1a1a1 " * 64_000,
     ],
-    ids=["rule", "name", "dashes", "key-dashes", "key-backslashes", "key-tabs", "above-a-key"],
+    ids=["rule", "name", "dashes", "key-dashes", "key-backslashes", "key-tabs", "above-a-key"]
+    + ["key-spaces", "columns", "logins", "tokens"],
 )
 def test_a_line_that_almost_matches_costs_no_more(text: str) -> None:
     started = time.monotonic()
@@ -265,12 +270,73 @@ def test_the_rest_of_a_wrapped_token_goes_when_it_runs_into_the_next_one() -> No
     assert mask_secrets(text)[0] == f"The staging deploy token was set to: {MARK} done"
 
 
-@pytest.mark.parametrize("margin", ["", "> ", "+ ", "- ", '    "', "| ", "# "])
-def test_a_key_in_a_quote_a_diff_or_a_string_goes_whole(margin: str) -> None:
-    lines = ["-----BEGIN PRIVATE KEY-----", *_KEY_BODY.split(), "abc+/9=="]
-    whole = "\n".join(margin + line for line in [*lines, "-----END PRIVATE KEY-----"])
-    assert mask_secrets(f"Before.\n{whole}\n\nAfter.")[0].count("\n") == 3
-    # Cut at the end, and at the start.
-    for part in ("\n".join(margin + line for line in lines[:3]), whole.split("\n", 1)[1]):
-        masked = mask_secrets(f"Before.\n{part}\nAfter the key.")[0]
-        assert "MIIE" not in masked and "BKcw" not in masked and "After the key." in masked
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{_BEGIN}\nMIIEvQIBADANBgkq\n+g==\n{_END}",
+        # Cut at the start: a line that begins with the plus of a diff and one of its own.
+        f"+ MIIEvQIBADANBgkq\n+ +g==\n+ {_END}",
+        f"MIIEvQIBADANBgkq\n\n+g==\n{_END}",
+        # Cut at the end: a continued line, and a short last one.
+        f"{_BEGIN}\nMIIEvQIBADANBgkq \\",
+        f"{_BEGIN}\nMIIEvQIBADANBgkq\nq7Rw2LmZ",
+        # Lines that no other rule takes for a secret.
+        f"> {_BEGIN}\n> aaaabbbbcccc\n> dddd",
+        "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\naaaabbbbcccc",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\naaaabbbbcccc",
+        f'key = "{_BEGIN}\\naaaabbbbcccc\\n{_END}"',
+        "password: |\n  zebraFish77\n  battery",
+        "db_pass: >-\n  zebrafish",
+        "dbPassword: |\n  zebrafish",
+        "api_key: |\n  zebrafish",
+        "auth: |\n  zebrafish",
+        "토큰: |\n  zebrafish",
+        "password: &shared |\n  hunter2\n  battery",
+        "password:          >-\n  redfox",
+        f"{_BEGIN.lower()}\naaaabbbbcccc\n{_END.lower()}",
+        '"client_secret": !!str |2  # staging\n  zebrafish',
+    ],
+)
+def test_a_message_with_a_secret_of_many_lines_keeps_its_title_only(text: str) -> None:
+    masked = f"Rotate the deploy credentials\n\n{MARK}"
+    assert mask_secrets(f"Rotate the deploy credentials\n\nBefore.\n{text}\n\nAfter.") == (
+        masked,
+        1,
+    )
+    assert mask_secrets(masked) == (masked, 0)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"Use {_BEGIN}\naaaabbbbcccc",
+        f"{_BEGIN} aaaabbbbcccc",
+        f"+ +g==\n+ {_END}",
+        f"MIIEvQIBADANBgkq\n{_END}",
+        f"MIIE\n{_END}\nThis paste was truncated.",
+    ],
+)
+def test_a_title_with_a_piece_of_a_key_goes_too(text: str) -> None:
+    assert mask_secrets(text) == (MARK, 1)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Begin private key rotation\n\nThe old one is a year old.",
+        "Run the linter\n\nrun: |\n  ruff check\n  ruff format",
+        "Fix the command\n\nhotkey: |\n  ctrl-shift-f\n\nAvoid binding it twice.",
+        "Split words\n\ntokenizer: |\n  a b\nauthor: |\n  a b\n스키마: |\n  a b",
+        "Read the header\n\nBEGIN PUBLIC KEY is not one of ours.",
+    ],
+)
+def test_other_blocks_and_words_about_keys_stay(text: str) -> None:
+    assert mask_secrets(text) == (text, 0)
+
+
+@pytest.mark.parametrize("rest", ["a1a1a1a1a1a1", "abcdef", "a1a1a1\\\nabcdef"])
+@pytest.mark.parametrize("before", ["The CI token is ", "TOKEN="])
+def test_a_token_continued_with_a_backslash_goes_whole(before: str, rest: str) -> None:
+    masked, _ = mask_secrets(f"Fix CI\n\n{before}ghp_{'a1' * 12}\\\n{rest}\nand more")
+    assert "a1a1" not in masked and "abcdef" not in masked
+    assert masked.startswith("Fix CI") and masked.endswith("\nand more")

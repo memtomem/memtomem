@@ -192,6 +192,62 @@ def test_what_git_says_about_paths_is_not_repeated(
     assert "exit code" in str(failed.value) and "no-such-revision" not in str(failed.value)
 
 
+def test_a_place_that_git_refuses_leaves_the_next_one(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit(project, f"Read settings before the store\n\n{REASON}")
+    refused = project / "src"
+    real = why.find_repository
+
+    def find(place: Path) -> Any:
+        if place == refused:
+            raise HistoryError("refused")
+        return real(place)
+
+    monkeypatch.setattr(why, "find_repository", find)
+    answer = why.explain("why are settings read before the store", [], refused, project)
+    assert [said.title for said in answer.history] == ["Read settings before the store"]
+    assert answer.hints == ["a Git repository could not be read: refused"]
+
+
+def test_better_matches_on_another_branch_do_not_hide_the_one_here(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(why, "_CANDIDATES", 3)
+    (project / ".memtomem").mkdir()
+    commit(project, f"Describe the grammar\n\nThe parser has a walrus in it. {FILLER}")
+    here = _git(project, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    _git(project, "switch", "-q", "-c", "other")
+    for n in range(5 * why._CANDIDATES + 1):
+        commit(project, f"Parser walrus {n}\n\nThe parser walrus.")
+    assert ask(project, "parser walrus")[0].startswith("Parser walrus")
+    _git(project, "switch", "-q", here)
+    assert ask(project, "parser walrus") == ["Describe the grammar"]
+
+
+def test_commits_that_are_gone_do_not_hide_the_one_here(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(why, "_CANDIDATES", 3)
+    (project / ".memtomem").mkdir()
+    commit(project, f"Describe the grammar\n\nThe parser has a walrus in it. {FILLER}")
+    assert ask(project, "parser walrus") == ["Describe the grammar"]
+    with sqlite3.connect(project / ".memtomem" / "history" / "index.db") as db:
+        for n in range(100, 140):
+            db.execute("INSERT INTO commits VALUES (?, ?, '')", (n, f"{n:040x}"))
+            db.execute(
+                "INSERT INTO words (rowid, title, body) VALUES (?, 'Parser walrus', '')", (n,)
+            )
+    db.close()
+    assert ask(project, "parser walrus") == ["Describe the grammar"]
+
+
+def test_a_title_of_a_whole_page_is_cut(project: Path) -> None:
+    commit(project, "Explain the loader cache at startup " + "x" * 10_000)
+    [title] = ask(project, "loader cache startup")
+    assert len(title) < 400 and title.endswith("x [...]")
+
+
 def test_a_linked_worktree_sees_its_own_history(project: Path, tmp_path: Path) -> None:
     linked = tmp_path / "linked"
     _git(project, "worktree", "add", "-q", "-b", "other", str(linked))
@@ -410,8 +466,9 @@ def test_one_pull_request_is_shown_once_in_either_order(project: Path, squash_fi
     assert ask(project, "parser walrus") == [expected]
 
 
-def test_one_pull_request_is_shown_once(project: Path) -> None:
-    commit(project, "Teach the parser about the walrus (#12)\n\nIt had not met one before.")
+@pytest.mark.parametrize("more", ["", " word" * 80])
+def test_one_pull_request_is_shown_once(project: Path, more: str) -> None:
+    commit(project, f"Teach the parser about the walrus{more} (#12)\n\nIt had not met one before.")
     _git(project, "checkout", "-q", "-b", "side", "HEAD~1")
     commit(project, "Something of the side branch, in several words")
     identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
@@ -502,6 +559,7 @@ async def test_the_action_answers_from_the_clients_repository(
         config=comp.config,
         current_namespace=None,
         bound_project_root=None,
+        bound_directory=None,
         client_cwd=root,
     )
 
@@ -518,7 +576,7 @@ async def test_the_action_answers_from_the_clients_repository(
         await info.fn(question="settings before the store", output_format="structured")
     )
     assert REASON in data["history"][0]["text"]
-    # A client in a linked worktree is on another branch than the main checkout it bound.
+    # A client in a linked worktree is on another branch than the main checkout.
     linked = tmp_path / "linked"
     _git(root, "worktree", "add", "-q", "-b", "other", str(linked))
     commit(linked, "Teach the parser about the ocelot\n\nOnly this branch has it.")
@@ -529,6 +587,9 @@ async def test_the_action_answers_from_the_clients_repository(
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     text = await info.fn(question="settings before the store, parser ocelot")
     assert REASON in text and "about the ocelot" not in text
+
+    app.client_cwd, app.bound_directory = None, linked
+    assert "about the ocelot" in await info.fn(question="parser ocelot")
 
     for bad in ({"question": " "}, {"question": "q", "top_k": 0}, {"question": "q", "scope": "x"}):
         assert (await info.fn(**bad)).startswith("Error: ")

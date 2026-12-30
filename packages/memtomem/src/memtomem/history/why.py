@@ -17,7 +17,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 #: Of each commit. Five memories and the commits stay well inside one tool answer.
 COMMIT_CHARS = 2_500
+_TITLE_CHARS = 300
 COMMITS = 3
 _CUT = "[...]"
 
@@ -71,16 +72,33 @@ def explain(
     *places* are the directories the question may be about; the first in a repository counts.
     """
     why = Why(question, results, hints=list(hints))
+    repo = None
+    refused = False
+    for place in places:
+        try:
+            repo = find_repository(place)
+        except (HistoryError, OSError) as exc:
+            logger.warning("Looking for the repository failed", exc_info=True)
+            why.hints.append(f"a Git repository could not be read: {_reason(exc)}")
+            refused = True
+        if repo:
+            break
     try:
-        repo = next((found for place in places if (found := find_repository(place))), None)
         if repo is None:
+            if refused:
+                return why
             why.hints.append("not in a Git repository, so there is no history to look through")
         else:
             why.history = _History(repo, tokenizer).search(question)
     except (HistoryError, sqlite3.Error, OSError) as exc:
         logger.warning("Searching the Git history failed", exc_info=True)
-        why.hints.append(f"the Git history could not be searched: {exc}")
+        why.hints.append(f"the Git history could not be searched: {_reason(exc)}")
     return why
+
+
+def _reason(exc: Exception) -> str:
+    """What to show of an error. That of the system names the file, with its whole path."""
+    return (exc.strerror or type(exc).__name__) if isinstance(exc, OSError) else str(exc)
 
 
 # ── Korean questions ──────────────────────────────────────────────────
@@ -190,7 +208,8 @@ def nearest(text: str, about: str, limit: int) -> str:
 
 _STATE = Path(".memtomem") / "history"
 _INDEX = "index.db"
-_SCHEMA_VERSION = "1"
+#: Another number makes every index again: for new columns, and for new rules of masking.
+_SCHEMA_VERSION = "2"
 _CANDIDATES = 40
 # Words of a question, not of its subject. Everything else is weighed by how rare it is.
 _QUESTION_WORDS = frozenset(
@@ -350,12 +369,20 @@ class _History:
             shared.update(
                 row for (row,) in db.execute("SELECT rowid FROM words WHERE words MATCH ?", (term,))
             )
-        rows = db.execute(
+        matches = db.execute(
             "SELECT c.id, c.sha, c.ref, bm25(words, 1.5, 1.0) AS score "
             "FROM words JOIN commits c ON c.id = words.rowid "
-            "WHERE words MATCH ? ORDER BY score LIMIT ?",
-            (" OR ".join(terms), _CANDIDATES),
-        ).fetchall()
+            "WHERE words MATCH ? ORDER BY score",
+            (" OR ".join(terms),),
+        )
+        # The index also knows commits of other branches, and those must not use up the places.
+        rows: list[tuple[int, str, str, float]] = []
+        size = 5 * _CANDIDATES
+        while len(rows) < _CANDIDATES and (page := matches.fetchmany(size)):
+            here = self._here([sha for _, sha, _, _ in page])
+            rows += [row for row in page if row[1] in here]
+            size *= 2  # So that a branch far behind asks Git a few times, not hundreds.
+        del rows[_CANDIDATES:]
         # BM25 alone puts a subject of three words that holds two of them above the message
         # that explains all of them. A score is negative, the best one lowest.
         rows.sort(key=lambda row: row[3] * shared[row[0]])
@@ -373,10 +400,22 @@ class _History:
             if squashed in taken:
                 continue
             taken |= {ref, said.ref, squashed} - {""}
+            if len(said.title) > _TITLE_CHARS:  # Only now: it can end in the pull request.
+                said = replace(said, title=f"{said.title[:_TITLE_CHARS].rstrip()} [...]")
             found.append(said)
             if len(found) == limit:
                 break
         return found
+
+    def _here(self, shas: list[str]) -> set[str]:
+        """Those of *shas* that Git still has, and that are behind HEAD."""
+
+        def listed(names: list[str], *how: str) -> set[str]:
+            wanted = "".join(f"{name}\n" for name in names).encode()
+            command = ("rev-list", "--ignore-missing", *how, "--stdin")
+            return set(git(self._repo.top, *command, stdin=wanted).decode().split())
+
+        return listed(shas, "--no-walk") - listed([*shas, "^HEAD"])
 
     def _commit(self, sha: str, question: str) -> Said | None:
         """The commit, if HEAD has it. The index also knows those of other branches."""

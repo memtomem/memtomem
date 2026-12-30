@@ -81,10 +81,10 @@ async def mem_why(
         project_context_root=_resolve_project_context_root(app, scope=scope),
         origin="mcp",
     )
-    # Where the client works comes first: binding from a linked worktree names the main
-    # checkout, whose HEAD is another branch. A client without a directory, or with one outside
-    # any repository, gets the bound project.
-    known = (client_cwd_of(app), app.bound_project_root)
+    # Where the client works comes first. Most servers know that only from the directory that was
+    # bound: for a linked worktree the bound root is the main checkout, whose HEAD is another
+    # branch. The root is left for a directory outside any repository, or one that is gone.
+    known = (client_cwd_of(app), app.bound_directory, app.bound_project_root)
     # The server's own directory says nothing about the client's while either is known.
     places = [place for place in known if place is not None] or [Path(os.getcwd())]
     answer = await asyncio.to_thread(

@@ -2,10 +2,12 @@
 
 The write guard (``memtomem.privacy``) must let ordinary notes through, so it looks for few
 shapes. This looks for many more, because the costs are the other way round here: a false
-alarm loses a word, a miss gives a secret away. Four passes, each linear in the text:
+alarm loses a word, a miss gives a secret away. A message that holds a private key or a block
+of YAML below a word such as "password" keeps its first line only: where such a value ends is
+a guess. Four passes read the rest, each linear in the text:
 
 1. the write guard's own rules, stretched over the whole value;
-2. tokens that carry their issuer's prefix, webhooks, and private keys;
+2. tokens that carry their issuer's prefix, and webhooks;
 3. a value that a word such as "password" announces, in code, on a command line or in prose;
 4. any long token that looks random and is not a hash, a UUID, a path or a name.
 
@@ -33,7 +35,7 @@ def mask_secrets(text: str) -> tuple[str, int]:
     write guard knows goes with its value, or a note that quotes ``password=`` would be
     refused. Addresses are not counted: they are private, not secret.
     """
-    count = 0
+    text, count = _without_blocks(text)
     for _ in range(4):
         spans = _spans(text)
         if not spans:
@@ -46,6 +48,46 @@ def mask_secrets(text: str) -> tuple[str, int]:
     return _EMAIL.sub(_mask_address, text), count
 
 
+# ── Values of many lines ──────────────────────────────────────────────
+
+# Without dashes in capitals only: "begin private key rotation" is prose.
+_MARKER = r"(BEGIN|END)[\s\\]++(?:[A-Z0-9]{2,12}[\s\\]++){0,3}?PRIVATE[\s\\]++KEY(?![A-Za-z])"
+_PEM = re.compile(rf"(?i:--[ \t]?{_MARKER})|{_MARKER}")
+# ``password: |`` and ``secret: >-``, with the value on the lines below.
+_BLOCK = re.compile(
+    r":[ \t]*+(?:[!&]\S{0,60}[ \t]++){0,2}[|>][0-9+-]{0,2}[ \t]*+(?:#[^\n]*+)?(?=\n)"
+)
+_BLOCK_LABEL = 80
+_KEY_PIECE = re.compile(r"[A-Za-z0-9+/=]++")
+
+
+def _without_blocks(text: str) -> tuple[str, int]:
+    """Only the first line of a message that holds a private key or a block with a secret."""
+    marker = _PEM.search(text)
+    if not marker and not any(_names_secret(text, m.start()) for m in _BLOCK.finditer(text)):
+        return text, 0
+    title, _, body = text.partition("\n")
+    piece = title.strip(" \t>|+*#-\"',\\")
+    in_title = _PEM.search(title) or (
+        _KEY_PIECE.fullmatch(piece)
+        # Above an end without a beginning, one word is the rest of the key.
+        and (_mixed(piece) or not piece.isalpha() or (marker and "END" in marker[0].upper()))
+    )
+    # The key may also begin in the title and go on below it.
+    if in_title or not body:
+        return MARK, 1
+    return f"{title}\n\n{MARK}", 1
+
+
+def _names_secret(text: str, end: int) -> bool:
+    """Whether the label that ends at *end* is one of a secret."""
+    label = text[max(0, end - _BLOCK_LABEL) : end].rpartition("\n")[2]
+    parts = re.findall(r"[^\W\d_]+", re.sub(r"(?<=[a-z\d])(?=[A-Z])", " ", label).lower())
+    if any(part in _LABEL_PARTS or part.endswith(("token", "pwd")) for part in parts):
+        return True
+    return any(word in label.lower() for word in _LABEL_WORDS)
+
+
 def _cut(text: str, spans: list[_Span]) -> str:
     out, at = [], 0
     for start, end in spans:
@@ -56,11 +98,14 @@ def _cut(text: str, spans: list[_Span]) -> str:
 
 def _spans(text: str) -> list[_Span]:
     """Every secret's place, in order and without overlaps."""
-    found = sorted([*_guarded(text), *_private_keys(text), *_tokens(text)])
+    found = sorted([*_guarded(text), *_tokens(text)])
     found += _announced(text, found)
     merged: list[_Span] = []
-    # Stretched first: the rest of a wrapped token can reach into the next one.
-    for start, end in sorted((start, _wrapped_end(text, end)) for start, end in found):
+    for start, end in sorted(found):
+        if merged and end <= merged[-1][1]:
+            continue  # Also keeps a chain of wrapped tokens from being followed once for each.
+        # Stretched first: the rest of a wrapped token can reach into the next one.
+        end = _wrapped_end(text, end)
         if merged and start < merged[-1][1]:
             merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
         elif end > start:
@@ -68,15 +113,22 @@ def _spans(text: str) -> list[_Span]:
     return merged
 
 
+_CONTINUED = re.compile(r"(?:\\|(?<=\\))\n[ \t>|]*+[^\s\"'`,;)\]}>\\]++")
 _WRAPPED = re.compile(r"\\?\n[ \t>|]*([A-Za-z0-9+/_-]{4,200}={0,2})(?=[\s)\]\"'`.,;]|$)")
 
 
 def _wrapped_end(text: str, end: int) -> int:
-    """Include the rest of a token that was wrapped onto the next line."""
-    rest = _WRAPPED.match(text, end)
-    if rest and end - text.rfind("\n", 0, end) > 60 and _mixed(rest[1]):
-        return rest.end()
-    return end
+    """Include the rest of a token that was wrapped onto the lines below."""
+    while True:
+        # A backslash says that the token goes on. Without one, only a long line does.
+        rest = _CONTINUED.match(text, end)
+        if not rest and end >= 60 and text.rfind("\n", end - 60, end) < 0:
+            rest = _WRAPPED.match(text, end)
+            if rest and not _mixed(rest[1]):
+                rest = None
+        if not rest:
+            return end
+        end = rest.end()
 
 
 def _drop_paragraphs(text: str) -> tuple[str, int]:
@@ -193,68 +245,7 @@ def _line_end(text: str, at: int) -> int:
     return len(text) if end < 0 else end
 
 
-# ── 2. Known tokens and private keys ──────────────────────────────────
-
-_PEM = re.compile(
-    r"(?<!-)-*+(BEGIN|END)[\s\\]++(?:[A-Z0-9]{2,12}[\s\\]++){0,3}?PRIVATE[\s\\]++KEY"
-    r"(?:[\s\\]++BLOCK)?-*+",
-    re.IGNORECASE,
-)
-_PEM_BODY = re.compile(r"[A-Za-z0-9+/=\\]++")
-_PEM_FIELD = re.compile(r"(?:Proc-Type|DEK-Info|Version|Comment):")
-_MAX_PEM = 20_000
-
-
-# A key is pasted into quotes, diffs, lists and strings, which put these around its lines.
-_PEM_MARGIN = " \t>|+*#-\"',\\"
-
-
-def _key_line(line: str, least: int) -> bool:
-    """Whether a line holds only a piece of a key, or a field of its header.
-
-    Without a pattern for the margins: ``+`` and the backslash are in a key too, and a pattern
-    that may take them either way takes quadratic time on a line of them.
-    """
-    if _PEM_FIELD.match(line.lstrip(_PEM_MARGIN)):
-        return True
-    for left in (_PEM_MARGIN.replace("+", ""), _PEM_MARGIN):
-        body = line.lstrip(left).rstrip(" \t\"',")
-        if len(body) >= least and _PEM_BODY.fullmatch(body):
-            return True
-    return False
-
-
-def _private_keys(text: str) -> Iterator[_Span]:
-    """Whole key blocks, and what is left of one that was cut at either end."""
-    if "KEY" not in text.upper():
-        return
-    marks = list(_PEM.finditer(text))
-    done = 0
-    for i, mark in enumerate(marks):
-        if mark.start() < done:
-            continue
-        start, done = mark.span()
-        if mark[1].upper() == "BEGIN":
-            closing = marks[i + 1] if i + 1 < len(marks) else None
-            if closing and closing[1].upper() == "END" and closing.start() - done <= _MAX_PEM:
-                done = closing.end()
-            else:
-                done = _line_end(text, done)
-                while text[done : done + 1] == "\n":
-                    end = _line_end(text, done + 1)
-                    line = text[done + 1 : end]
-                    if line.strip(_PEM_MARGIN) and not _key_line(line, 16):
-                        break
-                    done = end
-        else:
-            start = text.rfind("\n", 0, start) + 1
-            while start:
-                above = text.rfind("\n", 0, start - 1) + 1
-                if not _key_line(text[above : start - 1], 4):
-                    break
-                start = above
-        yield start, done
-
+# ── 2. Known tokens ──────────────────────────────────
 
 _RUN = re.compile(r"[A-Za-z0-9_+/=~%-]+(?:\.[A-Za-z0-9_+/=~%-]+)*")
 _SHORTEST = 16
@@ -531,20 +522,24 @@ def _announced(text: str, found: list[_Span]) -> Iterator[_Span]:
                 yield from _ahead(text, at, strict)
                 if not strict and word not in ("pass", "pin"):
                     first, last = _around(text, at, at + len(word), _NEAR)
-                    yield from _near(text, max(first, read), last)
+                    for typed in _near(text, max(first, read), last):
+                        yield typed
+                        read = typed[1]
                     read = max(read, last)
     for word in _LOGIN_WORDS:
         at = -1
-        read = 0
+        read = paired = 0
         while (at := lowered.find(word, at + 1)) >= 0:
             first, last = _around(text, at, at, 200)
             if word in _LOGIN_WORDS[:3]:
-                yield from _near(text, max(first, read), last)
-            for pair in _PAIR.finditer(text, max(first, read), last):
+                for typed in _near(text, max(first, read), last):
+                    yield typed
+                    read = typed[1]
+            for pair in _PAIR.finditer(text, max(first, paired), last):
                 value = _trimmed(pair[1])
                 if _secret_word(value, 6) and not _CODE.search(value):
                     yield pair.start(1), pair.start(1) + len(value)
-            read = max(read, last)
+            read, paired = max(read, last), max(paired, last)
     yield from _columns(text, lowered)
     for pattern, hints in (
         (_FLAGS, _FLAG_HINTS),
@@ -565,6 +560,17 @@ _NOWHERE = (1 << 62, 1 << 62)
 _HEADING = re.compile(
     "|".join((*_PASSWORD_WORDS[:7], *_PASSWORD_WORDS[11:], "token", "secret", "key"))
 )
+# In the label of a block. A short word has to be a part of its own: not ``hotkey``, ``author``
+# or ``tokenizer``. A long one, or one of another script, may be anywhere.
+_LABEL_WORDS = tuple(
+    word
+    for word in (*_PASSWORD_WORDS, *_KEY_WORDS)
+    if len(word) >= (6 if word.isascii() and word.isalpha() else 2) and word != "_pat"
+)
+_LABEL_PARTS = frozenset(
+    (*_PASSWORD_WORDS, *_KEY_WORDS, "pat", "tokens", "dbpass")
+    + ("apikey", "accesskey", "privatekey", "sshkey", "secretkey")
+)
 # Possessive, and the dash looked for afterwards: backtracking in a long line took cubic time.
 _RULE = re.compile(r"\n[ \t:|-]++(?=\n)")
 
@@ -577,7 +583,7 @@ def _columns(text: str, lowered: str) -> Iterator[_Span]:
         if "-" not in rule[0]:
             continue
         heading = lowered[lowered.rfind("\n", 0, rule.start()) + 1 : rule.start()]
-        secret = [i for i, cell in enumerate(heading.split("|")) if _HEADING.search(cell)]
+        secret = {i for i, cell in enumerate(heading.split("|")) if _HEADING.search(cell)}
         while secret and text[at : at + 1] == "\n":
             end = _line_end(text, at + 1)
             row = text[at + 1 : end]
@@ -688,9 +694,13 @@ def _around(text: str, start: int, end: int, after: int) -> _Span:
 
 def _near(text: str, first: int, last: int) -> Iterator[_Span]:
     """Anything beside such a word that somebody could have typed as a password."""
+    done = first
     for match in _TYPED.finditer(text, first, last):
+        if match.start() < done:
+            continue  # In the rest of the last one.
         if _secret_word(match[0], 6) and re.search(r"\d\W*$|\d\d|\d.*[!@#$%^&*?]", match[0]):
-            yield match.start(), _match_end(_TOKEN_REST, text, match.end())
+            done = _match_end(_TOKEN_REST, text, match.end())
+            yield match.start(), done
 
 
 def _trimmed(value: str) -> str:
