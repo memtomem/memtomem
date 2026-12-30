@@ -929,8 +929,10 @@ async def test_close_ends_an_initialization_that_nobody_waits_for(
             await asyncio.wait_for(ctx.wait_initialized(), 0.01)
         waiting = asyncio.create_task(ctx.wait_initialized())
         await asyncio.sleep(0)
+        task = ctx._init_task
         await ctx.close()
 
+    assert task is not None and task.cancelled()
     assert ended == ["rolled back"]
     assert ctx._init_task is None and ctx._components is None
     # The one that still waits gets an error, not a cancellation that nobody asked of it.
@@ -1066,8 +1068,16 @@ async def test_close_while_the_watcher_starts_closes_the_open_store_once(
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(ctx.wait_initialized(), 0.01)
         assert gated.entered.is_set() and ctx._components is fake_components
-        await ctx.close()
+        task = ctx._init_task
+        closing = asyncio.create_task(ctx.close())
+        try:
+            await asyncio.wait({closing}, timeout=_COORDINATION_TIMEOUT_S)
+            assert closing.done()
+        finally:
+            await _open_and_reap([closing], gated.release)
 
+    assert closing.exception() is None
+    assert task is not None and task.cancelled()
     assert closed == [fake_components]
     gated.stop.assert_awaited_once()
     assert ctx._components is None and ctx._init_task is None
