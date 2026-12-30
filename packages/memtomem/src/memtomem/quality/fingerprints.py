@@ -226,7 +226,8 @@ def _corpus_tuple(row: Sequence[Any]) -> list[Any]:
 
     Row order: content_hash, heading_hierarchy, namespace, scope, created_at,
     updated_at, valid_from_unix, valid_to_unix, importance_score, tags,
-    source_file, start_line, project_root.
+    source_file, start_line, project_root[, chunk_type, language, end_line,
+    overlap_before, overlap_after, open_code_fence, retrieval_context].
     """
     (
         content_hash,
@@ -242,11 +243,36 @@ def _corpus_tuple(row: Sequence[Any]) -> list[Any]:
         source_file,
         start_line,
         project_root,
+        *extra,
     ) = row
+    from memtomem.storage.sqlite_helpers import sqlite_ascii_nocase
+
+    def _norm_overlap(raw: Any) -> int:
+        # Mirrors ``sqlite_search_ops._strip_row_overlap``: non-int, bool, and
+        # non-positive values strip 0 overlap bytes and normalize to 0 without
+        # raising on malformed stored text.
+        return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
+
+    def _encode_end_line(raw: Any) -> int | str:
+        if raw is None:
+            return 0
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return int(raw)
+        return f"raw:{type(raw).__name__}:{raw}"
+
+    chunk_type = str(extra[0] if len(extra) > 0 and extra[0] is not None else "raw_text")
+    language = sqlite_ascii_nocase(
+        str(extra[1]) if len(extra) > 1 and extra[1] is not None else "en"
+    )
+    end_line = _encode_end_line(extra[2] if len(extra) > 2 else None)
+    overlap_before = _norm_overlap(extra[3] if len(extra) > 3 else None)
+    overlap_after = _norm_overlap(extra[4] if len(extra) > 4 else None)
+    open_code_fence = str(extra[5] if len(extra) > 5 and extra[5] is not None else "")
+    retrieval_context = str(extra[6] if len(extra) > 6 and extra[6] is not None else "")
     return [
         content_hash,
-        # retrieval_text identity: content_hash covers the body; headings change
-        # the embedded retrieval text without changing content_hash, so fold them in.
+        # retrieval_text identity: content_hash covers the body; headings and
+        # retrieval_context change retrieval/symbol ranking without moving content_hash.
         _sha256_text(f"{heading_hierarchy or ''}\x00{content_hash}"),
         namespace,
         scope,
@@ -262,6 +288,13 @@ def _corpus_tuple(row: Sequence[Any]) -> list[Any]:
         # scope_context_sql gates project-tier retrievability on project_root, so
         # the same row in a different project is a different retrieval state.
         _sha256_text(str(project_root or "")),
+        chunk_type,
+        language,
+        end_line,
+        overlap_before,
+        overlap_after,
+        open_code_fence,
+        _sha256_text(retrieval_context),
     ]
 
 
@@ -269,6 +302,24 @@ def corpus_fingerprint(corpus_rows: Sequence[Sequence[Any]]) -> str:
     """Multiplicity-preserving hash of every chunk's retrieval-visible state."""
     tuples = sorted(_corpus_tuple(row) for row in corpus_rows)
     return _sha256_json(tuples)
+
+
+def _source_stem_index_entry(row: Sequence[Any]) -> list[Any]:
+    """Derived ``source_stem_cf`` entry keyed by durable chunk identity.
+
+    ``source_stem_cf`` is a persisted derived index column on ``chunks`` used by
+    ``_query_cited_candidate_sources`` to select citation candidates. Hashing it
+    inside :func:`index_fingerprint` (while keeping :func:`corpus_fingerprint`
+    strictly logical) ensures a stale non-NULL ``source_stem_cf`` registers as
+    derived-index drift without leaking raw filename stems.
+    """
+    content_hash = row[0]
+    namespace = row[2]
+    source_file = row[10]
+    start_line = row[11]
+    stem_cf = row[20] if len(row) > 20 else None
+    encoded_stem = "" if stem_cf is None else f"1:{_sha256_text(str(stem_cf))}"
+    return _chunk_identity(content_hash, namespace, source_file, start_line) + [encoded_stem]
 
 
 def index_fingerprint(
@@ -309,6 +360,7 @@ def index_fingerprint(
         + [_sha256_text(content or ""), _sha256_text(fts_source or "")]
         for content_hash, namespace, source, start_line, content, fts_source in fts_rows
     )
+    source_stems = sorted(_source_stem_index_entry(row) for row in corpus_rows)
     payload: dict[str, Any] = {
         "corpus": corpus_fingerprint(corpus_rows),
         "embedding": {
@@ -320,6 +372,7 @@ def index_fingerprint(
         },
         "vectors": vectors,
         "fts": fts,
+        "source_stems": source_stems,
     }
     if link_rows is not None:
         # Endpoints arrive as durable identities (nullable source columns); coerce

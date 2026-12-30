@@ -309,6 +309,85 @@ class TestPythonChunkerLosslessAndSubdivision:
         assert all(c.metadata.chunk_type == ChunkType.PYTHON_CLASS for c in chunks)
         assert all(c.metadata.heading_hierarchy == ("consts", "ConstantsOnly") for c in chunks)
 
+    @pytest.mark.parametrize("block_ts", [False, True])
+    def test_unclaimed_comments_and_oversized_module_docstring_preserved_across_parsers(
+        self, monkeypatch: pytest.MonkeyPatch, block_ts: bool
+    ) -> None:
+        if block_ts:
+            real_import = builtins.__import__
+
+            def _no_ts(name: str, *args, **kwargs):
+                if name == "tree_sitter_python":
+                    raise ImportError("blocked")
+                return real_import(name, *args, **kwargs)
+
+            monkeypatch.setattr(builtins, "__import__", _no_ts)
+
+        # 1) Statement-only module with leading, middle, and trailing standalone comments
+        stmt_src = (
+            "# deployment rationale\n"
+            "PORT = 8080\n"
+            "# mid-file note\n"
+            "HOST = '127.0.0.1'\n"
+            "# migration warning\n"
+        )
+        stmt_chunks = PythonChunker().chunk_file(Path("settings.py"), stmt_src)
+        assert len(stmt_chunks) == 1
+        assert stmt_chunks[0].metadata.chunk_type == ChunkType.CODE_BLOCK
+        assert stmt_chunks[0].content == stmt_src.rstrip("\n")
+
+        # 2) Comment-only Python file
+        comment_only_src = "# architectural rationale\n# follow-up checklist\n"
+        comment_chunks = PythonChunker().chunk_file(Path("notes_only.py"), comment_only_src)
+        assert len(comment_chunks) == 1
+        assert comment_chunks[0].metadata.chunk_type == ChunkType.CODE_BLOCK
+        assert "# architectural rationale" in comment_chunks[0].content
+        assert "# follow-up checklist" in comment_chunks[0].content
+
+        # 3) Standalone banner comments separated by blank lines around functions + indented tail
+        mixed_src = (
+            "# === Section Banner ===\n\n"
+            "def compute() -> int:\n"
+            "    return 42\n"
+            "    # indented tail inside compute\n\n"
+            "# standalone inter-symbol note\n\n"
+            "def finish() -> None:\n"
+            "    pass\n\n"
+            "# trailing module note\n"
+        )
+        mixed_chunks = PythonChunker().chunk_file(Path("mixed_mod.py"), mixed_src)
+        expected_nonblank = [ln for ln in mixed_src.splitlines() if ln.strip()]
+        emitted_nonblank = [ln for c in mixed_chunks for ln in c.content.splitlines() if ln.strip()]
+        assert emitted_nonblank == expected_nonblank
+        code_blocks = [c for c in mixed_chunks if c.metadata.chunk_type == ChunkType.CODE_BLOCK]
+        assert len(code_blocks) == 3
+
+        # 4) Oversized multiline module docstring splits within max_chunk_tokens while retaining
+        #    the ("doc_mod", "__module_doc__") heading hierarchy and all docstring lines.
+        from memtomem.chunking.code_ast import estimate_code_tokens
+
+        doc_lines = "\n".join(
+            f"Module specification detail line {i:03d} with descriptive words." for i in range(40)
+        )
+        raw_docstring = f'"""\n{doc_lines}\n"""'
+        oversized_doc_src = f"{raw_docstring}\n\ndef entry() -> int:\n    return 1\n"
+        doc_split_chunks = PythonChunker(max_chunk_tokens=60).chunk_file(
+            Path("doc_mod.py"), oversized_doc_src
+        )
+        mod_doc_chunks = [
+            c
+            for c in doc_split_chunks
+            if c.metadata.heading_hierarchy == ("doc_mod", "__module_doc__")
+        ]
+        assert len(mod_doc_chunks) >= 3
+        assert all(c.metadata.chunk_type == ChunkType.CODE_BLOCK for c in mod_doc_chunks)
+        assert all(estimate_code_tokens(c.content) <= 60 for c in mod_doc_chunks)
+        reconstructed_doc_nonblank = [
+            ln for c in mod_doc_chunks for ln in c.content.splitlines() if ln.strip()
+        ]
+        expected_doc_nonblank = [ln for ln in raw_docstring.splitlines() if ln.strip()]
+        assert reconstructed_doc_nonblank == expected_doc_nonblank
+
 
 class TestCodeMergeProtectionInvariants:
     def _code_chunk(
@@ -945,10 +1024,54 @@ async def test_memory_doctor_detects_chunk_type_drift_under_receipt_and_clears_a
 async def test_merged_code_chunks_with_omitted_comment_lines_refuse_mem_delete(
     bm25_only_components,
 ) -> None:
+    pytest.importorskip("tree_sitter_javascript")
     from helpers import StubCtx
     from memtomem.server.context import AppContext
     from memtomem.server.tools import memory_crud
 
+    comp, directory = bm25_only_components
+    comp.config.indexing.supported_extensions = frozenset({".md", ".py", ".js"})
+    comp.config.indexing.min_chunk_tokens = 64
+    comp.config.indexing.target_chunk_tokens = 128
+    comp.config.indexing.max_chunk_tokens = 256
+    comp.index_engine = IndexEngine(comp.storage, comp.embedder, comp.config.indexing)
+
+    # JS inter-function standalone comment separated by blank lines produces a nonblank
+    # omitted gap when the two short JS_FUNCTION chunks merge -> marked source_read_only.
+    commented_js = directory / "commented.js"
+    original_js = "function a() { return 1; }\n\n// preserve this\n\nfunction b() { return 2; }\n"
+    commented_js.write_text(original_js, encoding="utf-8")
+
+    blank_gap_js = directory / "blank_gap.js"
+    blank_gap_js.write_text(
+        "function a() { return 1; }\n\n\nfunction b() { return 2; }\n", encoding="utf-8"
+    )
+
+    assert not (await comp.index_engine.index_file(commented_js)).errors
+    assert not (await comp.index_engine.index_file(blank_gap_js)).errors
+
+    (commented_chunk,) = await comp.storage.list_chunks_by_source(commented_js, limit=None)
+    assert (commented_chunk.metadata.start_line, commented_chunk.metadata.end_line) == (1, 5)
+    assert "// preserve this" not in commented_chunk.content
+    assert commented_chunk.metadata.source_read_only is True
+    assert commented_chunk.metadata.source_span_hash is None
+
+    (blank_chunk,) = await comp.storage.list_chunks_by_source(blank_gap_js, limit=None)
+    assert (blank_chunk.metadata.start_line, blank_chunk.metadata.end_line) == (1, 4)
+    assert blank_chunk.metadata.source_read_only is False
+    assert blank_chunk.metadata.source_span_hash is not None
+
+    ctx = StubCtx(AppContext.from_components(comp))
+    delete_out = await memory_crud.mem_delete(chunk_id=str(commented_chunk.id), ctx=ctx)
+    assert "read_only" in delete_out or "read-only" in delete_out
+    assert commented_js.read_text(encoding="utf-8") == original_js
+    assert "// preserve this" in commented_js.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_python_comment_preservation_through_index_engine(
+    bm25_only_components, monkeypatch
+) -> None:
     comp, directory = bm25_only_components
     comp.config.indexing.supported_extensions = frozenset({".md", ".py"})
     comp.config.indexing.min_chunk_tokens = 64
@@ -956,29 +1079,50 @@ async def test_merged_code_chunks_with_omitted_comment_lines_refuse_mem_delete(
     comp.config.indexing.max_chunk_tokens = 256
     comp.index_engine = IndexEngine(comp.storage, comp.embedder, comp.config.indexing)
 
-    commented = directory / "commented.py"
-    original_text = '"""module"""\n# preserve this\nX = 1\n'
-    commented.write_text(original_text, encoding="utf-8")
+    commented_py = directory / "commented.py"
+    commented_py.write_text('"""module"""\n# preserve this\nX = 1\n', encoding="utf-8")
 
-    blank_gap = directory / "blank_gap.py"
-    blank_gap.write_text('"""module"""\n\nX = 1\n', encoding="utf-8")
+    assert not (await comp.index_engine.index_file(commented_py)).errors
+    (py_chunk,) = await comp.storage.list_chunks_by_source(commented_py, limit=None)
+    assert "# preserve this" in py_chunk.content
 
-    assert not (await comp.index_engine.index_file(commented)).errors
-    assert not (await comp.index_engine.index_file(blank_gap)).errors
+    # Also verify with stdlib ast alone (simulating optional tree-sitter absence).
+    def _force_stdlib(self: PythonChunker, file_path: Path, content: str) -> list[Chunk]:
+        raise ImportError("tree_sitter_python unavailable")
 
-    (commented_chunk,) = await comp.storage.list_chunks_by_source(commented, limit=None)
-    assert (commented_chunk.metadata.start_line, commented_chunk.metadata.end_line) == (1, 3)
-    assert "# preserve this" not in commented_chunk.content
-    assert commented_chunk.metadata.source_read_only is True
-    assert commented_chunk.metadata.source_span_hash is None
+    monkeypatch.setattr(PythonChunker, "_treesitter_chunk", _force_stdlib)
+    assert not (await comp.index_engine.index_file(commented_py, force=True)).errors
+    (stdlib_chunk,) = await comp.storage.list_chunks_by_source(commented_py, limit=None)
+    assert "# preserve this" in stdlib_chunk.content
 
-    (blank_chunk,) = await comp.storage.list_chunks_by_source(blank_gap, limit=None)
-    assert (blank_chunk.metadata.start_line, blank_chunk.metadata.end_line) == (1, 3)
-    assert blank_chunk.metadata.source_read_only is False
-    assert blank_chunk.metadata.source_span_hash is not None
 
-    ctx = StubCtx(AppContext.from_components(comp))
-    delete_out = await memory_crud.mem_delete(chunk_id=str(commented_chunk.id), ctx=ctx)
-    assert "read_only" in delete_out or "read-only" in delete_out
-    assert commented.read_text(encoding="utf-8") == original_text
-    assert "# preserve this" in commented.read_text(encoding="utf-8")
+def test_python_chunker_finalizes_ast_items_at_most_once_per_file(monkeypatch) -> None:
+    from memtomem.chunking import code_ast, python_code
+
+    src = (
+        '"""Module docstring."""\n\n'
+        "# unclaimed banner comment\n\n"
+        "CONST = 42\n\n"
+        "def run() -> int:\n"
+        "    return CONST\n"
+    )
+    calls = 0
+    real_finalize = code_ast.finalize_python_ast_items
+
+    def _spy(items, lines):
+        nonlocal calls
+        calls += 1
+        return real_finalize(items, lines)
+
+    monkeypatch.setattr(code_ast, "finalize_python_ast_items", _spy)
+    monkeypatch.setattr(python_code, "finalize_python_ast_items", _spy)
+
+    chunker = PythonChunker()
+    stdlib_chunks = chunker._stdlib_ast_chunk(Path("sample.py"), src)
+    assert calls == 1
+    assert any("# unclaimed banner comment" in c.content for c in stdlib_chunks)
+
+    calls = 0
+    ts_chunks = chunker.chunk_file(Path("sample.py"), src)
+    assert calls == 1
+    assert [c.content for c in ts_chunks] == [c.content for c in stdlib_chunks]

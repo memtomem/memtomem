@@ -470,6 +470,251 @@ class TestPythonSymbolTokenAndDocstringCheck:
         assert got_gone.status == "symbol_gone"
         assert got_str.status == "changed"
 
+    def test_python_streaming_tokens_size_budget_symmetry_and_cache_byte_cap(
+        self, tmp_path, monkeypatch
+    ):
+        import io
+        import sys
+        import tokenize
+        import weakref
+
+        # 1) Token stream is consumed lazily without retaining yielded token objects or
+        #    raw string literals. Verify the tracker actually fails on eager list(...).
+        class _TrackedToken:
+            def __init__(self, tok: tokenize.TokenInfo) -> None:
+                self.type = tok.type
+                self.string = tok.string
+                self.start = tok.start
+                self.end = tok.end
+                self.line = tok.line
+
+        real_gen = tokenize.generate_tokens
+        live_refs: list[weakref.ReferenceType[_TrackedToken]] = []
+        peak_live = 0
+        total_yielded = 0
+
+        def streaming_gen(readline):
+            nonlocal peak_live, total_yielded
+            for tok in real_gen(readline):
+                wrapped = _TrackedToken(tok)
+                del tok
+                live_refs.append(weakref.ref(wrapped))
+                total_yielded += 1
+                if total_yielded % 32 == 0:
+                    alive = sum(1 for ref in live_refs if ref() is not None)
+                    peak_live = max(peak_live, alive)
+                yield wrapped
+                del wrapped
+            alive = sum(1 for ref in live_refs if ref() is not None)
+            peak_live = max(peak_live, alive)
+
+        many_lines = "\n".join(f"var_{i} = {i} + 1" for i in range(120)) + "\n"
+        eager = list(streaming_gen(io.StringIO(many_lines).readline))
+        assert len(eager) > 400
+        assert peak_live > 400
+        del eager
+
+        live_refs.clear()
+        peak_live = 0
+        total_yielded = 0
+        monkeypatch.setattr(tokenize, "generate_tokens", streaming_gen)
+        big_lit = "payload_" * 2000 + " target_word_in_str"
+        streamed_src = f'{many_lines}BLOB = "{big_lit}"\n'.encode("utf-8")
+        idx = code_refs._build_python_symbol_index(streamed_src)
+        assert idx is not None
+        assert total_yielded > 400
+        assert peak_live <= 3
+        assert idx.mentions("target_word_in_str") is True
+        assert idx.mentions("var_119") is True
+        assert big_lit not in idx.words
+
+        # 2) Separate Python-analysis size budget falls back symmetrically to regex in both
+        #    directions (oversized baseline -> small live, and small baseline -> oversized live).
+        monkeypatch.setattr(code_refs, "_MAX_PYTHON_ANALYSIS_BYTES", 512)
+        padding = "# " + ("x" * 700) + "\n"
+
+        # Direction A: oversized baseline (>512 B) + small live keeping comment-only mention
+        r_a = Repo(tmp_path / "size_a")
+        r_a.write("src/mod.py", f"{padding}# comment_only_sym\ndef active():\n    return 1\n")
+        r_a.commit(day(0))
+        r_a.write("src/mod.py", "# comment_only_sym\ndef active():\n    return 2\n")
+        r_a.commit(day(2))
+        assert check(r_a, "src/mod.py::comment_only_sym").status == "changed"
+        assert check(r_a, "src/mod.py::active").status == "changed"
+
+        # Removing a real baseline symbol from oversized baseline -> small live still detects symbol_gone
+        r_a.write("src/mod.py", "def replacement():\n    return 3\n")
+        r_a.commit(day(3))
+        assert check(r_a, "src/mod.py::active").status == "symbol_gone"
+
+        # Direction B: small baseline with comment-only mention + oversized live keeping comment
+        r_b = Repo(tmp_path / "size_b")
+        r_b.write("src/mod.py", "# comment_only_sym\nx = 1\n")
+        r_b.commit(day(0))
+        r_b.write("src/mod.py", f"{padding}# comment_only_sym\nx = 2\n")
+        r_b.commit(day(2))
+        assert check(r_b, "src/mod.py::comment_only_sym").status == "changed"
+
+        # 3) Retained-byte cache cap accounts for OrderedDict, frozenset backing table,
+        #    and multi-byte Unicode strings via sys.getsizeof.
+        def _actual_cache_bytes(v: CodeVerifier) -> int:
+            total = sys.getsizeof(v._py_symbol_cache)
+            for key, entry in v._py_symbol_cache.items():
+                total += sys.getsizeof(key)
+                if entry is not None:
+                    total += sys.getsizeof(entry) + sys.getsizeof(entry.words)
+                    total += sum(sys.getsizeof(word) for word in entry.words)
+            return total
+
+        cap_bytes = 4096
+        monkeypatch.setattr(code_refs, "_MAX_PYTHON_ANALYSIS_BYTES", 64 * 1024)
+        monkeypatch.setattr(code_refs, "_MAX_PY_SYMBOL_CACHE_BYTES", cap_bytes)
+        r_c = Repo(tmp_path / "cache_bytes")
+        r_c.write("src/c.py", "x = 1\n")
+        r_c.commit(day(0))
+        verifier = CodeVerifier(r_c.root)
+        for batch_i in range(8):
+            blob = "\n".join(
+                f"변수_sym_{batch_i}_{j} = '🚀 unicode_토큰_{batch_i}_{j}'" for j in range(10)
+            ).encode("utf-8")
+            assert verifier._python_mentions(blob, f"변수_sym_{batch_i}_0") is True
+            assert (
+                sys.getsizeof(verifier._py_symbol_cache) + verifier._py_symbol_cache_bytes
+                <= cap_bytes
+            )
+            assert _actual_cache_bytes(verifier) <= cap_bytes
+
+        huge_words_blob = (
+            "WORDS = '" + " ".join(f"unique_유니코드_tok_{k}" for k in range(120)) + "'\n"
+        ).encode("utf-8")
+        assert verifier._python_mentions(huge_words_blob, "unique_유니코드_tok_99") is None
+        assert len(verifier._py_symbol_cache) >= 1
+        assert next(reversed(verifier._py_symbol_cache.values())) is None
+        assert _actual_cache_bytes(verifier) <= cap_bytes
+
+        # 4) A Python blob below _MAX_PYTHON_ANALYSIS_BYTES whose symbol index exceeds
+        #    _MAX_PY_SYMBOL_CACHE_BYTES caches a None sentinel once (never re-parsing
+        #    on repeated citations) and preserves symmetric, order-independent fallback
+        #    semantics across end-to-end CodeVerifier.check runs.
+        import ast as _ast
+
+        monkeypatch.setattr(tokenize, "generate_tokens", real_gen)
+        ast_parse_calls = 0
+        tok_gen_calls = 0
+        real_ast_parse = _ast.parse
+
+        def _counting_ast_parse(*args, **kwargs):
+            nonlocal ast_parse_calls
+            ast_parse_calls += 1
+            return real_ast_parse(*args, **kwargs)
+
+        def _counting_tok_gen(readline):
+            nonlocal tok_gen_calls
+            tok_gen_calls += 1
+            return real_gen(readline)
+
+        monkeypatch.setattr(_ast, "parse", _counting_ast_parse)
+        monkeypatch.setattr(tokenize, "generate_tokens", _counting_tok_gen)
+
+        for index_i in range(40):
+            assert (
+                verifier._python_mentions(huge_words_blob, f"unique_유니코드_tok_{index_i}") is None
+            )
+        # First call above already cached the oversized-index None sentinel, so 40
+        # subsequent lookups perform zero AST parses and zero tokenizations.
+        assert ast_parse_calls == 0
+        assert tok_gen_calls == 0
+        assert _actual_cache_bytes(verifier) <= cap_bytes
+
+        # End-to-end CodeVerifier.check with 30 symbol citations to an over-budget
+        # module: baseline blob and live blob are each analyzed at most once, and
+        # comment-only mentions stay symmetric ("changed", never order-dependent).
+        r_over = Repo(tmp_path / "over_budget_index_repo")
+        over_vocab_base = "\n".join(f"sym_base_{k} = {k}" for k in range(180))
+        r_over.write(
+            "src/big.py",
+            f"# comment_kept_sym\n{over_vocab_base}\ndef removed_fn():\n    return 1\n",
+        )
+        r_over.commit(day(0))
+        over_vocab_live = "\n".join(f"sym_live_{k} = {k}" for k in range(180))
+        r_over.write(
+            "src/big.py",
+            f"# comment_kept_sym\n{over_vocab_live}\ndef active_fn():\n    return 2\n",
+        )
+        r_over.commit(day(2))
+
+        cited_30 = " ".join(
+            [
+                "src/big.py::comment_kept_sym",
+                "src/big.py::removed_fn",
+                *(f"src/big.py::sym_live_{k}" for k in range(14)),
+                *(f"src/big.py::sym_base_{k}" for k in range(14)),
+            ]
+        )
+        ast_parse_calls = 0
+        tok_gen_calls = 0
+        over_verifier = CodeVerifier(r_over.root)
+        (over_res,) = over_verifier.check([MemoryText(cited_30, day(1))])
+        # Live blob is analyzed once and cached as None; baseline short-circuits to
+        # symmetric regex without even parsing baseline AST across all 30 citations.
+        assert ast_parse_calls == 1
+        assert tok_gen_calls == 1
+        assert _actual_cache_bytes(over_verifier) <= cap_bytes
+        status_by_sym = {c.citation.symbol: c.status for c in over_res.citations}
+        assert status_by_sym["comment_kept_sym"] == "changed"
+        assert status_by_sym["removed_fn"] == "symbol_gone"
+        assert status_by_sym["sym_live_0"] == "changed"
+        assert status_by_sym["sym_base_0"] == "symbol_gone"
+
+        # Reversing citation order yields the exact same verdicts with 1 parse.
+        cited_30_rev = " ".join(reversed(cited_30.split()))
+        ast_parse_calls = 0
+        tok_gen_calls = 0
+        over_verifier_rev = CodeVerifier(r_over.root)
+        (over_res_rev,) = over_verifier_rev.check([MemoryText(cited_30_rev, day(1))])
+        assert ast_parse_calls == 1
+        assert tok_gen_calls == 1
+        assert {c.citation.symbol: c.status for c in over_res_rev.citations} == status_by_sym
+
+        # Reverse blob sizes (over-budget baseline -> small live): live and baseline
+        # are each parsed once (2 parses total across 20 missing-symbol citations).
+        r_over.write("src/big.py", "# comment_kept_sym\ndef active_fn():\n    return 3\n")
+        r_over.commit(day(3))
+        cited_20_base = " ".join(
+            [
+                "src/big.py::comment_kept_sym",
+                "src/big.py::removed_fn",
+                *(f"src/big.py::sym_base_{k}" for k in range(18)),
+            ]
+        )
+        ast_parse_calls = 0
+        tok_gen_calls = 0
+        base_over_verifier = CodeVerifier(r_over.root)
+        (base_over_res,) = base_over_verifier.check([MemoryText(cited_20_base, day(1))])
+        assert ast_parse_calls == 2
+        assert tok_gen_calls == 2
+        assert _actual_cache_bytes(base_over_verifier) <= cap_bytes
+        base_over_status = {c.citation.symbol: c.status for c in base_over_res.citations}
+        assert base_over_status["comment_kept_sym"] == "changed"
+        assert base_over_status["removed_fn"] == "symbol_gone"
+        assert base_over_status["sym_base_0"] == "symbol_gone"
+
+        # OrderedDict bucket compaction: growing the cache across 25 entries and then
+        # caching a near-budget index compacts the dict instead of self-evicting it.
+        compact_verifier = CodeVerifier(r_over.root)
+        for small_i in range(25):
+            small_b = f"s_{small_i} = 1\n".encode("utf-8")
+            assert compact_verifier._python_mentions(small_b, f"s_{small_i}") is True
+        near_cap_blob = ("\n".join(f"near_tok_{k} = {k}" for k in range(30)) + "\n").encode("utf-8")
+        ast_parse_calls = 0
+        first_near = compact_verifier._python_mentions(near_cap_blob, "near_tok_0")
+        assert first_near is True
+        assert ast_parse_calls == 1
+        assert _actual_cache_bytes(compact_verifier) <= cap_bytes
+        # Second lookup hits the compacted cache entry with zero additional parses.
+        assert compact_verifier._python_mentions(near_cap_blob, "near_tok_29") is True
+        assert ast_parse_calls == 1
+
 
 class TestNotStale:
     def test_another_repository(self, repo):

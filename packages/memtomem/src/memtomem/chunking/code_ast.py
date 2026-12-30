@@ -651,11 +651,96 @@ def _extract_python_class_members(
     return tuple(members)
 
 
+def finalize_python_ast_items(
+    raw_items: Sequence[PythonAstItem],
+    source_lines: Sequence[str],
+) -> list[PythonAstItem]:
+    """Attach adjacent leading/indented comments to symbols and keep unclaimed comments.
+
+    Ensures both tree-sitter and stdlib ``ast`` paths behave identically:
+    1. Indented trailing comments inside a top-level ``function`` or ``class`` body
+       stay within that symbol's ``end_line``.
+    2. Contiguous leading ``#`` comment lines immediately above a top-level
+       ``function`` or ``class`` (with no intervening blank line) attach to that
+       symbol's ``start_line``.
+    3. Every remaining unclaimed non-blank line range (such as standalone
+       comments before, between, or after top-level statements or symbols) is
+       emitted as a ``"statement"`` item so ``CODE_BLOCK`` emission stays lossless.
+    """
+    total_lines = len(source_lines)
+    if total_lines <= 0:
+        return []
+
+    adjusted: list[PythonAstItem] = []
+    prev_end = 0
+    for idx, item in enumerate(raw_items):
+        start = max(1, item.start_line)
+        end = min(total_lines, item.end_line)
+        next_start = (
+            max(1, raw_items[idx + 1].start_line) if idx + 1 < len(raw_items) else total_lines + 1
+        )
+        if item.kind in {"function", "class"}:
+            if start > prev_end + 1:
+                probe_up = start - 1
+                while probe_up > prev_end:
+                    if source_lines[probe_up - 1].lstrip().startswith("#"):
+                        start = probe_up
+                        probe_up -= 1
+                    else:
+                        break
+            header_line = source_lines[min(total_lines, item.start_line) - 1]
+            base_indent = len(header_line) - len(header_line.lstrip())
+            probe_down = end + 1
+            while probe_down < next_start and probe_down <= total_lines:
+                raw_ln = source_lines[probe_down - 1]
+                stripped = raw_ln.lstrip()
+                if not stripped:
+                    probe_down += 1
+                    continue
+                indent = len(raw_ln) - len(stripped)
+                if stripped.startswith("#") and indent > base_indent:
+                    end = probe_down
+                    probe_down += 1
+                    continue
+                break
+        if start != item.start_line or end != item.end_line:
+            item = dataclass_replace(item, start_line=start, end_line=end)
+        adjusted.append(item)
+        prev_end = max(prev_end, end)
+
+    def _nonblank_gap_item(low: int, high: int) -> PythonAstItem | None:
+        g_start = max(1, low)
+        g_end = min(total_lines, high)
+        while g_start <= g_end and not source_lines[g_start - 1].strip():
+            g_start += 1
+        while g_end >= g_start and not source_lines[g_end - 1].strip():
+            g_end -= 1
+        if g_start <= g_end:
+            return PythonAstItem("statement", "", g_start, g_end)
+        return None
+
+    final_items: list[PythonAstItem] = []
+    cursor = 1
+    for item in adjusted:
+        if cursor < item.start_line:
+            gap_item = _nonblank_gap_item(cursor, item.start_line - 1)
+            if gap_item is not None:
+                final_items.append(gap_item)
+        final_items.append(item)
+        cursor = max(cursor, item.end_line + 1)
+    if cursor <= total_lines:
+        tail_gap = _nonblank_gap_item(cursor, total_lines)
+        if tail_gap is not None:
+            final_items.append(tail_gap)
+    return final_items
+
+
 def extract_python_stdlib_items(content: str, total_lines: int) -> list[PythonAstItem]:
     """Parse Python source with stdlib ``ast`` into ordered top-level items."""
     from memtomem.chunking.base import split_source_lines
 
     source_lines = split_source_lines(content)
+    eff_total = min(total_lines, len(source_lines)) if total_lines > 0 else len(source_lines)
     tree = ast.parse(content)
     decorator_at_lines = python_decorator_at_lines(content)
     body_stmts = list(tree.body)
@@ -663,23 +748,7 @@ def extract_python_stdlib_items(content: str, total_lines: int) -> list[PythonAs
     items: list[PythonAstItem] = []
     for idx, stmt in enumerate(body_stmts):
         first_line = first_lines[idx]
-        end_line = min(total_lines, getattr(stmt, "end_lineno", None) or stmt.lineno)
-        next_start = first_lines[idx + 1] if idx + 1 < len(first_lines) else total_lines + 1
-        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            base_indent = getattr(stmt, "col_offset", 0)
-            probe = end_line + 1
-            while probe < next_start and probe <= total_lines:
-                raw_ln = source_lines[probe - 1]
-                stripped = raw_ln.lstrip()
-                if not stripped:
-                    probe += 1
-                    continue
-                indent = len(raw_ln) - len(stripped)
-                if stripped.startswith("#") and indent > base_indent:
-                    end_line = probe
-                    probe += 1
-                    continue
-                break
+        end_line = min(eff_total, getattr(stmt, "end_lineno", None) or stmt.lineno)
         if (
             idx == 0
             and isinstance(stmt, ast.Expr)
@@ -692,8 +761,8 @@ def extract_python_stdlib_items(content: str, total_lines: int) -> list[PythonAs
             items.append(PythonAstItem("function", stmt.name, first_line, end_line))
             continue
         if isinstance(stmt, ast.ClassDef):
-            members = _extract_python_class_members(stmt, total_lines, decorator_at_lines)
+            members = _extract_python_class_members(stmt, eff_total, decorator_at_lines)
             items.append(PythonAstItem("class", stmt.name, first_line, end_line, members))
             continue
         items.append(PythonAstItem("statement", "", first_line, end_line))
-    return items
+    return finalize_python_ast_items(items, source_lines[:eff_total])

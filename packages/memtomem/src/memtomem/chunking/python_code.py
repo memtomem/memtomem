@@ -13,6 +13,7 @@ from memtomem.chunking.code_ast import (
     PythonAstItem,
     estimate_code_tokens,
     extract_python_stdlib_items,
+    finalize_python_ast_items,
 )
 from memtomem.chunking.code_languages import PYTHON_EXTENSIONS
 from memtomem.chunking.generic_code import GenericCodeChunker
@@ -27,12 +28,13 @@ logger = logging.getLogger(__name__)
 class PythonChunker:
     """Chunks Python files by top-level symbols, docstrings, and statement blocks.
 
-    Standalone top-level comments outside statements/symbols are omitted (matching
-    historical AST chunking), while every line inside a class or function span is
-    preserved. Prefers ``tree-sitter-python`` when installed, falls back to stdlib
-    ``ast`` when absent, and degrades cleanly to :class:`GenericCodeChunker`
-    (``ChunkType.CODE_BLOCK``) on syntax errors. Oversized classes and functions
-    (> ``max_chunk_tokens``) are subdivided within the token budget.
+    Adjacent leading ``#`` comments attach to their top-level function or class,
+    while standalone unclaimed comments and module statements are preserved as
+    ``ChunkType.CODE_BLOCK`` chunks. Prefers ``tree-sitter-python`` when
+    installed, falls back to stdlib ``ast`` when absent, and degrades cleanly to
+    :class:`GenericCodeChunker` (``ChunkType.CODE_BLOCK``) on syntax errors.
+    Oversized module docstrings, classes, and functions (> ``max_chunk_tokens``)
+    are subdivided within the token budget.
     """
 
     def __init__(
@@ -117,7 +119,12 @@ class PythonChunker:
             else:
                 items.append(PythonAstItem("statement", "", start_line, end_line))
 
-        return self._emit_items(file_path, content, lines, items)
+        return self._emit_items(
+            file_path,
+            content,
+            lines,
+            finalize_python_ast_items(items, lines),
+        )
 
     def _stdlib_ast_chunk(self, file_path: Path, content: str) -> list[Chunk]:
         lines = split_source_lines(content)
@@ -189,17 +196,15 @@ class PythonChunker:
                 continue
 
             if item.kind == "docstring":
-                chunks.append(
-                    Chunk(
-                        content=body,
-                        metadata=ChunkMetadata(
-                            source_file=file_path,
-                            heading_hierarchy=(module_stem, "__module_doc__"),
-                            chunk_type=ChunkType.CODE_BLOCK,
-                            start_line=item_start,
-                            end_line=item.end_line,
-                            language="python",
-                        ),
+                chunks.extend(
+                    self._emit_symbol_or_split(
+                        file_path,
+                        lines,
+                        item_start,
+                        item.end_line,
+                        hierarchy=(module_stem, "__module_doc__"),
+                        chunk_type=ChunkType.CODE_BLOCK,
+                        max_tokens=max_tokens,
                     )
                 )
                 last_emitted_line = max(last_emitted_line, item.end_line)

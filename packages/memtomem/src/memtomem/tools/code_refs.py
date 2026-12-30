@@ -26,6 +26,7 @@ import re
 import shutil
 import stat
 import subprocess  # nosec B404
+import sys
 import threading
 import time
 import tokenize
@@ -332,8 +333,9 @@ class CodeVerifier:
         self._sources: dict[str, frozenset[str] | None] = {}
         #: The last file read. Only one, so that a run does not hold every file.
         self._last_copy: tuple[str, _Copy] | None = None
-        #: Bounded LRU of parsed Python symbol indexes (no raw blob bytes retained).
+        #: Size-bounded LRU of parsed Python symbol indexes (no raw blob or string literals retained).
         self._py_symbol_cache: OrderedDict[bytes, _PythonSymbolIndex | None] = OrderedDict()
+        self._py_symbol_cache_bytes = 0
 
     def main_worktree_dir(self) -> Path | None:
         """The counterpart of ``root`` in the main worktree, if this is a linked one."""
@@ -980,15 +982,52 @@ class CodeVerifier:
 
     def _python_mentions(self, data: bytes, symbol: str) -> bool | None:
         """Cached Python token/AST symbol check scoped to this verifier run."""
+        if len(data) > _MAX_PYTHON_ANALYSIS_BYTES:
+            return None
+        if (
+            not symbol
+            or len(symbol) > _MAX_PY_SYMBOL_WORD_LEN
+            or not _PY_WORD_RE.fullmatch(symbol)
+            or symbol[0].isdigit()
+        ):
+            return None
         digest = hashlib.sha1(data, usedforsecurity=False).digest()
         if digest in self._py_symbol_cache:
             self._py_symbol_cache.move_to_end(digest)
             index = self._py_symbol_cache[digest]
-        else:
-            index = _build_python_symbol_index(data)
-            self._py_symbol_cache[digest] = index
-            if len(self._py_symbol_cache) > _MAX_PY_SYMBOL_CACHE:
-                self._py_symbol_cache.popitem(last=False)
+            return None if index is None else index.mentions(symbol)
+
+        digest_bytes = sys.getsizeof(digest)
+        sentinel_total_bytes = _SINGLE_CACHE_ENTRY_DICT_BYTES + digest_bytes
+        if sentinel_total_bytes > _MAX_PY_SYMBOL_CACHE_BYTES:
+            return None
+
+        max_index_bytes = _MAX_PY_SYMBOL_CACHE_BYTES - sentinel_total_bytes
+        index = _build_python_symbol_index(data)
+        if index is not None and index.retained_bytes > max_index_bytes:
+            index = None
+        entry_bytes = digest_bytes + (0 if index is None else index.retained_bytes)
+        self._py_symbol_cache[digest] = index
+        self._py_symbol_cache_bytes += entry_bytes
+        while len(self._py_symbol_cache) > 1 and (
+            len(self._py_symbol_cache) > _MAX_PY_SYMBOL_CACHE
+            or sys.getsizeof(self._py_symbol_cache) + self._py_symbol_cache_bytes
+            > _MAX_PY_SYMBOL_CACHE_BYTES
+        ):
+            evicted_key, evicted = self._py_symbol_cache.popitem(last=False)
+            evicted_bytes = sys.getsizeof(evicted_key) + (
+                0 if evicted is None else evicted.retained_bytes
+            )
+            self._py_symbol_cache_bytes = max(0, self._py_symbol_cache_bytes - evicted_bytes)
+        if (
+            sys.getsizeof(self._py_symbol_cache) + self._py_symbol_cache_bytes
+            > _MAX_PY_SYMBOL_CACHE_BYTES
+        ):
+            # ``OrderedDict`` does not shrink its internal hash table on ``popitem``;
+            # rebuild a compact 1-entry table so the new index or ``None`` sentinel
+            # stays cached within ``_MAX_PY_SYMBOL_CACHE_BYTES``.
+            self._py_symbol_cache = OrderedDict(((digest, index),))
+            self._py_symbol_cache_bytes = entry_bytes
         return None if index is None else index.mentions(symbol)
 
     def _never_there(self, citation: Citation, path: str, base: _Baseline) -> str | None:
@@ -1140,14 +1179,14 @@ class CodeVerifier:
             return unknown(f"{path} does not mention {name}; its baseline could not be read")
         before_bytes = os.fsencode(before)
         if is_py:
-            base_py = self._python_mentions(before_bytes, name)
+            base_py = self._python_mentions(before_bytes, name) if live_py is not None else None
             if live_py is not None and base_py is not None:
-                # Both blobs parsed cleanly as Python; live_py is False here.
+                # Both blobs fit the Python analysis budget and parsed cleanly;
+                # live_py is False here.
                 mentioned_before = base_py
             else:
-                # Either side failed Python parsing — compare BOTH blobs with
-                # the same word-boundary fallback so one-sided syntax breakage
-                # or repair never violates symmetry.
+                # Either side exceeded the Python analysis size budget or failed
+                # parsing — compare BOTH blobs symmetrically with word-boundary regex.
                 if live_regex:
                     return None
                 mentioned_before = _regex_mentions(before_bytes, name)
@@ -1294,7 +1333,14 @@ def _blob_id(data: bytes, like: str) -> str:
 
 
 _PYTHON_SOURCE_SUFFIXES = (".py", ".pyi")
-_MAX_PY_SYMBOL_CACHE = 32
+_MAX_PYTHON_ANALYSIS_BYTES = 1 * 1024 * 1024
+_MAX_PY_SYMBOL_CACHE = 256
+_MAX_PY_SYMBOL_CACHE_BYTES = 2 * 1024 * 1024
+_SAMPLE_SHA1_DIGEST = b"\x00" * 20
+_SINGLE_CACHE_ENTRY_DICT_BYTES = sys.getsizeof(OrderedDict(((_SAMPLE_SHA1_DIGEST, None),)))
+_SINGLE_CACHE_SENTINEL_BYTES = _SINGLE_CACHE_ENTRY_DICT_BYTES + sys.getsizeof(_SAMPLE_SHA1_DIGEST)
+_MAX_PY_SYMBOL_WORD_LEN = 256
+_PY_WORD_RE = re.compile(r"\w+")
 _INTERPOLATED_STRING_MIDDLES: frozenset[int] = frozenset(
     tok_type
     for name in ("FSTRING_MIDDLE", "TSTRING_MIDDLE")
@@ -1304,20 +1350,13 @@ _INTERPOLATED_STRING_MIDDLES: frozenset[int] = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class _PythonSymbolIndex:
-    """Compact per-blob index of Python ``NAME`` tokens and non-docstring string texts."""
+    """Compact per-blob index of Python ``NAME`` tokens and non-docstring word tokens."""
 
-    names: frozenset[str]
-    string_texts: tuple[str, ...]
+    words: frozenset[str]
+    retained_bytes: int
 
     def mentions(self, symbol: str) -> bool:
-        if not symbol:
-            return False
-        if symbol in self.names:
-            return True
-        if not self.string_texts:
-            return False
-        pattern = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
-        return any(pattern.search(text) is not None for text in self.string_texts)
+        return bool(symbol) and symbol in self.words
 
 
 def _is_python_path(path: str) -> bool:
@@ -1387,19 +1426,28 @@ def _strip_python_string_quotes(raw_token: str) -> str:
 
 
 def _build_python_symbol_index(data: bytes) -> _PythonSymbolIndex | None:
-    """Parse and tokenize *data* once into a :class:`_PythonSymbolIndex`, or ``None`` on syntax error."""
-    text = data.decode("utf-8-sig", errors="replace")
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    """Stream-tokenize and AST-scan *data* into a compact :class:`_PythonSymbolIndex`.
+
+    Returns ``None`` when *data* exceeds ``_MAX_PYTHON_ANALYSIS_BYTES``, when the
+    resulting index would exceed ``_MAX_PY_SYMBOL_CACHE_BYTES``, or when parsing
+    or tokenization fails so callers fall back symmetrically to word-boundary regex.
+    """
+    if len(data) > _MAX_PYTHON_ANALYSIS_BYTES:
+        return None
+    max_retained_bytes = _MAX_PY_SYMBOL_CACHE_BYTES - _SINGLE_CACHE_SENTINEL_BYTES
+    if max_retained_bytes <= 0:
+        return None
+    normalized = (
+        data.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    )
 
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             tree = ast.parse(normalized)
-            tokens = list(tokenize.generate_tokens(io.StringIO(normalized).readline))
     except (
         SyntaxError,
         IndentationError,
-        tokenize.TokenError,
         ValueError,
         RecursionError,
         MemoryError,
@@ -1411,37 +1459,91 @@ def _build_python_symbol_index(data: bytes) -> _PythonSymbolIndex | None:
     # keeps on the same line, which would shift docstring column lookups.
     lines = normalized.split("\n")
     doc_spans = _python_docstring_spans(tree, lines)
+    del tree, lines
 
-    names: set[str] = set()
-    string_texts: list[str] = []
+    words: set[str] = set()
+    words_str_bytes = 0
     doc_idx = 0
     num_docs = len(doc_spans)
-    for tok in tokens:
-        if tok.type == tokenize.COMMENT:
-            continue
-        if tok.type == tokenize.NAME:
-            names.add(tok.string)
-            continue
-        if tok.type == tokenize.STRING:
-            while doc_idx < num_docs and doc_spans[doc_idx][1] < tok.end:
-                doc_idx += 1
-            if (
-                doc_idx < num_docs
-                and doc_spans[doc_idx][0] <= tok.start
-                and tok.end <= doc_spans[doc_idx][1]
-            ):
-                continue
-            stripped = _strip_python_string_quotes(tok.string)
-            if stripped:
-                string_texts.append(stripped)
-            continue
-        if tok.type in _INTERPOLATED_STRING_MIDDLES and tok.string:
-            string_texts.append(tok.string)
-    return _PythonSymbolIndex(frozenset(names), tuple(string_texts))
+
+    def _add_word(word: str) -> bool:
+        nonlocal words_str_bytes
+        if word not in words:
+            words.add(word)
+            words_str_bytes += sys.getsizeof(word)
+            if words_str_bytes > max_retained_bytes:
+                return False
+        return True
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            token_stream = tokenize.generate_tokens(io.StringIO(normalized).readline)
+            for tok in token_stream:
+                ttype = tok.type
+                if ttype == tokenize.COMMENT:
+                    continue
+                if ttype == tokenize.NAME:
+                    if len(tok.string) <= _MAX_PY_SYMBOL_WORD_LEN and not _add_word(tok.string):
+                        return None
+                    continue
+                if ttype == tokenize.STRING:
+                    while doc_idx < num_docs and doc_spans[doc_idx][1] < tok.end:
+                        doc_idx += 1
+                    if (
+                        doc_idx < num_docs
+                        and doc_spans[doc_idx][0] <= tok.start
+                        and tok.end <= doc_spans[doc_idx][1]
+                    ):
+                        continue
+                    stripped = _strip_python_string_quotes(tok.string)
+                    if stripped:
+                        for match in _PY_WORD_RE.finditer(stripped):
+                            word = match.group(0)
+                            if (
+                                len(word) <= _MAX_PY_SYMBOL_WORD_LEN
+                                and not word[0].isdigit()
+                                and not _add_word(word)
+                            ):
+                                return None
+                    continue
+                if ttype in _INTERPOLATED_STRING_MIDDLES and tok.string:
+                    for match in _PY_WORD_RE.finditer(tok.string):
+                        word = match.group(0)
+                        if (
+                            len(word) <= _MAX_PY_SYMBOL_WORD_LEN
+                            and not word[0].isdigit()
+                            and not _add_word(word)
+                        ):
+                            return None
+    except (
+        SyntaxError,
+        IndentationError,
+        tokenize.TokenError,
+        ValueError,
+        RecursionError,
+        MemoryError,
+    ):
+        return None
+
+    frozen_words = frozenset(words)
+    words_bytes = sys.getsizeof(frozen_words) + words_str_bytes
+    probe = _PythonSymbolIndex(frozen_words, 0)
+    retained_bytes = sys.getsizeof(probe) + words_bytes
+    if retained_bytes > max_retained_bytes:
+        return None
+    return _PythonSymbolIndex(frozen_words, retained_bytes)
 
 
 def _try_python_mentions(data: bytes, symbol: str) -> bool | None:
     """Check whether *data* mentions *symbol* outside ``#`` comments and AST docstrings."""
+    if (
+        not symbol
+        or len(symbol) > _MAX_PY_SYMBOL_WORD_LEN
+        or not _PY_WORD_RE.fullmatch(symbol)
+        or symbol[0].isdigit()
+    ):
+        return None
     index = _build_python_symbol_index(data)
     return None if index is None else index.mentions(symbol)
 

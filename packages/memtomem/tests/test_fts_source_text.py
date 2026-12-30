@@ -250,8 +250,7 @@ _KNOWN_MENTIONS = Counter(
         ("storage/sqlite_schema.py", "<module>"): 1,
         ("storage/sqlite_schema.py", "_rewrite_fts_source_text"): 2,
         ("storage/sqlite_schema.py", "_rewrite_fts_subtokens"): 2,
-        ("storage/sqlite_search_ops.py", "_query"): 2,
-        ("storage/sqlite_search_ops.py", "_query_cited_content_leg"): 2,
+        ("storage/sqlite_search_ops.py", "_fetch_fts_rows_with_exclusion_refill"): 4,
         ("storage/sqlite_search_ops.py", "_query_cited_file_queues"): 6,
         ("storage/sqlite_search_ops.py", "_restrict_to_column"): 1,
     }

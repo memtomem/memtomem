@@ -495,6 +495,13 @@ class StorageBackend(Protocol):
     @property
     def dense_enabled(self) -> bool: ...
 
+    # When ``as_of_unix`` is an explicit integer (as ``SearchPipeline.search``
+    # always supplies), both ordinary and cited-path BM25 reads filter validity
+    # windows before truncation. When ``as_of_unix`` is ``None`` on a direct
+    # storage call, ordinary FTS reads remain unfiltered so raw validity
+    # metadata round-trips intact (PR #533), whereas cited-path candidate
+    # resolution evaluates at wall-clock ``time.time()`` so expired files never
+    # shadow active caseless matches.
     async def bm25_search(
         self,
         query: str,
@@ -506,6 +513,8 @@ class StorageBackend(Protocol):
         source_filter: str | None = None,
         *,
         probe_namespace: bool = False,
+        as_of_unix: int | None = None,
+        exclude_source_roots: tuple[Path, ...] | None = None,
         deadline: float | None = None,
     ) -> list[SearchResult]: ...
     async def dense_search(

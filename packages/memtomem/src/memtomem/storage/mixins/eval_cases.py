@@ -839,7 +839,10 @@ class EvalCaseMixin:
             return db.execute(
                 "SELECT content_hash, heading_hierarchy, namespace, scope, created_at, "
                 "updated_at, valid_from_unix, valid_to_unix, importance_score, tags, "
-                "source_file, start_line, project_root FROM chunks"
+                "source_file, start_line, project_root, chunk_type, language, end_line, "
+                "overlap_before, overlap_after, open_code_fence, retrieval_context, "
+                "source_stem_cf "
+                "FROM chunks"
             ).fetchall()
 
     def read_vector_fingerprint_rows(self) -> list[tuple]:

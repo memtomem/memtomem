@@ -56,14 +56,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import hashlib
 import inspect
 import json
 import logging
 import math
-import os
-import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from functools import lru_cache
@@ -115,12 +112,11 @@ from memtomem.search.reranker.base import close_reranker_safely
 from memtomem.search.reranker.language import reranker_reads_query
 from memtomem.storage.base import ContextWindowRows, SearchMetadataFilter, parse_tag_filter
 from memtomem.storage.sqlite_helpers import (
-    WINERROR_CANT_RESOLVE_FILENAME,
-    fold_path_form,
-    is_link_loop,
+    comparison_path as _comparison_path,  # noqa: F401
     match_source_filter_value,
     norm_path,
-    resolve_path,
+    normalize_source_roots as _normalize_source_roots,
+    source_is_excluded as _source_is_excluded,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +141,18 @@ class _MetadataKwargs(TypedDict, total=False):
     calls' boolean keywords (``exhaustive``, ``escalate``)."""
 
     metadata_filter: SearchMetadataFilter
+
+
+class _AsOfKwargs(TypedDict, total=False):
+    """``as_of_unix`` for BM25 reads, present when an effective instant is pinned."""
+
+    as_of_unix: int
+
+
+class _ExcludeRootsKwargs(TypedDict, total=False):
+    """``exclude_source_roots`` for BM25 reads, present when exclusion roots are active."""
+
+    exclude_source_roots: tuple[Path, ...]
 
 
 # Fallback for the rescue leg's RRF weight when no SessionSummaryConfig
@@ -423,8 +431,10 @@ def _matches_metadata(
         if str(chunk.metadata.chunk_type) not in set(metadata_filter.chunk_types):
             return False
     if metadata_filter.languages:
-        allowed_langs = {lang.lower() for lang in metadata_filter.languages}
-        if chunk.metadata.language.lower() not in allowed_langs:
+        from memtomem.storage.sqlite_helpers import sqlite_ascii_nocase
+
+        allowed_langs = {sqlite_ascii_nocase(lang) for lang in metadata_filter.languages}
+        if sqlite_ascii_nocase(chunk.metadata.language) not in allowed_langs:
             return False
     if metadata_filter.tags_any:
         if not set(metadata_filter.tags_any) & set(chunk.metadata.tags):
@@ -442,107 +452,6 @@ def _matches_metadata(
     if metadata_filter.created_before is not None and created_at >= metadata_filter.created_before:
         return False
     return True
-
-
-def _resolve_up_to_loop_once(path: Path) -> Path:
-    """Resolve ``path`` component-by-component, expanding a symlink loop at most once.
-
-    ``resolve_path`` / ``os.path.realpath`` is not idempotent when a symlink
-    loop's target adds a path component (e.g. ``memories.local ->
-    memories.local/extra``): each resolution appends another ``extra``.
-    Walking from the anchor detects the first looping component and avoids
-    re-expanding it when the path already carries that expansion (#3686).
-    """
-    abs_path = path.absolute()
-    if not abs_path.anchor:
-        return resolve_path(path)
-    cur = Path(abs_path.anchor)
-    parts = abs_path.parts[1:]
-    for idx, part in enumerate(parts):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            try:
-                cur = resolve_path(cur / part)
-            except OSError:
-                return abs_path
-            continue
-        candidate = cur / part
-        if is_link_loop(candidate):
-            try:
-                loop_expanded = resolve_path(candidate)
-            except OSError:
-                return abs_path
-            tail = parts[idx + 1 :]
-            if not tail:
-                return loop_expanded
-            if ".." in tail:
-                try:
-                    return resolve_path(candidate.joinpath(*tail))
-                except OSError:
-                    return abs_path
-            after_loop = candidate.joinpath(*tail)
-            folded_after = Path(fold_path_form(str(after_loop)))
-            folded_expanded = Path(fold_path_form(str(loop_expanded)))
-            if loop_expanded != candidate and (
-                folded_after == folded_expanded or folded_after.is_relative_to(folded_expanded)
-            ):
-                return after_loop
-            return loop_expanded.joinpath(*tail)
-        try:
-            cur = resolve_path(candidate)
-        except OSError:
-            return abs_path
-    return cur
-
-
-def _comparison_path(path: Path | str) -> Path:
-    """``path`` resolved once for comparing a source with an exclusion root.
-
-    Matches the key the indexer stores via :func:`norm_path` (resolved once,
-    with Unicode normalization form folded on platforms where the filesystem
-    folds it), while remaining idempotent across symlink loops whose targets
-    add path components (#3686).
-
-    Python 3.12's ``resolve()`` raises ``RuntimeError`` for a symlink loop
-    (3.13+ returns a path instead). :func:`resolve_path` returns
-    ``os.path.realpath`` there, which keeps the links resolved before the
-    loop, so a pinned root whose tier loops still excludes a hit the index
-    recorded under it (#3670). An ``OSError`` from resolving leaves the
-    spelled absolute path as the key, so the comparison never raises.
-    """
-    p = Path(path).expanduser()
-    try:
-        resolved = resolve_path(p)
-    except OSError:
-        return Path(fold_path_form(str(p.absolute())))
-    try:
-        os.stat(resolved)
-    except OSError as exc:
-        if (
-            exc.errno == errno.ELOOP
-            or getattr(exc, "winerror", None) == WINERROR_CANT_RESOLVE_FILENAME
-            or (
-                sys.platform == "win32"
-                and isinstance(exc, FileNotFoundError)
-                and any(is_link_loop(ancestor) for ancestor in resolved.parents)
-            )
-        ):
-            resolved = _resolve_up_to_loop_once(p)
-    return Path(fold_path_form(str(resolved)))
-
-
-def _normalize_source_roots(roots: tuple[Path, ...] | None) -> tuple[Path, ...]:
-    if not roots:
-        return ()
-    return tuple(sorted({_comparison_path(root) for root in roots}, key=str))
-
-
-def _source_is_excluded(source_file: Path, roots: tuple[Path, ...]) -> bool:
-    if not roots:
-        return False
-    source = _comparison_path(source_file)
-    return any(source == root or source.is_relative_to(root) for root in roots)
 
 
 def _exclude_source_roots(
@@ -1180,6 +1089,8 @@ class SearchPipeline:
         project_context_root: Path | None = None,
         report_failure: Callable[[], None] | None = None,
         namespace_filter: NamespaceFilter | None = None,
+        as_of_unix: int | None = None,
+        exclude_source_roots: tuple[Path, ...] = (),
     ) -> set[str]:
         """Stage-1 enrichment lookup against ``archive:session:*``.
 
@@ -1220,6 +1131,10 @@ class SearchPipeline:
             return set()
 
         archive_filter = NamespaceFilter(pattern="archive:session:*")
+        as_of_kwargs: _AsOfKwargs = {"as_of_unix": as_of_unix} if as_of_unix is not None else {}
+        excl_kwargs: _ExcludeRootsKwargs = (
+            {"exclude_source_roots": exclude_source_roots} if exclude_source_roots else {}
+        )
         try:
             summary_hits = await self._storage.bm25_search(
                 query,
@@ -1230,6 +1145,8 @@ class SearchPipeline:
                 probe_namespace=True,
                 scope_filter=scope_filter,
                 project_context_root=project_context_root,
+                **as_of_kwargs,
+                **excl_kwargs,
             )
         except SearchDeadlineExceeded:
             raise
@@ -1309,6 +1226,8 @@ class SearchPipeline:
         exhaustive: bool = False,
         report_failure: Callable[[], None] | None = None,
         namespace_filter: NamespaceFilter | None = None,
+        as_of_unix: int | None = None,
+        exclude_source_roots: tuple[Path, ...] = (),
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """Parallel BM25+dense retrieval restricted to boost_sources.
@@ -1375,6 +1294,12 @@ class SearchPipeline:
             {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
         )
         rescue_deadline: _DeadlineKwargs = {"deadline": deadline} if deadline is not None else {}
+        rescue_as_of_kwargs: _AsOfKwargs = (
+            {"as_of_unix": as_of_unix} if as_of_unix is not None else {}
+        )
+        rescue_excl_kwargs: _ExcludeRootsKwargs = (
+            {"exclude_source_roots": exclude_source_roots} if exclude_source_roots else {}
+        )
 
         async def _bm25_leg() -> list[SearchResult]:
             if not use_bm25:
@@ -1388,6 +1313,8 @@ class SearchPipeline:
                     project_context_root=project_context_root,
                     metadata_filter=bm25_filter,
                     source_filter=source_filter,
+                    **rescue_as_of_kwargs,
+                    **rescue_excl_kwargs,
                     **rescue_deadline,
                 )
             except SearchDeadlineExceeded:
@@ -1780,11 +1707,15 @@ class SearchPipeline:
         # Passed to storage reads and the embedder only when there is a budget,
         # so a search without one makes exactly the calls it made before.
         deadline_kwargs: _DeadlineKwargs = {"deadline": deadline.at} if deadline else {}
+        from memtomem.storage.sqlite_helpers import sqlite_ascii_nocase
+
         scope_filter = ScopeFilter.parse(scope)
         metadata_candidate = SearchMetadataFilter(
             source_exact=tuple(sorted(set(source_exact or ()))),
             chunk_types=tuple(sorted(set(chunk_types or ()))),
-            languages=tuple(sorted({lang.lower() for lang in (languages or ()) if lang})),
+            languages=tuple(
+                sorted({sqlite_ascii_nocase(lang) for lang in (languages or ()) if lang})
+            ),
             created_from=created_from,
             created_before=created_before,
         )
@@ -1918,6 +1849,12 @@ class SearchPipeline:
             # replaces one, so this call leaves a concurrent interactive
             # search's entry as it found it (the visibility-epoch
             # invalidation just above is the one exception).
+            # Pin one wall-clock instant before cache lookup and retrieval so
+            # cache age, cited-path BM25 resolution, Stage β' validity
+            # filtering, Stage 4 decay, and Stage 8 context expansion all refer
+            # to the same instant and a slow search never extends cache TTL past
+            # ``search_instant + ttl_snapshot``.
+            search_instant = time.time()
             if record and as_of_unix is None and cache_key in self._search_cache:
                 ts, ver, cached_results, cached_stats = self._search_cache[cache_key]
                 # The storage can enter embedding-mismatch degraded mode at
@@ -1932,7 +1869,7 @@ class SearchPipeline:
                 )
                 if (
                     ver == self._cache_version
-                    and time.time() - ts < ttl_snapshot
+                    and search_instant - ts < ttl_snapshot
                     and cached_stats.dense_suppressed_mismatch == suppressed_now
                 ):
                     # Cache entries are internal snapshots. SearchResult embeds
@@ -1967,6 +1904,7 @@ class SearchPipeline:
                     return results_for_return, run_stats
                 self._search_cache.pop(cache_key, None)
 
+            effective_as_of = as_of_unix if as_of_unix is not None else int(search_instant)
             bm25_k = max(self._config.bm25_candidates, top_k)
             dense_k = max(self._config.dense_candidates, top_k)
             ns_filter = NamespaceFilter.parse(
@@ -2050,6 +1988,11 @@ class SearchPipeline:
             metadata_kwargs: _MetadataKwargs = (
                 {"metadata_filter": retrieval_metadata_filter}
                 if retrieval_metadata_filter is not None
+                else {}
+            )
+            exclude_roots_kwargs: _ExcludeRootsKwargs = (
+                {"exclude_source_roots": normalized_exclusion_roots}
+                if normalized_exclusion_roots
                 else {}
             )
 
@@ -2160,7 +2103,9 @@ class SearchPipeline:
                             scope_filter=scope_filter,
                             project_context_root=project_context_root,
                             source_filter=source_filter,
+                            as_of_unix=effective_as_of,
                             **metadata_kwargs,
+                            **exclude_roots_kwargs,
                             **deadline_kwargs,
                         )
                     )
@@ -2277,6 +2222,8 @@ class SearchPipeline:
                         project_context_root=project_context_root,
                         report_failure=_mark_rescue_failed,
                         namespace_filter=ns_filter,
+                        as_of_unix=effective_as_of,
+                        exclude_source_roots=normalized_exclusion_roots,
                     )
                     if boost_sources:
                         rescue_results = await self._rescue_retrieval(
@@ -2293,6 +2240,8 @@ class SearchPipeline:
                             exhaustive=exhaustive,
                             report_failure=_mark_rescue_failed,
                             namespace_filter=ns_filter,
+                            as_of_unix=effective_as_of,
+                            exclude_source_roots=normalized_exclusion_roots,
                             **deadline_kwargs,
                         )
                         rescue_chunk_ids = {r.chunk.id for r in rescue_results}
@@ -2468,9 +2417,9 @@ class SearchPipeline:
             # Stage β': temporal-validity filter (RFC §Pipeline integration).
             # AND-combined with the source filter via sequential application —
             # a chunk must pass both to survive. Default ``as_of`` is the
-            # current wall-clock; explicit values bypass the result cache so
-            # historical queries don't poison default-path cache slots.
-            effective_as_of = as_of_unix if as_of_unix is not None else int(time.time())
+            # current wall-clock pinned at ``effective_as_of`` above; explicit
+            # values bypass the result cache so historical queries don't poison
+            # default-path cache slots.
             if fused:
                 fused = _apply_validity_filter(fused, effective_as_of)
 
@@ -2681,12 +2630,19 @@ class SearchPipeline:
                 else None
             )
 
-            # Store in TTL cache only if version hasn't changed during search.
+            # Store in TTL cache only if version hasn't changed during search
+            # and the pinned pre-retrieval instant is still within ttl_snapshot.
             # Skip the write when ``as_of_unix`` was explicit so that a
             # historical-query result never overwrites the default-path slot
             # (next default caller would otherwise be served a past-snapshot
             # filtering of the same query).
-            if record and as_of_unix is None and self._cache_version == version_at_start:
+            if (
+                record
+                and as_of_unix is None
+                and self._cache_version == version_at_start
+                and ttl_snapshot > 0
+                and time.time() - search_instant < ttl_snapshot
+            ):
                 # ``dataclass_replace`` is shallow: without the copy the cached
                 # entry and the stats just handed to the caller would share one
                 # ``hidden_by_prefix`` dict, and a caller mutating it would edit
@@ -2702,7 +2658,7 @@ class SearchPipeline:
                     mismatch_detail=deepcopy(stats.mismatch_detail),
                 )
                 self._search_cache[cache_key] = (
-                    time.time(),
+                    search_instant,
                     version_at_start,
                     fused,
                     cache_stats,

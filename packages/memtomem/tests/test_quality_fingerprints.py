@@ -22,7 +22,8 @@ from memtomem.secret_masking import is_secret_key
 
 # (content_hash, heading_hierarchy, namespace, scope, created_at, updated_at,
 #  valid_from_unix, valid_to_unix, importance_score, tags, source_file, start_line,
-#  project_root)
+#  project_root, chunk_type, language, end_line, overlap_before, overlap_after,
+#  open_code_fence, retrieval_context)
 _BASE_CORPUS = [
     (
         "hash-1",
@@ -38,6 +39,13 @@ _BASE_CORPUS = [
         "/n/a.md",
         0,
         None,
+        "markdown_section",
+        "en",
+        3,
+        0,
+        0,
+        "",
+        "",
     ),
     (
         "hash-2",
@@ -53,6 +61,13 @@ _BASE_CORPUS = [
         "/n/b.md",
         4,
         "/proj/one",
+        "markdown_section",
+        "en",
+        10,
+        0,
+        0,
+        "",
+        "",
     ),
 ]
 
@@ -189,6 +204,13 @@ class TestCorpusFingerprint:
             (10, "/n/moved.md"),  # source move (same basename would still differ by full path)
             (11, 99),  # start_line
             (12, "/proj/two"),  # project_root (project-tier retrievability)
+            (13, "python_function"),  # chunk_type (filter / code decay / symbol boost)
+            (14, "python"),  # language (filter)
+            (15, 42),  # end_line (cited line-range pin span)
+            (16, 24),  # overlap_before (borrowed prefix exclusion)
+            (17, 18),  # overlap_after (borrowed suffix exclusion)
+            (18, "````python"),  # open_code_fence (Markdown fence continuation)
+            (19, "Symbols: run_task"),  # retrieval_context (merged code symbols)
         ],
     )
     def test_each_dependency_registers_as_drift(self, field, value):
@@ -204,6 +226,38 @@ class TestCorpusFingerprint:
     def test_multiplicity_preserved(self):
         dup = list(_BASE_CORPUS) + [_BASE_CORPUS[0]]
         assert corpus_fingerprint(dup) != corpus_fingerprint(_BASE_CORPUS)
+
+    def test_language_folding_matches_sqlite_nocase_and_preserves_whitespace(self):
+        # SQLite COLLATE NOCASE folds ASCII A-Z -> a-z, preserves surrounding
+        # whitespace, and does not fold non-ASCII letters.
+        py_lower = _mutate(_BASE_CORPUS, 0, 14, "python")
+        py_upper = _mutate(_BASE_CORPUS, 0, 14, "PYTHON")
+        py_padded = _mutate(_BASE_CORPUS, 0, 14, " python ")
+        non_ascii_upper = _mutate(_BASE_CORPUS, 0, 14, "Éclair")
+        non_ascii_lower = _mutate(_BASE_CORPUS, 0, 14, "éclair")
+
+        assert corpus_fingerprint(py_lower) == corpus_fingerprint(py_upper)
+        assert corpus_fingerprint(py_lower) != corpus_fingerprint(py_padded)
+        assert corpus_fingerprint(non_ascii_upper) != corpus_fingerprint(non_ascii_lower)
+
+    def test_malformed_overlap_and_end_line_metadata_never_raise(self):
+        # _strip_row_overlap treats non-int, bool, and <=0 overlap values as 0;
+        # corpus_fingerprint and index_fingerprint normalize them identically
+        # without raising ValueError, while malformed end_line text still hashes
+        # deterministically.
+        for bad_overlap in ("bad", -4, True, 3.5, None):
+            bad_ob = _mutate(_BASE_CORPUS, 0, 16, bad_overlap)
+            bad_oa = _mutate(_BASE_CORPUS, 0, 17, bad_overlap)
+            assert corpus_fingerprint(bad_ob) == corpus_fingerprint(_BASE_CORPUS)
+            assert corpus_fingerprint(bad_oa) == corpus_fingerprint(_BASE_CORPUS)
+            assert index_fingerprint(bad_ob, _VECTORS, _FTS, _EMB) == index_fingerprint(
+                _BASE_CORPUS, _VECTORS, _FTS, _EMB
+            )
+
+        bad_end = _mutate(_BASE_CORPUS, 0, 15, "bad")
+        fp_bad_end = corpus_fingerprint(bad_end)
+        assert isinstance(fp_bad_end, str)
+        assert fp_bad_end != corpus_fingerprint(_BASE_CORPUS)
 
 
 class TestIndexFingerprint:
@@ -406,6 +460,91 @@ class TestStorageReadHelpers:
         )
         assert fp1 == fp2  # deterministic across reads
         assert corpus_fingerprint(corpus_rows)
+
+    async def test_update_chunk_line_ranges_metadata_refresh_drifts_corpus_and_index_fingerprints(
+        self, bm25_only_components
+    ):
+        from dataclasses import replace as _dc_replace
+
+        components, mem_dir = bm25_only_components
+        note = mem_dir / "note.md"
+        note.write_text("# Title\n\n```python\ndef run_job():\n    return 1\n```\n")
+        await components.index_engine.index_path(mem_dir, recursive=True)
+        storage = components.storage
+        emb = storage.stored_embedding_info
+
+        (stored_chunk,) = await storage.list_chunks_by_source(note, limit=None)
+        base_corpus_fp = corpus_fingerprint(storage.read_corpus_fingerprint_rows())
+        base_index_fp = index_fingerprint(
+            storage.read_corpus_fingerprint_rows(),
+            storage.read_vector_fingerprint_rows(),
+            storage.read_fts_fingerprint_rows(),
+            emb,
+        )
+
+        # Refresh ranking-relevant metadata sequentially (chaining stored_chunk so each
+        # isolated field edit — including " python " -> "python" — must drift on its own,
+        # while ASCII case "python" -> "PYTHON" stays SQLite NOCASE-equivalent).
+        for field_kwargs in (
+            {"end_line": stored_chunk.metadata.end_line + 5},
+            {"language": " python "},
+            {"language": "python"},
+            {"overlap_before": 12, "overlap_after": 8},
+            {"open_code_fence": "````python"},
+        ):
+            mutated_meta = _dc_replace(stored_chunk.metadata, **field_kwargs)
+            updated_chunk = _dc_replace(stored_chunk, metadata=mutated_meta)
+            assert await storage.update_chunk_line_ranges([updated_chunk]) == 1
+            rows = storage.read_corpus_fingerprint_rows()
+            new_corpus_fp = corpus_fingerprint(rows)
+            new_index_fp = index_fingerprint(
+                rows,
+                storage.read_vector_fingerprint_rows(),
+                storage.read_fts_fingerprint_rows(),
+                emb,
+            )
+            assert new_corpus_fp != base_corpus_fp, field_kwargs
+            assert new_index_fp != base_index_fp, field_kwargs
+            stored_chunk = updated_chunk
+            base_corpus_fp, base_index_fp = new_corpus_fp, new_index_fp
+
+        upper_lang_chunk = _dc_replace(
+            stored_chunk,
+            metadata=_dc_replace(stored_chunk.metadata, language="PYTHON"),
+        )
+        assert await storage.update_chunk_line_ranges([upper_lang_chunk]) == 1
+        assert corpus_fingerprint(storage.read_corpus_fingerprint_rows()) == base_corpus_fp
+
+    async def test_stale_source_stem_cf_column_drifts_derived_index_fingerprint(
+        self, bm25_only_components
+    ):
+        from memtomem.quality.state import current_fingerprints
+
+        components, mem_dir = bm25_only_components
+        note = mem_dir / "target_guide.md"
+        note.write_text("# Guide\n\nCitation candidate stem check.\n")
+        await components.index_engine.index_path(mem_dir, recursive=True)
+        storage = components.storage
+
+        before_fps, _ = current_fingerprints(storage, components.config)
+        cited_before = await storage.bm25_search("target_guide.md", top_k=5)
+        assert len(cited_before) == 1
+
+        # Mutate ONLY the persisted derived column chunks.source_stem_cf to a
+        # stale non-NULL stem (leaving source_file, content_hash, and chunks_fts
+        # untouched): cited-path lookup stops matching target_guide.md, and the
+        # derived-index fingerprint registers the drift while the logical corpus
+        # fingerprint stays unchanged.
+        db = storage._get_db()
+        db.execute("UPDATE chunks SET source_stem_cf = 'stale_unrelated_stem'")
+        db.commit()
+
+        cited_after = await storage.bm25_search("target_guide.md", top_k=5)
+        assert cited_after == []
+
+        after_fps, _ = current_fingerprints(storage, components.config)
+        assert after_fps["index"] != before_fps["index"]
+        assert after_fps["corpus"] == before_fps["corpus"]
 
 
 class TestEntityRowsFingerprint:

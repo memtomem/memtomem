@@ -7,10 +7,12 @@ import logging
 import os
 import re
 import sqlite3
+import time
+from collections import Counter
 from dataclasses import replace as dataclass_replace
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncIterator, NamedTuple, Sequence
+from typing import AsyncIterator, Callable, NamedTuple, Sequence
 from uuid import UUID
 
 from memtomem.constants import NON_SYSTEM_NAMESPACES
@@ -36,14 +38,33 @@ from memtomem.storage.sqlite_helpers import (
     MAX_QUERY_CITED_PATHS,
     MAX_QUERY_CITED_PINS,
     CitedOccurrence,
+    ClaimedSpan,
+    PreparedSpacedQuery,
+    SpacedCitationMatch,
+    _extract_coord_tail,
+    _is_clean_wrapper_left_edge,
+    _iter_validated_query_citations,
+    _normalize_cited_segments,
+    bound_cited_occurrences_with_status,
+    canonical_caseless_path,
     cited_path_matches_source,
     escape_like,
+    extract_spaced_query_words,
+    fold_path_form,
+    mask_query_urls,
     match_source_filter_value,
-    matched_spaced_cited_path,
+    merge_disjoint_spans,
     namespace_sql,
+    normalize_source_roots,
     parse_query_citation_occurrences,
     placeholders,
+    prepare_windowed_spaced_query,
+    read_snapshot,
+    scan_spaced_suffix_matches,
     serialize_f32,
+    source_is_excluded,
+    spaced_prefix_words_in_set,
+    sqlite_ascii_nocase,
     utc_bound,
 )
 from memtomem.storage.sqlite_scope import (
@@ -57,6 +78,7 @@ from memtomem.storage.sqlite_visibility import (
     VISIBLE_SOURCE_CHUNKS,
     VISIBLE_SOURCE_PATH,
     neighbor_visibility_sql,
+    validity_sql,
     visible_path_sql,
 )
 
@@ -192,7 +214,7 @@ def _metadata_filter_sql(
         )
         params.extend(metadata_filter.chunk_types)
     if metadata_filter.languages:
-        lowered_langs = [lang.lower() for lang in metadata_filter.languages]
+        lowered_langs = [sqlite_ascii_nocase(lang) for lang in metadata_filter.languages]
         conditions.append(
             f"{column_alias}language COLLATE NOCASE IN (SELECT value FROM json_each(?))"
         )
@@ -248,25 +270,805 @@ class _ResolvedCitedSources(NamedTuple):
     caseless_bare_cited: frozenset[str]
     clear_remaining_query: bool
     pins_by_cited: dict[str, list[tuple[int, str, object]]]
+    remaining_query: str = ""
+
+
+_LEADING_CITATION_WRAPPERS = "`*\"'([<@"
+_TRAILING_CITATION_WRAPPERS = "`*\"')]>"
+
+
+def _strip_citation_wrappers(token: str) -> str:
+    """Strip outer citation wrapper delimiters from *token* while keeping identifier chars."""
+    prev = None
+    cur = token
+    while cur and cur != prev:
+        prev = cur
+        cur = cur.lstrip(_LEADING_CITATION_WRAPPERS).rstrip(_TRAILING_CITATION_WRAPPERS)
+    return cur
+
+
+def _remaining_path_tokens(text: str) -> list[str]:
+    """Split *text* on whitespace and path separators into folded wrapper-stripped tokens."""
+    if not text:
+        return []
+    tokens: list[str] = []
+    for tok in text.replace("\\", "/").replace("/", " ").split():
+        stripped = _strip_citation_wrappers(tok)
+        if stripped and any(ch.isalnum() or ch == "_" for ch in stripped):
+            tokens.append(canonical_caseless_path(stripped))
+    return tokens
 
 
 def _spaced_prefix_words(matched_sfx: str, cited_path: str) -> list[str]:
-    """Return alphanumeric tokens in *matched_sfx* preceding *cited_path*."""
-    from memtomem.storage.sqlite_helpers import canonical_caseless_path
-
+    """Return folded alphanumeric tokens in *matched_sfx* preceding *cited_path*."""
     if matched_sfx.endswith(cited_path):
         prefix_part = matched_sfx[: -len(cited_path)]
     else:
         cf_sfx = canonical_caseless_path(matched_sfx)
         cf_p = canonical_caseless_path(cited_path)
         prefix_part = cf_sfx[: -len(cf_p)] if cf_sfx.endswith(cf_p) else ""
-    if not prefix_part:
+    return _remaining_path_tokens(prefix_part)
+
+
+def _has_expandable_prefix_left_edge(raw_query: str, idx: int) -> bool:
+    """True when *idx* sits at a valid left boundary (including markdown ``*`` wrappers)."""
+    if _is_clean_wrapper_left_edge(raw_query, idx):
+        return True
+    if idx > 0 and raw_query[idx - 1] == "*":
+        star_start = idx - 1
+        while star_start > 0 and raw_query[star_start - 1] == "*":
+            star_start -= 1
+        return (idx - star_start) <= 3 and _is_clean_wrapper_left_edge(raw_query, star_start)
+    return False
+
+
+def _expand_consumed_spaced_span(
+    raw_query: str,
+    raw_start: int,
+    raw_end: int,
+) -> tuple[int, int]:
+    """Include any attached ``file:``, drive, or path leader in a consumed span."""
+    n_raw = len(raw_query)
+    s = max(0, min(raw_start, n_raw))
+    e = max(s, min(raw_end, n_raw))
+    inner_s = s
+    if inner_s > 0 and raw_query[inner_s - 1] == "@":
+        cand = inner_s - 1
+        if (
+            cand >= 5 and raw_query[cand - 5 : cand].lower() == "file:"
+        ) or _has_expandable_prefix_left_edge(raw_query, cand):
+            inner_s = cand
+    elif inner_s > 0 and raw_query[inner_s - 1] in "/\\":
+        slash_s = inner_s
+        while slash_s > 0 and raw_query[slash_s - 1] in "/\\":
+            slash_s -= 1
+        if slash_s >= 5 and raw_query[slash_s - 5 : slash_s].lower() == "file:":
+            if _has_expandable_prefix_left_edge(raw_query, slash_s - 5):
+                return slash_s - 5, e
+        if slash_s >= 1 and raw_query[slash_s - 1] in ".~@":
+            inner_s = slash_s - 1
+        elif (
+            slash_s >= 2
+            and raw_query[slash_s - 1] == ":"
+            and raw_query[slash_s - 2].isascii()
+            and raw_query[slash_s - 2].isalpha()
+        ):
+            inner_s = slash_s - 2
+        else:
+            inner_s = slash_s
+
+    if inner_s >= 5 and raw_query[inner_s - 5 : inner_s].lower() == "file:":
+        if _has_expandable_prefix_left_edge(raw_query, inner_s - 5):
+            return inner_s - 5, e
+    if inner_s < s and _has_expandable_prefix_left_edge(raw_query, inner_s):
+        return inner_s, e
+    return s, e
+
+
+def _blank_intervals_to_tokens(raw_query: str, intervals: Sequence[tuple[int, int]]) -> list[str]:
+    """Replace sorted non-empty *intervals* in *raw_query* with spaces and return word tokens."""
+    pieces: list[str] = []
+    cursor = 0
+    for b_start, b_end in sorted(intervals):
+        if b_end <= cursor:
+            continue
+        if b_start > cursor:
+            pieces.append(raw_query[cursor:b_start])
+        pieces.append(" ")
+        cursor = b_end
+    if cursor < len(raw_query):
+        pieces.append(raw_query[cursor:])
+    return [tok for tok in "".join(pieces).split() if any(ch.isalnum() or ch == "_" for ch in tok)]
+
+
+def _subtract_prefix_tokens_from_words(
+    words: Sequence[str],
+    prefix_counts: Counter[str],
+) -> list[str]:
+    """Drop occurrences matching *prefix_counts* while preserving remaining prose verbatim."""
+    if not words:
         return []
-    return [
-        tok
-        for tok in prefix_part.replace("/", " ").split()
-        if any(ch.isalnum() or ch == "_" for ch in tok)
+    remaining = Counter({k: v for k, v in prefix_counts.items() if v > 0})
+    if not remaining:
+        return list(words)
+    kept: list[str] = []
+    for word in words:
+        if not remaining:
+            kept.append(word)
+            continue
+        slash_word = word.replace("\\", "/")
+        if "/" in slash_word and "://" not in slash_word:
+            parts = slash_word.split("/")
+            if any(
+                (norm_p := canonical_caseless_path(_strip_citation_wrappers(part)))
+                and remaining.get(norm_p, 0) > 0
+                for part in parts
+            ):
+                kept_parts: list[str] = []
+                for part in parts:
+                    stripped_p = _strip_citation_wrappers(part)
+                    norm_p = canonical_caseless_path(stripped_p) if stripped_p else ""
+                    if norm_p and remaining.get(norm_p, 0) > 0:
+                        remaining[norm_p] -= 1
+                        if remaining[norm_p] <= 0:
+                            del remaining[norm_p]
+                    elif any(ch.isalnum() or ch == "_" for ch in part):
+                        kept_parts.append(part)
+                if kept_parts:
+                    kept.append("/".join(kept_parts))
+                continue
+        stripped_w = _strip_citation_wrappers(word)
+        norm_w = canonical_caseless_path(stripped_w) if stripped_w else ""
+        if norm_w and remaining.get(norm_w, 0) > 0:
+            remaining[norm_w] -= 1
+            if remaining[norm_w] <= 0:
+                del remaining[norm_w]
+        else:
+            kept.append(word)
+    return kept
+
+
+def _build_residual_remaining_query(
+    raw_query: str,
+    masked_raw_query: str,
+    cited_remaining_query: str,
+    consumed_spans: Sequence[tuple[int, int]],
+    extra_prefix_counts: Counter[str],
+    total_prefix_counts: Counter[str],
+) -> str:
+    """Return *cited_remaining_query* with matched spaced-filename prefixes removed."""
+    if not cited_remaining_query or not total_prefix_counts:
+        return cited_remaining_query
+    if raw_query and consumed_spans:
+        cite_intervals = [
+            (cite.start, cite.end)
+            for cite in _iter_validated_query_citations(
+                raw_query, url_masked=masked_raw_query or None
+            )
+        ]
+        if cite_intervals and (
+            " ".join(_blank_intervals_to_tokens(raw_query, cite_intervals)) == cited_remaining_query
+        ):
+            expanded_spans = [
+                _expand_consumed_spaced_span(raw_query, rs, re_end) for rs, re_end in consumed_spans
+            ]
+            words = _blank_intervals_to_tokens(raw_query, [*cite_intervals, *expanded_spans])
+            return " ".join(_subtract_prefix_tokens_from_words(words, extra_prefix_counts))
+    base_words = [
+        tok for tok in cited_remaining_query.split() if any(ch.isalnum() or ch == "_" for ch in tok)
     ]
+    return " ".join(_subtract_prefix_tokens_from_words(base_words, total_prefix_counts))
+
+
+_SpacedGroupsForPath = tuple[
+    list[tuple[str, list[str]]],
+    list[tuple[str, str, list[str], dict[str, str]]],
+]
+
+
+class _PendingCitedRegistration(NamedTuple):
+    """One candidate cited-target registration awaiting two-pass slot allocation."""
+
+    pos: int
+    seq: int
+    parsed_path: str
+    is_secondary: bool
+    eff_key: str
+    resolved_srcs: Sequence[str]
+    is_caseless_bare: bool
+    line_range: tuple[int, int] | None
+    sym_parts: tuple[str, ...]
+
+
+class _DeferredBareFallback(NamedTuple):
+    """One lower-tier bare fallback target admitted only when target budget remains."""
+
+    pos: int
+    seq: int
+    parsed_path: str
+    fb_key: str
+    fb_srcs: list[str]
+    is_caseless: bool
+
+
+class _OverflowSpacedRescueResult(NamedTuple):
+    """Explicit output of overflow spaced-citation recovery across *raw_query*."""
+
+    registrations: list[_PendingCitedRegistration]
+    fallbacks: list[_DeferredBareFallback]
+    spaced_meta_by_key: dict[str, tuple[str, str]]
+    spaced_spans_by_key: dict[str, set[tuple[int, int]]]
+    rescue_prefix_counts_by_key: dict[str, int]
+    saw_unpinned_bare_alt: bool
+    next_reg_seq: int
+
+
+class _AllocatedCitedTargets(NamedTuple):
+    """Explicit output of two-pass cited target-slot and pin-budget allocation."""
+
+    admitted_keys: set[str]
+    sources_by_cited: dict[str, list[str]]
+    caseless_bare: frozenset[str]
+    pins_by_cited: dict[str, list[tuple[int, str, object]]]
+    dropped_primary_target: bool
+
+
+class _CitedGroupKeyAllocator:
+    """Bind each cited target key 1-to-1 to its candidate ``frozenset(srcs)``.
+
+    Prevents a later caseless occurrence (such as ``MY plan.md:90`` matching
+    both ``/r/My plan.md`` and ``/r/my plan.md``) from reusing an earlier
+    exact occurrence's key (``My plan.md`` or ``my plan.md``) and widening
+    that exact target's candidate set or pin eligibility.
+    """
+
+    def __init__(self, global_exact_keys: set[str] | frozenset[str]) -> None:
+        self._global_exact_keys = frozenset(global_exact_keys)
+        self._key_by_pref_and_srcs: dict[tuple[str, frozenset[str]], str] = {}
+        self._srcs_by_allocated_key: dict[str, frozenset[str]] = {}
+
+    def resolve(
+        self,
+        preferred_key: str,
+        srcs: Sequence[str],
+        *,
+        is_exact_group: bool,
+        raw_by_src: dict[str, str] | None = None,
+    ) -> str:
+        if is_exact_group or raw_by_src is None:
+            base_key = preferred_key
+        else:
+            distinct_raws = {raw_by_src[s] for s in srcs if s in raw_by_src}
+            if len(distinct_raws) == 1:
+                base_key = next(iter(distinct_raws))
+            else:
+                cf_key = canonical_caseless_path(preferred_key)
+                base_key = cf_key if cf_key not in self._global_exact_keys else f"casefold:{cf_key}"
+
+        src_set = frozenset(srcs)
+        memo_id = (base_key, src_set)
+        existing_key = self._key_by_pref_and_srcs.get(memo_id)
+        if existing_key is not None:
+            return existing_key
+        bound_srcs = self._srcs_by_allocated_key.get(base_key)
+        if bound_srcs is None or bound_srcs == src_set:
+            self._srcs_by_allocated_key[base_key] = src_set
+            self._key_by_pref_and_srcs[memo_id] = base_key
+            return base_key
+        suffix_idx = 2
+        while True:
+            alt_key = f"{base_key}#{suffix_idx}"
+            alt_bound = self._srcs_by_allocated_key.get(alt_key)
+            if alt_bound is None or alt_bound == src_set:
+                self._srcs_by_allocated_key[alt_key] = src_set
+                self._key_by_pref_and_srcs[memo_id] = alt_key
+                return alt_key
+            suffix_idx += 1
+
+
+def _build_cited_source_caches(
+    ordered_input_paths: Sequence[str],
+    clean_sources: Sequence[str],
+    spaced_sources: Sequence[str],
+    query_words_cf: set[str],
+) -> tuple[
+    dict[str, list[str]],
+    dict[str, list[str]],
+    dict[str, _SpacedGroupsForPath],
+]:
+    """Build exact, caseless, and pre-grouped spaced suffix caches per cited path."""
+    exact_cache: dict[str, list[str]] = {}
+    folded_cache: dict[str, list[str]] = {}
+    spaced_groups_cache: dict[str, _SpacedGroupsForPath] = {}
+    norm_spaced_sources = (
+        [(src, ns) for src in spaced_sources if (ns := _normalize_cited_segments(src))]
+        if spaced_sources
+        else []
+    )
+    for p in ordered_input_paths:
+        exact_cache[p] = [src for src in clean_sources if cited_path_matches_source(p, src)]
+        folded_cache[p] = [
+            src for src in clean_sources if cited_path_matches_source(p, src, casefold=True)
+        ]
+        if norm_spaced_sources and query_words_cf:
+            cf_p = canonical_caseless_path(p)
+            ex_map: dict[str, dict[str, None]] = {}
+            fl_map: dict[str, tuple[str, dict[str, str]]] = {}
+            for src, norm_src in norm_spaced_sources:
+                cf_ns = canonical_caseless_path(norm_src)
+                if not (cf_ns == cf_p or cf_ns.endswith(" " + cf_p) or cf_ns.endswith("/" + cf_p)):
+                    continue
+                parts = norm_src.split("/")
+                for idx in range(len(parts)):
+                    sfx_orig = "/".join(parts[idx:])
+                    if " " not in sfx_orig:
+                        break
+                    cf_sfx = canonical_caseless_path(sfx_orig)
+                    if not (
+                        cf_sfx == cf_p or cf_sfx.endswith(" " + cf_p) or cf_sfx.endswith("/" + cf_p)
+                    ):
+                        continue
+                    if not spaced_prefix_words_in_set(cf_sfx, cf_p, query_words_cf):
+                        continue
+                    if sfx_orig == p or sfx_orig.endswith(" " + p) or sfx_orig.endswith("/" + p):
+                        ex_map.setdefault(sfx_orig, {})[src] = None
+                    if cf_sfx not in fl_map:
+                        fl_map[cf_sfx] = (sfx_orig, {src: sfx_orig})
+                    else:
+                        fl_map[cf_sfx][1].setdefault(src, sfx_orig)
+            ordered_ex = sorted(
+                ((sfx_ex, list(smap)) for sfx_ex, smap in ex_map.items()),
+                key=lambda item: -len(item[0]),
+            )
+            ordered_fl = sorted(
+                (
+                    (cf_sfx, raw_sfx, list(raw_by_src), raw_by_src)
+                    for cf_sfx, (raw_sfx, raw_by_src) in fl_map.items()
+                ),
+                key=lambda item: -len(item[0]),
+            )
+            spaced_groups_cache[p] = (ordered_ex, ordered_fl)
+        else:
+            spaced_groups_cache[p] = ([], [])
+    return exact_cache, folded_cache, spaced_groups_cache
+
+
+def _rescue_overflow_spaced_occurrences(
+    *,
+    ordered_input_paths: Sequence[str],
+    exact_cache: dict[str, list[str]],
+    folded_cache: dict[str, list[str]],
+    spaced_groups_cache: dict[str, _SpacedGroupsForPath],
+    prepared_q: PreparedSpacedQuery,
+    valid_raw_ends_by_path: dict[str, set[int]],
+    raw_query_len: int,
+    key_allocator: _CitedGroupKeyAllocator,
+    start_reg_seq: int = 0,
+) -> _OverflowSpacedRescueResult:
+    """Recover spaced occurrences or pins dropped by bounded occurrence selection."""
+    registrations: list[_PendingCitedRegistration] = []
+    fallbacks: list[_DeferredBareFallback] = []
+    spaced_meta_by_key: dict[str, tuple[str, str]] = {}
+    spaced_spans_by_key: dict[str, set[tuple[int, int]]] = {}
+    rescue_prefix_counts_by_key: dict[str, int] = {}
+    saw_unpinned_bare_alt = False
+    reg_seq = start_reg_seq
+
+    for p in ordered_input_paths:
+        ordered_ex_groups, ordered_fl_groups = spaced_groups_cache[p]
+        if not ordered_ex_groups and not ordered_fl_groups:
+            continue
+        allowed_p_ends = valid_raw_ends_by_path.get(p) if valid_raw_ends_by_path else None
+        if valid_raw_ends_by_path and not allowed_p_ends:
+            continue
+
+        candidate_groups: list[
+            tuple[tuple[int, int, int], str, str, str, list[str], dict[str, str], bool]
+        ] = []
+        for sfx_ex, grp_srcs in ordered_ex_groups:
+            tier = (1 if "/" in sfx_ex else 0, len(canonical_caseless_path(sfx_ex)), 1)
+            candidate_groups.append(
+                (tier, sfx_ex, sfx_ex, sfx_ex, grp_srcs, {s: sfx_ex for s in grp_srcs}, True)
+            )
+        for cf_sfx, raw_sfx, grp_srcs, raw_by_src in ordered_fl_groups:
+            tier = (1 if "/" in raw_sfx else 0, len(cf_sfx), 0)
+            candidate_groups.append((tier, cf_sfx, cf_sfx, raw_sfx, grp_srcs, raw_by_src, False))
+
+        candidate_groups.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], item[1]))
+        claimed_rescue_spans: list[ClaimedSpan] = []
+        exact_matched_srcs: set[str] = set()
+        exact_first_pos: int | None = None
+        surviving_occurrences: list[tuple[SpacedCitationMatch, str, str, list[str], bool]] = []
+        rescued_totals: dict[str, tuple[str, int]] = {}
+
+        for (
+            _tier,
+            _sort_key,
+            sfx_needle,
+            raw_sfx,
+            grp_srcs,
+            raw_by_src,
+            is_ex,
+        ) in candidate_groups:
+            require_pin = (not is_ex) and ("/" not in raw_sfx) and bool(exact_cache[p])
+            retained, newly_claimed, _total_matches, overlapped_exact = scan_spaced_suffix_matches(
+                prepared_q,
+                sfx_orig=raw_sfx,
+                sfx_needle=sfx_needle,
+                is_exact=is_ex,
+                claimed_spans=claimed_rescue_spans,
+                max_distinct_pins=MAX_QUERY_CITED_PINS,
+                require_pin=require_pin,
+                allowed_raw_ends=allowed_p_ends,
+            )
+            if newly_claimed:
+                claimed_rescue_spans = merge_disjoint_spans(claimed_rescue_spans, newly_claimed)
+            if is_ex:
+                if retained:
+                    exact_matched_srcs.update(grp_srcs)
+                    if exact_first_pos is None or retained[0].raw_end < exact_first_pos:
+                        exact_first_pos = retained[0].raw_end
+                chosen_srcs = grp_srcs
+                eff_sfx_key = key_allocator.resolve(raw_sfx, chosen_srcs, is_exact_group=True)
+            else:
+                non_exact_srcs = [s for s in grp_srcs if s not in exact_matched_srcs]
+                chosen_srcs = grp_srcs
+                eff_sfx_key = key_allocator.resolve(
+                    sfx_needle,
+                    chosen_srcs,
+                    is_exact_group=False,
+                    raw_by_src=raw_by_src,
+                )
+                if overlapped_exact and non_exact_srcs and not require_pin:
+                    chosen_fb_raw = raw_by_src[non_exact_srcs[0]]
+                    fb_key = key_allocator.resolve(
+                        sfx_needle,
+                        non_exact_srcs,
+                        is_exact_group=False,
+                        raw_by_src=raw_by_src,
+                    )
+                    fallbacks.append(
+                        _DeferredBareFallback(
+                            exact_first_pos if exact_first_pos is not None else raw_query_len,
+                            reg_seq,
+                            p,
+                            fb_key,
+                            non_exact_srcs,
+                            "/" not in chosen_fb_raw,
+                        )
+                    )
+                    reg_seq += 1
+
+            if retained:
+                base_bare_for_grp = exact_cache[p] if (exact_cache[p] or is_ex) else folded_cache[p]
+                chosen_src_set = set(chosen_srcs)
+                grp_has_bare_alt = any(src not in chosen_src_set for src in base_bare_for_grp)
+                norm_to_raw = prepared_q.norm_to_raw
+                norm_q_str = prepared_q.norm_query
+                non_sec_cnt = 0
+                for orig_s, orig_e, _ in newly_claimed:
+                    if grp_has_bare_alt:
+                        c_rng, c_syms = _extract_coord_tail(norm_q_str, orig_e)
+                        if c_rng is None and not c_syms:
+                            continue
+                    non_sec_cnt += 1
+                    rs = orig_s if norm_to_raw is None else norm_to_raw[orig_s]
+                    re_end = orig_e if norm_to_raw is None else norm_to_raw[orig_e]
+                    if 0 <= rs < re_end <= raw_query_len:
+                        spaced_spans_by_key.setdefault(eff_sfx_key, set()).add((rs, re_end))
+                for m in retained:
+                    surviving_occurrences.append((m, eff_sfx_key, raw_sfx, chosen_srcs, is_ex))
+                if non_sec_cnt > 0:
+                    prev_sfx, prev_cnt = rescued_totals.get(eff_sfx_key, (raw_sfx, 0))
+                    rescued_totals[eff_sfx_key] = (prev_sfx, prev_cnt + non_sec_cnt)
+
+        if surviving_occurrences:
+            surviving_occurrences.sort(key=lambda item: (item[0].raw_end, item[0].span[0], item[1]))
+            for m, eff_sfx_key, raw_sfx, grp_srcs, is_ex in surviving_occurrences:
+                base_bare_p = exact_cache[p] if (exact_cache[p] or is_ex) else folded_cache[p]
+                grp_src_set = set(grp_srcs)
+                has_bare_alt = any(src not in grp_src_set for src in base_bare_p)
+                has_m_pin = m.line_range is not None or bool(m.sym_parts)
+                unpinned_with_bare_alt = (not has_m_pin) and has_bare_alt
+                rescue_is_secondary = unpinned_with_bare_alt and ("/" not in raw_sfx)
+                if unpinned_with_bare_alt:
+                    saw_unpinned_bare_alt = True
+                else:
+                    spaced_meta_by_key.setdefault(eff_sfx_key, (raw_sfx, p))
+                    if 0 <= m.raw_start < m.raw_end <= raw_query_len:
+                        spaced_spans_by_key.setdefault(eff_sfx_key, set()).add(
+                            (m.raw_start, m.raw_end)
+                        )
+                if grp_srcs:
+                    registrations.append(
+                        _PendingCitedRegistration(
+                            m.raw_end,
+                            reg_seq,
+                            p,
+                            rescue_is_secondary,
+                            eff_sfx_key,
+                            grp_srcs,
+                            (not is_ex) and "/" not in raw_sfx and not has_m_pin,
+                            m.line_range,
+                            m.sym_parts,
+                        )
+                    )
+                    reg_seq += 1
+            for eff_sfx_key, (raw_sfx, total_cnt) in rescued_totals.items():
+                spaced_meta_by_key.setdefault(eff_sfx_key, (raw_sfx, p))
+                rescue_prefix_counts_by_key[eff_sfx_key] = max(
+                    rescue_prefix_counts_by_key.get(eff_sfx_key, 0),
+                    total_cnt,
+                )
+
+    return _OverflowSpacedRescueResult(
+        registrations=registrations,
+        fallbacks=fallbacks,
+        spaced_meta_by_key=spaced_meta_by_key,
+        spaced_spans_by_key=spaced_spans_by_key,
+        rescue_prefix_counts_by_key=rescue_prefix_counts_by_key,
+        saw_unpinned_bare_alt=saw_unpinned_bare_alt,
+        next_reg_seq=reg_seq,
+    )
+
+
+def _allocate_cited_targets_and_pins(
+    pending_registrations: Sequence[_PendingCitedRegistration],
+    deferred_bare_fallbacks: Sequence[_DeferredBareFallback],
+    *,
+    max_paths: int = MAX_QUERY_CITED_PATHS,
+    max_pins: int = MAX_QUERY_CITED_PINS,
+) -> _AllocatedCitedTargets:
+    """Run two-pass cited target-slot reservation and two-pass pin-budget allocation.
+
+    Target allocation (bounded strictly by *max_paths*):
+    - Pass 1 reserves one primary slot per distinct parsed path in global query
+      order (preferring explicitly pinned primary targets for that path) so an
+      earlier path emitting ambiguous alternatives never starves a 16th cited
+      path or its line/symbol pin.
+    - Pass 2 fills remaining slots with additional primary targets first, then
+      secondary alternatives, then deferred bare fallbacks.
+
+    Pin allocation (bounded strictly by *max_pins*):
+    - Pass 1 reserves each distinct pinned target's first pin in citation order.
+    - Pass 2 fills remaining budget in global pin arrival order.
+    """
+    ordered_regs = sorted(pending_registrations, key=lambda item: (item.pos, item.seq))
+    ordered_fallbacks = sorted(deferred_bare_fallbacks, key=lambda item: (item.pos, item.seq))
+
+    admitted_keys: set[str] = set()
+    best_rep_by_parsed: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+    parsed_order: list[str] = []
+    for reg in ordered_regs:
+        has_pin = reg.line_range is not None or bool(reg.sym_parts)
+        rep_rank = (
+            1 if reg.is_secondary else 0,
+            0 if has_pin else 1,
+            reg.pos,
+            reg.seq,
+        )
+        prev_rep = best_rep_by_parsed.get(reg.parsed_path)
+        if prev_rep is None:
+            parsed_order.append(reg.parsed_path)
+            best_rep_by_parsed[reg.parsed_path] = (rep_rank, reg.eff_key)
+        elif rep_rank < prev_rep[0]:
+            best_rep_by_parsed[reg.parsed_path] = (rep_rank, reg.eff_key)
+
+    for parsed_p in parsed_order:
+        if len(admitted_keys) >= max_paths:
+            break
+        admitted_keys.add(best_rep_by_parsed[parsed_p][1])
+
+    if len(admitted_keys) < max_paths:
+        pass2_candidates = sorted(
+            ordered_regs,
+            key=lambda item: (
+                1 if item.is_secondary else 0,
+                0 if (item.line_range is not None or bool(item.sym_parts)) else 1,
+                item.pos,
+                item.seq,
+            ),
+        )
+        for reg in pass2_candidates:
+            if len(admitted_keys) >= max_paths:
+                break
+            admitted_keys.add(reg.eff_key)
+
+    if len(admitted_keys) < max_paths:
+        for fb in ordered_fallbacks:
+            if len(admitted_keys) >= max_paths:
+                break
+            admitted_keys.add(fb.fb_key)
+
+    sources_by_cited: dict[str, list[str]] = {}
+    source_sets_by_cited: dict[str, set[str]] = {}
+    candidate_pins_by_cited: dict[str, list[tuple[int, str, object]]] = {}
+    seen_pins: set[tuple[str, str, object]] = set()
+    caseless_bare: set[str] = set()
+    upgraded_non_caseless_bare: set[str] = set()
+    dropped_primary_target = False
+    pin_ord = 0
+
+    def _register(
+        eff_key: str,
+        resolved_srcs: Sequence[str],
+        *,
+        is_caseless_bare: bool,
+        occ_line_range: tuple[int, int] | None,
+        occ_sym_parts: tuple[str, ...],
+    ) -> None:
+        nonlocal pin_ord
+        if not resolved_srcs:
+            return
+        if eff_key not in sources_by_cited:
+            if len(sources_by_cited) >= max_paths:
+                return
+            sources_by_cited[eff_key] = list(resolved_srcs)
+            source_sets_by_cited[eff_key] = set(resolved_srcs)
+        else:
+            existing_set = source_sets_by_cited[eff_key]
+            for src in resolved_srcs:
+                if src not in existing_set:
+                    existing_set.add(src)
+                    sources_by_cited[eff_key].append(src)
+
+        if is_caseless_bare and eff_key not in upgraded_non_caseless_bare:
+            caseless_bare.add(eff_key)
+        else:
+            upgraded_non_caseless_bare.add(eff_key)
+            caseless_bare.discard(eff_key)
+
+        if occ_line_range is not None:
+            pin_id = (eff_key, "line", occ_line_range)
+            eff_pins = candidate_pins_by_cited.setdefault(eff_key, [])
+            if pin_id not in seen_pins and len(eff_pins) < max_pins:
+                seen_pins.add(pin_id)
+                eff_pins.append((pin_ord, "line", occ_line_range))
+                pin_ord += 1
+        if occ_sym_parts:
+            sym_id = (eff_key, "sym", occ_sym_parts)
+            eff_pins = candidate_pins_by_cited.setdefault(eff_key, [])
+            if sym_id not in seen_pins and len(eff_pins) < max_pins:
+                seen_pins.add(sym_id)
+                eff_pins.append((pin_ord, "sym", occ_sym_parts))
+                pin_ord += 1
+
+    for reg in ordered_regs:
+        if reg.eff_key not in admitted_keys:
+            if not reg.is_secondary:
+                dropped_primary_target = True
+            continue
+        _register(
+            reg.eff_key,
+            reg.resolved_srcs,
+            is_caseless_bare=reg.is_caseless_bare,
+            occ_line_range=reg.line_range,
+            occ_sym_parts=reg.sym_parts,
+        )
+
+    for fb in ordered_fallbacks:
+        if fb.fb_key not in admitted_keys:
+            continue
+        _register(
+            fb.fb_key,
+            fb.fb_srcs,
+            is_caseless_bare=fb.is_caseless,
+            occ_line_range=None,
+            occ_sym_parts=(),
+        )
+
+    pins_by_cited: dict[str, list[tuple[int, str, object]]] = {}
+    allocated_pins = 0
+    for eff_key in sources_by_cited:
+        cand_list = candidate_pins_by_cited.get(eff_key)
+        if cand_list and allocated_pins < max_pins:
+            pins_by_cited[eff_key] = [cand_list[0]]
+            allocated_pins += 1
+    if allocated_pins < max_pins:
+        remaining_candidates = sorted(
+            (
+                (eff_key, entry)
+                for eff_key in sources_by_cited
+                for entry in candidate_pins_by_cited.get(eff_key, ())[1:]
+            ),
+            key=lambda item: item[1][0],
+        )
+        for eff_key, entry in remaining_candidates[: max_pins - allocated_pins]:
+            pins_by_cited.setdefault(eff_key, []).append(entry)
+    for eff_pins in pins_by_cited.values():
+        if len(eff_pins) > 1:
+            eff_pins.sort(key=lambda item: item[0])
+
+    return _AllocatedCitedTargets(
+        admitted_keys=admitted_keys,
+        sources_by_cited=sources_by_cited,
+        caseless_bare=frozenset(caseless_bare),
+        pins_by_cited=pins_by_cited,
+        dropped_primary_target=dropped_primary_target,
+    )
+
+
+def _collect_consumed_spaced_prefixes(
+    *,
+    admitted_keys: set[str],
+    spaced_meta_by_key: dict[str, tuple[str, str]],
+    spaced_spans_by_key: dict[str, set[tuple[int, int]]],
+    primary_prefix_counts_by_key: dict[str, int],
+    rescue_prefix_counts_by_key: dict[str, int],
+    extra_ends_by_key: dict[str, tuple[str, bool, set[int], bool]],
+    unconsumed_ends_by_path: dict[str, set[int]],
+    raw_query: str,
+    get_raw_windowed: Callable[[], tuple[PreparedSpacedQuery, dict[str, set[int]]]],
+) -> tuple[list[tuple[int, int]], Counter[str], Counter[str]]:
+    """Recover duplicate raw spans and summarize consumed spaced-filename prefixes."""
+    consumed_spans: list[tuple[int, int]] = []
+    extra_prefix_counts: Counter[str] = Counter()
+    total_spaced_prefix_counts: Counter[str] = Counter()
+    spans_by_key = {k: set(v) for k, v in spaced_spans_by_key.items()}
+    globally_claimed_ends = {e for spans in spans_by_key.values() for _s, e in spans}
+
+    for eff_key, (raw_sfx, cited_p) in sorted(
+        spaced_meta_by_key.items(),
+        key=lambda item: -len(canonical_caseless_path(item[1][0])),
+    ):
+        if eff_key not in admitted_keys:
+            continue
+        total_cnt = max(
+            primary_prefix_counts_by_key.get(eff_key, 0),
+            rescue_prefix_counts_by_key.get(eff_key, 0),
+        )
+        if total_cnt <= 0:
+            continue
+        key_span_set = spans_by_key.setdefault(eff_key, set())
+        if raw_query and len(key_span_set) < total_cnt:
+            rec_sfx, is_ex_only, extra_ends, allow_full_win = extra_ends_by_key.get(
+                eff_key, (raw_sfx, False, set(), False)
+            )
+            prepared_q, valid_raw_ends_by_path = get_raw_windowed()
+            cand_ends: set[int] = set(extra_ends)
+            if not cand_ends and allow_full_win and valid_raw_ends_by_path:
+                base_ends = valid_raw_ends_by_path.get(cited_p)
+                if base_ends is None:
+                    cf_cp = canonical_caseless_path(cited_p)
+                    base_ends = {
+                        ve
+                        for vp, vset in valid_raw_ends_by_path.items()
+                        if canonical_caseless_path(vp) == cf_cp
+                        for ve in vset
+                    }
+                cand_ends = set(base_ends) - unconsumed_ends_by_path.get(cited_p, set())
+            missing_ends = cand_ends - globally_claimed_ends
+            if missing_ends:
+                norm_to_raw = prepared_q.norm_to_raw
+                scan_modes = [True, False] if is_ex_only else [False]
+                for use_exact in scan_modes:
+                    still_missing = missing_ends - globally_claimed_ends
+                    if not still_missing or len(key_span_set) >= total_cnt:
+                        break
+                    sfx_needle = rec_sfx if use_exact else canonical_caseless_path(rec_sfx)
+                    _, extra_claimed, _, _ = scan_spaced_suffix_matches(
+                        prepared_q,
+                        sfx_orig=rec_sfx,
+                        sfx_needle=sfx_needle,
+                        is_exact=use_exact,
+                        allowed_raw_ends=still_missing,
+                    )
+                    for orig_s, orig_e, _ in extra_claimed:
+                        rs = orig_s if norm_to_raw is None else norm_to_raw[orig_s]
+                        re_end = orig_e if norm_to_raw is None else norm_to_raw[orig_e]
+                        if 0 <= rs < re_end <= len(raw_query):
+                            key_span_set.add((rs, re_end))
+                            globally_claimed_ends.add(re_end)
+        key_spans = sorted(key_span_set)
+        consumed_spans.extend(key_spans[:total_cnt])
+        n_blanked = min(len(key_spans), total_cnt)
+        extra_cnt = total_cnt - n_blanked
+        for tok in _spaced_prefix_words(raw_sfx, cited_p):
+            total_spaced_prefix_counts[tok] += total_cnt
+            if extra_cnt > 0:
+                extra_prefix_counts[tok] += extra_cnt
+
+    return consumed_spans, extra_prefix_counts, total_spaced_prefix_counts
 
 
 def _resolve_cited_sources(
@@ -287,177 +1089,525 @@ def _resolve_cited_sources(
     non-spaced matches first so a verb before a filename never hides
     ``src/plan.md`` behind ``Update plan.md``. Bare filenames without slashes,
     coordinates, or symbols that match only caselessly (such as ``Node.js`` ->
-    ``node.js``) are flagged in ``caseless_bare_cited`` so content hits outrank
-    path-only file rows.
+    ``node.js``) are flagged in ``caseless_bare_cited`` so topical queries with
+    remaining terms (``Node.js memory leak``) rank full-query content hits ahead
+    of path-only file rows, while standalone bare-filename queries
+    (``readme.md``, ``Node.js``) keep 1:1 file/note interleaving (#1 file,
+    #2 citing note).
     """
     clean_sources = [src for src in candidate_sources if src]
-    occ_list = (
+    spaced_sources = [src for src in clean_sources if " " in src]
+    raw_occ_list = (
         list(occurrences)
         if occurrences is not None
         else [CitedOccurrence(path=p, window=raw_query) for p in cited_paths]
     )
+    occ_list, ordered_input_paths, had_occ_overflow = bound_cited_occurrences_with_status(
+        raw_occ_list
+    )
+    query_words_cf = (
+        extract_spaced_query_words(
+            f"{raw_query} " + " ".join(o.window for o in occ_list if o.window)
+        )
+        if spaced_sources
+        else set()
+    )
+    exact_cache, folded_cache, spaced_groups_cache = _build_cited_source_caches(
+        ordered_input_paths,
+        clean_sources,
+        spaced_sources,
+        query_words_cf,
+    )
 
-    exact_cache: dict[str, tuple[list[str], set[str]]] = {}
-    folded_cache: dict[str, tuple[list[str], set[str]]] = {}
-    for p in dict.fromkeys(occ.path for occ in occ_list):
-        ex = [src for src in clean_sources if cited_path_matches_source(p, src)]
-        fl = [src for src in clean_sources if cited_path_matches_source(p, src, casefold=True)]
-        exact_cache[p] = (ex, set(ex))
-        folded_cache[p] = (fl, set(fl))
+    global_exact_keys: set[str] = set()
+    for p_in in ordered_input_paths:
+        if exact_cache[p_in]:
+            global_exact_keys.add(p_in)
+        for sfx_ex_in, _grp_srcs_in in spaced_groups_cache[p_in][0]:
+            global_exact_keys.add(sfx_ex_in)
+    key_allocator = _CitedGroupKeyAllocator(global_exact_keys)
 
-    sources_by_cited: dict[str, list[str]] = {}
-    source_sets_by_cited: dict[str, set[str]] = {}
-    pins_by_cited: dict[str, list[tuple[int, str, object]]] = {}
-    seen_pins: set[tuple[str, str, object]] = set()
-    caseless_bare: set[str] = set()
-    upgraded_non_caseless_bare: set[str] = set()
-    spaced_prefix_tokens: list[str] = []
+    spaced_meta_by_key: dict[str, tuple[str, str]] = {}
+    spaced_spans_by_key: dict[str, set[tuple[int, int]]] = {}
+    extra_ends_by_key: dict[str, tuple[str, bool, set[int], bool]] = {}
+    unconsumed_ends_by_path: dict[str, set[int]] = {}
+    primary_prefix_counts_by_key: dict[str, int] = {}
+    rescue_prefix_counts_by_key: dict[str, int] = {}
+    pending_registrations: list[_PendingCitedRegistration] = []
+    deferred_bare_fallbacks: list[_DeferredBareFallback] = []
     allow_clear_remaining = True
     any_unresolved_occurrence = False
-    pin_ord = 0
-    total_pins = 0
+    reg_seq = 0
+    inferred_raw_cursor = 0
+    masked_raw_query = mask_query_urls(raw_query) if raw_query else ""
+    raw_windowed_cache: tuple[PreparedSpacedQuery, dict[str, set[int]]] | None = None
 
-    for occ in occ_list:
+    def _get_raw_windowed() -> tuple[PreparedSpacedQuery, dict[str, set[int]]]:
+        nonlocal raw_windowed_cache
+        if raw_windowed_cache is None:
+            raw_windowed_cache = prepare_windowed_spaced_query(raw_query, need_casefold=True)
+        return raw_windowed_cache
+
+    def _record_primary_spaced_prefix(
+        eff_key: str,
+        raw_sfx: str,
+        cited_p: str,
+        count: int,
+        raw_span: tuple[int, int] | None,
+        *,
+        is_exact_match: bool,
+        extra_positions: tuple[int, ...] = (),
+        allow_full_win: bool = False,
+    ) -> None:
+        if count > 0:
+            spaced_meta_by_key.setdefault(eff_key, (raw_sfx, cited_p))
+            primary_prefix_counts_by_key[eff_key] = (
+                primary_prefix_counts_by_key.get(eff_key, 0) + count
+            )
+            if raw_span is not None:
+                spaced_spans_by_key.setdefault(eff_key, set()).add(raw_span)
+            prev_entry = extra_ends_by_key.get(eff_key)
+            if prev_entry is None:
+                ends_set = set(extra_positions)
+                extra_ends_by_key[eff_key] = (raw_sfx, is_exact_match, ends_set, allow_full_win)
+            else:
+                prev_sfx, prev_ex, ends_set, prev_full = prev_entry
+                if extra_positions:
+                    ends_set.update(extra_positions)
+                extra_ends_by_key[eff_key] = (
+                    prev_sfx,
+                    prev_ex and is_exact_match,
+                    ends_set,
+                    prev_full or allow_full_win,
+                )
+
+    def _enqueue_target(
+        pos: int,
+        parsed_p: str,
+        eff_key: str,
+        resolved_srcs: Sequence[str],
+        *,
+        is_caseless_bare: bool,
+        occ_line_range: tuple[int, int] | None,
+        occ_sym_parts: tuple[str, ...],
+        is_secondary: bool = False,
+    ) -> None:
+        nonlocal reg_seq
+        if resolved_srcs:
+            pending_registrations.append(
+                _PendingCitedRegistration(
+                    pos,
+                    reg_seq,
+                    parsed_p,
+                    is_secondary,
+                    eff_key,
+                    resolved_srcs,
+                    is_caseless_bare,
+                    occ_line_range,
+                    occ_sym_parts,
+                )
+            )
+            reg_seq += 1
+
+    def _enqueue_fallback(
+        pos: int,
+        parsed_p: str,
+        fb_key: str,
+        fb_srcs: list[str],
+        fb_caseless: bool,
+    ) -> None:
+        nonlocal reg_seq
+        if fb_srcs:
+            deferred_bare_fallbacks.append(
+                _DeferredBareFallback(pos, reg_seq, parsed_p, fb_key, fb_srcs, fb_caseless)
+            )
+            reg_seq += 1
+
+    for occ_idx, occ in enumerate(occ_list):
         p = occ.path
         win = occ.window
-        has_occ_pin = (
-            occ.line_range is not None or bool(occ.sym_parts) or p in paths_with_coords_or_symbols
-        )
-        exact_srcs, exact_set = exact_cache[p]
-        folded_srcs, _ = folded_cache[p]
-
-        eff_key = p
-        resolved_srcs: list[str] = []
-        is_caseless_bare = False
-
-        slash_spaced_exact: list[str] = []
-        slash_sfx: str | None = None
-        for src in clean_sources:
-            sfx = matched_spaced_cited_path(p, src, win, casefold=False)
-            if sfx is not None and "/" in sfx:
-                slash_spaced_exact.append(src)
-                if slash_sfx is None:
-                    slash_sfx = sfx
-        if slash_spaced_exact and slash_sfx is not None:
-            slash_exact_set = set(slash_spaced_exact)
-            extra_exact = [src for src in exact_srcs if src not in slash_exact_set]
-            eff_key = slash_sfx
-            resolved_srcs = slash_spaced_exact + extra_exact
-            if not extra_exact:
-                spaced_prefix_tokens.extend(_spaced_prefix_words(slash_sfx, p))
+        found_win_offset: int | None = None
+        if occ.query_pos is not None:
+            occ_pos = occ.query_pos
+            inferred_raw_cursor = max(inferred_raw_cursor, occ_pos)
+        elif raw_query and win:
+            found_win = masked_raw_query.find(win, inferred_raw_cursor)
+            if found_win < 0:
+                found_win = raw_query.find(win, inferred_raw_cursor)
+            if found_win >= 0:
+                found_win_offset = found_win
+                occ_pos = found_win + len(win)
+                inferred_raw_cursor = occ_pos
             else:
-                allow_clear_remaining = False
-        elif exact_srcs:
-            leaf_spaced_exact = [
-                src
-                for src in clean_sources
-                if src not in exact_set
-                and matched_spaced_cited_path(p, src, win, casefold=False) is not None
-            ]
-            eff_key = p
-            resolved_srcs = exact_srcs + leaf_spaced_exact
-            allow_clear_remaining = False
+                occ_pos = inferred_raw_cursor + occ_idx
         else:
-            slash_spaced_folded: list[str] = []
-            slash_folded_sfx: str | None = None
-            for src in clean_sources:
-                sfx = matched_spaced_cited_path(p, src, win, casefold=True)
-                if sfx is not None and "/" in sfx:
-                    slash_spaced_folded.append(src)
-                    if slash_folded_sfx is None:
-                        slash_folded_sfx = sfx
-            if slash_spaced_folded and slash_folded_sfx is not None:
-                slash_folded_set = set(slash_spaced_folded)
-                extra_folded = [src for src in folded_srcs if src not in slash_folded_set]
-                eff_key = slash_folded_sfx.casefold()
-                resolved_srcs = slash_spaced_folded + extra_folded
-                if not extra_folded:
-                    spaced_prefix_tokens.extend(_spaced_prefix_words(slash_folded_sfx, p))
-                else:
-                    allow_clear_remaining = False
-            elif folded_srcs:
-                eff_key = p
-                resolved_srcs = folded_srcs
-                allow_clear_remaining = False
-                if "/" not in p and not has_occ_pin:
-                    is_caseless_bare = True
-            else:
-                for casefold_flag in (False, True):
-                    leaf_spaced: list[str] = []
-                    leaf_sfx: str | None = None
-                    for src in clean_sources:
-                        sfx = matched_spaced_cited_path(p, src, win, casefold=casefold_flag)
-                        if sfx is not None:
-                            leaf_spaced.append(src)
-                            if leaf_sfx is None:
-                                leaf_sfx = sfx
-                    if leaf_spaced and leaf_sfx is not None:
-                        eff_key = leaf_sfx.casefold() if casefold_flag else leaf_sfx
-                        resolved_srcs = leaf_spaced
-                        spaced_prefix_tokens.extend(_spaced_prefix_words(leaf_sfx, p))
-                        if casefold_flag and "/" not in p and not has_occ_pin:
-                            is_caseless_bare = True
-                        break
+            occ_pos = occ_idx
+        repeats = max(1, occ.repeat_count)
+        has_explicit_occ_pin = occ.line_range is not None or bool(occ.sym_parts)
+        has_occ_pin = has_explicit_occ_pin or p in paths_with_coords_or_symbols
+        exact_srcs = exact_cache[p]
+        folded_srcs = folded_cache[p]
+        ordered_ex_groups, ordered_fl_groups = spaced_groups_cache[p]
 
-        if not resolved_srcs:
+        # Collect both exact-case and caseless spaced matches in one pass using
+        # URL-masked, citation-boundary-walled windows and pre-grouped suffixes.
+        exact_spaced: dict[str, tuple[str, list[str], tuple[int, int] | None]] = {}
+        folded_spaced: dict[str, tuple[str, list[str], dict[str, str], tuple[int, int] | None]] = {}
+        exact_spaced_srcs: set[str] = set()
+        if win and (ordered_ex_groups or ordered_fl_groups):
+            is_full_raw_win = win == raw_query or bool(masked_raw_query and win == masked_raw_query)
+            if is_full_raw_win:
+                prep_win, valid_win_ends = _get_raw_windowed()
+            else:
+                prep_win, valid_win_ends = prepare_windowed_spaced_query(
+                    win, need_casefold=bool(ordered_fl_groups)
+                )
+
+            def _map_win_match_to_raw(m: SpacedCitationMatch) -> tuple[int, int] | None:
+                if not raw_query:
+                    return None
+                if is_full_raw_win:
+                    base_off: int | None = 0
+                elif occ.query_pos is not None:
+                    base_off = occ.query_pos - m.raw_end
+                else:
+                    base_off = found_win_offset
+                if base_off is None:
+                    return None
+                rs = base_off + m.raw_start
+                re_end = base_off + m.raw_end
+                if 0 <= rs < re_end <= len(raw_query):
+                    return (rs, re_end)
+                return None
+
+            if valid_win_ends:
+                allowed_win_ends = valid_win_ends.get(p)
+                if allowed_win_ends is None:
+                    cf_p = canonical_caseless_path(p)
+                    merged_ends: set[int] = set()
+                    for vp, vends in valid_win_ends.items():
+                        if canonical_caseless_path(vp) == cf_p:
+                            merged_ends.update(vends)
+                    allowed_win_ends = merged_ends
+            else:
+                allowed_win_ends = None
+
+            if not valid_win_ends or allowed_win_ends:
+                for sfx_ex, grp_srcs in ordered_ex_groups:
+                    m_ex, _, _, _ = scan_spaced_suffix_matches(
+                        prep_win,
+                        sfx_orig=sfx_ex,
+                        sfx_needle=sfx_ex,
+                        is_exact=True,
+                        first_only=True,
+                        allowed_raw_ends=allowed_win_ends,
+                    )
+                    if m_ex:
+                        unclaimed = [s for s in grp_srcs if s not in exact_spaced_srcs]
+                        if unclaimed:
+                            eff_ex_key = key_allocator.resolve(
+                                sfx_ex, unclaimed, is_exact_group=True
+                            )
+                            exact_spaced[eff_ex_key] = (
+                                sfx_ex,
+                                unclaimed,
+                                _map_win_match_to_raw(m_ex[0]),
+                            )
+                            exact_spaced_srcs.update(unclaimed)
+                claimed_any_occ = set(exact_spaced_srcs)
+                for cf_sfx, first_raw, grp_srcs, raw_by_src in ordered_fl_groups:
+                    m_fl, _, _, _ = scan_spaced_suffix_matches(
+                        prep_win,
+                        sfx_orig=first_raw,
+                        sfx_needle=cf_sfx,
+                        is_exact=False,
+                        first_only=True,
+                        allowed_raw_ends=allowed_win_ends,
+                    )
+                    if m_fl:
+                        unclaimed = [s for s in grp_srcs if s not in claimed_any_occ]
+                        if unclaimed:
+                            folded_spaced[cf_sfx] = (
+                                raw_by_src[unclaimed[0]],
+                                unclaimed,
+                                raw_by_src,
+                                _map_win_match_to_raw(m_fl[0]),
+                            )
+                            claimed_any_occ.update(unclaimed)
+
+        exact_bare_only = [src for src in exact_srcs if src not in exact_spaced_srcs]
+        allow_caseless_leaf_spaced = has_explicit_occ_pin or (
+            not exact_spaced and not exact_bare_only
+        )
+        # Entries: (tier, sfx_key, raw_sfx, grp_srcs, is_exact, raw_span)
+        # where tier = (has_slash, canonical_len, is_exact_int).
+        eligible_spaced: list[
+            tuple[tuple[int, int, int], str, str, list[str], bool, tuple[int, int] | None]
+        ] = []
+        for sfx_key, (raw_sfx, grp_srcs, raw_span) in exact_spaced.items():
+            tier = (1 if "/" in raw_sfx else 0, len(canonical_caseless_path(raw_sfx)), 1)
+            eligible_spaced.append((tier, sfx_key, raw_sfx, grp_srcs, True, raw_span))
+        for sfx_cf_key, (raw_sfx, grp_srcs, raw_by_src, raw_span) in folded_spaced.items():
+            has_slash = 1 if "/" in raw_sfx else 0
+            if has_slash or allow_caseless_leaf_spaced:
+                tier = (has_slash, len(sfx_cf_key), 0)
+                eff_folded_key = key_allocator.resolve(
+                    sfx_cf_key,
+                    grp_srcs,
+                    is_exact_group=False,
+                    raw_by_src=raw_by_src,
+                )
+                eligible_spaced.append((tier, eff_folded_key, raw_sfx, grp_srcs, False, raw_span))
+
+        if eligible_spaced:
+            eligible_spaced.sort(key=lambda item: (-item[0][0], -item[0][1], -item[0][2], item[1]))
+            best_tier = eligible_spaced[0][0]
+            best_sfx_key = eligible_spaced[0][1]
+            best_raw_sfx = eligible_spaced[0][2]
+            best_raw_span = eligible_spaced[0][5]
+            best_has_slash, _best_len, best_is_exact = best_tier
+            eligible_src_set = {src for item in eligible_spaced for src in item[3]}
+            base_bare = exact_srcs if (exact_srcs or best_is_exact) else folded_srcs
+            bare_fallback = [src for src in base_bare if src not in eligible_src_set]
+            bare_is_exact = bool(exact_srcs)
+            bare_is_caseless = not bare_is_exact and "/" not in p and not has_occ_pin
+            bare_key = (
+                key_allocator.resolve(p, bare_fallback, is_exact_group=bare_is_exact)
+                if bare_fallback
+                else p
+            )
+
+            if has_explicit_occ_pin:
+                seen_primary_tier = False
+                for tier, sfx_key, _raw_sfx, grp_srcs, _is_ex, _rspan in eligible_spaced:
+                    if tier == best_tier:
+                        _enqueue_target(
+                            occ_pos,
+                            p,
+                            sfx_key,
+                            grp_srcs,
+                            is_caseless_bare=False,
+                            occ_line_range=occ.line_range,
+                            occ_sym_parts=occ.sym_parts,
+                            is_secondary=seen_primary_tier,
+                        )
+                        seen_primary_tier = True
+                    else:
+                        _enqueue_fallback(occ_pos, p, sfx_key, grp_srcs, False)
+                if bare_fallback:
+                    _enqueue_fallback(occ_pos, p, bare_key, bare_fallback, False)
+                _record_primary_spaced_prefix(
+                    best_sfx_key,
+                    best_raw_sfx,
+                    p,
+                    repeats,
+                    best_raw_span,
+                    is_exact_match=bool(best_is_exact),
+                    extra_positions=occ.extra_query_positions,
+                    allow_full_win=(
+                        repeats > 1 and occ.query_pos is None and not occ.extra_query_positions
+                    ),
+                )
+            elif bare_fallback:
+                allow_clear_remaining = False
+                if occ.query_pos is not None or occ.extra_query_positions:
+                    unconsumed_set = unconsumed_ends_by_path.setdefault(p, set())
+                    if occ.query_pos is not None:
+                        unconsumed_set.add(occ.query_pos)
+                    unconsumed_set.update(occ.extra_query_positions)
+                is_cb_spaced = (
+                    (not best_is_exact) and not best_has_slash and "/" not in p and not has_occ_pin
+                )
+                if best_has_slash == 0:
+                    _enqueue_target(
+                        occ_pos,
+                        p,
+                        bare_key,
+                        bare_fallback,
+                        is_caseless_bare=bare_is_caseless,
+                        occ_line_range=None,
+                        occ_sym_parts=(),
+                        is_secondary=False,
+                    )
+                    for tier, sfx_key, _raw_sfx, grp_srcs, _is_ex, _rspan in eligible_spaced:
+                        if tier == best_tier:
+                            _enqueue_target(
+                                occ_pos,
+                                p,
+                                sfx_key,
+                                grp_srcs,
+                                is_caseless_bare=is_cb_spaced,
+                                occ_line_range=None,
+                                occ_sym_parts=(),
+                                is_secondary=True,
+                            )
+                        else:
+                            _enqueue_fallback(occ_pos, p, sfx_key, grp_srcs, is_cb_spaced)
+                else:
+                    seen_primary_tier = False
+                    for tier, sfx_key, _raw_sfx, grp_srcs, _is_ex, _rspan in eligible_spaced:
+                        if tier == best_tier:
+                            _enqueue_target(
+                                occ_pos,
+                                p,
+                                sfx_key,
+                                grp_srcs,
+                                is_caseless_bare=False,
+                                occ_line_range=None,
+                                occ_sym_parts=(),
+                                is_secondary=seen_primary_tier,
+                            )
+                            seen_primary_tier = True
+                        else:
+                            _enqueue_fallback(occ_pos, p, sfx_key, grp_srcs, False)
+                    _enqueue_target(
+                        occ_pos,
+                        p,
+                        bare_key,
+                        bare_fallback,
+                        is_caseless_bare=bare_is_caseless,
+                        occ_line_range=None,
+                        occ_sym_parts=(),
+                        is_secondary=True,
+                    )
+            else:
+                is_cb_spaced = (
+                    (not best_is_exact) and not best_has_slash and "/" not in p and not has_occ_pin
+                )
+                seen_primary_tier = False
+                for tier, sfx_key, _raw_sfx, grp_srcs, _is_ex, _rspan in eligible_spaced:
+                    if tier == best_tier:
+                        _enqueue_target(
+                            occ_pos,
+                            p,
+                            sfx_key,
+                            grp_srcs,
+                            is_caseless_bare=is_cb_spaced,
+                            occ_line_range=None,
+                            occ_sym_parts=(),
+                            is_secondary=seen_primary_tier,
+                        )
+                        seen_primary_tier = True
+                    else:
+                        _enqueue_fallback(occ_pos, p, sfx_key, grp_srcs, is_cb_spaced)
+                _record_primary_spaced_prefix(
+                    best_sfx_key,
+                    best_raw_sfx,
+                    p,
+                    repeats,
+                    best_raw_span,
+                    is_exact_match=bool(best_is_exact),
+                    extra_positions=occ.extra_query_positions,
+                    allow_full_win=(
+                        repeats > 1 and occ.query_pos is None and not occ.extra_query_positions
+                    ),
+                )
+        elif exact_srcs:
+            ex_bare_key = key_allocator.resolve(p, exact_srcs, is_exact_group=True)
+            _enqueue_target(
+                occ_pos,
+                p,
+                ex_bare_key,
+                exact_srcs,
+                is_caseless_bare=False,
+                occ_line_range=occ.line_range,
+                occ_sym_parts=occ.sym_parts,
+            )
+        elif folded_srcs:
+            fl_bare_key = key_allocator.resolve(p, folded_srcs, is_exact_group=False)
+            _enqueue_target(
+                occ_pos,
+                p,
+                fl_bare_key,
+                folded_srcs,
+                is_caseless_bare="/" not in p and not has_occ_pin,
+                occ_line_range=occ.line_range,
+                occ_sym_parts=occ.sym_parts,
+            )
+        else:
             any_unresolved_occurrence = True
             allow_clear_remaining = False
-            continue
 
-        if eff_key not in sources_by_cited:
-            if len(sources_by_cited) >= MAX_QUERY_CITED_PATHS:
-                continue
-            sources_by_cited[eff_key] = list(resolved_srcs)
-            source_sets_by_cited[eff_key] = set(resolved_srcs)
-        else:
-            existing_set = source_sets_by_cited[eff_key]
-            for src in resolved_srcs:
-                if src not in existing_set:
-                    existing_set.add(src)
-                    sources_by_cited[eff_key].append(src)
-
-        if is_caseless_bare and eff_key not in upgraded_non_caseless_bare:
-            caseless_bare.add(eff_key)
-        else:
-            upgraded_non_caseless_bare.add(eff_key)
-            caseless_bare.discard(eff_key)
-
-        if occ.line_range is not None:
-            pin_id = (eff_key, "line", occ.line_range)
-            if pin_id not in seen_pins and total_pins < MAX_QUERY_CITED_PINS:
-                seen_pins.add(pin_id)
-                pins_by_cited.setdefault(eff_key, []).append((pin_ord, "line", occ.line_range))
-                pin_ord += 1
-                total_pins += 1
-        if occ.sym_parts:
-            sym_id = (eff_key, "sym", occ.sym_parts)
-            if sym_id not in seen_pins and total_pins < MAX_QUERY_CITED_PINS:
-                seen_pins.add(sym_id)
-                pins_by_cited.setdefault(eff_key, []).append((pin_ord, "sym", occ.sym_parts))
-                pin_ord += 1
-                total_pins += 1
-
-    clear_remaining = False
     if (
+        spaced_sources
+        and raw_query
+        and (had_occ_overflow or len(occ_list) >= MAX_QUERY_CITED_PATHS)
+    ):
+        prepared_q, valid_raw_ends_by_path = _get_raw_windowed()
+        rescue_res = _rescue_overflow_spaced_occurrences(
+            ordered_input_paths=ordered_input_paths,
+            exact_cache=exact_cache,
+            folded_cache=folded_cache,
+            spaced_groups_cache=spaced_groups_cache,
+            prepared_q=prepared_q,
+            valid_raw_ends_by_path=valid_raw_ends_by_path,
+            raw_query_len=len(raw_query),
+            key_allocator=key_allocator,
+            start_reg_seq=reg_seq,
+        )
+        pending_registrations.extend(rescue_res.registrations)
+        deferred_bare_fallbacks.extend(rescue_res.fallbacks)
+        for eff_sfx_key, meta in rescue_res.spaced_meta_by_key.items():
+            spaced_meta_by_key.setdefault(eff_sfx_key, meta)
+        for eff_sfx_key, spans in rescue_res.spaced_spans_by_key.items():
+            spaced_spans_by_key.setdefault(eff_sfx_key, set()).update(spans)
+        for eff_sfx_key, cnt in rescue_res.rescue_prefix_counts_by_key.items():
+            rescue_prefix_counts_by_key[eff_sfx_key] = max(
+                rescue_prefix_counts_by_key.get(eff_sfx_key, 0),
+                cnt,
+            )
+        if rescue_res.saw_unpinned_bare_alt:
+            allow_clear_remaining = False
+        reg_seq = rescue_res.next_reg_seq
+
+    allocated = _allocate_cited_targets_and_pins(
+        pending_registrations,
+        deferred_bare_fallbacks,
+    )
+    if allocated.dropped_primary_target:
+        allow_clear_remaining = False
+
+    consumed_spans, extra_prefix_counts, total_spaced_prefix_counts = (
+        _collect_consumed_spaced_prefixes(
+            admitted_keys=allocated.admitted_keys,
+            spaced_meta_by_key=spaced_meta_by_key,
+            spaced_spans_by_key=spaced_spans_by_key,
+            primary_prefix_counts_by_key=primary_prefix_counts_by_key,
+            rescue_prefix_counts_by_key=rescue_prefix_counts_by_key,
+            extra_ends_by_key=extra_ends_by_key,
+            unconsumed_ends_by_path=unconsumed_ends_by_path,
+            raw_query=raw_query,
+            get_raw_windowed=_get_raw_windowed,
+        )
+    )
+
+    residual_remaining = fold_path_form(
+        _build_residual_remaining_query(
+            raw_query,
+            masked_raw_query,
+            cited_remaining_query,
+            consumed_spans,
+            extra_prefix_counts,
+            total_spaced_prefix_counts,
+        )
+        if bool(allocated.sources_by_cited)
+        else cited_remaining_query
+    )
+    clear_remaining = (
         allow_clear_remaining
         and not any_unresolved_occurrence
-        and spaced_prefix_tokens
-        and cited_remaining_query
-        and bool(sources_by_cited)
-    ):
-        rem_pool = [t.casefold() for t in cited_remaining_query.split()]
-        for ptok in spaced_prefix_tokens:
-            folded_ptok = ptok.casefold()
-            if folded_ptok in rem_pool:
-                rem_pool.remove(folded_ptok)
-        if not rem_pool:
-            clear_remaining = True
+        and bool(total_spaced_prefix_counts)
+        and bool(cited_remaining_query)
+        and bool(allocated.sources_by_cited)
+        and not residual_remaining
+    )
 
     return _ResolvedCitedSources(
-        sources_by_cited=sources_by_cited,
-        caseless_bare_cited=frozenset(caseless_bare),
+        sources_by_cited=allocated.sources_by_cited,
+        caseless_bare_cited=allocated.caseless_bare,
         clear_remaining_query=clear_remaining,
-        pins_by_cited=pins_by_cited,
+        pins_by_cited=allocated.pins_by_cited,
+        remaining_query=residual_remaining,
     )
 
 
@@ -777,33 +1927,135 @@ def _query_cited_candidate_sources(
     return [r[0] for r in conn.execute(all_sources_sql, filter_params).fetchall()]
 
 
+_EXCLUSION_CURSOR_BATCH_MIN = 64
+_EXCLUSION_CURSOR_BATCH_MAX = 512
+_HYDRATE_ROWID_BATCH_SIZE = 400
+
+
+def _hydrate_ranked_chunk_rows(
+    conn: sqlite3.Connection,
+    surviving_candidates: Sequence[tuple[int, str, float]],
+    *,
+    id_pos: int = 0,
+) -> list:
+    """Hydrate ``c.*`` for surviving ``(rowid, chunk_id, rank)`` tuples in rank order."""
+    if not surviving_candidates:
+        return []
+    by_rowid_and_id: dict[tuple[int, str], tuple] = {}
+    for start_idx in range(0, len(surviving_candidates), _HYDRATE_ROWID_BATCH_SIZE):
+        batch_ids = [
+            rid
+            for rid, _cid, _rank in surviving_candidates[
+                start_idx : start_idx + _HYDRATE_ROWID_BATCH_SIZE
+            ]
+        ]
+        ph = placeholders(len(batch_ids))
+        hydrate_sql = f"SELECT c.rowid, c.* FROM chunks c WHERE c.rowid IN ({ph})"
+        for hrow in conn.execute(hydrate_sql, batch_ids).fetchall():
+            cols = hrow[1:]
+            by_rowid_and_id[(int(hrow[0]), str(cols[id_pos]))] = cols
+    return [
+        (*cols, rank)
+        for rid, cid, rank in surviving_candidates
+        if (cols := by_rowid_and_id.get((rid, cid))) is not None
+    ]
+
+
+def _fetch_fts_rows_with_exclusion_refill(
+    conn: sqlite3.Connection,
+    *,
+    column: str,
+    body: str,
+    static_excluded: Sequence[str] = (),
+    is_source_excluded: Callable[[str], bool] | None,
+    filter_clauses: str,
+    tie_break: str,
+    filter_params: list[object],
+    id_pos: int = 0,
+    src_pos: int = 3,
+    top_k: int,
+    batch_size: int | None = None,
+) -> list:
+    """Fetch up to *top_k* FTS rows for *(column, body)* via narrow ranking + hydration.
+
+    Pushes ``LIMIT ?`` directly into SQLite when *is_source_excluded* is ``None``.
+    When *is_source_excluded* is provided, keeps candidate ranking and post-ranking
+    hydration inside one explicit :func:`read_snapshot` (respecting any caller-owned
+    transaction on *conn*), ranks narrow ``(c.rowid, c.id, c.source_file, fts.rank)``
+    tuples first, closes the ranking cursor once *top_k* non-excluded candidates
+    survive, and hydrates ``c.*`` verified by ``(rowid, id)``.
+    """
+    _ = src_pos
+    if top_k <= 0:
+        return []
+    exclude_clause = (
+        "AND c.source_file NOT IN (SELECT value FROM json_each(?))" if static_excluded else ""
+    )
+    exclude_params: list[object] = [json.dumps(list(static_excluded))] if static_excluded else []
+    if is_source_excluded is None:
+        bounded_sql = f"""SELECT c.*, fts.rank
+               FROM chunks_fts fts
+               JOIN chunks c ON c.rowid = fts.rowid
+               WHERE chunks_fts MATCH ? {exclude_clause} {filter_clauses}
+               ORDER BY fts.rank, {tie_break}, c.id
+               LIMIT ?"""
+        return conn.execute(
+            bounded_sql,
+            [_restrict_to_column(column, body)] + exclude_params + filter_params + [top_k],
+        ).fetchall()
+
+    rank_sql = f"""SELECT c.rowid, c.id, c.source_file, fts.rank
+           FROM chunks_fts fts
+           JOIN chunks c ON c.rowid = fts.rowid
+           WHERE chunks_fts MATCH ? {exclude_clause} {filter_clauses}
+           ORDER BY fts.rank, {tie_break}, c.id"""
+    eff_batch = (
+        max(1, batch_size)
+        if batch_size is not None
+        else min(max(top_k * 4, _EXCLUSION_CURSOR_BATCH_MIN), _EXCLUSION_CURSOR_BATCH_MAX)
+    )
+    with read_snapshot(conn):
+        surviving_candidates: list[tuple[int, str, float]] = []
+        cursor = conn.execute(
+            rank_sql,
+            [_restrict_to_column(column, body)] + exclude_params + filter_params,
+        )
+        try:
+            done = False
+            while not done:
+                batch = cursor.fetchmany(eff_batch)
+                if not batch:
+                    break
+                for cand_row in batch:
+                    if not is_source_excluded(str(cand_row[2])):
+                        surviving_candidates.append(
+                            (int(cand_row[0]), str(cand_row[1]), float(cand_row[3]))
+                        )
+                        if len(surviving_candidates) >= top_k:
+                            done = True
+                            break
+        finally:
+            cursor.close()
+        return _hydrate_ranked_chunk_rows(conn, surviving_candidates, id_pos=id_pos)
+
+
 def _query_cited_content_leg(
     conn: sqlite3.Connection,
     *,
     bodies: Sequence[str],
     content_fallback_bodies: Sequence[str],
+    or_override_bodies: Sequence[str] | None = None,
     excluded_sources: Sequence[str],
+    is_source_excluded: Callable[[str], bool] | None = None,
     skip_content_or: bool,
     filter_clauses: str,
     tie_break: str,
     filter_params: list[object],
     id_pos: int,
+    src_pos: int = 3,
     top_k: int,
 ) -> tuple[list, int]:
     """Execute the cited-query content leg and return ``(content_rows, queries_with_hits)``."""
-    content_exclude_clause = (
-        "AND c.source_file NOT IN (SELECT value FROM json_each(?))" if excluded_sources else ""
-    )
-    content_exclude_params: list[object] = (
-        [json.dumps(list(excluded_sources))] if excluded_sources else []
-    )
-    content_sql = f"""SELECT c.*, fts.rank
-           FROM chunks_fts fts
-           JOIN chunks c ON c.rowid = fts.rowid
-           WHERE chunks_fts MATCH ? {content_exclude_clause} {filter_clauses}
-           ORDER BY fts.rank, {tie_break}, c.id
-           LIMIT ?"""
-
     content_rows: list = []
     content_seen: set = set()
     content_queries_with_hits = 0
@@ -815,35 +2067,53 @@ def _query_cited_content_leg(
     for cbody in and_candidates:
         if len(content_rows) >= top_k:
             break
-        and_hits = conn.execute(
-            content_sql,
-            [_restrict_to_column(_FTS_CONTENT_COLUMN, cbody)]
-            + content_exclude_params
-            + filter_params
-            + [top_k],
-        ).fetchall()
+        and_hits = _fetch_fts_rows_with_exclusion_refill(
+            conn,
+            column=_FTS_CONTENT_COLUMN,
+            body=cbody,
+            static_excluded=excluded_sources,
+            is_source_excluded=is_source_excluded,
+            filter_clauses=filter_clauses,
+            tie_break=tie_break,
+            filter_params=filter_params,
+            id_pos=id_pos,
+            src_pos=src_pos,
+            top_k=top_k,
+        )
         if _append_unique_rows(content_rows, content_seen, and_hits, id_pos=id_pos, limit=top_k):
             content_queries_with_hits += 1
 
     if not content_rows and not skip_content_or:
         or_parts: list[str] = []
-        if len(bodies) > 1 and bodies[1] not in and_candidates:
-            or_parts.append(bodies[1])
-        if content_fallback_bodies:
-            fb_or = content_fallback_bodies[-1]
-            if fb_or not in and_candidates and fb_or not in or_parts:
-                or_parts.append(fb_or)
+        if or_override_bodies is not None:
+            if or_override_bodies:
+                ov_or = or_override_bodies[-1]
+                if ov_or not in and_candidates:
+                    or_parts.append(ov_or)
+        else:
+            if len(bodies) > 1 and bodies[1] not in and_candidates:
+                or_parts.append(bodies[1])
+            if content_fallback_bodies:
+                fb_or = content_fallback_bodies[-1]
+                if fb_or not in and_candidates and fb_or not in or_parts:
+                    or_parts.append(fb_or)
         if or_parts:
             combined_or = (
                 or_parts[0] if len(or_parts) == 1 else " OR ".join(f"({part})" for part in or_parts)
             )
-            or_hits = conn.execute(
-                content_sql,
-                [_restrict_to_column(_FTS_CONTENT_COLUMN, combined_or)]
-                + content_exclude_params
-                + filter_params
-                + [top_k],
-            ).fetchall()
+            or_hits = _fetch_fts_rows_with_exclusion_refill(
+                conn,
+                column=_FTS_CONTENT_COLUMN,
+                body=combined_or,
+                static_excluded=excluded_sources,
+                is_source_excluded=is_source_excluded,
+                filter_clauses=filter_clauses,
+                tie_break=tie_break,
+                filter_params=filter_params,
+                id_pos=id_pos,
+                src_pos=src_pos,
+                top_k=top_k,
+            )
             if _append_unique_rows(content_rows, content_seen, or_hits, id_pos=id_pos, limit=top_k):
                 content_queries_with_hits += 1
 
@@ -1182,6 +2452,8 @@ class SearchOpsMixin:
         source_filter: str | None = None,
         *,
         probe_namespace: bool = False,
+        as_of_unix: int | None = None,
+        exclude_source_roots: tuple[Path, ...] | None = None,
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """``deadline`` bounds only the wait for a read connection (``_lease_read_db``).
@@ -1194,6 +2466,16 @@ class SearchOpsMixin:
         caller did not ask for: a skipped query is not parsed either, so one
         FTS5 would reject returns ``[]`` instead of raising. A row committed
         after the probe is seen by the next call.
+
+        Temporal validity (``as_of_unix``):
+        - Explicit ``int`` (always supplied by ``SearchPipeline.search``): filters
+          both ordinary and cited-path BM25 reads identically in SQL before
+          candidate truncation.
+        - ``None`` on a direct storage call: ordinary FTS reads remain unfiltered
+          so raw chunk validity metadata round-trips intact (PR #533 contract),
+          while cited-path candidate resolution evaluates at current wall-clock
+          time (``int(time.time())``) so expired files cannot shadow active
+          caseless path matches during filename resolution.
         """
         async with self._lease_read_db(deadline=deadline) as db:
             ns_clause = ""
@@ -1296,29 +2578,40 @@ class SearchOpsMixin:
             cited_paths: tuple[str, ...] = ()
             cited_occurrences: tuple[CitedOccurrence, ...] = ()
             cited_remaining_query = ""
-            sym_ladder_by_parts: dict[tuple[str, ...], list[str]] = {}
+            cited_sym_words = ""
             rem_bodies: list[str] = []
             content_fallback_bodies: list[str] = []
+            # Intentional compatibility distinction for direct storage calls when
+            # ``as_of_unix is None``: ordinary FTS reads leave temporal filtering to
+            # the caller so raw validity windows round-trip intact (PR #533), while
+            # cited-path resolution defaults to ``int(time.time())`` so expired
+            # exact-case files never shadow active caseless matches. ``SearchPipeline``
+            # always passes an explicit ``as_of_unix`` integer, aligning both branches.
+            ord_val_frag = ""
+            ord_val_params: list = []
+            if as_of_unix is not None:
+                ord_val_frag, ord_val_params = validity_sql(int(as_of_unix), "c.")
+            cited_val_frag = ""
+            cited_val_params: list = []
+            normalized_excl_roots = normalize_source_roots(exclude_source_roots)
             if self._bm25_path_fallback:
                 cited, cited_occurrences = parse_query_citation_occurrences(query)
                 cited_paths = cited.paths
                 if cited_paths:
+                    effective_cited_as_of = (
+                        int(time.time()) if as_of_unix is None else int(as_of_unix)
+                    )
+                    cited_val_frag, cited_val_params = validity_sql(effective_cited_as_of, "c.")
                     cited_remaining_query = cited.remaining_query
+                    cited_sym_words = " ".join(
+                        part for _p, parts in cited.symbols for part in parts
+                    )
                     if cited_remaining_query:
                         rem_bodies = _fts_bodies(cited_remaining_query, tokenizer=tokenizer)
                     if cited.content_query:
                         content_fallback_bodies = _fts_bodies(
                             cited.content_query, tokenizer=tokenizer
                         )
-                    for occ in cited_occurrences:
-                        if occ.sym_parts and occ.sym_parts not in sym_ladder_by_parts:
-                            exact_sym_body = " ".join(
-                                '"' + part.replace('"', '""') + '"' for part in occ.sym_parts
-                            )
-                            sym_b = _fts_bodies(" ".join(occ.sym_parts), tokenizer=tokenizer)
-                            ladder = list(dict.fromkeys(b for b in (exact_sym_body, *sym_b) if b))
-                            if ladder:
-                                sym_ladder_by_parts[occ.sym_parts] = ladder
             col_pos = getattr(self, "_chunk_column_positions", {})
             id_pos = col_pos.get("id", 0)
             content_pos = col_pos.get("content", 1)
@@ -1360,21 +2653,44 @@ class SearchOpsMixin:
                 # ``fts.rank`` rows within the same scope priority would otherwise
                 # take arbitrary SQLite order, so repeated queries / reopened
                 # connections could reorder them and destabilize replay diffs.
-                sql = f"""SELECT c.*, fts.rank
-                       FROM chunks_fts fts
-                       JOIN chunks c ON c.rowid = fts.rowid
-                       WHERE chunks_fts MATCH ? {ns_clause} {scope_clause} {metadata_clause} {source_clause} {_VISIBLE_SOURCE_C}
-                       ORDER BY fts.rank, {tie_break}, c.id
-                       LIMIT ?"""
+                is_source_excluded_fn: Callable[[str], bool] | None = None
+                if normalized_excl_roots:
+                    excl_cache: dict[str, bool] = {}
+
+                    def _check_excluded(src_str: str) -> bool:
+                        cached = excl_cache.get(src_str)
+                        if cached is None:
+                            cached = source_is_excluded(src_str, normalized_excl_roots)
+                            excl_cache[src_str] = cached
+                        return cached
+
+                    is_source_excluded_fn = _check_excluded
+
+                filter_clauses = (
+                    f"{ns_clause} {scope_clause} {metadata_clause} "
+                    f"{source_clause} {_VISIBLE_SOURCE_C}"
+                )
                 filter_params = ns_params + scope_params + metadata_params + source_params
                 if not cited_paths:
+                    ord_filter_clauses = (
+                        f"{filter_clauses} AND {ord_val_frag}" if ord_val_frag else filter_clauses
+                    )
+                    ord_filter_params = filter_params + ord_val_params
                     rows: list = []
                     for column in columns:
                         for body in bodies:
-                            rows = conn.execute(
-                                sql,
-                                [_restrict_to_column(column, body)] + filter_params + [top_k],
-                            ).fetchall()
+                            rows = _fetch_fts_rows_with_exclusion_refill(
+                                conn,
+                                column=column,
+                                body=body,
+                                is_source_excluded=is_source_excluded_fn,
+                                filter_clauses=ord_filter_clauses,
+                                tie_break=tie_break,
+                                filter_params=ord_filter_params,
+                                id_pos=id_pos,
+                                src_pos=src_pos,
+                                top_k=top_k,
+                            )
                             if rows:
                                 break
                         if rows:
@@ -1398,16 +2714,21 @@ class SearchOpsMixin:
                 # 4. When both legs hit (or multiple queries merge on one leg), emit
                 #    strictly descending rank-ordered scores so downstream boost stages
                 #    never invert BM25 rank order.
-                filter_clauses = (
-                    f"{ns_clause} {scope_clause} {metadata_clause} "
-                    f"{source_clause} {_VISIBLE_SOURCE_C}"
+                cited_filter_clauses = (
+                    f"{filter_clauses} AND {cited_val_frag}" if cited_val_frag else filter_clauses
                 )
+                cited_filter_params = filter_params + cited_val_params
+
                 candidate_sources = _query_cited_candidate_sources(
                     conn,
                     cited_paths,
-                    filter_clauses=filter_clauses,
-                    filter_params=filter_params,
+                    filter_clauses=cited_filter_clauses,
+                    filter_params=cited_filter_params,
                 )
+                if is_source_excluded_fn is not None and candidate_sources:
+                    candidate_sources = [
+                        s for s in candidate_sources if not is_source_excluded_fn(s)
+                    ]
                 resolved = _resolve_cited_sources(
                     cited_paths,
                     candidate_sources,
@@ -1416,7 +2737,34 @@ class SearchOpsMixin:
                     occurrences=cited_occurrences,
                 )
                 sources_by_cited = resolved.sources_by_cited
-                effective_rem_bodies = [] if resolved.clear_remaining_query else rem_bodies
+                resolved_rem_query = resolved.remaining_query
+                if not resolved_rem_query:
+                    effective_rem_bodies = []
+                elif resolved_rem_query == cited_remaining_query:
+                    effective_rem_bodies = rem_bodies
+                else:
+                    effective_rem_bodies = _fts_bodies(resolved_rem_query, tokenizer=tokenizer)
+
+                content_or_override_bodies: Sequence[str] | None = None
+                if (
+                    not resolved.clear_remaining_query
+                    and resolved_rem_query != cited_remaining_query
+                ):
+                    residual_or_text = " ".join(
+                        part
+                        for part in (
+                            " ".join(cited_paths),
+                            cited_sym_words,
+                            resolved_rem_query,
+                        )
+                        if part
+                    )
+                    content_or_override_bodies = (
+                        _fts_bodies(residual_or_text, tokenizer=tokenizer)
+                        if residual_or_text
+                        else []
+                    )
+
                 excluded_content_sources = list(
                     dict.fromkeys(
                         src
@@ -1429,12 +2777,15 @@ class SearchOpsMixin:
                     conn,
                     bodies=bodies,
                     content_fallback_bodies=content_fallback_bodies,
+                    or_override_bodies=content_or_override_bodies,
                     excluded_sources=excluded_content_sources,
+                    is_source_excluded=is_source_excluded_fn,
                     skip_content_or=resolved.clear_remaining_query,
-                    filter_clauses=filter_clauses,
+                    filter_clauses=cited_filter_clauses,
                     tie_break=tie_break,
-                    filter_params=filter_params,
+                    filter_params=cited_filter_params,
                     id_pos=id_pos,
+                    src_pos=src_pos,
                     top_k=top_k,
                 )
 
@@ -1443,6 +2794,21 @@ class SearchOpsMixin:
                 ranked_queues: list[tuple[int, int, list]] = []
                 any_queue_multi_source = False
                 if active_cited and top_k > 0:
+                    sym_ladder_by_parts: dict[tuple[str, ...], list[str]] = {}
+                    for p_pins in resolved.pins_by_cited.values():
+                        for _pin_ord, kind, payload in p_pins:
+                            if kind == "sym":
+                                sparts: tuple[str, ...] = payload  # type: ignore[assignment]
+                                if sparts and sparts not in sym_ladder_by_parts:
+                                    exact_sym_body = " ".join(
+                                        '"' + part.replace('"', '""') + '"' for part in sparts
+                                    )
+                                    sym_b = _fts_bodies(" ".join(sparts), tokenizer=tokenizer)
+                                    ladder = list(
+                                        dict.fromkeys(b for b in (exact_sym_body, *sym_b) if b)
+                                    )
+                                    if ladder:
+                                        sym_ladder_by_parts[sparts] = ladder
                     ranked_queues, any_queue_multi_source = _query_cited_file_queues(
                         conn,
                         active_cited=active_cited,
@@ -1451,9 +2817,9 @@ class SearchOpsMixin:
                         pins_by_cited=resolved.pins_by_cited,
                         sym_ladder_by_parts=sym_ladder_by_parts,
                         effective_rem_bodies=effective_rem_bodies,
-                        filter_clauses=filter_clauses,
+                        filter_clauses=cited_filter_clauses,
                         tie_break=tie_break,
-                        filter_params=filter_params,
+                        filter_params=cited_filter_params,
                         id_pos=id_pos,
                         content_pos=content_pos,
                         src_pos=src_pos,
@@ -1468,6 +2834,12 @@ class SearchOpsMixin:
                     file_rows = _merge_cited_queues(ranked_queues, id_pos=id_pos, limit=top_k)
 
                 if file_rows or content_rows:
+                    # Topical queries carrying remaining terms (``effective_rem_bodies``)
+                    # rank full-query content hits ahead of tier-2 caseless bare-filename
+                    # path-only rows (``Node.js memory leak`` -> prose notes #1..#(k-1),
+                    # ``node.js`` #k). Standalone bare-filename queries (``readme.md``,
+                    # ``Node.js``) intentionally keep 1:1 file/note interleaving (#1 file,
+                    # #2 citing note) because no topical terms went unmatched by the file.
                     return _combine_cited_legs(
                         file_rows,
                         content_rows,
@@ -1486,17 +2858,20 @@ class SearchOpsMixin:
                         rescore_content_only=content_queries_with_hits > 1,
                     )
 
-                fallback_rows: list = []
-                for body in bodies:
-                    fallback_rows = conn.execute(
-                        sql,
-                        [_restrict_to_column(_FTS_SOURCE_COLUMN, body)] + filter_params + [top_k],
-                    ).fetchall()
-                    if fallback_rows:
-                        break
-                return fallback_rows
+                # Legacy ``{source_file}`` stem fallback stays exclusive to
+                # non-citation queries (``if not cited_paths`` above): once a
+                # query contains a recognized path/extension citation and both
+                # cited legs return nothing, falling back to stem-only FTS would
+                # bypass segment/extension boundaries (e.g. ``missing.py``
+                # matching ``missing.py.md``, or ``missing.py term`` matching
+                # ``term.md`` via the OR pass).
+                return []
 
-            rows = await self._run_read_in_thread(db, _query)
+            def _snapshot_query(conn: sqlite3.Connection) -> list:
+                with read_snapshot(conn):
+                    return _query(conn)
+
+            rows = await self._run_read_in_thread(db, _snapshot_query)
 
         results: list[SearchResult] = []
         for rank_idx, row in enumerate(rows):
@@ -1833,7 +3208,11 @@ class SearchOpsMixin:
                         ).fetchall()
                 return rows
 
-            rows = await self._run_read_in_thread(db, _query)
+            def _snapshot_query(conn: sqlite3.Connection) -> list:
+                with read_snapshot(conn):
+                    return _query(conn)
+
+            rows = await self._run_read_in_thread(db, _snapshot_query)
 
         # Selective tag/source filtering happens here rather than in the SQL
         # above: the escalation loop must judge attempts on the unfiltered row
