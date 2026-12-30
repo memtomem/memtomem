@@ -7,6 +7,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Upgrading
 
+- **Opening a store upgrades it to SQLite schema 4 (#3003).** Older versions that support
+  schema 3 or earlier will refuse to open it afterward. Stop older processes and upgrade all
+  clients that share the store, including MCP servers, before opening it. This prevents older
+  writers from leaving stale Markdown section coordinates when a heading moves.
+
 - **The lockfile moves croniter to 8.0.0, which reads some cron expressions differently
   (#4294).** memtomem declares `croniter>=2.0`, so an installation without other constraints may
   already use 8.0.0. Measured from 2026-01-01 UTC, comparing 7.0.0 with 8.0.0:

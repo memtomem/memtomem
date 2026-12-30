@@ -5326,11 +5326,18 @@ def _merge_short_chunks(
         if c.metadata.section_start_line is not None
     )
 
+    def has_repeated_path(meta: ChunkMetadata) -> bool:
+        # Packed siblings inherit their parent's path without belonging to
+        # any one occurrence of that parent.
+        return (
+            meta.section_start_line is not None
+            and path_counts[meta.source_file, meta.heading_hierarchy] > 1
+        )
+
     def can_pack(left: Chunk, right: Chunk, *, current_is_short: bool = False) -> bool:
         a, b = left.metadata, right.metadata
         if a.section_start_line != b.section_start_line and (
-            path_counts[a.source_file, a.heading_hierarchy] > 1
-            or path_counts[b.source_file, b.heading_hierarchy] > 1
+            has_repeated_path(a) or has_repeated_path(b)
         ):
             return False
         return _can_merge(left, right, current_is_short=current_is_short)

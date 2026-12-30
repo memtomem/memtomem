@@ -27,6 +27,20 @@ def test_packed_siblings_have_no_single_section():
     assert packed.metadata.section_start_line is None
 
 
+def test_short_siblings_pack_between_repeated_parent_headings():
+    siblings = "".join(f"## S{i}\nItem {i}\n" for i in range(8))
+    text = f"# Log\nFirst\n{siblings}# Log\nLast\n"
+    chunks = MarkdownChunker().chunk_file(Path("notes.md"), text)
+
+    first, middle, last = _merge_short_chunks(chunks, min_tokens=128)
+
+    assert (first.content, first.metadata.section_start_line) == ("First", 1)
+    assert middle.metadata.heading_hierarchy == ("# Log",)
+    assert middle.metadata.section_start_line is None
+    assert middle.content.split("\n\n") == siblings.splitlines()
+    assert (last.content, last.metadata.section_start_line) == ("Last", 19)
+
+
 def test_bundle_preserves_section_and_accepts_older_records():
     (chunk,) = MarkdownChunker().chunk_file(Path("notes.md"), "# Notes\n## Decision\nAllow")
     record = _export_chunk_record(chunk)
