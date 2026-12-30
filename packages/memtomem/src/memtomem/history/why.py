@@ -229,11 +229,13 @@ class _History:
     """
 
     def __init__(self, repo: Repository, tokenizer: str) -> None:
-        from memtomem.storage.fts_tokenizer import usable_tokenizer
+        from memtomem.storage.fts_tokenizer import tokenizer_identity, usable_tokenizer
 
         self._repo = repo
         # The index records it, so it has to be the one that is really used.
         self._tokenizer = usable_tokenizer(tokenizer)
+        # Another minor version of kiwipiepy splits some words differently.
+        self._identity = tokenizer_identity(self._tokenizer)
 
     def search(self, question: str, limit: int = COMMITS) -> list[Said]:
         head = head_commit(self._repo.top)
@@ -275,7 +277,7 @@ class _History:
     def _update(self, db: sqlite3.Connection, head: str) -> None:
         db.isolation_level = None
         # A shallow clone that was deepened has older commits behind the known ones.
-        settings = "\0".join((_SCHEMA_VERSION, self._tokenizer, self._shallow()))
+        settings = "\0".join((_SCHEMA_VERSION, self._identity, self._shallow()))
         if self._state(db) == (settings, head):
             return
         db.execute("BEGIN IMMEDIATE")
