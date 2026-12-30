@@ -396,7 +396,8 @@ async def test_the_start_goes_on_after_a_hook_gave_up_and_serves_the_next_one(
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
 
     async def ask() -> dict[str, Any]:
-        said = await ACTIONS["surface"].fn(event="UserPromptSubmit", prompt=ASKED, ctx=ctx)
+        async with asyncio.timeout(30):  # Of its own, or a missing limit would stall this.
+            said = await ACTIONS["surface"].fn(event="UserPromptSubmit", prompt=ASKED, ctx=ctx)
         return json.loads(said)
 
     monkeypatch.setattr(tool, "_SECONDS", 0.05)

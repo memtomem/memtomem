@@ -854,6 +854,17 @@ async def test_facade_caller_waits_for_the_owners_in_flight_initialization(
 # ── wait_initialized: a caller that may stop waiting (#4611) ──────────
 
 
+async def _hang() -> None:
+    """Wait to be cancelled. It ends by itself too, so that code which never
+    cancels it fails the test and does not stall it."""
+    await asyncio.sleep(_COORDINATION_TIMEOUT_S)
+
+
+async def _opened(gate: asyncio.Event) -> None:
+    async with asyncio.timeout(_COORDINATION_TIMEOUT_S):
+        await gate.wait()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("facade", [False, True], ids=["owner", "connection"])
 async def test_a_caller_that_gives_up_leaves_the_initialization_running(
@@ -867,7 +878,7 @@ async def test_a_caller_that_gives_up_leaves_the_initialization_running(
     async def slow_create(_config: Mem2MemConfig, **_kwargs: object) -> Components:
         nonlocal calls
         calls += 1
-        await finish.wait()
+        await _opened(finish)
         return fake_components
 
     with patch("memtomem.server.component_factory.create_components", side_effect=slow_create):
@@ -907,7 +918,7 @@ async def test_close_ends_an_initialization_that_nobody_waits_for(
 
     async def hanging_create(_config: Mem2MemConfig, **_kwargs: object) -> Components:
         try:
-            await asyncio.Event().wait()
+            await _hang()
         finally:
             await asyncio.sleep(0)  # Cleanup that close() has to wait for.
             ended.append("rolled back")
@@ -937,7 +948,7 @@ async def test_a_failure_after_everybody_gave_up_is_logged_and_tried_again(
     fail = asyncio.Event()
 
     async def failing_create(_config: Mem2MemConfig, **_kwargs: object) -> Components:
-        await fail.wait()
+        await _opened(fail)
         raise RuntimeError("the store is locked")
 
     with patch("memtomem.server.component_factory.create_components", side_effect=failing_create):
@@ -967,7 +978,7 @@ async def test_a_connection_that_closed_meanwhile_gets_nothing_back(
     finish = asyncio.Event()
 
     async def slow_create(_config: Mem2MemConfig, **_kwargs: object) -> Components:
-        await finish.wait()
+        await _opened(finish)
         return fake_components
 
     with patch(
@@ -983,6 +994,55 @@ async def test_a_connection_that_closed_meanwhile_gets_nothing_back(
     assert connection._components is None and connection._watcher is None
     assert owner._components is fake_components  # The other connections have it.
     assert create.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("facade", [False, True], ids=["owner", "connection"])
+async def test_a_close_that_begins_as_the_initialization_succeeds_wins(
+    fake_components: Components, monkeypatch: pytest.MonkeyPatch, facade: bool
+) -> None:
+    owner = AppContext(config=fake_components.config)
+    ctx = AppContext.from_runtime_owner(owner) if facade else owner
+    closing: list[asyncio.Task[None]] = []
+
+    async def start() -> None:
+        # The last step of the initialization. It ends without giving way, so the
+        # close begins after it has succeeded and before the one who waits runs.
+        closing.append(asyncio.create_task(owner.close()))
+
+    watcher = MagicMock(start=start, stop=AsyncMock())
+    monkeypatch.setattr("memtomem.indexing.watcher.FileWatcher", lambda *_a, **_k: watcher)
+    monkeypatch.setattr(
+        "memtomem.server.component_factory.close_components",
+        AsyncMock(return_value=TeardownResult(storage_closed=True, cancelled=None)),
+    )
+    with patch(
+        "memtomem.server.component_factory.create_components", return_value=fake_components
+    ) as create:
+        waiting = asyncio.create_task(ctx.wait_initialized())
+        await asyncio.sleep(0)
+        task = owner._init_task
+        with pytest.raises(RuntimeError, match="the server is closing"):
+            await waiting
+        await closing[0]
+
+    assert task is not None and not task.cancelled() and task.exception() is None
+    assert create.call_count == 1
+    assert ctx._components is None and owner._components is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("facade", [False, True], ids=["owner", "connection"])
+async def test_nothing_is_waited_for_after_the_initialization(
+    fake_components: Components, facade: bool
+) -> None:
+    """A wait after the check for a close would let a close in behind it."""
+    owner = AppContext(config=fake_components.config)
+    ctx = AppContext.from_runtime_owner(owner) if facade else owner
+    with patch("memtomem.server.component_factory.create_components", return_value=fake_components):
+        async with owner._watch_roots_lock, asyncio.timeout(5):
+            await ctx.wait_initialized()
+    assert ctx._components is fake_components
 
 
 @pytest.mark.asyncio
@@ -1024,9 +1084,9 @@ async def test_no_initialization_starts_once_close_has_begun(
 
     async def warmup() -> None:
         try:
-            await asyncio.Event().wait()
+            await _hang()
         finally:
-            await settled.wait()  # A model that is being loaded cannot be interrupted.
+            await _opened(settled)  # A model that is being loaded cannot be interrupted.
 
     owner._warmup_task = asyncio.create_task(warmup())
     await asyncio.sleep(0)
@@ -1060,9 +1120,9 @@ async def test_close_waits_for_warmup_and_initialization_though_it_is_cancelled(
 
     async def hanging_create(_config: Mem2MemConfig, **_kwargs: object) -> Components:
         try:
-            await asyncio.Event().wait()
+            await _hang()
         finally:
-            await settled.wait()
+            await _opened(settled)
             ended.append("rolled back")
         raise AssertionError("unreachable")
 

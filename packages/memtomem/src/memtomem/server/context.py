@@ -708,11 +708,7 @@ class AppContext:
                 # failure past that point still leaves the old manager closed.
                 self.config = self._runtime_owner.config
                 self.webhook_manager = self._runtime_owner.webhook_manager
-            # Keep the private compatibility handle in sync for the one
-            # embedding-reset implementation that intentionally mutates the
-            # shared Components container directly.
-            self._components = comp
-            self._watcher = self._runtime_owner._watcher
+            self._copy_from_owner(self._runtime_owner, comp)
             return comp
         if self._components is not None and not self._init_in_flight:
             # Already initialized: this call is a handler entering, which is
@@ -926,9 +922,20 @@ class AppContext:
         if self._closing or owner._closing or task.cancelled():
             # Not this caller's cancellation, so it must not look like one.
             raise RuntimeError("the server is closing")
-        task.result()
-        # Initialized by now, so this returns soon. A connection gets its copies there.
-        await self.ensure_initialized()
+        components = task.result()
+        # No ``await`` from the check above to here, or a close could come between.
+        if owner is not self:
+            self._copy_from_owner(owner, components)
+
+    def _copy_from_owner(self, owner: AppContext, components: Components) -> None:
+        """Take over what an initialized *owner* has, as this connection's own."""
+        self.config = owner.config
+        self.webhook_manager = owner.webhook_manager
+        # Keep the private compatibility handle in sync for the one
+        # embedding-reset implementation that intentionally mutates the
+        # shared Components container directly.
+        self._components = components
+        self._watcher = owner._watcher
 
     async def recover_from_degraded(self) -> None:
         """Start the background loops a degraded startup skipped (#2181).
