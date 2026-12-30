@@ -97,8 +97,10 @@ def _get_kiwi():
             import kiwipiepy
             from kiwipiepy import Kiwi
 
-            _kiwi_instance = Kiwi()
+            kiwi = Kiwi()
+            # Before the instance: another thread that sees one also reads its version.
             _kiwi_version = getattr(kiwipiepy, "__version__", None)
+            _kiwi_instance = kiwi
             _log.info("kiwipiepy tokenizer loaded successfully")
         except ImportError:
             _log.warning(
