@@ -502,7 +502,7 @@ The complete v0.8.0 top-level command catalog is grouped below. Run `mm
 | Organization and automation | `tags`, `agent`, `session`, `activity`, `schedule`, `watchdog` |
 | Retrieval quality | `quality` |
 | Import and synchronization | `collection`, `ingest`, `context`, `wiki`, `sync-doctor` |
-| Interfaces and utilities | `web`, `shell`, `serve` |
+| Interfaces and utilities | `why`, `web`, `shell`, `serve` |
 
 For CI, use the exit code of `mm status --json` first. A successful report
 exits 0. A failure the command recognizes still prints JSON, a single
@@ -825,6 +825,9 @@ mm watchdog history <check>            # show historical results for a check
 mm ingest claude-memory --source PATH  # index Claude Code auto-memory
 mm ingest gemini-memory --source PATH  # index Gemini CLI memory
 mm ingest codex-memory --source PATH   # index Codex CLI memory
+
+# The reason behind code (see ../why.md)
+mm why "why is ..."                    # memories, and commits whose messages match
 
 # Utilities
 mm shell                               # interactive REPL

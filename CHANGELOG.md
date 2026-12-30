@@ -54,6 +54,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **`mm why` and `mem_why` find the reason behind code.** They search your memories, then quote up
+  to three commits whose messages match the question, because the reason is often in a commit
+  message and nowhere in the tree. They work in any Git repository from the first day: without
+  memories, and for `mm why` also before `mm init`. The history is searched on your computer without
+  a model, Git is only read, and secrets in the quoted text are masked. The memories are searched
+  with what you configured for `mm search`. Agents reach it as `mem_do(action="why",
+  params={"question": "..."})`; `full` mode now has 98 tools. See [Ask why](docs/guides/why.md).
+
 - **Shared project memory can merge without conflicts.** `mm mem init --scope project_shared
   --entry-files` sets a repository up to keep one file per shared memory. After that, `mem_add`,
   `mem_batch_add`, `mm add`, the Web UI and the LangGraph adapter create a new file for each
