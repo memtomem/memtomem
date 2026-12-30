@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatch
 from functools import lru_cache
 from pathlib import Path, PurePath
-from typing import NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import quote
 
 from memtomem.models import NamespaceFilter, has_namespace_prefix
@@ -934,17 +934,63 @@ def _compile_citation_regexes(
     )
 
 
-_UNICODE_COMBINING_MARKS = _resolve_unicode_combining_marks(unicodedata.unidata_version)
 _QUERY_URL_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s<>\"'`]+")
-(
-    _W_MARK,
-    _W_MARK_WORD_RE,
-    _QUERY_CITATION_RE,
-    _QUERY_MD_EMPH_RE,
-    _QUERY_FILE_PREFIX_RE,
-    _QUERY_KO_POSTPOSITION_RE,
-    _QUERY_RIGHT_PATH_TAIL_RE,
-) = _compile_citation_regexes(_UNICODE_COMBINING_MARKS)
+
+if TYPE_CHECKING:
+    _UNICODE_COMBINING_MARKS: str
+    _W_MARK: str
+    _W_MARK_WORD_RE: re.Pattern[str]
+    _QUERY_CITATION_RE: re.Pattern[str]
+    _QUERY_MD_EMPH_RE: re.Pattern[str]
+    _QUERY_FILE_PREFIX_RE: re.Pattern[str]
+    _QUERY_KO_POSTPOSITION_RE: re.Pattern[str]
+    _QUERY_RIGHT_PATH_TAIL_RE: re.Pattern[str]
+
+_LAZY_CITATION_GLOBALS: frozenset[str] = frozenset(
+    {
+        "_UNICODE_COMBINING_MARKS",
+        "_W_MARK",
+        "_W_MARK_WORD_RE",
+        "_QUERY_CITATION_RE",
+        "_QUERY_MD_EMPH_RE",
+        "_QUERY_FILE_PREFIX_RE",
+        "_QUERY_KO_POSTPOSITION_RE",
+        "_QUERY_RIGHT_PATH_TAIL_RE",
+    }
+)
+_citation_regexes_ready = False
+for _lazy_attr in _LAZY_CITATION_GLOBALS:
+    globals().pop(_lazy_attr, None)
+
+
+def _ensure_citation_regexes() -> None:
+    """Lazily initialize version-matched combining marks and citation regexes on first use."""
+    global _citation_regexes_ready
+    global _UNICODE_COMBINING_MARKS, _W_MARK, _W_MARK_WORD_RE
+    global _QUERY_CITATION_RE, _QUERY_MD_EMPH_RE, _QUERY_FILE_PREFIX_RE
+    global _QUERY_KO_POSTPOSITION_RE, _QUERY_RIGHT_PATH_TAIL_RE
+    if _citation_regexes_ready:
+        return
+    marks = _resolve_unicode_combining_marks(unicodedata.unidata_version)
+    (
+        _W_MARK,
+        _W_MARK_WORD_RE,
+        _QUERY_CITATION_RE,
+        _QUERY_MD_EMPH_RE,
+        _QUERY_FILE_PREFIX_RE,
+        _QUERY_KO_POSTPOSITION_RE,
+        _QUERY_RIGHT_PATH_TAIL_RE,
+    ) = _compile_citation_regexes(marks)
+    _UNICODE_COMBINING_MARKS = marks
+    _citation_regexes_ready = True
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_CITATION_GLOBALS:
+        _ensure_citation_regexes()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Upper bounds on distinct cited file paths and distinct line/symbol pins
 # resolved per BM25 query so a pasted multi-frame stack trace or repeated
@@ -967,6 +1013,50 @@ _QUERY_COORD_TAIL_RE = re.compile(
 )
 
 _SQLITE_ASCII_NOCASE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+# Recognized two-letter dotted prose abbreviations whose second letter collides
+# with a single-letter extension in ``QUERY_CITATION_EXTENSIONS`` (``c``, ``h``,
+# ``m``, ``r``). ``a.m.`` / ``p.m.`` are case-insensitive; ``D.C.``, ``B.C.``,
+# and ``H.R.`` match uppercase only so lowercase C filenames followed by
+# sentence punctuation (``review d.c.``, ``fix b.c.``, ``fix x.c.``) stay valid.
+_DOTTED_TWO_LETTER_ABBREVS_CI: frozenset[str] = frozenset({"a.m", "p.m"})
+_DOTTED_TWO_LETTER_ABBREVS_UPPER: frozenset[str] = frozenset({"D.C", "B.C", "H.R"})
+
+
+def coerce_nonneg_int_overlap(raw: object) -> tuple[int, bool]:
+    """Return ``(normalized_nonneg_int, is_canonical_nonneg_int)`` for an overlap field.
+
+    Only a genuine non-boolean ``int >= 0`` is canonical; ``None`` normalizes to
+    ``(0, True)`` for nullable SQLite reads, while malformed persisted values
+    (such as ``"bad"``, ``3.5``, ``True``, or ``-4``) normalize to ``(0, False)``
+    so search/stripping never raises ``TypeError`` and reindexing knows the
+    persisted column needs repair.
+    """
+    if raw is None:
+        return 0, True
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return (raw, True) if raw >= 0 else (0, False)
+    return 0, False
+
+
+def strip_text_overlap(body: str, overlap_before: object, overlap_after: object) -> str:
+    """Strip borrowed ``overlap_before`` / ``overlap_after`` slices defensively from *body*."""
+    if not body:
+        return ""
+    ob, _ = coerce_nonneg_int_overlap(overlap_before)
+    oa, _ = coerce_nonneg_int_overlap(overlap_after)
+    if ob <= 0 and oa <= 0:
+        return body
+    total = len(body)
+    start = min(ob, total)
+    end = max(start, total - oa)
+    if ob > 0:
+        while start < end and body[start] in ("\r", "\n"):
+            start += 1
+    if oa > 0:
+        while end > start and body[end - 1] in ("\r", "\n"):
+            end -= 1
+    return body[start:end]
 
 
 def sqlite_ascii_nocase(value: str) -> str:
@@ -1331,6 +1421,8 @@ def _consume_trailing_korean_postposition(query: str, end: int) -> int:
     """Advance *end* past an immediately attached Korean postposition (NFC or NFD)."""
     if end >= len(query):
         return end
+    if not _citation_regexes_ready:
+        _ensure_citation_regexes()
     ch = query[end]
     if "\uac00" <= ch <= "\ud7a3":
         ko_m = _QUERY_KO_POSTPOSITION_RE.match(query, end)
@@ -1370,6 +1462,8 @@ def _iter_validated_query_citations(
     """Yield validated citation spans, coordinates, and normalized paths from *query*."""
     if not query:
         return
+    if not _citation_regexes_ready:
+        _ensure_citation_regexes()
     base_masked = (
         url_masked
         if url_masked is not None
@@ -1402,11 +1496,34 @@ def _iter_validated_query_citations(
             occ_range = (start_n, end_n)
 
         start, end = m.start(), m.end()
-        if (
+        has_file_prefix = (
             start >= 5
             and query[start - 5 : start].lower() == "file:"
             and masked[start - 5 : start] == "     "
+        )
+        has_backtick_wrap = (
+            start > 0 and end < len(query) and query[start - 1] == "`" and query[end] == "`"
+        )
+        if (
+            len(m["ext"]) == 1
+            and occ_range is None
+            and not sym_parts
+            and not has_file_prefix
+            and not has_backtick_wrap
+            and "/" not in raw_slash
+            and not query[start:end].startswith("@")
         ):
+            stem_parts = norm[: -(len(m["ext"]) + 1)].split(".")
+            if stem_parts and all(len(part) == 1 and part.isalpha() for part in stem_parts):
+                is_known_abbrev = (
+                    norm.lower() in _DOTTED_TWO_LETTER_ABBREVS_CI
+                    or norm in _DOTTED_TWO_LETTER_ABBREVS_UPPER
+                )
+                has_trailing_dot = end < len(query) and query[end] == "."
+                if is_known_abbrev or (len(stem_parts) >= 2 and has_trailing_dot):
+                    continue
+
+        if has_file_prefix:
             start -= 5
         if start > 0 and end < len(query) and query[start - 1] == "`" and query[end] == "`":
             start -= 1
@@ -1688,6 +1805,8 @@ def extract_spaced_query_words(text: str) -> set[str]:
     """Return canonical-caseless word runs in *text* for ``O(1)`` spaced-suffix pruning."""
     if not text:
         return set()
+    if not _citation_regexes_ready:
+        _ensure_citation_regexes()
     return set(_W_MARK_WORD_RE.findall(canonical_caseless_path(text.replace("\\", "/"))))
 
 
@@ -1695,6 +1814,8 @@ def spaced_prefix_words_in_set(cf_sfx: str, cf_cited: str, allowed_words: set[st
     """True when every word run of *cf_sfx* preceding *cf_cited* appears in *allowed_words*."""
     if len(cf_sfx) <= len(cf_cited):
         return True
+    if not _citation_regexes_ready:
+        _ensure_citation_regexes()
     prefix_cf = cf_sfx[: -len(cf_cited)]
     return all(w in allowed_words for w in _W_MARK_WORD_RE.findall(prefix_cf))
 
@@ -1796,6 +1917,8 @@ def _strip_attached_citation_prefix(haystack: str, pos: int) -> int | None:
 
 def _has_spaced_citation_boundaries(haystack: str, pos: int, end_pos: int) -> bool:
     """True when ``haystack[pos:end_pos]`` sits on valid left and right path boundaries."""
+    if not _citation_regexes_ready:
+        _ensure_citation_regexes()
     if end_pos < len(haystack) and _QUERY_RIGHT_PATH_TAIL_RE.match(haystack, end_pos):
         return False
     if pos > 0:

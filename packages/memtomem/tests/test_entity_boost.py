@@ -410,6 +410,51 @@ class TestExtractQueryCodeSymbols:
         assert got[0] == "func_sym_0"
         assert extract_query_code_symbols(query) == got
 
+    def test_long_single_token_with_and_without_double_colon_stays_linear(self):
+        import time
+        from memtomem.search.entity_boost import extract_query_code_symbols
+
+        assert extract_query_code_symbols("serde-json::Value") == ["value"]
+        assert extract_query_code_symbols("src/Foo::bar") == ["bar"]
+        assert extract_query_code_symbols("where is my-crate::run used") == ["run"]
+
+        t0 = time.perf_counter()
+        assert extract_query_code_symbols("a" * 10_000) == []
+        assert extract_query_code_symbols("a" * 10_000 + " MyMod::target_sym") == [
+            "mymod",
+            "target_sym",
+        ]
+        assert extract_query_code_symbols("a" * 10_000 + " serde-json::Value") == ["value"]
+        assert (time.perf_counter() - t0) < 0.05
+
+    def test_malformed_overlap_metadata_degrades_safely_in_symbol_boost(self):
+        from dataclasses import replace
+        from pathlib import Path
+        from memtomem.models import Chunk, ChunkMetadata, ChunkType, SearchResult
+        from memtomem.search.entity_boost import apply_symbol_boost
+
+        base_chunk = Chunk(
+            content="def compute_budget() -> int:\n    return 42\n",
+            metadata=ChunkMetadata(
+                source_file=Path("/repo/src/budget.py"),
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+                language="python",
+            ),
+        )
+        for bad_before, bad_after in (("bad", 0), (0, "bad"), (3.5, 2.5), (True, -4), (None, None)):
+            corrupt_chunk = replace(
+                base_chunk,
+                metadata=replace(
+                    base_chunk.metadata,
+                    overlap_before=bad_before,  # type: ignore[arg-type]
+                    overlap_after=bad_after,  # type: ignore[arg-type]
+                ),
+            )
+            res = SearchResult(chunk=corrupt_chunk, score=0.5, rank=1, source="bm25")
+            boosted = apply_symbol_boost([res], ["compute_budget"], max_boost=1.35)
+            assert len(boosted) == 1
+            assert boosted[0].score > 0.5
+
 
 class TestApplySymbolBoost:
     def _code_result(

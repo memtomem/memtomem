@@ -55,10 +55,14 @@ def _format_single_result(r, *, verbose: bool = False) -> str:
     return _format_compact_result(r)
 
 
-def _format_line_range(start_line: int, end_line: int, *, parens: bool) -> str:
-    if start_line <= 0:
+def _format_line_range(start_line: object, end_line: object, *, parens: bool) -> str:
+    if not isinstance(start_line, int) or isinstance(start_line, bool) or start_line <= 0:
         return ""
-    span = f"L{start_line}-{end_line}" if end_line >= start_line else f"L{start_line}"
+    span = (
+        f"L{start_line}-{end_line}"
+        if (isinstance(end_line, int) and not isinstance(end_line, bool) and end_line >= start_line)
+        else f"L{start_line}"
+    )
     return f"({span})" if parens else span
 
 

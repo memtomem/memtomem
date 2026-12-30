@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import os
@@ -1635,38 +1636,140 @@ def _append_unique_rows(
 
 
 _SYNTHETIC_PATH_BASE_SCORE = 0.05
+_SYM_STREAM_BATCH_SIZE = 512
 _SYM_DEF_KEYWORDS = (
     r"(?:async\s+def|def|class|async\s+function|function|interface|type|enum"
     r"|struct|trait|impl|fn|sub|proc|func|const|let|var)"
 )
+_SYM_MODIFIER_KEYWORDS = (
+    r"(?:public|protected|private|static|final|abstract|synchronized|native"
+    r"|default|override|virtual|inline|extern|constexpr)"
+)
+
+
+class _ReverseSymKey:
+    """Invert comparison order on symbol sort keys so ``heapq`` evicts the worst item."""
+
+    __slots__ = ("key",)
+
+    def __init__(self, key: tuple[int, float, int, str]) -> None:
+        self.key = key
+
+    def __lt__(self, other: _ReverseSymKey) -> bool:
+        return other.key < self.key
 
 
 def _strip_row_overlap(body: str, ob_raw: object, oa_raw: object) -> str:
     """Strip borrowed ``overlap_before`` / ``overlap_after`` prefix/suffix from a stored chunk body."""
-    if not body:
-        return ""
-    ob = (
-        int(ob_raw)
-        if isinstance(ob_raw, int) and not isinstance(ob_raw, bool) and ob_raw > 0
-        else 0
+    from memtomem.storage.sqlite_helpers import strip_text_overlap
+
+    return strip_text_overlap(body, ob_raw, oa_raw)
+
+
+def _compile_symbol_matcher(
+    sym_parts: Sequence[str],
+) -> tuple[re.Pattern[str], tuple[re.Pattern[str], ...], re.Pattern[str]]:
+    """Compile definition and whole-identifier regexes for *sym_parts*.
+
+    Uses horizontal-only indentation ``[ \\t\\r\\f\\v]*`` after ``(?:^|[;\\n{])``
+    so multi-thousand-newline runs stay strictly linear, allows access/storage
+    modifiers before ``_SYM_DEF_KEYWORDS`` (e.g. ``public class Node<T>``), and
+    requires ``(`` after ``<...>`` in the typed-method branch so generic field
+    or return types (``private Node<T> next;``, ``public Node<T> prev()``) are
+    never misclassified as definitions of ``Node``.
+    """
+    leaf = re.escape(sym_parts[-1])
+    hws = r"[ \t\r\f\v]"
+    annot = rf"(?:@[A-Za-z_][A-Za-z0-9_.]*(?:\([^)\n]*\))?{hws}*)*"
+    mods = rf"(?:{_SYM_MODIFIER_KEYWORDS}{hws}+)"
+    ret_type = r"[A-Za-z_][A-Za-z0-9_<>,.?\[\]*& \t]{0,80}"
+    def_re = re.compile(
+        rf"(?:^|[;\n{{]){hws}*(?:"
+        rf"{annot}(?:export{hws}+(?:default{hws}+)?)?(?:pub(?:\([^)\n]*\))?{hws}+)?"
+        rf"{mods}*(?:async{hws}+)?{_SYM_DEF_KEYWORDS}{hws}+{leaf}(?![A-Za-z0-9_])"
+        rf"|func{hws}*\([^)\n]*\){hws}*{leaf}(?![A-Za-z0-9_])"
+        rf"|{annot}{mods}+(?:{ret_type}{hws}+)?{leaf}{hws}*(?:<[^>\n]{{1,80}}>{hws}*)?\("
+        rf"|{annot}{mods}+{ret_type}{hws}+{leaf}{hws}*(?:=|;)"
+        rf")"
     )
-    oa = (
-        int(oa_raw)
-        if isinstance(oa_raw, int) and not isinstance(oa_raw, bool) and oa_raw > 0
-        else 0
+    part_res = tuple(
+        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(part)}(?![A-Za-z0-9_])") for part in sym_parts
     )
-    if ob <= 0 and oa <= 0:
-        return body
-    total = len(body)
-    start = min(ob, total)
-    end = max(start, total - oa)
-    if ob > 0:
-        while start < end and body[start] in ("\r", "\n"):
-            start += 1
-    if oa > 0:
-        while end > start and body[end - 1] in ("\r", "\n"):
-            end -= 1
-    return body[start:end]
+    return def_re, part_res, part_res[-1]
+
+
+def _is_owned_symbol_definition(heading: str, ctx: str, leaf: str) -> bool:
+    """True when chunk metadata records *leaf* as an owned symbol definition."""
+    if heading and leaf in heading:
+        try:
+            h_parts = json.loads(heading)
+        except (TypeError, ValueError):
+            h_parts = None
+        if isinstance(h_parts, list) and len(h_parts) >= 2 and h_parts[-1] == leaf:
+            return True
+    if ctx and "Symbols:" in ctx and leaf in ctx:
+        from memtomem.chunking.base import split_source_lines
+
+        for raw_line in split_source_lines(ctx):
+            stripped = raw_line.strip()
+            if stripped.startswith("Symbols:") and any(
+                tok.strip() == leaf for tok in stripped[len("Symbols:") :].split(",")
+            ):
+                return True
+    return False
+
+
+def _classify_symbol_candidate_tier(
+    *,
+    leaf: str,
+    def_re: re.Pattern[str],
+    part_res: tuple[re.Pattern[str], ...],
+    leaf_re: re.Pattern[str],
+    raw_body: str,
+    heading: str,
+    ctx: str,
+    ob_val: object,
+    oa_val: object,
+    max_tier: int = 6,
+) -> int | None:
+    """Classify a symbol candidate into tier ``0..6`` (or ``None`` when ``> max_tier``).
+
+    Tier ordering prioritizes actual declaration lines in the chunk's owned body
+    (``0..1``) ahead of inherited ``heading_hierarchy`` / ``Symbols:`` metadata
+    ownership (``2..3``), so subdivided class/function declaration chunks always
+    outrank shorter continuation fragments or closing-brace chunks while owned
+    chunks still outrank external callers (``4..5``) and prefix matches (``6``).
+    """
+    if max_tier < 0:
+        return None
+    body = _strip_row_overlap(raw_body, ob_val, oa_val)
+    text_def = leaf in body and def_re.search(body) is not None
+    if max_tier <= 1 and not text_def:
+        return None
+    owned_def = False if text_def else _is_owned_symbol_definition(heading, ctx, leaf)
+    if max_tier <= 3 and not (text_def or owned_def):
+        return None
+    full = f"{ctx}\n{heading}\n{body}" if (ctx or heading) else body
+    leaf_exact = (
+        text_def
+        or owned_def
+        or (leaf in body and leaf_re.search(body) is not None)
+        or (leaf in full and leaf_re.search(full) is not None)
+    )
+    if max_tier <= 5 and not leaf_exact:
+        return None
+    all_exact = leaf_exact and all(rx.search(full) is not None for rx in part_res[:-1])
+    if text_def:
+        tier = 0 if all_exact else 1
+    elif owned_def:
+        tier = 2 if all_exact else 3
+    elif all_exact:
+        tier = 4
+    elif leaf_exact:
+        tier = 5
+    else:
+        tier = 6
+    return tier if tier <= max_tier else None
 
 
 def _rank_symbol_candidates(
@@ -1693,45 +1796,34 @@ def _rank_symbol_candidates(
     if len(rows) <= 1 or not sym_parts:
         return list(rows), False
     leaf = sym_parts[-1]
-    def_re = re.compile(
-        rf"(?:^|[;\n{{])\s*(?:export\s+(?:default\s+)?)?"
-        rf"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
-        rf"{_SYM_DEF_KEYWORDS}\s+{re.escape(leaf)}(?![A-Za-z0-9_])"
-    )
-    part_res = tuple(
-        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(part)}(?![A-Za-z0-9_])") for part in sym_parts
-    )
-    leaf_re = part_res[-1]
+    def_re, part_res, leaf_re = _compile_symbol_matcher(sym_parts)
 
     scored: list[tuple[tuple[int, float, int, object], int, tuple]] = []
     for orig_idx, row in enumerate(rows):
-        raw_body = str(row[content_pos] or "")
         row_col_limit = len(row) - 1
         ob_val = row[ob_pos] if 0 <= ob_pos < row_col_limit else 0
         oa_val = row[oa_pos] if 0 <= oa_pos < row_col_limit else 0
-        body = _strip_row_overlap(raw_body, ob_val, oa_val)
-        heading = str(row[heading_pos] or "")
-        ctx = str(row[ctx_pos] or "")
-        full = f"{ctx}\n{heading}\n{body}" if (ctx or heading) else body
-        is_def = def_re.search(body) is not None
-        leaf_exact = leaf_re.search(body) is not None or leaf_re.search(full) is not None
-        all_exact = leaf_exact and all(rx.search(full) is not None for rx in part_res[:-1])
-        if is_def and all_exact:
-            tier = 0
-        elif is_def and leaf_exact:
-            tier = 1
-        elif all_exact:
-            tier = 2
-        elif leaf_exact:
-            tier = 3
-        else:
-            tier = 4
+        tier = _classify_symbol_candidate_tier(
+            leaf=leaf,
+            def_re=def_re,
+            part_res=part_res,
+            leaf_re=leaf_re,
+            raw_body=str(row[content_pos] or ""),
+            heading=str(row[heading_pos] or ""),
+            ctx=str(row[ctx_pos] or ""),
+            ob_val=ob_val,
+            oa_val=oa_val,
+        )
+        assert tier is not None
         sort_key = (tier, float(row[-1]), scope_sort_priority(row[scope_pos]), row[id_pos])
         scored.append((sort_key, orig_idx, row))
 
     scored.sort(key=lambda item: item[0])
-    reordered = any(item[1] != idx for idx, item in enumerate(scored))
-    return [item[2] for item in scored], reordered
+    ordered_rows = [item[2] for item in scored]
+    reordered = any(item[1] != idx for idx, item in enumerate(scored)) or _has_score_inversion(
+        ordered_rows
+    )
+    return ordered_rows, reordered
 
 
 class _RescoredRank(float):
@@ -1816,6 +1908,186 @@ def _has_score_inversion(rows: Sequence) -> bool:
     )
 
 
+def _unrepresented_group_heads(
+    groups: Sequence[Sequence],
+    already_seen: set,
+    *,
+    id_pos: int,
+    max_slots: int,
+) -> list:
+    """Return the first unseen row of each unrepresented file queue (up to *max_slots*)."""
+    if max_slots <= 0:
+        return []
+    reserved_ids: set = set()
+    heads: list = []
+    for grp in groups:
+        if not grp:
+            continue
+        if any(r[id_pos] in already_seen or r[id_pos] in reserved_ids for r in grp):
+            continue
+        head = grp[0]
+        reserved_ids.add(head[id_pos])
+        heads.append(head)
+        if len(heads) >= max_slots:
+            break
+    return heads
+
+
+_CITED_STEM_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "about",
+        "after",
+        "am",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "before",
+        "being",
+        "between",
+        "but",
+        "by",
+        "can",
+        "change",
+        "changes",
+        "check",
+        "checking",
+        "could",
+        "debug",
+        "describe",
+        "did",
+        "do",
+        "does",
+        "doing",
+        "done",
+        "during",
+        "else",
+        "explain",
+        "find",
+        "fix",
+        "fixed",
+        "fixes",
+        "fixing",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "having",
+        "help",
+        "how",
+        "i",
+        "if",
+        "in",
+        "inspect",
+        "into",
+        "is",
+        "it",
+        "its",
+        "it's",
+        "look",
+        "may",
+        "me",
+        "might",
+        "must",
+        "my",
+        "no",
+        "nor",
+        "not",
+        "of",
+        "on",
+        "onto",
+        "open",
+        "or",
+        "our",
+        "out",
+        "over",
+        "per",
+        "please",
+        "read",
+        "refactor",
+        "review",
+        "see",
+        "shall",
+        "should",
+        "show",
+        "so",
+        "that",
+        "that's",
+        "the",
+        "their",
+        "then",
+        "these",
+        "they",
+        "this",
+        "those",
+        "through",
+        "to",
+        "under",
+        "until",
+        "up",
+        "update",
+        "use",
+        "used",
+        "uses",
+        "using",
+        "via",
+        "was",
+        "we",
+        "were",
+        "what",
+        "what's",
+        "when",
+        "where",
+        "where's",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "within",
+        "without",
+        "work",
+        "working",
+        "works",
+        "would",
+        "you",
+        "your",
+        "doesn't",
+        "don't",
+        "isn't",
+        "aren't",
+        "can't",
+        "won't",
+    }
+)
+_CITED_STEM_WORD_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z]+(?:'[A-Za-z]+)?(?![A-Za-z0-9_-])")
+
+
+def _strip_cited_stem_stopwords(rem_query: str) -> str:
+    """Drop standalone English intent and function words from cited-query remaining text.
+
+    Preserves explicit hyphenated/underscored stem tokens (such as ``fix-log``)
+    and all non-ASCII or topical terms while preventing conversational wrappers
+    (``fix search/pipeline.py``, ``how does search/pipeline.py work``) from
+    matching unrelated hyphenated filenames like ``fix-log.md`` or
+    ``how-to-deploy.md`` via the ``{source_file}`` stem fallback.
+    """
+    if not rem_query:
+        return ""
+    cleaned = _CITED_STEM_WORD_RE.sub(
+        lambda m: " " if m[0].lower() in _CITED_STEM_STOPWORDS else m[0],
+        rem_query,
+    )
+    return " ".join(cleaned.split())
+
+
 def _combine_cited_legs(
     file_rows: Sequence,
     content_rows: Sequence,
@@ -1823,6 +2095,7 @@ def _combine_cited_legs(
     id_pos: int,
     limit: int,
     content_first: bool = False,
+    reserved_file_groups: Sequence[Sequence] = (),
     rescore_file_only: bool = False,
     rescore_content_only: bool = False,
 ) -> list:
@@ -1832,11 +2105,44 @@ def _combine_cited_legs(
         seen_ids: set = set()
         merged: list = []
         if content_first:
+            groups = [grp for grp in reserved_file_groups if grp] or [file_rows]
             if capped >= 2:
-                _append_unique_rows(merged, seen_ids, content_rows, id_pos=id_pos, limit=capped - 1)
-                if any(frow[id_pos] in seen_ids for frow in file_rows):
-                    _append_unique_rows(merged, seen_ids, content_rows, id_pos=id_pos, limit=capped)
+                initial_heads = _unrepresented_group_heads(
+                    groups,
+                    seen_ids,
+                    id_pos=id_pos,
+                    max_slots=capped - 1,
+                )
+                _append_unique_rows(
+                    merged,
+                    seen_ids,
+                    content_rows,
+                    id_pos=id_pos,
+                    limit=capped - len(initial_heads),
+                )
+                while True:
+                    rem_heads = _unrepresented_group_heads(
+                        groups,
+                        seen_ids,
+                        id_pos=id_pos,
+                        max_slots=capped - len(merged),
+                    )
+                    target_content = capped - len(rem_heads)
+                    if target_content <= len(merged):
+                        break
+                    before_len = len(merged)
+                    _append_unique_rows(
+                        merged,
+                        seen_ids,
+                        content_rows,
+                        id_pos=id_pos,
+                        limit=target_content,
+                    )
+                    if len(merged) == before_len:
+                        break
+                _append_unique_rows(merged, seen_ids, rem_heads, id_pos=id_pos, limit=capped)
                 _append_unique_rows(merged, seen_ids, file_rows, id_pos=id_pos, limit=capped)
+                _append_unique_rows(merged, seen_ids, content_rows, id_pos=id_pos, limit=capped)
             else:
                 _append_unique_rows(merged, seen_ids, content_rows, id_pos=id_pos, limit=capped)
                 _append_unique_rows(merged, seen_ids, file_rows, id_pos=id_pos, limit=capped)
@@ -1885,6 +2191,32 @@ def _fts_bodies(text: str, *, tokenizer: str) -> list[str]:
         return []
     or_body = _fts.tokenize_for_fts(text, for_query=True, use_or=True, tokenizer=tokenizer)
     return [and_body] if not or_body or or_body == and_body else [and_body, or_body]
+
+
+def _exact_fts_bodies(text: str, *, tokenizer: str) -> list[str]:
+    """Return whole-word (non-prefix) ``[and_body]`` or ``[and_body, or_body]`` for *text*."""
+    if not text:
+        return []
+    clean = (
+        text.replace("\ue000", " ").replace("\ue001", " ")
+        if ("\ue000" in text or "\ue001" in text)
+        else text
+    )
+    if tokenizer == "kiwipiepy" and _fts._get_kiwi() is not None:
+        raw_tokens = _fts._kiwi_tokenize(clean)
+    else:
+        raw_tokens = clean.split()
+    quoted = [
+        '"' + tok.replace('"', '""') + '"'
+        for tok in raw_tokens
+        if any(ch.isalnum() or ch == "_" for ch in tok)
+    ]
+    if not quoted:
+        return []
+    and_body = " ".join(quoted)
+    if len(quoted) == 1:
+        return [and_body]
+    return [and_body, " OR ".join(quoted)]
 
 
 def _query_cited_candidate_sources(
@@ -2142,8 +2474,8 @@ def _query_cited_file_queues(
     ob_pos: int = 16,
     oa_pos: int = 17,
     top_k: int = 20,
-) -> tuple[list[tuple[int, int, list]], bool]:
-    """Build per-citation ranked queues ``(tier, p_idx, rows)`` and ``any_queue_multi_source``."""
+) -> tuple[list[tuple[int, int, list]], bool, bool]:
+    """Return ``(ranked_queues, any_queue_multi_source, any_rem_fts_matched)``."""
     fts_by_cited: dict[str, list] = {p: [] for p in active_cited}
     fts_seen_by_cited: dict[str, set] = {p: set() for p in active_cited}
     if effective_rem_bodies:
@@ -2314,51 +2646,117 @@ def _query_cited_file_queues(
                     ).fetchone():
                         active_sym_batches.append(sbatch)
             if active_sym_batches:
-                sym_fetch_limit = max(top_k * 32, 2048)
+                keep_limit = max(1, top_k)
+                line_pin_ids = {
+                    str(r[id_pos]) for _, _, qrows in pin_subqueues for r in qrows if r[-1] == 0.0
+                }
                 for pin_ord, sym_parts, sym_body_ladder in resolved_sym_entries:
+                    leaf = sym_parts[-1]
+                    def_re, part_res, leaf_re = _compile_symbol_matcher(sym_parts)
                     for sym_body in sym_body_ladder:
-                        sym_hits: list = []
-                        for sbatch in active_sym_batches:
-                            src_ph = placeholders(len(sbatch))
-                            pinned_sym_sql = f"""SELECT c.*, fts.rank
-                                   FROM chunks_fts fts
-                                   JOIN chunks c ON c.rowid = fts.rowid
-                                   WHERE chunks_fts MATCH ? AND c.source_file IN ({src_ph}) {filter_clauses}
-                                   ORDER BY fts.rank, {tie_break}, c.id
-                                   LIMIT ?"""
-                            sym_hits.extend(
-                                conn.execute(
+                        with read_snapshot(conn):
+                            pool: list[tuple[_ReverseSymKey, int, tuple[int, str, float]]] = []
+                            stream_idx = 0
+                            for sbatch in active_sym_batches:
+                                src_ph = placeholders(len(sbatch))
+                                pinned_sym_sql = f"""SELECT c.rowid, c.id, c.content,
+                                       c.heading_hierarchy, c.retrieval_context, c.scope,
+                                       c.overlap_before, c.overlap_after, fts.rank
+                                       FROM chunks_fts fts
+                                       JOIN chunks c ON c.rowid = fts.rowid
+                                       WHERE chunks_fts MATCH ? AND c.source_file IN ({src_ph}) {filter_clauses}
+                                       ORDER BY fts.rank, {tie_break}, c.id"""
+                                sym_cur = conn.execute(
                                     pinned_sym_sql,
                                     [_restrict_to_column(_FTS_CONTENT_COLUMN, sym_body)]
                                     + sbatch
-                                    + filter_params
-                                    + [sym_fetch_limit],
-                                ).fetchall()
-                            )
-                        if sym_hits:
-                            for srow in sym_hits:
-                                scid = srow[id_pos]
-                                sneg = float(srow[-1])
-                                if sneg != 0.0 and (
-                                    scid not in best_fts_neg_by_id
-                                    or sneg < best_fts_neg_by_id[scid]
-                                ):
-                                    best_fts_neg_by_id[scid] = sneg
-                            ranked_sym, reordered = _rank_symbol_candidates(
-                                sym_hits,
-                                sym_parts,
-                                content_pos=content_pos,
-                                heading_pos=heading_pos,
-                                ctx_pos=ctx_pos,
-                                scope_pos=scope_pos,
-                                id_pos=id_pos,
-                                ob_pos=ob_pos,
-                                oa_pos=oa_pos,
-                            )
-                            if reordered:
-                                any_sym_reordered = True
-                            pin_subqueues.append((0, pin_ord, ranked_sym[:top_k]))
-                            break
+                                    + filter_params,
+                                )
+                                try:
+                                    stop_batch = False
+                                    while not stop_batch:
+                                        narrow_rows = sym_cur.fetchmany(_SYM_STREAM_BATCH_SIZE)
+                                        if not narrow_rows:
+                                            break
+                                        for (
+                                            rid,
+                                            cid_raw,
+                                            raw_content,
+                                            raw_heading,
+                                            raw_ctx,
+                                            raw_scope,
+                                            raw_ob,
+                                            raw_oa,
+                                            raw_rank,
+                                        ) in narrow_rows:
+                                            cid = str(cid_raw)
+                                            sneg = float(raw_rank)
+                                            if cid in line_pin_ids and sneg != 0.0:
+                                                prev_neg = best_fts_neg_by_id.get(cid)
+                                                if prev_neg is None or sneg < prev_neg:
+                                                    best_fts_neg_by_id[cid] = sneg
+                                            s_prio = scope_sort_priority(raw_scope)
+                                            max_allowed_tier = 6
+                                            if len(pool) >= keep_limit:
+                                                w_tier, w_rank, w_scope, w_cid = pool[0][0].key
+                                                if (sneg, s_prio, cid) >= (w_rank, w_scope, w_cid):
+                                                    if w_tier == 0:
+                                                        if not (
+                                                            line_pin_ids - best_fts_neg_by_id.keys()
+                                                        ):
+                                                            stop_batch = True
+                                                            break
+                                                        stream_idx += 1
+                                                        continue
+                                                    max_allowed_tier = w_tier - 1
+                                            tier = _classify_symbol_candidate_tier(
+                                                leaf=leaf,
+                                                def_re=def_re,
+                                                part_res=part_res,
+                                                leaf_re=leaf_re,
+                                                raw_body=str(raw_content or ""),
+                                                heading=str(raw_heading or ""),
+                                                ctx=str(raw_ctx or ""),
+                                                ob_val=raw_ob,
+                                                oa_val=raw_oa,
+                                                max_tier=max_allowed_tier,
+                                            )
+                                            cur_idx = stream_idx
+                                            stream_idx += 1
+                                            if tier is None:
+                                                continue
+                                            sort_key = (tier, sneg, s_prio, cid)
+                                            cand_entry = (
+                                                _ReverseSymKey(sort_key),
+                                                cur_idx,
+                                                (int(rid), cid, sneg),
+                                            )
+                                            if len(pool) < keep_limit:
+                                                heapq.heappush(pool, cand_entry)
+                                            elif sort_key < pool[0][0].key:
+                                                heapq.heapreplace(pool, cand_entry)
+                                finally:
+                                    sym_cur.close()
+                            if pool:
+                                winners = sorted(pool, key=lambda item: item[0].key)
+                                for _rk, _sidx, (_rid, scid, sneg) in winners:
+                                    if sneg != 0.0 and (
+                                        scid not in best_fts_neg_by_id
+                                        or sneg < best_fts_neg_by_id[scid]
+                                    ):
+                                        best_fts_neg_by_id[scid] = sneg
+                                hydrated_sym = _hydrate_ranked_chunk_rows(
+                                    conn,
+                                    [item[2] for item in winners],
+                                    id_pos=id_pos,
+                                )
+                                if hydrated_sym:
+                                    if any(
+                                        item[1] != idx for idx, item in enumerate(winners)
+                                    ) or _has_score_inversion(hydrated_sym):
+                                        any_sym_reordered = True
+                                    pin_subqueues.append((0, pin_ord, hydrated_sym))
+                                    break
 
         if pin_subqueues:
             merged_pins = (
@@ -2432,7 +2830,8 @@ def _query_cited_file_queues(
             tier = 0 if has_pin_or_fts else (2 if p in caseless_bare_cited else 1)
             ranked_queues.append((tier, p_idx, p_queue))
 
-    return ranked_queues, any_queue_multi_source
+    any_rem_fts_matched = any(bool(rows) for rows in fts_by_cited.values())
+    return ranked_queues, any_queue_multi_source, any_rem_fts_matched
 
 
 class SearchOpsMixin:
@@ -2535,7 +2934,10 @@ class SearchOpsMixin:
             # ``bm25_path_fallback=True`` instead resolves visible
             # ``chunks.source_file`` paths on segment boundaries and interleaves
             # cited-file chunks 1:1 with citing content hits (ranking content
-            # hits ahead of weak caseless bare-filename path-only rows).
+            # hits ahead of weak caseless bare-filename path-only rows), running
+            # a whole-word topical ``source_file`` stem fallback on non-stopword
+            # remaining terms only when neither the content leg nor in-file
+            # remaining-term FTS matched.
             # The FTS column holds only the stem (``fts_source_text``): with the
             # whole path, a word of the memory dir's root, or the extension,
             # matched every chunk under it and returned them all (#3208).
@@ -2793,6 +3195,7 @@ class SearchOpsMixin:
                 file_rows: list = []
                 ranked_queues: list[tuple[int, int, list]] = []
                 any_queue_multi_source = False
+                any_rem_fts_matched = False
                 if active_cited and top_k > 0:
                     sym_ladder_by_parts: dict[tuple[str, ...], list[str]] = {}
                     for p_pins in resolved.pins_by_cited.values():
@@ -2809,29 +3212,116 @@ class SearchOpsMixin:
                                     )
                                     if ladder:
                                         sym_ladder_by_parts[sparts] = ladder
-                    ranked_queues, any_queue_multi_source = _query_cited_file_queues(
-                        conn,
-                        active_cited=active_cited,
-                        sources_by_cited=sources_by_cited,
-                        caseless_bare_cited=resolved.caseless_bare_cited,
-                        pins_by_cited=resolved.pins_by_cited,
-                        sym_ladder_by_parts=sym_ladder_by_parts,
-                        effective_rem_bodies=effective_rem_bodies,
-                        filter_clauses=cited_filter_clauses,
-                        tie_break=tie_break,
-                        filter_params=cited_filter_params,
-                        id_pos=id_pos,
-                        content_pos=content_pos,
-                        src_pos=src_pos,
-                        heading_pos=heading_pos,
-                        start_pos=start_pos,
-                        scope_pos=scope_pos,
-                        ctx_pos=ctx_pos,
-                        ob_pos=ob_pos,
-                        oa_pos=oa_pos,
-                        top_k=top_k,
+                    ranked_queues, any_queue_multi_source, any_rem_fts_matched = (
+                        _query_cited_file_queues(
+                            conn,
+                            active_cited=active_cited,
+                            sources_by_cited=sources_by_cited,
+                            caseless_bare_cited=resolved.caseless_bare_cited,
+                            pins_by_cited=resolved.pins_by_cited,
+                            sym_ladder_by_parts=sym_ladder_by_parts,
+                            effective_rem_bodies=effective_rem_bodies,
+                            filter_clauses=cited_filter_clauses,
+                            tie_break=tie_break,
+                            filter_params=cited_filter_params,
+                            id_pos=id_pos,
+                            content_pos=content_pos,
+                            src_pos=src_pos,
+                            heading_pos=heading_pos,
+                            start_pos=start_pos,
+                            scope_pos=scope_pos,
+                            ctx_pos=ctx_pos,
+                            ob_pos=ob_pos,
+                            oa_pos=oa_pos,
+                            top_k=top_k,
+                        )
                     )
                     file_rows = _merge_cited_queues(ranked_queues, id_pos=id_pos, limit=top_k)
+
+                # When the content leg found nothing, remaining non-citation
+                # terms are present, and no cited-file row matched those
+                # remaining terms via FTS (``not any_rem_fts_matched``, even
+                # when a ``:line`` / ``#L`` / ``::Symbol`` pin matched), run the
+                # legacy ``{source_file}`` stem fallback on the remaining terms
+                # excluding already-cited files.
+                if (
+                    not content_rows
+                    and not resolved.clear_remaining_query
+                    and effective_rem_bodies
+                    and _FTS_SOURCE_COLUMN in columns
+                    and not any_rem_fts_matched
+                ):
+                    all_cited_sources = list(
+                        dict.fromkeys(src for srcs in sources_by_cited.values() for src in srcs)
+                    )
+                    # Strip standalone conversational intent/function words
+                    # (``fix``, ``how``, ``does``, ``work``, ...) before building
+                    # whole-word ``{source_file}`` stem queries so ``fix
+                    # search/pipeline.py``, ``how does search/pipeline.py work``,
+                    # and ``fix missing.py`` never pull in unrelated hyphenated
+                    # stems like ``fix-log.md`` or ``how-to-deploy.md``. When a
+                    # citation resolved (``active_cited``), require the AND body
+                    # so partial stem overlaps cannot join 1:1; for unresolved
+                    # citations (e.g. prose tech names like ``Node.js``), allow
+                    # whole-word OR refined by AND over remaining topic words.
+                    stem_topic_query = _strip_cited_stem_stopwords(resolved_rem_query)
+                    stem_bodies = (
+                        _exact_fts_bodies(stem_topic_query, tokenizer=tokenizer)
+                        if stem_topic_query
+                        else []
+                    )
+                    if stem_bodies:
+                        if active_cited:
+                            and_stem_rows = _fetch_fts_rows_with_exclusion_refill(
+                                conn,
+                                column=_FTS_SOURCE_COLUMN,
+                                body=stem_bodies[0],
+                                static_excluded=all_cited_sources,
+                                is_source_excluded=is_source_excluded_fn,
+                                filter_clauses=cited_filter_clauses,
+                                tie_break=tie_break,
+                                filter_params=cited_filter_params,
+                                id_pos=id_pos,
+                                src_pos=src_pos,
+                                top_k=top_k,
+                            )
+                            if and_stem_rows:
+                                content_rows = and_stem_rows
+                                content_queries_with_hits = 1
+                        else:
+                            or_stem_rows = _fetch_fts_rows_with_exclusion_refill(
+                                conn,
+                                column=_FTS_SOURCE_COLUMN,
+                                body=stem_bodies[-1],
+                                static_excluded=all_cited_sources,
+                                is_source_excluded=is_source_excluded_fn,
+                                filter_clauses=cited_filter_clauses,
+                                tie_break=tie_break,
+                                filter_params=cited_filter_params,
+                                id_pos=id_pos,
+                                src_pos=src_pos,
+                                top_k=top_k,
+                            )
+                            if or_stem_rows:
+                                stem_rows = or_stem_rows
+                                if len(stem_bodies) > 1:
+                                    and_stem_rows = _fetch_fts_rows_with_exclusion_refill(
+                                        conn,
+                                        column=_FTS_SOURCE_COLUMN,
+                                        body=stem_bodies[0],
+                                        static_excluded=all_cited_sources,
+                                        is_source_excluded=is_source_excluded_fn,
+                                        filter_clauses=cited_filter_clauses,
+                                        tie_break=tie_break,
+                                        filter_params=cited_filter_params,
+                                        id_pos=id_pos,
+                                        src_pos=src_pos,
+                                        top_k=top_k,
+                                    )
+                                    if and_stem_rows:
+                                        stem_rows = and_stem_rows
+                                content_rows = stem_rows
+                                content_queries_with_hits = 1
 
                 if file_rows or content_rows:
                     # Topical queries carrying remaining terms (``effective_rem_bodies``)
@@ -2850,6 +3340,11 @@ class SearchOpsMixin:
                             and bool(ranked_queues)
                             and all(item[0] == 2 for item in ranked_queues)
                         ),
+                        reserved_file_groups=[
+                            item[2]
+                            for item in sorted(ranked_queues, key=lambda it: (it[0], it[1]))
+                            if item[2]
+                        ],
                         rescore_file_only=(
                             len(ranked_queues) > 1
                             or any_queue_multi_source
@@ -2858,13 +3353,6 @@ class SearchOpsMixin:
                         rescore_content_only=content_queries_with_hits > 1,
                     )
 
-                # Legacy ``{source_file}`` stem fallback stays exclusive to
-                # non-citation queries (``if not cited_paths`` above): once a
-                # query contains a recognized path/extension citation and both
-                # cited legs return nothing, falling back to stem-only FTS would
-                # bypass segment/extension boundaries (e.g. ``missing.py``
-                # matching ``missing.py.md``, or ``missing.py term`` matching
-                # ``term.md`` via the OR pass).
                 return []
 
             def _snapshot_query(conn: sqlite3.Connection) -> list:

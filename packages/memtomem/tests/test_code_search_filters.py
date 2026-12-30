@@ -63,14 +63,12 @@ class TestFilterParsersAndPythonRecheck:
 
     def test_language_aliases_and_validation(self) -> None:
         assert parse_language_filter(None) == ()
-        assert parse_language_filter(" .py , ts , C++ , c# , rs , en , ko ") == (
+        assert parse_language_filter(" .py , ts , C++ , c# , rs ") == (
             "python",
             "typescript",
             "cpp",
             "csharp",
             "rust",
-            "en",
-            "ko",
         )
         assert parse_language_filter(".h") == ("c", "cpp")
         assert parse_language_filter("h") == ("c", "cpp")
@@ -82,6 +80,9 @@ class TestFilterParsersAndPythonRecheck:
             parse_language_filter(".md")
         with pytest.raises(InvalidFilterSyntaxError, match="not a recognized language"):
             parse_language_filter("pyhton")
+        for natural_lang in ("korean", "ko", "english", "en", "japanese", "ja", "chinese", "zh"):
+            with pytest.raises(InvalidFilterSyntaxError, match="Prose natural language"):
+                parse_language_filter(natural_lang)
 
     def test_matches_metadata_rechecks_languages_case_insensitively(self) -> None:
         py_res = SearchResult(
@@ -479,6 +480,27 @@ class TestMcpCliValidationAndFormatters:
         verbose_line = _format_verbose_result(code_res).splitlines()[0]
         assert "| L12-19" in verbose_line
 
+        for bad_start, bad_end in (("12", "19"), (True, 19), (None, 19), (12, "19")):
+            bad_res = replace(
+                code_res,
+                chunk=replace(
+                    code_chunk,
+                    metadata=replace(
+                        code_chunk.metadata,
+                        start_line=bad_start,  # type: ignore[arg-type]
+                        end_line=bad_end,  # type: ignore[arg-type]
+                    ),
+                ),
+            )
+            bad_compact = _format_compact_result(bad_res).splitlines()[0]
+            bad_verbose = _format_verbose_result(bad_res).splitlines()[0]
+            if bad_start == 12:
+                assert bad_compact.endswith("(L12)")
+                assert "| L12" in bad_verbose
+            else:
+                assert "(L" not in bad_compact
+                assert "| L" not in bad_verbose
+
         s_code = json.loads(_format_structured_results([code_res]))["results"][0]
         r_code = json.loads(_format_recall_structured([code_chunk]))["results"][0]
         assert s_code["chunk_type"] == "python_function"
@@ -607,3 +629,171 @@ class TestMcpCliValidationAndFormatters:
         finally:
             await unbounded_db.close()
             await bounded_db.close()
+
+    @pytest.mark.asyncio
+    async def test_pipeline_legacy_bm25_signature_and_new_ranking_cache_keys(
+        self, tmp_path: Path
+    ) -> None:
+        from memtomem.config import (
+            DecayConfig,
+            EntityBoostConfig,
+            SearchConfig,
+            SessionSummaryConfig,
+        )
+        from memtomem.models import ScopeFilter
+        from memtomem.search.pipeline import SearchPipeline
+
+        active_chunk = Chunk(
+            content="alpha valid handler implementation",
+            metadata=ChunkMetadata(
+                source_file=tmp_path / "src" / "active.py",
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+                language="python",
+            ),
+        )
+        expired_chunk = Chunk(
+            content="alpha expired handler implementation",
+            metadata=ChunkMetadata(
+                source_file=tmp_path / "src" / "expired.py",
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+                language="python",
+                valid_to_unix=100,
+            ),
+        )
+        excluded_dir = tmp_path / "excluded"
+        excluded_chunk = Chunk(
+            content="alpha excluded handler implementation",
+            metadata=ChunkMetadata(
+                source_file=excluded_dir / "secret.py",
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+                language="python",
+            ),
+        )
+        dense_only_chunk = Chunk(
+            content="alpha dense partner note",
+            metadata=ChunkMetadata(
+                source_file=tmp_path / "notes" / "dense.md",
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+            ),
+        )
+
+        class _FakeFixedEmbedder:
+            dimension = 4
+
+            async def embed_query(self, text: str) -> list[float]:
+                return [0.25, 0.25, 0.25, 0.25]
+
+            async def close(self) -> None:
+                return None
+
+        class _LegacySignatureAdapter:
+            """Implements the pre-upgrade ``bm25_search`` signature (no ``as_of_unix`` or ``exclude_source_roots``)."""
+
+            embedding_mismatch = None
+
+            async def bm25_search(
+                self,
+                query: str,
+                top_k: int = 20,
+                namespace_filter: NamespaceFilter | None = None,
+                scope_filter: ScopeFilter | None = None,
+                project_context_root: Path | None = None,
+                metadata_filter: SearchMetadataFilter | None = None,
+                source_filter: str | None = None,
+                *,
+                probe_namespace: bool = False,
+                deadline: float | None = None,
+            ) -> list[SearchResult]:
+                if namespace_filter is not None and namespace_filter.pattern == "archive:session:*":
+                    return []
+                return [
+                    SearchResult(chunk=expired_chunk, score=5.0, rank=1, source="bm25"),
+                    SearchResult(chunk=excluded_chunk, score=4.0, rank=2, source="bm25"),
+                    SearchResult(chunk=active_chunk, score=3.0, rank=3, source="bm25"),
+                ][:top_k]
+
+            async def dense_search(
+                self,
+                embedding: list[float],
+                top_k: int = 20,
+                namespace_filter: NamespaceFilter | None = None,
+                scope_filter: ScopeFilter | None = None,
+                project_context_root: Path | None = None,
+                metadata_filter: SearchMetadataFilter | None = None,
+                source_filter: str | None = None,
+                *,
+                exhaustive: bool = False,
+                escalate: bool = True,
+                path_visibility: bool = False,
+                deadline: float | None = None,
+                probe_identity: object | None = None,
+            ) -> list[SearchResult]:
+                return [SearchResult(chunk=dense_only_chunk, score=0.9, rank=1, source="dense")]
+
+            async def count_chunks_by_ns_prefix_detail(
+                self, prefixes: list[str], *, boundary: object = None
+            ) -> tuple[int, dict[str, int]]:
+                return 0, {}
+
+            async def get_access_counts(self, chunk_ids: list[object]) -> dict[object, int]:
+                return {}
+
+            async def get_importance_scores(self, chunk_ids: list[object]) -> dict[object, float]:
+                return {}
+
+            async def close(self) -> None:
+                return None
+
+        decay_cfg = DecayConfig(enabled=True, half_life_days=30.0, exempt_code_chunks=False)
+        eb_cfg = EntityBoostConfig(
+            enabled=False,
+            symbol_boost_enabled=False,
+            symbol_max_boost=1.35,
+        )
+        pipe = SearchPipeline(
+            _LegacySignatureAdapter(),  # type: ignore[arg-type]
+            _FakeFixedEmbedder(),  # type: ignore[arg-type]
+            SearchConfig(enable_bm25=True, enable_dense=True),
+            decay_config=decay_cfg,
+            entity_boost_config=eb_cfg,
+            session_summary_config=SessionSummaryConfig(expansion_lookup_top_k=3),
+        )
+        try:
+            results, stats = await pipe.search(
+                "alpha",
+                top_k=5,
+                as_of_unix=1_000_000,
+                exclude_source_roots=(excluded_dir,),
+                record=False,
+            )
+            assert stats.bm25_error is None
+            assert stats.dense_error is None
+            returned_ids = [r.chunk.id for r in results]
+            assert active_chunk.id in returned_ids
+            assert dense_only_chunk.id in returned_ids
+            assert expired_chunk.id not in returned_ids
+            assert excluded_chunk.id not in returned_ids
+
+            # Cache key reflects exempt_code_chunks, symbol_boost_enabled, and symbol_max_boost
+            k_base = pipe._cache_key("alpha", 5, None, None, None)
+            decay_cfg.exempt_code_chunks = True
+            k_exempt = pipe._cache_key("alpha", 5, None, None, None)
+            assert k_exempt != k_base
+
+            eb_cfg.symbol_boost_enabled = True
+            k_sym_on = pipe._cache_key("alpha", 5, None, None, None)
+            assert k_sym_on not in {k_base, k_exempt}
+
+            eb_cfg.symbol_max_boost = 1.8
+            k_sym_18 = pipe._cache_key("alpha", 5, None, None, None)
+            assert k_sym_18 not in {k_base, k_exempt, k_sym_on}
+
+            eb_cfg.enabled = True
+            eb_cfg.min_confidence = 0.0
+            k_eb_conf_0 = pipe._cache_key("alpha", 5, None, None, None)
+            eb_cfg.min_confidence = 0.6
+            k_eb_conf_6 = pipe._cache_key("alpha", 5, None, None, None)
+            assert k_eb_conf_6 != k_eb_conf_0
+            assert len({k_base, k_exempt, k_sym_on, k_sym_18, k_eb_conf_0, k_eb_conf_6}) == 6
+        finally:
+            await pipe.close()

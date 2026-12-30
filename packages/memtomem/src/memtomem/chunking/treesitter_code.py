@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace as dataclass_replace
 import logging
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +15,7 @@ from memtomem.chunking.code_ast import (
     estimate_code_tokens,
     extract_treesitter_node_name,
     mark_partial_comment_spans_read_only,
+    mark_shared_physical_lines_read_only,
     node_line_span,
     parse_with_spec,
 )
@@ -250,14 +250,7 @@ class TreeSitterCodeChunker:
     def _mark_shared_lines_read_only(
         chunks: list[Chunk], shared_physical_lines: set[int]
     ) -> list[Chunk]:
-        if shared_physical_lines:
-            for chunk in chunks:
-                if any(
-                    chunk.metadata.start_line <= ln <= chunk.metadata.end_line
-                    for ln in shared_physical_lines
-                ):
-                    chunk.metadata = dataclass_replace(chunk.metadata, source_read_only=True)
-        return chunks
+        return mark_shared_physical_lines_read_only(chunks, shared_physical_lines)
 
     def _subdivide_class_node(
         self,
@@ -347,7 +340,8 @@ class TreeSitterCodeChunker:
                     total_lines=total_lines,
                     source=source,
                 )
-            if m_end >= raw_outer_end and body.end_point[0] + 1 == m_end:
+            _, body_close_line = node_line_span(body, total_lines)
+            if m_end >= body_close_line:
                 local_shared.add(m_end)
             m_type = self._classify_node(child, spec)
             members.append((m_start, m_end, m_name, m_type))

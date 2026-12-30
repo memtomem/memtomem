@@ -218,12 +218,8 @@ def _chunk_type_aliases() -> dict[str, tuple[str, ...]]:
 _LANGUAGE_ALIASES: dict[str, str] = {
     "c++": "cpp",
     "c#": "csharp",
-    "chinese": "zh",
-    "english": "en",
     "golang": "go",
-    "japanese": "ja",
     "js": "javascript",
-    "korean": "ko",
     "kt": "kotlin",
     "py": "python",
     "rb": "ruby",
@@ -232,32 +228,6 @@ _LANGUAGE_ALIASES: dict[str, str] = {
     "shell": "bash",
     "ts": "typescript",
 }
-
-_PROSE_LANGUAGE_CODES: frozenset[str] = frozenset(
-    {
-        "ar",
-        "de",
-        "en",
-        "es",
-        "fr",
-        "hi",
-        "id",
-        "it",
-        "ja",
-        "ko",
-        "nl",
-        "pl",
-        "pt",
-        "ru",
-        "sv",
-        "text",
-        "th",
-        "tr",
-        "uk",
-        "vi",
-        "zh",
-    }
-)
 
 
 def _iter_filter_tokens(raw: str | Sequence[str] | None) -> list[str]:
@@ -322,7 +292,7 @@ def parse_language_filter(raw: str | Sequence[str] | None) -> tuple[str, ...]:
     tokens = _iter_filter_tokens(raw)
     if not tokens:
         return ()
-    valid_names = ALL_CODE_LANGUAGES | _PROSE_LANGUAGE_CODES
+    valid_names = ALL_CODE_LANGUAGES
     out: list[str] = []
 
     def _add(lang: str) -> None:
@@ -359,7 +329,8 @@ def parse_language_filter(raw: str | Sequence[str] | None) -> tuple[str, ...]:
             _add(key)
             continue
         raise InvalidFilterSyntaxError(
-            f"language {token!r} is not a recognized language, code extension, or alias."
+            f"language {token!r} is not a recognized language, code extension, or alias. "
+            "Prose natural language is not indexed; use chunk_type='doc' for prose notes."
         )
     return tuple(out)
 

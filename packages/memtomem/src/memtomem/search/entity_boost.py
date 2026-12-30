@@ -147,7 +147,12 @@ def apply_entity_boost(
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
 _QUALIFIED_DOUBLE_COLON_RE = re.compile(
-    r"(?:[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+|[A-Za-z_][A-Za-z0-9_]*)(?:::[A-Za-z_][A-Za-z0-9_]*)+"
+    r"(?:"
+    r"(?<![A-Za-z0-9_./\\-])[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+"
+    r"|"
+    r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*"
+    r")"
+    r"(?:::[A-Za-z_][A-Za-z0-9_]*)+"
 )
 _DOTTED_IDENT_RE = re.compile(
     r"(?<![/\w.\\])([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)(?![/\w])"
@@ -319,20 +324,15 @@ def extract_query_code_symbols(
     if not query or max_symbols <= 0:
         return []
 
-    from memtomem.storage.sqlite_helpers import (
-        QUERY_CITATION_EXTENSIONS,
-        _QUERY_CITATION_RE,
-        _QUERY_FILE_PREFIX_RE,
-        _QUERY_MD_EMPH_RE,
-    )
+    from memtomem.storage import sqlite_helpers as _sh
 
     scrubbed = _URL_RE.sub(lambda m: " " * len(m.group(0)), query)
-    citation_probe = _QUERY_MD_EMPH_RE.sub(
+    citation_probe = _sh._QUERY_MD_EMPH_RE.sub(
         lambda m: " " * len(m[1]) + m[2] + " " * len(m[1]),
         scrubbed,
     )
-    citation_probe = _QUERY_FILE_PREFIX_RE.sub(lambda m: " " * len(m[0]), citation_probe)
-    known_exts = QUERY_CITATION_EXTENSIONS | _NON_SYMBOL_DOT_TAILS
+    citation_probe = _sh._QUERY_FILE_PREFIX_RE.sub(lambda m: " " * len(m[0]), citation_probe)
+    known_exts = _sh.QUERY_CITATION_EXTENSIONS | _NON_SYMBOL_DOT_TAILS
 
     candidates: list[tuple[int, str]] = []
     masked_spans: list[tuple[int, int]] = []
@@ -362,7 +362,7 @@ def extract_query_code_symbols(
     # 0. Whole file/path citations (POSIX ``/``, Windows ``\``, ``@``, ``~/``,
     # ``file:``, ``:line``, ``#L10``, Korean postpositions like ``code_refs.py를``):
     # mask the entire path+coordinate span and record only ``::Symbol`` segments.
-    for m in _QUERY_CITATION_RE.finditer(citation_probe):
+    for m in _sh._QUERY_CITATION_RE.finditer(citation_probe):
         if m["ext"].lower() not in known_exts:
             continue
         span_start = m.start()
@@ -383,22 +383,23 @@ def extract_query_code_symbols(
                     sym_offset += len(seg) + 1
 
     # 1. Remaining ``Namespace::Symbol`` qualifiers without a file extension.
-    for m in _QUALIFIED_DOUBLE_COLON_RE.finditer(scrubbed):
-        if _in_masked(m.start(), m.end()):
-            continue
-        full = m.group(0)
-        masked_spans.append((m.start(), _extend_past_pytest_param(m.end())))
-        parts = full.split("::")
-        offset = m.start()
-        for idx, part in enumerate(parts):
-            if idx == 0:
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) and _is_compound_code_identifier(
-                    part
-                ):
-                    _record(offset, part, allow_simple=False)
-            else:
-                _record(offset, part, allow_simple=True)
-            offset += len(part) + 2
+    if "::" in scrubbed:
+        for m in _QUALIFIED_DOUBLE_COLON_RE.finditer(scrubbed):
+            if _in_masked(m.start(), m.end()):
+                continue
+            full = m.group(0)
+            masked_spans.append((m.start(), _extend_past_pytest_param(m.end())))
+            parts = full.split("::")
+            offset = m.start()
+            for idx, part in enumerate(parts):
+                if idx == 0:
+                    if re.fullmatch(
+                        r"[A-Za-z_][A-Za-z0-9_]*", part
+                    ) and _is_compound_code_identifier(part):
+                        _record(offset, part, allow_simple=False)
+                else:
+                    _record(offset, part, allow_simple=True)
+                offset += len(part) + 2
 
     # 2. Backticked code spans: `` `retry` ``, `` `CodeVerifier.check()` ``.
     for m in _BACKTICK_SPAN_RE.finditer(scrubbed):
@@ -466,8 +467,12 @@ def _owned_chunk_content(chunk: Chunk) -> str:
     content = chunk.content
     if not content:
         return ""
+    from memtomem.storage.sqlite_helpers import coerce_nonneg_int_overlap, strip_text_overlap
+
     meta = chunk.metadata
-    if meta.overlap_before <= 0 and meta.overlap_after <= 0:
+    ob, _ = coerce_nonneg_int_overlap(meta.overlap_before)
+    oa, _ = coerce_nonneg_int_overlap(meta.overlap_after)
+    if ob <= 0 and oa <= 0:
         return content
     if chunk.line_map is not None:
         from memtomem.chunking.base import split_source_lines
@@ -477,16 +482,7 @@ def _owned_chunk_content(chunk: Chunk) -> str:
             owned_lines = [ln for ln, line_no in zip(lines, chunk.line_map) if line_no > 0]
             if owned_lines:
                 return "\n".join(owned_lines)
-    total = len(content)
-    start = max(0, min(meta.overlap_before, total))
-    end = max(start, total - max(0, meta.overlap_after))
-    if meta.overlap_before > 0:
-        while start < end and content[start] in ("\r", "\n"):
-            start += 1
-    if meta.overlap_after > 0:
-        while end > start and content[end - 1] in ("\r", "\n"):
-            end -= 1
-    return content[start:end]
+    return strip_text_overlap(content, ob, oa)
 
 
 def _extract_markdown_fenced_bodies(
@@ -549,8 +545,10 @@ def _chunk_code_symbol_weights(chunk: Chunk) -> tuple[frozenset[str], frozenset[
                 defined.add(sub.lower())
 
     if is_code and meta.retrieval_context:
+        from memtomem.chunking.base import split_source_lines
+
         breadcrumb = " > ".join(meta.heading_hierarchy)
-        ctx_lines = [ln.strip() for ln in meta.retrieval_context.splitlines() if ln.strip()]
+        ctx_lines = [ln.strip() for ln in split_source_lines(meta.retrieval_context) if ln.strip()]
         cue_idx = 1 if (ctx_lines and breadcrumb and ctx_lines[0] == breadcrumb) else 0
         if cue_idx < len(ctx_lines) and ctx_lines[cue_idx].startswith("Symbols:"):
             for sub in re.findall(

@@ -1023,6 +1023,7 @@ async def test_memory_doctor_detects_chunk_type_drift_under_receipt_and_clears_a
 @pytest.mark.asyncio
 async def test_merged_code_chunks_with_omitted_comment_lines_refuse_mem_delete(
     bm25_only_components,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pytest.importorskip("tree_sitter_javascript")
     from helpers import StubCtx
@@ -1036,30 +1037,56 @@ async def test_merged_code_chunks_with_omitted_comment_lines_refuse_mem_delete(
     comp.config.indexing.max_chunk_tokens = 256
     comp.index_engine = IndexEngine(comp.storage, comp.embedder, comp.config.indexing)
 
-    # JS inter-function standalone comment separated by blank lines produces a nonblank
-    # omitted gap when the two short JS_FUNCTION chunks merge -> marked source_read_only.
-    commented_js = directory / "commented.js"
+    # 1) Live JavaScriptChunker preserves standalone inter-function comments as CODE_BLOCK,
+    # while blank-only gaps still allow homogeneous JS_FUNCTION siblings to merge cleanly.
+    live_js = directory / "live_commented.js"
     original_js = "function a() { return 1; }\n\n// preserve this\n\nfunction b() { return 2; }\n"
-    commented_js.write_text(original_js, encoding="utf-8")
+    live_js.write_text(original_js, encoding="utf-8")
 
     blank_gap_js = directory / "blank_gap.js"
     blank_gap_js.write_text(
         "function a() { return 1; }\n\n\nfunction b() { return 2; }\n", encoding="utf-8"
     )
 
-    assert not (await comp.index_engine.index_file(commented_js)).errors
+    assert not (await comp.index_engine.index_file(live_js)).errors
     assert not (await comp.index_engine.index_file(blank_gap_js)).errors
+
+    live_chunks = await comp.storage.list_chunks_by_source(live_js, limit=None)
+    assert [c.metadata.chunk_type for c in live_chunks] == [
+        ChunkType.JS_FUNCTION,
+        ChunkType.CODE_BLOCK,
+        ChunkType.JS_FUNCTION,
+    ]
+    assert "// preserve this" in live_chunks[1].content
+
+    (blank_chunk,) = await comp.storage.list_chunks_by_source(blank_gap_js, limit=None)
+    assert (blank_chunk.metadata.start_line, blank_chunk.metadata.end_line) == (1, 4)
+    assert blank_chunk.metadata.source_read_only is False
+    assert blank_chunk.metadata.source_span_hash is not None
+
+    # 2) Defensive merge invariant: if any chunker omits a non-blank source line
+    # between two merged symbol chunks, _merge_pair marks the merged chunk
+    # source_read_only so mem_delete cannot clobber the omitted line on disk.
+    commented_js = directory / "commented.js"
+    commented_js.write_text(original_js, encoding="utf-8")
+    orig_js_chunk_file = JavaScriptChunker.chunk_file
+
+    def _gap_omitting_chunk_file(
+        self: JavaScriptChunker, file_path: Path, text: str
+    ) -> list[Chunk]:
+        chunks_out = orig_js_chunk_file(self, file_path, text)
+        if file_path == commented_js:
+            return [c for c in chunks_out if c.metadata.chunk_type == ChunkType.JS_FUNCTION]
+        return chunks_out
+
+    monkeypatch.setattr(JavaScriptChunker, "chunk_file", _gap_omitting_chunk_file)
+    assert not (await comp.index_engine.index_file(commented_js)).errors
 
     (commented_chunk,) = await comp.storage.list_chunks_by_source(commented_js, limit=None)
     assert (commented_chunk.metadata.start_line, commented_chunk.metadata.end_line) == (1, 5)
     assert "// preserve this" not in commented_chunk.content
     assert commented_chunk.metadata.source_read_only is True
     assert commented_chunk.metadata.source_span_hash is None
-
-    (blank_chunk,) = await comp.storage.list_chunks_by_source(blank_gap_js, limit=None)
-    assert (blank_chunk.metadata.start_line, blank_chunk.metadata.end_line) == (1, 4)
-    assert blank_chunk.metadata.source_read_only is False
-    assert blank_chunk.metadata.source_span_hash is not None
 
     ctx = StubCtx(AppContext.from_components(comp))
     delete_out = await memory_crud.mem_delete(chunk_id=str(commented_chunk.id), ctx=ctx)
@@ -1126,3 +1153,331 @@ def test_python_chunker_finalizes_ast_items_at_most_once_per_file(monkeypatch) -
     ts_chunks = chunker.chunk_file(Path("sample.py"), src)
     assert calls == 1
     assert [c.content for c in ts_chunks] == [c.content for c in stdlib_chunks]
+
+
+def test_many_shared_line_declarations_mark_read_only_in_subsecond_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bisect as _bisect
+    from memtomem.chunking import code_ast as _code_ast_mod
+    from memtomem.chunking.code_ast import mark_shared_physical_lines_read_only
+
+    bisect_calls = 0
+    orig_bisect_left = _bisect.bisect_left
+
+    def _counting_bisect_left(*args: object, **kwargs: object) -> int:
+        nonlocal bisect_calls
+        bisect_calls += 1
+        return orig_bisect_left(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_code_ast_mod, "bisect_left", _counting_bisect_left)
+
+    # 1) Direct helper check on 4,000 chunks across 4,000 shared physical lines:
+    # exactly 1 binary search per chunk (4,000 probes, never 4,000 * 4,000).
+    synth_chunks = [
+        Chunk(
+            content=f"fn_{idx}()",
+            metadata=ChunkMetadata(
+                source_file=Path("gen.js"),
+                chunk_type=ChunkType.JS_FUNCTION,
+                start_line=idx + 1,
+                end_line=idx + 1,
+            ),
+        )
+        for idx in range(4000)
+    ]
+    shared_set = set(range(1, 4001))
+    mark_shared_physical_lines_read_only(synth_chunks, shared_set)
+    assert bisect_calls == 4000
+    assert all(c.metadata.source_read_only for c in synth_chunks)
+
+    # 2) End-to-end JS two-declarations-per-line file when tree_sitter_javascript is installed
+    try:
+        import tree_sitter_javascript  # noqa: F401
+    except ImportError:
+        return
+    from memtomem.chunking.javascript import JavaScriptChunker
+
+    bisect_calls = 0
+    js_lines = "\n".join(
+        f"function a_{i}() {{ return {i}; }} function b_{i}() {{\n  return {i};\n}}"
+        for i in range(1500)
+    )
+    js_chunks = JavaScriptChunker().chunk_file(Path("bundle.js"), js_lines)
+    assert len(js_chunks) == 3000
+    assert bisect_calls == 3000
+    assert all(c.metadata.source_read_only for c in js_chunks)
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\x0c", "\x85"], ids=["u2028", "formfeed", "u0085"])
+def test_fence_enriched_merge_and_bound_chunks_preserve_non_lf_heading_breadcrumb(
+    sep: str, tmp_path: Path
+) -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+    from memtomem.chunking.bounded import bound_chunks
+    from memtomem.config import IndexingConfig
+    from memtomem.indexing.engine import IndexEngine
+
+    alphabet = sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet())
+    tok = tokenizers.Tokenizer(
+        tokenizers.models.BPE(vocab={c: i for i, c in enumerate(alphabet)}, merges=[])
+    )
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok_path = tmp_path / "tok.json"
+    tok.save(str(tok_path))
+
+    heading = f"# Alpha{sep}Beta"
+    md = (
+        f"{heading}\n\n"
+        "```python\n"
+        "def part_one() -> int:\n"
+        "    return 1\n"
+        "```\n\n"
+        "```python\n"
+        "def part_two() -> int:\n"
+        "    return 2\n"
+        "```\n"
+    )
+    merge_cfg = IndexingConfig(
+        min_chunk_tokens=120,
+        target_chunk_tokens=200,
+        max_chunk_tokens=400,
+        enrich_markdown_code_fences=True,
+    )
+    merged = IndexEngine(None, None, merge_cfg).chunk_content(Path("guide.md"), md)
+    assert len(merged) == 1
+    assert merged[0].metadata.heading_hierarchy == (heading,)
+    assert merged[0].metadata.retrieval_context.startswith(f"{heading}\n")
+
+    bound_cfg = IndexingConfig(
+        min_chunk_tokens=0,
+        hard_max_chunk_tokens=80,
+        chunk_tokenizer_path=str(tok_path),
+        chunk_context_tokens=200,
+        chunk_model_tokens=320,
+        enrich_markdown_code_fences=True,
+    )
+    frags = bound_chunks(merged, bound_cfg)
+    assert len(frags) >= 1
+    for frag in frags:
+        # The breadcrumb with the embedded separator must appear at most once per fragment
+        assert frag.metadata.retrieval_context.count(heading) == 1
+
+
+def test_typescript_overload_signatures_classify_as_js_function() -> None:
+    pytest.importorskip("tree_sitter_typescript")
+    from memtomem.chunking.javascript import JavaScriptChunker
+
+    ts_src = (
+        "function parse(input: string): number;\n\n"
+        "export function format(value: number): string;\n\n"
+        "declare function legacy(raw: unknown): void;\n\n"
+        "function parse(input: string | number): number {\n"
+        "  return Number(input);\n"
+        "}\n"
+    )
+    chunks = JavaScriptChunker().chunk_file(Path("overloads.ts"), ts_src)
+    assert len(chunks) == 4
+    assert [c.metadata.chunk_type for c in chunks] == [
+        ChunkType.JS_FUNCTION,
+        ChunkType.JS_FUNCTION,
+        ChunkType.JS_FUNCTION,
+        ChunkType.JS_FUNCTION,
+    ]
+    assert [c.metadata.heading_hierarchy for c in chunks] == [
+        ("overloads", "parse"),
+        ("overloads", "format"),
+        ("overloads", "legacy"),
+        ("overloads", "parse"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_update_chunk_line_ranges_repairs_malformed_persisted_overlap_columns(
+    tmp_path: Path,
+) -> None:
+    from memtomem.config import StorageConfig
+    from memtomem.storage.sqlite_backend import SqliteBackend
+
+    storage = SqliteBackend(StorageConfig(sqlite_path=tmp_path / "corrupt_overlap.db"), dimension=0)
+    await storage.initialize()
+    try:
+        chunk = Chunk(
+            content="def alpha() -> int:\n    return 1\n",
+            metadata=ChunkMetadata(
+                source_file=tmp_path / "alpha.py",
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+                start_line=1,
+                end_line=2,
+                language="python",
+            ),
+        )
+        await storage.upsert_chunks([chunk])
+        db = storage._get_db()
+        for bad_before, bad_after in (("bad", 0), (3.5, "oops"), (-7, -3), (b"raw", 1)):
+            db.execute(
+                "UPDATE chunks SET overlap_before=?, overlap_after=? WHERE id=?",
+                (bad_before, bad_after, str(chunk.id)),
+            )
+            db.commit()
+            repaired = await storage.update_chunk_line_ranges([chunk])
+            assert repaired == 1
+            row = db.execute(
+                "SELECT overlap_before, overlap_after FROM chunks WHERE id=?",
+                (str(chunk.id),),
+            ).fetchone()
+            assert row == (0, 0)
+        assert await storage.update_chunk_line_ranges([chunk]) == 0
+    finally:
+        await storage.close()
+
+
+def test_js_standalone_leading_intervening_and_trailing_comments_preserved() -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    from memtomem.chunking.javascript import JavaScriptChunker
+
+    chunker = JavaScriptChunker()
+
+    # 1) Statement-only file with standalone leading and trailing comments
+    boot_src = (
+        "// important initialization rationale\n\n"
+        'import "./bootstrap";\n\n'
+        "// deployment constraint\n"
+    )
+    boot_chunks = chunker.chunk_file(Path("entry.js"), boot_src)
+    joined_boot = "\n".join(c.content for c in boot_chunks)
+    assert "// important initialization rationale" in joined_boot
+    assert 'import "./bootstrap";' in joined_boot
+    assert "// deployment constraint" in joined_boot
+    assert all(c.metadata.chunk_type == ChunkType.CODE_BLOCK for c in boot_chunks)
+
+    # 2) Leading, intervening, and trailing standalone comments around named declarations
+    mod_src = (
+        "// module license header\n\n"
+        "// attached doc for alpha\n"
+        "function alpha() {\n  return 1;\n}\n\n"
+        "// intervening section rationale\n\n"
+        "function beta() {\n  return 2;\n}\n\n"
+        "// trailing footer note\n"
+    )
+    mod_chunks = chunker.chunk_file(Path("mod.js"), mod_src)
+    assert [
+        (
+            c.metadata.heading_hierarchy,
+            c.metadata.chunk_type,
+            c.metadata.start_line,
+            c.metadata.end_line,
+        )
+        for c in mod_chunks
+    ] == [
+        (("mod",), ChunkType.CODE_BLOCK, 1, 1),
+        (("mod", "alpha"), ChunkType.JS_FUNCTION, 3, 6),
+        (("mod",), ChunkType.CODE_BLOCK, 8, 8),
+        (("mod", "beta"), ChunkType.JS_FUNCTION, 10, 12),
+        (("mod",), ChunkType.CODE_BLOCK, 14, 14),
+    ]
+    assert "// attached doc for alpha" in mod_chunks[1].content
+
+
+def test_bounded_js_multi_declarator_arrow_functions_classify_in_linear_work(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    from memtomem.chunking import code_ast as _code_ast_mod
+
+    lexical_decl_calls = 0
+    orig_uncached = _code_ast_mod._classify_js_declaration_uncached
+
+    def _counting_uncached(node: object) -> tuple[str | None, ChunkType, object | None]:
+        nonlocal lexical_decl_calls
+        if getattr(node, "type", None) == "lexical_declaration":
+            lexical_decl_calls += 1
+        return orig_uncached(node)
+
+    unwrap_calls = 0
+    orig_unwrap_callable = _code_ast_mod._unwrap_js_callable_value
+
+    def _counting_unwrap(node: object | None) -> object | None:
+        nonlocal unwrap_calls
+        unwrap_calls += 1
+        return orig_unwrap_callable(node)
+
+    monkeypatch.setattr(_code_ast_mod, "_classify_js_declaration_uncached", _counting_uncached)
+    monkeypatch.setattr(_code_ast_mod, "_unwrap_js_callable_value", _counting_unwrap)
+
+    n_decls = 600
+    decls = ", ".join(f"fn_{idx} = () => {idx}" for idx in range(n_decls))
+    src = f"const {decls};\n"
+    symbols, _ = _javascript_structure(tmp_path / "many_arrows.js", src)
+    assert len(symbols) == 1
+    assert symbols[0].name == "fn_0"
+    assert symbols[0].kind == "function"
+    # The enclosing lexical_declaration is classified once (not 601 times) and
+    # total callable unwrap work is linear (2 * N == 1,200, never N^2 == 360,000).
+    assert lexical_decl_calls == 1
+    assert unwrap_calls <= 2 * n_decls + 5
+
+
+@pytest.mark.asyncio
+async def test_js_class_expression_shared_closing_brace_before_newline_semicolon_refuses_delete(
+    bm25_only_components,
+    byte_bounded_config: IndexingConfig,
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+    from helpers import StubCtx
+    from memtomem.chunking.javascript import JavaScriptChunker
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools import memory_crud
+
+    # 1) Parenthesized and unparenthesized class expressions both classify as CODE_CLASS
+    # across unbounded and bounded chunkers without emitting duplicate inner symbols.
+    for cls_src, expected_h in (
+        ("const C = class {\n  run() { return 1; }\n};\n", ("expr", "C")),
+        ("const C = (class {\n  run() { return 1; }\n});\n", ("expr", "C")),
+        ("export default (class {\n  run() { return 1; }\n});\n", ("expr",)),
+    ):
+        p = tmp_path / "expr.ts"
+        unbounded = JavaScriptChunker().chunk_file(p, cls_src)
+        bounded = chunk_code(p, cls_src, byte_bounded_config)
+        assert len(unbounded) == 1
+        assert len(bounded) == 1
+        assert unbounded[0].metadata.chunk_type == ChunkType.CODE_CLASS
+        assert bounded[0].metadata.chunk_type == ChunkType.CODE_CLASS
+        assert unbounded[0].metadata.heading_hierarchy == expected_h
+
+    # 2) Oversized ``const C = class { ... last() {} }\n;\n`` marks ``last`` read-only
+    # even though ``raw_outer_end`` lands on the following ``;`` line, refusing mem_delete.
+    comp, directory = bm25_only_components
+    comp.config.indexing.supported_extensions = frozenset({".js"})
+    comp.config.indexing.min_chunk_tokens = 0
+    comp.config.indexing.target_chunk_tokens = 30
+    comp.config.indexing.max_chunk_tokens = 60
+    comp.index_engine = IndexEngine(comp.storage, comp.embedder, comp.config.indexing)
+
+    pad = "\n".join(f"    const step_{idx} = {idx};" for idx in range(25))
+    cls_expr_js = (
+        "const C = class {\n"
+        "  first() {\n"
+        f"{pad}\n"
+        "    return 1;\n"
+        "  }\n"
+        "  last() { return 2; } }\n"
+        ";\n"
+    )
+    js_file = directory / "cls_expr.js"
+    js_file.write_text(cls_expr_js, encoding="utf-8")
+    assert not (await comp.index_engine.index_file(js_file)).errors
+
+    stored = await comp.storage.list_chunks_by_source(js_file, limit=None)
+    last_chunks = [c for c in stored if c.metadata.heading_hierarchy == ("cls_expr", "C", "last")]
+    assert len(last_chunks) == 1
+    assert last_chunks[0].metadata.source_read_only is True
+    assert last_chunks[0].metadata.source_span_hash is None
+
+    ctx = StubCtx(AppContext.from_components(comp))
+    delete_out = await memory_crud.mem_delete(chunk_id=str(last_chunks[0].id), ctx=ctx)
+    assert "read_only" in delete_out or "read-only" in delete_out
+    assert js_file.read_text(encoding="utf-8") == cls_expr_js

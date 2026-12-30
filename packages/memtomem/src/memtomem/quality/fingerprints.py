@@ -245,13 +245,14 @@ def _corpus_tuple(row: Sequence[Any]) -> list[Any]:
         project_root,
         *extra,
     ) = row
-    from memtomem.storage.sqlite_helpers import sqlite_ascii_nocase
+    from memtomem.storage.sqlite_helpers import (
+        coerce_nonneg_int_overlap,
+        sqlite_ascii_nocase,
+    )
 
     def _norm_overlap(raw: Any) -> int:
-        # Mirrors ``sqlite_search_ops._strip_row_overlap``: non-int, bool, and
-        # non-positive values strip 0 overlap bytes and normalize to 0 without
-        # raising on malformed stored text.
-        return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 0
+        val, _ = coerce_nonneg_int_overlap(raw)
+        return val
 
     def _encode_end_line(raw: Any) -> int | str:
         if raw is None:

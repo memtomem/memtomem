@@ -2332,6 +2332,14 @@ class SqliteBackend(
                         for c, _ in to_update
                     ],
                 )
+                # ``clear_source_stem_cf_on_source_update`` clears ``source_stem_cf``
+                # whenever ``source_file`` changes while ``NEW.source_stem_cf`` equals
+                # ``OLD.source_stem_cf`` (same-filename directory move). Restore it in
+                # a statement that does not touch ``source_file``.
+                db.executemany(
+                    "UPDATE chunks SET source_stem_cf=? WHERE id=? AND source_stem_cf IS NULL",
+                    [(norm_stems[c.metadata.source_file], str(c.id)) for c, _ in to_update],
+                )
                 db.executemany(
                     "UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?",
                     [
@@ -2543,6 +2551,12 @@ class SqliteBackend(
                         id_batch,
                     ).fetchall()
                 )
+            from memtomem.storage.sqlite_helpers import coerce_nonneg_int_overlap
+
+            def _overlap_differs(raw: object, expected: int) -> bool:
+                val, ok = coerce_nonneg_int_overlap(raw)
+                return (not ok) or (raw is None) or (val != expected)
+
             changed = [
                 (chunk_by_id[row[0]], row[1])
                 for row in rows
@@ -2550,12 +2564,14 @@ class SqliteBackend(
                     row[2] != chunk_by_id[row[0]].metadata.start_line
                     or row[3] != chunk_by_id[row[0]].metadata.end_line
                     or row[4] != chunk_by_id[row[0]].metadata.source_span_hash
+                    or row[5] not in (0, 1)
                     or bool(row[5]) != chunk_by_id[row[0]].metadata.source_read_only
                     or row[6] != str(chunk_by_id[row[0]].metadata.chunk_type)
                     or row[7] != chunk_by_id[row[0]].metadata.language
+                    or (row[8] is not None and not isinstance(row[8], str))
                     or (row[8] or "") != chunk_by_id[row[0]].metadata.open_code_fence
-                    or int(row[9] or 0) != chunk_by_id[row[0]].metadata.overlap_before
-                    or int(row[10] or 0) != chunk_by_id[row[0]].metadata.overlap_after
+                    or _overlap_differs(row[9], chunk_by_id[row[0]].metadata.overlap_before)
+                    or _overlap_differs(row[10], chunk_by_id[row[0]].metadata.overlap_after)
                 )
             ]
             if not changed:
@@ -3291,16 +3307,19 @@ class SqliteBackend(
 
             stamp = utc_stamp(datetime.now(timezone.utc))
             db.execute(
-                "UPDATE chunks SET source_file=?, source_stem_cf=?, scope=?, project_root=?, "
+                "UPDATE chunks SET source_file=?, scope=?, project_root=?, "
                 "updated_at=? WHERE source_file=?",
                 (
                     new_norm,
-                    cited_source_stem_key(new_norm),
                     new_scope,
                     project_root,
                     stamp,
                     old_norm,
                 ),
+            )
+            db.execute(
+                "UPDATE chunks SET source_stem_cf=? WHERE source_file=?",
+                (cited_source_stem_key(new_norm), new_norm),
             )
             # Batched (#2265): ``rowids`` is the file's whole row set. The
             # extra ``new_norm`` parameter rides along in each batch, so the
@@ -3397,16 +3416,19 @@ class SqliteBackend(
         from memtomem.storage.sqlite_helpers import cited_source_stem_key
 
         db.execute(
-            "UPDATE chunks SET source_file=?, source_stem_cf=?, scope=?, project_root=?, updated_at=? "
+            "UPDATE chunks SET source_file=?, scope=?, project_root=?, updated_at=? "
             "WHERE source_file=?",
             (
                 new_summary,
-                cited_source_stem_key(new_summary),
                 new_scope,
                 project_root,
                 stamp,
                 old_summary,
             ),
+        )
+        db.execute(
+            "UPDATE chunks SET source_stem_cf=? WHERE source_file=?",
+            (cited_source_stem_key(new_summary), new_summary),
         )
         for rowid_batch in _param_batches([row[0] for row in rows]):
             db.execute(

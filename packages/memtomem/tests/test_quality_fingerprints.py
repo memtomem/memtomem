@@ -546,6 +546,63 @@ class TestStorageReadHelpers:
         assert after_fps["index"] != before_fps["index"]
         assert after_fps["corpus"] == before_fps["corpus"]
 
+    async def test_same_filename_directory_move_preserves_source_stem_cf_and_fingerprint(
+        self, tmp_path
+    ):
+        from memtomem.config import StorageConfig
+        from memtomem.models import Chunk, ChunkMetadata, ChunkType
+        from memtomem.storage import legacy_source_keys
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        db_path = tmp_path / "move.db"
+        storage = SqliteBackend(StorageConfig(sqlite_path=db_path), dimension=0)
+        await storage.initialize()
+        try:
+            src_a = tmp_path / "a" / "plan.md"
+            src_b = tmp_path / "b" / "plan.md"
+            src_c = tmp_path / "c" / "plan.md"
+            chunk = Chunk(
+                content="Quarterly migration roadmap",
+                metadata=ChunkMetadata(
+                    source_file=src_a,
+                    chunk_type=ChunkType.MARKDOWN_SECTION,
+                ),
+            )
+            await storage.upsert_chunks([chunk])
+            moved = await storage.update_chunks_scope_for_source(
+                src_a, src_b, "project_shared", str(tmp_path)
+            )
+            assert moved == 1
+            db = storage._get_db()
+            assert db.execute("SELECT source_stem_cf FROM chunks").fetchall() == [("plan",)]
+
+            # Also verify legacy_source_keys._move on a same-filename directory move
+            legacy_source_keys._move(db, str(src_b.resolve()), str(src_c.resolve()))
+            db.commit()
+            assert db.execute("SELECT source_stem_cf FROM chunks").fetchall() == [("plan",)]
+
+            fp_before_reopen = index_fingerprint(
+                storage.read_corpus_fingerprint_rows(),
+                storage.read_vector_fingerprint_rows(),
+                storage.read_fts_fingerprint_rows(),
+                _EMB,
+            )
+        finally:
+            await storage.close()
+
+        reopened = SqliteBackend(StorageConfig(sqlite_path=db_path), dimension=0)
+        await reopened.initialize()
+        try:
+            fp_after_reopen = index_fingerprint(
+                reopened.read_corpus_fingerprint_rows(),
+                reopened.read_vector_fingerprint_rows(),
+                reopened.read_fts_fingerprint_rows(),
+                _EMB,
+            )
+            assert fp_after_reopen == fp_before_reopen
+        finally:
+            await reopened.close()
+
 
 class TestEntityRowsFingerprint:
     """Entity rows are a ranking input only when the Stage-7b boost is on."""

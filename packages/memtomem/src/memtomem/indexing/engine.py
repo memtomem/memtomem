@@ -5068,7 +5068,9 @@ def _has_merged_code_symbols(chunk: Chunk) -> bool:
     ctx = chunk.metadata.retrieval_context
     if not ctx:
         return False
-    return any(line.strip().startswith("Symbols:") for line in ctx.splitlines())
+    from memtomem.chunking.base import split_source_lines
+
+    return any(line.strip().startswith("Symbols:") for line in split_source_lines(ctx))
 
 
 def _code_symbol_parent_scope(chunk: Chunk) -> tuple[str, ...]:
@@ -5331,6 +5333,8 @@ def _merge_code_retrieval_context(
     ):
         return "", ()
 
+    from memtomem.chunking.base import split_source_lines
+
     breadcrumb = " > ".join(hierarchy)
     lines: list[str] = [breadcrumb] if breadcrumb else []
     symbols: list[str] = []
@@ -5344,7 +5348,7 @@ def _merge_code_retrieval_context(
         if not raw_ctx or not raw_ctx.strip():
             continue
         has_structured = bool(cur_symbols if idx_ctx == 0 else nxt_symbols)
-        for raw_line in raw_ctx.strip().splitlines():
+        for raw_line in split_source_lines(raw_ctx.strip()):
             stripped = raw_line.strip()
             if not stripped or stripped == breadcrumb:
                 continue
@@ -5386,6 +5390,7 @@ def _merge_non_code_retrieval_context(
     if not cur_ctx and not nxt_ctx:
         return ""
 
+    from memtomem.chunking.base import split_source_lines
     from memtomem.chunking.markdown import (
         build_markdown_fence_retrieval_context,
         is_markdown_fence_cue_line,
@@ -5402,7 +5407,7 @@ def _merge_non_code_retrieval_context(
     for raw_ctx in (cur_ctx, nxt_ctx):
         if not raw_ctx:
             continue
-        for raw_line in raw_ctx.splitlines():
+        for raw_line in split_source_lines(raw_ctx):
             stripped = raw_line.strip()
             if not stripped or stripped in old_breadcrumbs:
                 continue
@@ -5440,7 +5445,7 @@ def _merge_non_code_retrieval_context(
     breadcrumb = " > ".join(hierarchy)
     lines: list[str] = []
     if fence_ctx:
-        lines.extend(fence_ctx.splitlines())
+        lines.extend(split_source_lines(fence_ctx))
     elif breadcrumb:
         lines.append(breadcrumb)
     for line in custom_lines:

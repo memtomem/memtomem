@@ -67,7 +67,7 @@ async def mem_ask(
             search across projects.
         chunk_type: Filter by chunk types or aliases (``code``, ``doc``,
             ``class``, ``function``).
-        language: Filter by programming/natural languages or extensions
+        language: Filter by code languages or extensions
             (``python``, ``.ts``, ``rust``, ``code``).
     """
     if not question.strip():

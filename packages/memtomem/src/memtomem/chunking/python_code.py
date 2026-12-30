@@ -14,6 +14,7 @@ from memtomem.chunking.code_ast import (
     estimate_code_tokens,
     extract_python_stdlib_items,
     finalize_python_ast_items,
+    mark_shared_physical_lines_read_only,
 )
 from memtomem.chunking.code_languages import PYTHON_EXTENSIONS
 from memtomem.chunking.generic_code import GenericCodeChunker
@@ -264,13 +265,7 @@ class PythonChunker:
                 last_emitted_line = max(last_emitted_line, item.end_line)
 
         flush_statements()
-        if shared_physical_lines:
-            for chunk in chunks:
-                if any(
-                    chunk.metadata.start_line <= ln <= chunk.metadata.end_line
-                    for ln in shared_physical_lines
-                ):
-                    chunk.metadata = dataclass_replace(chunk.metadata, source_read_only=True)
+        mark_shared_physical_lines_read_only(chunks, shared_physical_lines)
         return chunks if chunks else self._code_block_fallback(file_path, content)
 
     def _subdivide_class(

@@ -3684,7 +3684,233 @@ class TestTokenizerIndependentResumableSubtokenMigration:
             assert await backend.bm25_search("missing.py", top_k=5) == []
             assert await backend.bm25_search("missing.py:12", top_k=5) == []
             assert await backend.bm25_search("missing.py::SomeClass", top_k=5) == []
-            assert await backend.bm25_search("missing.py octopus", top_k=5) == []
+            assert await backend.bm25_search("missing.py unknownword", top_k=5) == []
+            # Unmatched citation is stripped before stem fallback: ``missing.py.md`` still
+            # does not leak, while the remaining plain word ``octopus`` preserves stem match.
+            mixed_stem = await backend.bm25_search("missing.py octopus", top_k=5)
+            assert [r.chunk.id for r in mixed_stem] == [stem_only.id]
+
+            # Dotted abbreviations (a.m., p.m., D.C., U.S.C.) and tech names (Node.js, vue.js)
+            # preserve filename-stem fallback on ordinary prose queries.
+            standup = _make_chunk(
+                tmp_path / "notes" / "standup.md",
+                "Daily team sync agenda",
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+            )
+            budget = _make_chunk(
+                tmp_path / "notes" / "budget.md",
+                "Quarterly infrastructure allocation",
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+            )
+            onboarding = _make_chunk(
+                tmp_path / "notes" / "onboarding.md",
+                "First-week checklist for new engineers",
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+            )
+            await backend.upsert_chunks([standup, budget, onboarding])
+            assert parse_query_citations("standup 9 a.m.").paths == ()
+            assert parse_query_citations("Washington D.C. budget").paths == ()
+            assert parse_query_citations("18 U.S.C. 1001").paths == ()
+            assert parse_query_citations("fix x.c.").paths == ("x.c",)
+            assert parse_query_citations("review a.h.").paths == ("a.h",)
+            assert [r.chunk.id for r in await backend.bm25_search("standup 9 a.m.", top_k=5)] == [
+                standup.id
+            ]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("Washington D.C. budget", top_k=5)
+            ] == [budget.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("Node.js onboarding", top_k=5)
+            ] == [onboarding.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("onboarding vue.js", top_k=5)
+            ] == [onboarding.id]
+
+            # Short single-letter filenames followed by sentence punctuation still resolve,
+            # and storing x/node.js alongside onboarding.md preserves onboarding.md in top_k.
+            xc_chunk = _make_chunk(
+                tmp_path / "src" / "x.c",
+                "int compute_offset(void) { return 0; }",
+                chunk_type=ChunkType.CODE_FUNCTION,
+            )
+            ah_chunk = _make_chunk(
+                tmp_path / "include" / "a.h",
+                "#define HEADER_GUARD 1",
+                chunk_type=ChunkType.CODE_BLOCK,
+            )
+            nodejs_chunk = _make_chunk(
+                tmp_path / "x" / "node.js",
+                "module.exports = function shim() {};",
+                chunk_type=ChunkType.JS_FUNCTION,
+            )
+            await backend.upsert_chunks([xc_chunk, ah_chunk, nodejs_chunk])
+
+            assert [r.chunk.id for r in await backend.bm25_search("fix x.c.", top_k=5)] == [
+                xc_chunk.id
+            ]
+            assert [r.chunk.id for r in await backend.bm25_search("review a.h.", top_k=5)] == [
+                ah_chunk.id
+            ]
+            # Caseless bare-filename "Node.js onboarding" ranks stem-matched onboarding.md #1
+            assert [
+                r.chunk.id for r in await backend.bm25_search("Node.js onboarding", top_k=5)
+            ] == [onboarding.id, nodejs_chunk.id]
+            # Explicit exact-case / subpath citations interleave cited file + stem-matched note
+            assert [
+                r.chunk.id for r in await backend.bm25_search("node.js onboarding", top_k=5)
+            ] == [nodejs_chunk.id, onboarding.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("x/node.js onboarding", top_k=5)
+            ] == [nodejs_chunk.id, onboarding.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("vue.js onboarding", top_k=5)
+            ] == [onboarding.id]
+
+            # Once a tier-1 citation resolves, stem fallback requires whole-word stem matches
+            # so "fix x/node.js" / "where x/node.js" do not pull in fixture.md / whereabouts.md.
+            fixture_note = _make_chunk(
+                tmp_path / "notes" / "fixture.md",
+                "Test harness setup details",
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+            )
+            whereabouts_note = _make_chunk(
+                tmp_path / "notes" / "whereabouts.md",
+                "Asset inventory tracking sheet",
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+            )
+            await backend.upsert_chunks([fixture_note, whereabouts_note])
+            assert [r.chunk.id for r in await backend.bm25_search("fix x/node.js", top_k=5)] == [
+                nodejs_chunk.id
+            ]
+            assert [r.chunk.id for r in await backend.bm25_search("where x/node.js", top_k=5)] == [
+                nodejs_chunk.id
+            ]
+            assert [r.chunk.id for r in await backend.bm25_search("fix x/node.js:1", top_k=5)] == [
+                nodejs_chunk.id
+            ]
+            # Tier-2 caseless bare citations also require whole-word stem matches so
+            # "fix Node.js" / "where Node.js" never rank fixture.md / whereabouts.md above node.js.
+            assert [r.chunk.id for r in await backend.bm25_search("fix Node.js", top_k=5)] == [
+                nodejs_chunk.id
+            ]
+            assert [r.chunk.id for r in await backend.bm25_search("where Node.js", top_k=5)] == [
+                nodejs_chunk.id
+            ]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("fix Node.js onboarding", top_k=5)
+            ] == [onboarding.id, nodejs_chunk.id]
+            # Unresolved citations also use whole-word stem matching and drop
+            # standalone intent/function words so neither prefix stems (fixture.md)
+            # nor hyphenated stems (fix-log.md, how-to-deploy.md) leak into results.
+            fix_log_note = _make_chunk(
+                tmp_path / "notes" / "fix-log.md",
+                "Incident chronology entries",
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+            )
+            how_to_deploy_note = _make_chunk(
+                tmp_path / "notes" / "how-to-deploy.md",
+                "Staging release checklist",
+                chunk_type=ChunkType.MARKDOWN_SECTION,
+            )
+            pipeline_py = _make_chunk(
+                tmp_path / "search" / "pipeline.py",
+                "def execute_pipeline() -> None:\n    return None\n",
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+            )
+            await backend.upsert_chunks([fix_log_note, how_to_deploy_note, pipeline_py])
+            assert await backend.bm25_search("fix missing.py", top_k=5) == []
+            assert await backend.bm25_search("where missing.py", top_k=5) == []
+            assert await backend.bm25_search("how does missing.py work", top_k=5) == []
+            assert [
+                r.chunk.id for r in await backend.bm25_search("fix search/pipeline.py", top_k=5)
+            ] == [pipeline_py.id]
+            assert [
+                r.chunk.id
+                for r in await backend.bm25_search(
+                    "how does search/pipeline.py work",
+                    top_k=5,
+                )
+            ] == [pipeline_py.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("fix Node.js onboarding", top_k=5)
+            ] == [onboarding.id, nodejs_chunk.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("missing.py fix-log", top_k=5)
+            ] == [fix_log_note.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("missing.py octopus", top_k=5)
+            ] == [stem_only.id]
+
+            # Lowercase "b.c." and "d.c." remain valid C filename citations while
+            # uppercase "D.C." and "B.C." stay filtered out as prose abbreviations.
+            dc_chunk = _make_chunk(
+                tmp_path / "src" / "d.c",
+                "int dispatch_table(void) { return 4; }",
+                chunk_type=ChunkType.CODE_FUNCTION,
+            )
+            bc_chunk = _make_chunk(
+                tmp_path / "src" / "b.c",
+                "int buffer_clear(void) { return 0; }",
+                chunk_type=ChunkType.CODE_FUNCTION,
+            )
+            await backend.upsert_chunks([dc_chunk, bc_chunk])
+            assert parse_query_citations("review d.c.").paths == ("d.c",)
+            assert parse_query_citations("fix b.c.").paths == ("b.c",)
+            assert parse_query_citations("Washington D.C. budget").paths == ()
+            assert parse_query_citations("500 B.C. archive").paths == ()
+            assert [r.chunk.id for r in await backend.bm25_search("review d.c.", top_k=5)] == [
+                dc_chunk.id
+            ]
+            assert [r.chunk.id for r in await backend.bm25_search("fix b.c.", top_k=5)] == [
+                bc_chunk.id
+            ]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("Washington D.C. budget", top_k=5)
+            ] == [budget.id]
+
+            # Importing sqlite_helpers under a non-15.1.0 Unicode version defers the
+            # codepoint scan and regex compilation until citation parsing actually runs.
+            import importlib
+            import unicodedata as _unicodedata
+            from memtomem.storage import sqlite_helpers as _sh_mod
+
+            scan_calls = 0
+            orig_gen = _sh_mod._generate_unicode_combining_mark_ranges
+
+            def _counting_gen() -> str:
+                nonlocal scan_calls
+                scan_calls += 1
+                return orig_gen()
+
+            saved_version = _unicodedata.unidata_version
+            try:
+                _sh_mod._resolve_unicode_combining_marks.cache_clear()
+                _unicodedata.unidata_version = "99.0.0-synthetic"  # type: ignore[misc]
+                reloaded = importlib.reload(_sh_mod)
+                assert reloaded._citation_regexes_ready is False
+                reloaded._generate_unicode_combining_mark_ranges = _counting_gen  # type: ignore[assignment]
+                reloaded._resolve_unicode_combining_marks.cache_clear()
+                assert reloaded.norm_path(tmp_path / "x.py").endswith("x.py")
+                assert scan_calls == 0
+                assert reloaded.parse_query_citations("check src/a.py:10").paths == ("src/a.py",)
+                assert scan_calls == 1
+                assert reloaded._citation_regexes_ready is True
+            finally:
+                _unicodedata.unidata_version = saved_version  # type: ignore[misc]
+                _sh_mod._resolve_unicode_combining_marks.cache_clear()
+                importlib.reload(_sh_mod)
+
+            # Pinned citations (:line, #L, ::Symbol) still run whole-word stem fallback
+            # for unmatched remaining terms so onboarding.md is preserved alongside x/node.js.
+            assert [
+                r.chunk.id for r in await backend.bm25_search("x/node.js:1 onboarding", top_k=5)
+            ] == [nodejs_chunk.id, onboarding.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("x/node.js#L1 onboarding", top_k=5)
+            ] == [nodejs_chunk.id, onboarding.id]
+            assert [
+                r.chunk.id for r in await backend.bm25_search("x/node.js::shim onboarding", top_k=5)
+            ] == [nodejs_chunk.id, onboarding.id]
 
             # Non-citation queries retain legacy {source_file} stem fallback, and
             # citing the real double-extension filename matches cleanly.
@@ -6366,5 +6592,410 @@ class TestTokenizerIndependentResumableSubtokenMigration:
                 assert hits[0].chunk.id == spaced_l10_target.id, e2e_q
                 assert hits[1].chunk.id == timeout_note.id, e2e_q
                 assert bare_l10_decoy.id != hits[0].chunk.id, e2e_q
+        finally:
+            await backend.close()
+
+    @pytest.mark.asyncio
+    async def test_multi_file_caseless_topical_citation_reserves_slot_per_cited_file(
+        self, tmp_path: Path
+    ) -> None:
+        backend = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "multi_caseless_topical.db"),
+            dimension=0,
+            fts_tokenizer="unicode61",
+        )
+        await backend.initialize()
+        try:
+            alpha = _make_chunk(
+                tmp_path / "src" / "alpha.py",
+                "def first_step() -> int:\n    return 1\n",
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+            )
+            beta = _make_chunk(
+                tmp_path / "src" / "beta.py",
+                "def second_step() -> int:\n    return 2\n",
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+            )
+            notes = [
+                _make_chunk(
+                    tmp_path / "notes" / f"mig_{idx}.md",
+                    f"Database migration checklist phase {idx} migration guidance",
+                    chunk_type=ChunkType.MARKDOWN_SECTION,
+                )
+                for idx in range(4)
+            ]
+            await backend.upsert_chunks([alpha, beta, *notes])
+
+            hits = await backend.bm25_search("Alpha.py Beta.py migration", top_k=5)
+            hit_ids = [r.chunk.id for r in hits]
+            note_ids = {n.id for n in notes}
+            assert len(hit_ids) == 5
+            assert set(hit_ids[:3]).issubset(note_ids)
+            assert hit_ids[3:] == [alpha.id, beta.id]
+            scores = [r.score for r in hits]
+            assert all(scores[i] > scores[i + 1] for i in range(len(scores) - 1))
+
+            # When one cited file also appears in content_rows via OR matching,
+            # its slot is not double-reserved and all top_k slots remain filled.
+            gamma = _make_chunk(
+                tmp_path / "src" / "gamma.py",
+                "def gamma_entry() -> str:\n    return 'gamma gamma gamma'\n",
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+            )
+            await backend.upsert_chunks([gamma])
+            hits_with_overlap = await backend.bm25_search("Gamma.py Beta.py migration", top_k=5)
+            overlap_ids = [r.chunk.id for r in hits_with_overlap]
+            assert len(overlap_ids) == 5
+            assert gamma.id in overlap_ids
+            assert beta.id in overlap_ids
+
+            # Non-head chunk representation: when group A has multiple chunks [A1, A2, A3]
+            # and content_rows already includes A3, group A's head A1 must NOT steal the
+            # reserved slot belonging to unrepresented group B=[B1].
+            from memtomem.storage.sqlite_search_ops import _combine_cited_legs
+
+            unit_a1, unit_a2, unit_a3 = ("A1", -1.0), ("A2", -0.9), ("A3", -0.8)
+            unit_b1 = ("B1", -0.95)
+            unit_notes = [(f"N{idx}", -5.0 + idx * 0.5) for idx in range(4)]
+            for lim in (2, 3, 4, 5):
+                combined = _combine_cited_legs(
+                    [unit_a1, unit_b1, unit_a2, unit_a3],
+                    [unit_a3, *unit_notes],
+                    id_pos=0,
+                    limit=lim,
+                    content_first=True,
+                    reserved_file_groups=[[unit_a1, unit_a2, unit_a3], [unit_b1]],
+                )
+                combined_ids = [row[0] for row in combined]
+                assert len(combined_ids) == lim
+                assert "A3" in combined_ids
+                assert "B1" in combined_ids
+
+            # End-to-end reproduction: node.js has 3 chunks (its 3rd chunk mentions
+            # "node js and vue js"), vue.js has 1 chunk, and 8 notes cite both.
+            node_c1 = _make_chunk(
+                tmp_path / "pkg" / "node.js",
+                "function bootRuntime() { return 1; }",
+                chunk_type=ChunkType.JS_FUNCTION,
+                start_line=1,
+                end_line=3,
+            )
+            node_c2 = _make_chunk(
+                tmp_path / "pkg" / "node.js",
+                "function drainQueue() { return 2; }",
+                chunk_type=ChunkType.JS_FUNCTION,
+                start_line=4,
+                end_line=6,
+            )
+            node_c3 = _make_chunk(
+                tmp_path / "pkg" / "node.js",
+                "function bridgeAdapters() { return 'node js and vue js'; }",
+                chunk_type=ChunkType.JS_FUNCTION,
+                start_line=7,
+                end_line=9,
+            )
+            vue_c1 = _make_chunk(
+                tmp_path / "pkg" / "vue.js",
+                "function mountComponent() { return 3; }",
+                chunk_type=ChunkType.JS_FUNCTION,
+            )
+            leak_notes = [
+                _make_chunk(
+                    tmp_path / "notes" / f"leak_{idx}.md",
+                    f"Investigating Node.js and Vue.js memory leak report {idx}",
+                    chunk_type=ChunkType.MARKDOWN_SECTION,
+                )
+                for idx in range(8)
+            ]
+            await backend.upsert_chunks([node_c1, node_c2, node_c3, vue_c1, *leak_notes])
+            nv_hits = await backend.bm25_search("Node.js Vue.js leak", top_k=10)
+            nv_ids = [r.chunk.id for r in nv_hits]
+            assert len(nv_ids) == 10
+            assert vue_c1.id in nv_ids
+            assert any(cid in nv_ids for cid in (node_c1.id, node_c2.id, node_c3.id))
+        finally:
+            await backend.close()
+
+    @pytest.mark.asyncio
+    async def test_symbol_pin_finds_definition_past_2048_underscore_and_caller_siblings(
+        self, tmp_path: Path
+    ) -> None:
+        backend = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "many_sym_siblings.db"),
+            dimension=0,
+            fts_tokenizer="unicode61",
+        )
+        await backend.initialize()
+        try:
+            store_path = tmp_path / "src" / "store.py"
+            underscore_siblings = [
+                _make_chunk(
+                    store_path,
+                    f"def get_item_{idx:04d}(): return {idx}\n",
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=idx * 2 + 1,
+                    end_line=idx * 2 + 2,
+                )
+                for idx in range(2100)
+            ]
+            caller_siblings = [
+                _make_chunk(
+                    store_path,
+                    f"def caller_{idx:04d}(s): return s.get({idx})\n",
+                    chunk_type=ChunkType.PYTHON_FUNCTION,
+                    start_line=5000 + idx * 2 + 1,
+                    end_line=5000 + idx * 2 + 2,
+                )
+                for idx in range(2100)
+            ]
+            long_body = "\n".join(
+                [
+                    "def get(self, key: str, default: object = None) -> object:",
+                    *[f"    step_{line_idx} = key.strip()" for line_idx in range(40)],
+                    "    return default if not key else step_0",
+                ]
+            )
+            def_get = _make_chunk(
+                store_path,
+                long_body,
+                chunk_type=ChunkType.PYTHON_FUNCTION,
+                start_line=20000,
+                end_line=20045,
+            )
+            await backend.upsert_chunks([*underscore_siblings, *caller_siblings, def_get])
+
+            sql_statements: list[str] = []
+            read_conn = backend._get_db()
+            read_conn.set_trace_callback(sql_statements.append)
+            try:
+                hits = await backend.bm25_search("store.py::get", top_k=5)
+            finally:
+                read_conn.set_trace_callback(None)
+
+            assert len(hits) == 5
+            assert hits[0].chunk.id == def_get.id
+            scores = [r.score for r in hits]
+            assert all(scores[i] > scores[i + 1] for i in range(len(scores) - 1))
+            # Streaming fetchmany over a single sorted cursor runs at most 1 symbol
+            # FTS query (plus content leg probe), never 16 re-executed OFFSET pages.
+            fts_matches = [s for s in sql_statements if "chunks_fts MATCH" in s]
+            assert len(fts_matches) <= 3
+        finally:
+            await backend.close()
+
+    @pytest.mark.asyncio
+    async def test_go_receiver_java_method_and_non_period_abbrevs_in_citations(
+        self, tmp_path: Path
+    ) -> None:
+        # Known two-letter dotted abbreviations without a trailing period stay prose
+        c_am = parse_query_citations("meet at 5 a.m tomorrow")
+        assert c_am.paths == ()
+        assert c_am.remaining_query == "meet at 5 a.m tomorrow"
+        c_dc = parse_query_citations("Washington D.C, office")
+        assert c_dc.paths == ()
+        assert c_dc.remaining_query == "Washington D.C, office"
+        # Lowercase C filenames still parse cleanly with or without trailing punctuation
+        assert parse_query_citations("review d.c").paths == ("d.c",)
+        assert parse_query_citations("fix b.c").paths == ("b.c",)
+
+        backend = SqliteBackend(
+            StorageConfig(sqlite_path=tmp_path / "go_java_sym.db"),
+            dimension=0,
+            fts_tokenizer="unicode61",
+        )
+        await backend.initialize()
+        try:
+            go_path = tmp_path / "pkg" / "server.go"
+            go_callers = [
+                _make_chunk(
+                    go_path,
+                    f"func dispatch_{idx}(s *Server) {{ s.Handle(); s.Handle(); s.Handle() }}\n",
+                    chunk_type=ChunkType.CODE_FUNCTION,
+                    start_line=idx * 2 + 1,
+                    end_line=idx * 2 + 2,
+                )
+                for idx in range(5)
+            ]
+            go_def_body = "\n".join(
+                [
+                    "func (s *Server) Handle(w ResponseWriter, r *Request) {",
+                    *[f"    step_{i} := r.Header" for i in range(25)],
+                    "}",
+                ]
+            )
+            go_def = Chunk(
+                content=go_def_body,
+                metadata=ChunkMetadata(
+                    source_file=go_path,
+                    heading_hierarchy=("server", "Handle"),
+                    chunk_type=ChunkType.CODE_FUNCTION,
+                    start_line=100,
+                    end_line=130,
+                    language="go",
+                ),
+            )
+            go_raw_path = tmp_path / "raw" / "router.go"
+            go_raw_caller = _make_chunk(
+                go_raw_path,
+                "func main() { r.ServeHTTP(); r.ServeHTTP(); r.ServeHTTP() }\n",
+                chunk_type=ChunkType.CODE_BLOCK,
+                start_line=1,
+                end_line=2,
+            )
+            go_raw_def = _make_chunk(
+                go_raw_path,
+                "\n".join(
+                    [
+                        "func (r *Router) ServeHTTP(w ResponseWriter, req *Request) {",
+                        *[f"    v_{i} := req.Method" for i in range(20)],
+                        "}",
+                    ]
+                ),
+                chunk_type=ChunkType.CODE_BLOCK,
+                start_line=10,
+                end_line=35,
+            )
+
+            java_path = tmp_path / "src" / "Server.java"
+            java_callers = [
+                _make_chunk(
+                    java_path,
+                    f"void run_{idx}(Server s) {{ s.handle(); s.handle(); s.handle(); }}\n",
+                    chunk_type=ChunkType.CODE_FUNCTION,
+                    start_line=idx * 2 + 1,
+                    end_line=idx * 2 + 2,
+                )
+                for idx in range(5)
+            ]
+            java_def = _make_chunk(
+                java_path,
+                "\n".join(
+                    [
+                        "    @Override",
+                        "    public synchronized void handle(Request req) {",
+                        *[f"        int step_{i} = {i};" for i in range(25)],
+                        "    }",
+                    ]
+                ),
+                chunk_type=ChunkType.CODE_BLOCK,
+                start_line=100,
+                end_line=130,
+            )
+            await backend.upsert_chunks(
+                [*go_callers, go_def, go_raw_caller, go_raw_def, *java_callers, java_def]
+            )
+
+            go_hits = await backend.bm25_search("server.go::Handle", top_k=5)
+            assert go_hits[0].chunk.id == go_def.id
+
+            go_raw_hits = await backend.bm25_search("router.go::ServeHTTP", top_k=5)
+            assert go_raw_hits[0].chunk.id == go_raw_def.id
+
+            java_hits = await backend.bm25_search("Server.java::handle", top_k=5)
+            assert java_hits[0].chunk.id == java_def.id
+
+            # Subdivided Python class with inter-method attributes, oversized split
+            # Python function, and Java generic class with typed fields/methods and
+            # closing-brace fragment all rank the actual declaration chunk #1.
+            from memtomem.config import IndexingConfig
+            from memtomem.embedding.noop import NoopEmbedder
+            from memtomem.indexing.engine import IndexEngine
+
+            mod_py = tmp_path / "pkg" / "mod.py"
+            mod_py.parent.mkdir(parents=True, exist_ok=True)
+            methods_src = []
+            for m_idx in range(1, 6):
+                body_lines = "\n".join(f"        val_{m_idx}_{k} = {k}" for k in range(18))
+                methods_src.append(
+                    f"    def step_{m_idx}(self) -> int:\n{body_lines}\n        return {m_idx}\n"
+                )
+                if m_idx < 5:
+                    methods_src.append(f"    LIMIT{m_idx} = {m_idx}\n")
+            mod_py.write_text(
+                'class Engine:\n    """Core execution engine."""\n\n' + "\n".join(methods_src),
+                encoding="utf-8",
+            )
+            big_py = tmp_path / "pkg" / "big.py"
+            big_lines = [
+                "def process(items: list[int]) -> int:",
+                *[f"    acc_{k} = len(items) + {k}" for k in range(45)],
+                "    return acc_0",
+            ]
+            big_py.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+
+            sub_engine = IndexEngine(
+                backend,
+                NoopEmbedder(),
+                IndexingConfig(
+                    min_chunk_tokens=0,
+                    target_chunk_tokens=60,
+                    max_chunk_tokens=90,
+                ),
+            )
+            assert not (await sub_engine.index_file(mod_py, path_scope="explicit")).errors
+            assert not (await sub_engine.index_file(big_py, path_scope="explicit")).errors
+
+            engine_hits = await backend.bm25_search("mod.py::Engine", top_k=4)
+            assert len(engine_hits) >= 1
+            assert engine_hits[0].chunk.content.lstrip().startswith("class Engine:")
+
+            process_hits = await backend.bm25_search("big.py::process", top_k=3)
+            assert len(process_hits) >= 2
+            assert process_hits[0].chunk.content.lstrip().startswith("def process(")
+
+            node_java = tmp_path / "src" / "Node.java"
+            node_decl = Chunk(
+                content="\n".join(
+                    [
+                        "public class Node<T> {",
+                        *[f"    private int pad_{k} = {k};" for k in range(20)],
+                    ]
+                ),
+                metadata=ChunkMetadata(
+                    source_file=node_java,
+                    heading_hierarchy=("Node", "Node"),
+                    chunk_type=ChunkType.CODE_CLASS,
+                    start_line=1,
+                    end_line=21,
+                    language="java",
+                ),
+            )
+            node_field = Chunk(
+                content="    private Node<T> next;",
+                metadata=ChunkMetadata(
+                    source_file=node_java,
+                    heading_hierarchy=("Node", "Node"),
+                    chunk_type=ChunkType.CODE_CLASS,
+                    start_line=22,
+                    end_line=22,
+                    language="java",
+                ),
+            )
+            node_method = Chunk(
+                content="    public Node<T> prev() { return this.next; }",
+                metadata=ChunkMetadata(
+                    source_file=node_java,
+                    heading_hierarchy=("Node", "Node", "prev"),
+                    chunk_type=ChunkType.CODE_FUNCTION,
+                    start_line=23,
+                    end_line=23,
+                    language="java",
+                ),
+            )
+            node_close = Chunk(
+                content="}",
+                metadata=ChunkMetadata(
+                    source_file=node_java,
+                    heading_hierarchy=("Node", "Node"),
+                    chunk_type=ChunkType.CODE_CLASS,
+                    start_line=24,
+                    end_line=24,
+                    language="java",
+                ),
+            )
+            await backend.upsert_chunks([node_decl, node_field, node_method, node_close])
+
+            node_hits = await backend.bm25_search("Node.java::Node", top_k=4)
+            assert node_hits[0].chunk.id == node_decl.id
         finally:
             await backend.close()

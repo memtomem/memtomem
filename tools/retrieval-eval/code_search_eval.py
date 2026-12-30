@@ -49,6 +49,7 @@ class CodeEvalCase:
     forbidden_rel_paths: tuple[str, ...] = ()
     expect_zero_hits: bool = False
     require_both_code_and_note: bool = False
+    expected_citing_note_paths: tuple[str, ...] = ()
 
 
 EVAL_CASES: tuple[CodeEvalCase, ...] = (
@@ -102,6 +103,7 @@ EVAL_CASES: tuple[CodeEvalCase, ...] = (
         axis="axis3_compound_subtokens",
         query='"ChunkerRegistry.get"',
         expected_rel_paths=("src/registry_adapter.py",),
+        expected_content_substrings=("ChunkerRegistry.get",),
     ),
     CodeEvalCase(
         case_id="axis3_negative_bar_chunker",
@@ -133,6 +135,7 @@ EVAL_CASES: tuple[CodeEvalCase, ...] = (
         axis="axis4_path_citations",
         query="code_refs.py::CodeVerifier",
         expected_rel_paths=("src/tools/code_refs.py",),
+        expected_content_substrings=("class CodeVerifier",),
     ),
     # Note: ``src/research/pipeline.py`` is a pure path segment-boundary distractor
     # (its path ends with the character substring ``search/pipeline.py`` after ``re``)
@@ -146,6 +149,14 @@ EVAL_CASES: tuple[CodeEvalCase, ...] = (
         expected_rel_paths=("src/search/pipeline.py",),
         forbidden_rel_paths=("src/research/pipeline.py",),
         require_both_code_and_note=True,
+        expected_citing_note_paths=(
+            "notes/cite_pipeline_01.md",
+            "notes/cite_pipeline_02.md",
+            "notes/cite_pipeline_03.md",
+            "notes/cite_pipeline_04.md",
+            "notes/cite_pipeline_05.md",
+            "notes/cite_pipeline_06.md",
+        ),
     ),
     # Axis 5: Path + keyword mixed queries (in-file keyword + out-of-file intent verb)
     CodeEvalCase(
@@ -153,6 +164,7 @@ EVAL_CASES: tuple[CodeEvalCase, ...] = (
         axis="axis5_mixed_path_intent",
         query="run_adaptive_knn search/pipeline.py",
         expected_rel_paths=("src/search/pipeline.py",),
+        expected_content_substrings=("def run_adaptive_knn",),
         forbidden_rel_paths=("src/research/pipeline.py",),
     ),
     CodeEvalCase(
@@ -233,10 +245,13 @@ def _make_byte_tokenizer(dest: Path) -> Path:
 
 
 def _percentile(values: list[float], pct: float) -> float:
+    """Return the nearest-rank percentile (``ceil(pct * N)``) over *values*."""
     if not values:
         return 0.0
     ordered = sorted(values)
-    idx = min(len(ordered) - 1, max(0, int((len(ordered) - 1) * pct)))
+    if pct <= 0.0:
+        return ordered[0]
+    idx = min(len(ordered) - 1, max(0, math.ceil(pct * len(ordered)) - 1))
     return ordered[idx]
 
 
@@ -263,6 +278,20 @@ def _result_matches_case(result: Any, case: CodeEvalCase, corpus_root: Path) -> 
     return _chunk_matches_case(result.chunk, case, corpus_root)
 
 
+def _cutoff_gates(rels: Sequence[str], case: CodeEvalCase) -> tuple[bool, bool]:
+    """Return ``(forbidden_hit, gate_ok)`` evaluated strictly within *rels*."""
+    forbidden_hit = any(rel in case.forbidden_rel_paths for rel in rels)
+    note_gate_ok = True
+    if case.require_both_code_and_note:
+        if not case.expected_citing_note_paths:
+            raise ValueError(
+                f"eval case {case.case_id!r} sets require_both_code_and_note=True "
+                "without expected_citing_note_paths"
+            )
+        note_gate_ok = any(rel in case.expected_citing_note_paths for rel in rels)
+    return forbidden_hit, (not forbidden_hit) and note_gate_ok
+
+
 def score_eval_case(
     case: CodeEvalCase,
     results: Sequence[Any],
@@ -273,9 +302,10 @@ def score_eval_case(
     elapsed_ms: float = 0.0,
 ) -> dict[str, Any]:
     """Score one :class:`CodeEvalCase` against corpus ground-truth relevance counts."""
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1")
     top_slice = results[:top_k]
     top_rels = [_rel_path(r.chunk.metadata.source_file, corpus_root) for r in top_slice]
-    forbidden_hit = any(rel in case.forbidden_rel_paths for rel in top_rels)
 
     if case.expect_zero_hits:
         return {
@@ -293,26 +323,46 @@ def score_eval_case(
             f"positive eval case {case.case_id!r} matched 0 indexed chunks in {corpus_root}"
         )
 
-    gains_10 = [1.0 if _result_matches_case(r, case, corpus_root) else 0.0 for r in results[:10]]
-    hit_at_5 = any(gains_10[:top_k]) and not forbidden_hit
-    if case.require_both_code_and_note:
-        has_note = any(rel.startswith("notes/") for rel in top_rels)
-        hit_at_5 = hit_at_5 and has_note
+    forbidden_hit_k, gate_ok_k = _cutoff_gates(top_rels, case)
+    matched_ids_at_k = {r.chunk.id for r in top_slice if _result_matches_case(r, case, corpus_root)}
+    hit_at_k = 1.0 if (bool(matched_ids_at_k) and gate_ok_k) else 0.0
+    recall_at_k = (
+        round(min(1.0, len(matched_ids_at_k) / ideal_hits), 4)
+        if (matched_ids_at_k and gate_ok_k)
+        else 0.0
+    )
+
+    slice_10 = results[:10]
+    rels_10 = [_rel_path(r.chunk.metadata.source_file, corpus_root) for r in slice_10]
+    _forbidden_hit_10, gate_ok_10 = _cutoff_gates(rels_10, case)
+    seen_10: set[Any] = set()
+    gains_10: list[float] = []
+    for r in slice_10:
+        cid = r.chunk.id
+        if cid not in seen_10 and _result_matches_case(r, case, corpus_root):
+            seen_10.add(cid)
+            gains_10.append(1.0)
+        else:
+            gains_10.append(0.0)
     rr = 0.0
-    for idx, g in enumerate(gains_10, start=1):
-        if g > 0 and not forbidden_hit:
-            rr = 1.0 / idx
-            break
-    ndcg = 0.0 if forbidden_hit else _ndcg_at_k(gains_10, ideal_count=ideal_hits, k=10)
+    if gate_ok_10:
+        for idx, g in enumerate(gains_10, start=1):
+            if g > 0:
+                rr = 1.0 / idx
+                break
+    ndcg = 0.0 if not gate_ok_10 else _ndcg_at_k(gains_10, ideal_count=ideal_hits, k=10)
+    recall_key = f"recall_at_{top_k}"
+    hit_key = f"hit_at_{top_k}"
     return {
         "case_id": case.case_id,
         "axis": case.axis,
         "negative": False,
         "ideal_hits": ideal_hits,
-        "recall_at_5": 1.0 if hit_at_5 else 0.0,
+        recall_key: recall_at_k,
+        hit_key: hit_at_k,
         "mrr_at_10": round(rr, 4),
         "ndcg_at_10": round(ndcg, 4),
-        "forbidden_hit": forbidden_hit,
+        "forbidden_hit": forbidden_hit_k,
         "top_sources": top_rels,
         "latency_ms": round(elapsed_ms, 3),
     }
@@ -396,6 +446,8 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
                 case_reports.append(report)
                 by_axis[case.axis].append(report)
 
+            recall_key = f"recall_at_{top_k}"
+            hit_key = f"hit_at_{top_k}"
             positives = [c for c in case_reports if not c["negative"]]
             negatives = [c for c in case_reports if c["negative"]]
             axis_summary: dict[str, dict[str, float]] = {}
@@ -404,7 +456,8 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
                 neg = [x for x in items if x["negative"]]
                 entry: dict[str, float] = {}
                 if pos:
-                    entry["recall_at_5"] = round(sum(x["recall_at_5"] for x in pos) / len(pos), 4)
+                    entry[recall_key] = round(sum(x[recall_key] for x in pos) / len(pos), 4)
+                    entry[hit_key] = round(sum(x[hit_key] for x in pos) / len(pos), 4)
                     entry["mrr_at_10"] = round(sum(x["mrr_at_10"] for x in pos) / len(pos), 4)
                     entry["ndcg_at_10"] = round(sum(x["ndcg_at_10"] for x in pos) / len(pos), 4)
                 if neg:
@@ -418,9 +471,8 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
                 "files_indexed": stats.total_files,
                 "chunks_created": stats.indexed_chunks,
                 "overall": {
-                    "recall_at_5": round(
-                        sum(x["recall_at_5"] for x in positives) / len(positives), 4
-                    ),
+                    recall_key: round(sum(x[recall_key] for x in positives) / len(positives), 4),
+                    hit_key: round(sum(x[hit_key] for x in positives) / len(positives), 4),
                     "mrr_at_10": round(sum(x["mrr_at_10"] for x in positives) / len(positives), 4),
                     "ndcg_at_10": round(
                         sum(x["ndcg_at_10"] for x in positives) / len(positives), 4
@@ -439,6 +491,17 @@ async def evaluate_corpus(*, bounded: bool = False, top_k: int = 5) -> dict[str,
             await storage.close()
 
 
+def score_skewed_dense_hits(
+    hits: Sequence[Any], *, top_k: int, rare_code_chunks: int
+) -> tuple[float, float]:
+    """Return ``(rust_recall_at_k, fill_rate_at_k)`` counting distinct Rust chunk IDs."""
+    top_hits = hits[:top_k]
+    fill_rate = min(len(hits), top_k) / top_k
+    rust_ids = {h.chunk.id for h in top_hits if h.chunk.metadata.language == "rust"}
+    recall = min(1.0, len(rust_ids) / min(top_k, rare_code_chunks))
+    return recall, fill_rate
+
+
 async def evaluate_skewed_dense_store(
     *,
     total_chunks: int = 10_200,
@@ -455,8 +518,20 @@ async def evaluate_skewed_dense_store(
     ``SearchMetadataFilter(languages=("rust",))`` to verify the bounded exact
     ``vec_distance_L2`` fallback meets ``p95 < 150 ms`` and ``Recall@5 >= 0.90``.
     """
-    if total_chunks <= 4096 or rare_code_chunks <= 0 or rare_code_chunks >= total_chunks:
-        raise ValueError("total_chunks must exceed 4096 with 0 < rare_code_chunks < total_chunks")
+    if (
+        total_chunks <= 4096
+        or rare_code_chunks <= 0
+        or rare_code_chunks >= total_chunks
+        or (total_chunks - rare_code_chunks) < 4096
+    ):
+        raise ValueError(
+            "total_chunks must exceed 4096 with rare_code_chunks > 0 and "
+            "total_chunks - rare_code_chunks >= 4096"
+        )
+    if trials < 1:
+        raise ValueError("trials must be >= 1")
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1")
 
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
@@ -514,14 +589,18 @@ async def evaluate_skewed_dense_store(
                 "explicit_code_chunk_types": SearchMetadataFilter(
                     chunk_types=CODE_CHUNK_TYPES_TUPLE
                 ),
+                "rust_language": SearchMetadataFilter(languages=("rust",)),
             }
             if extra_filters:
                 filters_to_run.update(extra_filters)
 
+            recall_key = f"recall_at_{top_k}"
+            fill_key = f"fill_rate_at_{top_k}"
             summaries: dict[str, Any] = {}
             for label, mf in filters_to_run.items():
                 times_ms: list[float] = []
                 recalls: list[float] = []
+                fills: list[float] = []
                 for _ in range(trials):
                     t0 = time.perf_counter()
                     hits = await storage.dense_search(
@@ -531,15 +610,14 @@ async def evaluate_skewed_dense_store(
                         project_context_root=proj_a,
                     )
                     times_ms.append((time.perf_counter() - t0) * 1000.0)
-                    if label == "unfiltered":
-                        recalls.append(1.0 if len(hits) == top_k else 0.0)
-                    else:
-                        rust_hits = sum(
-                            1 for h in hits[:top_k] if h.chunk.metadata.language == "rust"
-                        )
-                        recalls.append(rust_hits / min(top_k, rare_code_chunks))
+                    rec, fill = score_skewed_dense_hits(
+                        hits, top_k=top_k, rare_code_chunks=rare_code_chunks
+                    )
+                    fills.append(fill)
+                    recalls.append(rec)
                 summaries[label] = {
-                    "recall_at_5": round(sum(recalls) / len(recalls), 4),
+                    recall_key: round(sum(recalls) / len(recalls), 4),
+                    fill_key: round(sum(fills) / len(fills), 4),
                     "p95_ms": round(_percentile(times_ms, 0.95), 3),
                 }
 

@@ -297,7 +297,9 @@ def bound_chunks(
             owned_body = chunk.content[own_start:own_end]
             if chunk.metadata.retrieval_context:
                 raw_lines = [
-                    ln.strip() for ln in chunk.metadata.retrieval_context.splitlines() if ln.strip()
+                    ln.strip()
+                    for ln in split_source_lines(chunk.metadata.retrieval_context)
+                    if ln.strip()
                 ]
                 parent_has_fence_cues = any(is_markdown_fence_cue_line(ln) for ln in raw_lines)
                 if parent_has_fence_cues:
@@ -381,7 +383,9 @@ def bound_chunks(
                 )
                 frag_ctx = "\n".join(filter(None, (recomputed, *parent_custom_lines)))
             ctx_lines = (
-                [ln.strip() for ln in frag_ctx.splitlines() if ln.strip()] if frag_ctx else []
+                [ln.strip() for ln in split_source_lines(frag_ctx) if ln.strip()]
+                if frag_ctx
+                else []
             )
             description = "\n".join(
                 filter(
@@ -515,6 +519,7 @@ def _javascript_structure(path: Path, text: str) -> tuple[list[_Symbol], set[int
             offsets[byte] = index + 1
     symbols: list[_Symbol] = []
     statements: set[int] = set()
+    decl_cache: dict[object, tuple[str | None, ChunkType, Any | None]] = {}
     stack = [tree.root_node]
     while stack:
         node = stack.pop()
@@ -522,9 +527,11 @@ def _javascript_structure(path: Path, text: str) -> tuple[list[_Symbol], set[int
         start, end = offsets[node.start_byte], offsets[node.end_byte]
         if node.type.endswith(("statement", "declaration")):
             statements.add(start)
-        if node.type in JS_NON_SYMBOL_EXPR_TYPES or is_wrapped_js_inner_node(node):
+        if node.type in JS_NON_SYMBOL_EXPR_TYPES or is_wrapped_js_inner_node(
+            node, decl_cache=decl_cache
+        ):
             continue
-        sym_kind, _ctype, body = classify_js_declaration(node)
+        sym_kind, _ctype, body = classify_js_declaration(node, decl_cache=decl_cache)
         if sym_kind is not None:
             inner = unwrap_js_declaration(node)
             name = extract_js_declaration_name(node, raw)

@@ -22,6 +22,26 @@ def estimate_code_tokens(text: str) -> int:
     return max(1, len(text) // _TOKEN_CHAR_RATIO)
 
 
+def mark_shared_physical_lines_read_only(
+    chunks: list[Chunk],
+    shared_physical_lines: set[int] | Sequence[int],
+) -> list[Chunk]:
+    """Mark chunks spanning any line in *shared_physical_lines* as ``source_read_only``.
+
+    Sorts *shared_physical_lines* once and probes each chunk's ``[start_line, end_line]``
+    interval via ``bisect_left`` in ``O((C + S) log S)`` instead of ``O(C * S)``.
+    """
+    if not chunks or not shared_physical_lines:
+        return chunks
+    ordered = sorted(shared_physical_lines)
+    n_shared = len(ordered)
+    for chunk in chunks:
+        idx = bisect_left(ordered, chunk.metadata.start_line)
+        if idx < n_shared and ordered[idx] <= chunk.metadata.end_line:
+            chunk.metadata = dataclass_replace(chunk.metadata, source_read_only=True)
+    return chunks
+
+
 # C/C++ preprocessor wrappers (e.g. ``#ifndef FOO_H ... #endif`` include guards)
 # whose direct children should be inspected as top-level declarations.
 _TRANSPARENT_TOP_LEVEL_WRAPPERS: frozenset[str] = frozenset({"preproc_ifdef", "preproc_if"})
@@ -482,24 +502,36 @@ def unwrap_js_callable_value(node: Any | None) -> Any | None:
     return _unwrap_js_callable_value(node)
 
 
-def classify_js_declaration(node: Any) -> tuple[str | None, ChunkType, Any | None]:
-    """Classify a JS/TS AST node into ``(symbol_kind, ChunkType, body_node)``.
+def _unwrap_js_class_value(node: Any | None) -> Any | None:
+    """Return the underlying ``class`` expression if *node* is or transparently wraps one."""
+    cur = node
+    for _ in range(8):
+        if cur is None:
+            return None
+        if cur.type == "class":
+            return cur
+        if cur.type in _JS_TRANSPARENT_EXPR_WRAPPERS:
+            cur = _unwrap_js_transparent_child(cur)
+            continue
+        return None
+    return None
 
-    ``symbol_kind`` is ``"class"``, ``"function"``, or ``None`` (non-symbol
-    ``CODE_BLOCK`` such as imports, non-callable constants, type aliases, or
-    top-level expression statements). Anonymous default exports
-    (``export default () => {}``, ``export default function() {}``,
-    ``export default class {}``), higher-order function wrappers
-    (``export const Card = React.memo(() => {})``), and all-callable
-    multi-declarators (``const a = () => 1, b = () => 2``) are classified as
-    ``JS_FUNCTION`` / ``CODE_CLASS``.
-    """
+
+def _js_node_cache_key(node: Any) -> object:
+    """Return a stable per-tree cache key for a JS/TS AST node across C wrapper instances."""
+    return (getattr(node, "id", None), node.type, node.start_byte, node.end_byte)
+
+
+def _classify_js_declaration_uncached(node: Any) -> tuple[str | None, ChunkType, Any | None]:
     inner = unwrap_js_declaration(node)
     if inner.type in JS_CLASS_NODE_TYPES:
         return ("class", ChunkType.CODE_CLASS, inner.child_by_field_name("body"))
     if inner.type in JS_FUNCTION_NODE_TYPES | JS_CALLABLE_VALUE_TYPES:
         return ("function", ChunkType.JS_FUNCTION, inner.child_by_field_name("body"))
     if node.type == "export_statement":
+        wrapped_class = _unwrap_js_class_value(inner)
+        if wrapped_class is not None:
+            return ("class", ChunkType.CODE_CLASS, wrapped_class.child_by_field_name("body"))
         wrapped_callable = _unwrap_js_callable_value(inner)
         if wrapped_callable is not None:
             return ("function", ChunkType.JS_FUNCTION, wrapped_callable.child_by_field_name("body"))
@@ -511,27 +543,61 @@ def classify_js_declaration(node: Any) -> tuple[str | None, ChunkType, Any | Non
     if inner.type in {"lexical_declaration", "variable_declaration"}:
         declarators = [c for c in inner.named_children if c.type == "variable_declarator"]
         if len(declarators) == 1:
-            val = declarators[0].child_by_field_name("value")
-            if val is not None and val.type == "class":
+            val = _unwrap_js_class_value(declarators[0].child_by_field_name("value"))
+            if val is not None:
                 return ("class", ChunkType.CODE_CLASS, val.child_by_field_name("body"))
         if declarators:
-            callables = [
-                _unwrap_js_callable_value(d.child_by_field_name("value")) for d in declarators
-            ]
-            if all(c is not None for c in callables):
-                assert callables[0] is not None
-                return ("function", ChunkType.JS_FUNCTION, callables[0].child_by_field_name("body"))
+            first_callable: Any | None = None
+            for d in declarators:
+                callable_val = _unwrap_js_callable_value(d.child_by_field_name("value"))
+                if callable_val is None:
+                    return (None, ChunkType.CODE_BLOCK, None)
+                if first_callable is None:
+                    first_callable = callable_val
+            assert first_callable is not None
+            return ("function", ChunkType.JS_FUNCTION, first_callable.child_by_field_name("body"))
         return (None, ChunkType.CODE_BLOCK, None)
     return (None, ChunkType.CODE_BLOCK, None)
 
 
-def is_wrapped_js_inner_node(node: Any) -> bool:
+def classify_js_declaration(
+    node: Any,
+    *,
+    decl_cache: dict[object, tuple[str | None, ChunkType, Any | None]] | None = None,
+) -> tuple[str | None, ChunkType, Any | None]:
+    """Classify a JS/TS AST node into ``(symbol_kind, ChunkType, body_node)``.
+
+    ``symbol_kind`` is ``"class"``, ``"function"``, or ``None`` (non-symbol
+    ``CODE_BLOCK`` such as imports, non-callable constants, type aliases, or
+    top-level expression statements). Anonymous default exports
+    (``export default () => {}``, ``export default function() {}``,
+    ``export default class {}``), higher-order function wrappers
+    (``export const Card = React.memo(() => {})``), and all-callable
+    multi-declarators (``const a = () => 1, b = () => 2``) are classified as
+    ``JS_FUNCTION`` / ``CODE_CLASS``.
+    """
+    if decl_cache is not None:
+        cache_key = _js_node_cache_key(node)
+        cached = decl_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result = _classify_js_declaration_uncached(node)
+        decl_cache[cache_key] = result
+        return result
+    return _classify_js_declaration_uncached(node)
+
+
+def is_wrapped_js_inner_node(
+    node: Any,
+    *,
+    decl_cache: dict[object, tuple[str | None, ChunkType, Any | None]] | None = None,
+) -> bool:
     """True when an ancestor already owns *node*'s classified symbol span."""
     parent = node.parent
     if parent is None:
         return False
     if parent.type in JS_WRAPPER_NODE_TYPES:
-        return classify_js_declaration(parent)[0] is not None
+        return classify_js_declaration(parent, decl_cache=decl_cache)[0] is not None
     if parent.type == "expression_statement" and node.type in _JS_NAMED_BY_FIELD_TYPES:
         return True
     if node.type in JS_CALLABLE_VALUE_TYPES | {"class"}:
@@ -547,15 +613,19 @@ def is_wrapped_js_inner_node(node: Any) -> bool:
                     "lexical_declaration",
                     "variable_declaration",
                 }:
-                    return classify_js_declaration(grand)[0] is not None and (
-                        _unwrap_js_callable_value(cur.child_by_field_name("value")) == node
-                        or cur.child_by_field_name("value") == node
+                    val_node = cur.child_by_field_name("value")
+                    return classify_js_declaration(grand, decl_cache=decl_cache)[
+                        0
+                    ] is not None and (
+                        _unwrap_js_callable_value(val_node) == node
+                        or _unwrap_js_class_value(val_node) == node
                     )
                 return False
             if cur.type in JS_WRAPPER_NODE_TYPES:
-                return (
-                    classify_js_declaration(cur)[0] is not None
-                    and _unwrap_js_callable_value(unwrap_js_declaration(cur)) == node
+                wrapped_inner = unwrap_js_declaration(cur)
+                return classify_js_declaration(cur, decl_cache=decl_cache)[0] is not None and (
+                    _unwrap_js_callable_value(wrapped_inner) == node
+                    or _unwrap_js_class_value(wrapped_inner) == node
                 )
             if cur.type in _JS_TRANSPARENT_EXPR_WRAPPERS | {"arguments", "call_expression"}:
                 cur = cur.parent

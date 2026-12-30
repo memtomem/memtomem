@@ -443,6 +443,7 @@ def _import_scan_text(chunk: Chunk) -> str:
             *chunk.metadata.tags,
             chunk.metadata.namespace,
             chunk.metadata.language,
+            chunk.metadata.open_code_fence,
             str(chunk.metadata.project_root) if chunk.metadata.project_root is not None else "",
         ]
     )

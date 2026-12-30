@@ -44,10 +44,14 @@ Checks (per configured ``memory_dir``):
   here: collapsing two byte-identical chunks into one now
   deletes the orphan rows (#2123), and the columns a search reads that a chunk's
   text cannot speak for — a section's ``> tags: [...]`` blockquote (#2124) and
-  the file-level frontmatter validity window (#2140) — are now metadata-only
-  updates the diff reports. Anything the differ still cannot see, this report
-  cannot see either. It is not the indexer's whole comparison: the rows read
-  here carry no ``retrieval_context``, which the indexer also compares.
+  the file-level frontmatter validity window (#2140), and deterministic
+  ``retrieval_context`` cues — are metadata-only updates the diff reports.
+  Anything the differ still cannot see, this report cannot see either. Two
+  narrow exceptions apply to ``retrieval_context``: pre-2026-09-08 read-only
+  stores lacking the column omit that comparison, and when LLM chunk
+  description enrichment is active, generated ``Description:`` suffixes are
+  stripped and both sides are compared under ``indexing/chunk_context.py``'s
+  deterministic structural token budget.
 
   The stored side can be the one that moved. Tags changed in the index
   (``mm tags``, auto-tagging, the Web UI) leave the file as it was. While a
@@ -1200,12 +1204,13 @@ def _read_chunk_states(
     prefix = norm_dir_prefix(Path(dir_key))
     try:
         col_names = {r[1] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+        rc_expr = "retrieval_context" if "retrieval_context" in col_names else "''"
         ob_expr = "overlap_before" if "overlap_before" in col_names else "0"
         oa_expr = "overlap_after" if "overlap_after" in col_names else "0"
         of_expr = "open_code_fence" if "open_code_fence" in col_names else "''"
         rows = conn.execute(
             "SELECT source_file, id, content_hash, heading_hierarchy, start_line, end_line,"
-            f" tags, valid_from_unix, valid_to_unix, chunk_type, language, retrieval_context,"
+            f" tags, valid_from_unix, valid_to_unix, chunk_type, language, {rc_expr},"
             f" {ob_expr}, {oa_expr}, {of_expr}"
             " FROM chunks WHERE substr(source_file, 1, ?) = ?",
             (len(prefix), prefix),
@@ -1274,6 +1279,20 @@ def _read_chunk_states(
     return states
 
 
+def _db_has_retrieval_context_column(db_path: Path) -> bool:
+    """Return True when the read-only ``chunks`` table carries ``retrieval_context``."""
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return True
+    try:
+        col_names = {r[1] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+        return "retrieval_context" in col_names
+    except sqlite3.DatabaseError:
+        return True
+    finally:
+        conn.close()
+
+
 def _read_indexable_content(path: Path) -> str | None:
     """The text of ``path`` under the indexer's read limits, or ``None``.
 
@@ -1319,12 +1338,13 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
         return None
     try:
         col_names = {r[1] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+        rc_expr = "retrieval_context" if "retrieval_context" in col_names else "''"
         ob_expr = "overlap_before" if "overlap_before" in col_names else "0"
         oa_expr = "overlap_after" if "overlap_after" in col_names else "0"
         of_expr = "open_code_fence" if "open_code_fence" in col_names else "''"
         rows = conn.execute(
             "SELECT id, content_hash, heading_hierarchy, start_line, end_line, tags,"
-            f" valid_from_unix, valid_to_unix, chunk_type, language, retrieval_context,"
+            f" valid_from_unix, valid_to_unix, chunk_type, language, {rc_expr},"
             f" {ob_expr}, {oa_expr}, {of_expr}"
             " FROM chunks WHERE source_file = ?",
             (norm_path(Path(source_file)),),
@@ -1465,11 +1485,67 @@ def _rechunk(engine: object, path: Path) -> _Rechunked:
     return _Rechunked(new_chunks, decision)
 
 
+def _llm_enriched_context_matches(
+    stored_ctx: str,
+    raw_structural: str,
+    structural_trim: Callable[[str], str],
+    *,
+    chunk: Chunk | None = None,
+) -> bool:
+    """True when *stored_ctx* matches *raw_structural* with or without an LLM description.
+
+    ``indexing/chunk_context.py`` writes ``describe(chunk, trim(raw_structural,
+    budget // 2) + "\\nDescription: " + description)`` when LLM generation
+    succeeds, and retains the full untrimmed *raw_structural* when generation
+    fails or raises ``ValueError`` under an extreme sub-character token ceiling.
+    Comparing against *raw_structural* and the budget-capped prefix avoids
+    cutting on ``"Description:"`` lines inside code docstrings, handles tiny
+    ``chunk_context_tokens`` budgets that truncate inside ``"\\nDescription: "``,
+    and still detects edits in the second half of an undescribed fallback row.
+    """
+    if stored_ctx == raw_structural:
+        return True
+    try:
+        trimmed_s = structural_trim(raw_structural)
+        expected_prefix = trimmed_s + "\nDescription: "
+        cap_fn = getattr(structural_trim, "_cap_prefix", None)
+        if callable(cap_fn):
+            expected_prefix = cap_fn(expected_prefix, chunk)
+    except ValueError:
+        return False
+    return bool(expected_prefix) and stored_ctx.startswith(expected_prefix)
+
+
+def _structural_context_trimmer(config: Mem2MemConfig) -> Callable[[str], str] | None:
+    """Return the deterministic structural-context trimmer used during LLM enrichment."""
+    from dataclasses import replace as _dc_replace
+
+    from memtomem.chunking.bounded import TokenBudget
+
+    try:
+        budget = TokenBudget(config.indexing)
+    except Exception:
+        return None
+    half_limit = max(1, config.indexing.chunk_context_tokens // 2)
+
+    def _trim(text: str) -> str:
+        return budget.trim(text, half_limit)
+
+    def _cap_prefix(prefix: str, chunk: Chunk | None) -> str:
+        if chunk is not None:
+            return budget.describe(_dc_replace(chunk), prefix).metadata.retrieval_context
+        return budget.trim(prefix, budget.context)
+
+    _trim._cap_prefix = _cap_prefix  # type: ignore[attr-defined]
+    return _trim
+
+
 def _confirm_stale(
     state: dict[str, _ChunkDoctorState],
     rechunked: _Rechunked,
     *,
     compare_retrieval_context: bool = True,
+    structural_trim: Callable[[str], str] | None = None,
 ) -> Literal["stale", "fresh", "skip"]:
     """Do this file's stored chunks still describe what is on disk?
 
@@ -1487,11 +1563,12 @@ def _confirm_stale(
     new_chunks = rechunked.chunks
     if new_chunks is None:
         return "skip"
+    use_diff_ctx = compare_retrieval_context and structural_trim is None
     try:
         diff_state: dict[str, ChunkState] = {
             cid: (
                 (st[0], st[1], st[4], st[5][0], st[5][1], st[8])
-                if compare_retrieval_context and len(st) >= 9
+                if use_diff_ctx and len(st) >= 9
                 else (st[0], st[1], st[4], st[5][0], st[5][1])
             )
             for cid, st in state.items()
@@ -1534,6 +1611,18 @@ def _confirm_stale(
             chunk.metadata.overlap_before,
             chunk.metadata.overlap_after,
             chunk.metadata.open_code_fence,
+        ):
+            return "stale"
+        if (
+            compare_retrieval_context
+            and structural_trim is not None
+            and len(persisted) >= 9
+            and not _llm_enriched_context_matches(
+                persisted[8],
+                chunk.metadata.retrieval_context,
+                structural_trim,
+                chunk=chunk,
+            )
         ):
             return "stale"
     return "fresh"
@@ -2007,9 +2096,16 @@ def _analyze_dir(
         db_path = Path(config.storage.sqlite_path)
         states = _read_chunk_states(db_path, dir_key) or {}
         # When LLM chunk description enrichment is active, ``index_file``
-        # appends LLM-generated ``Description: ...`` text that the offline,
-        # LLM-free discovery engine does not synthesize.
-        compare_ctx = not (config.indexing.enrich_chunk_context and config.llm.enabled)
+        # trims deterministic structural context to ``chunk_context_tokens // 2``
+        # and appends ``Description: ...``. Strip generated descriptions and
+        # compare under that same structural budget so deterministic drift
+        # (such as toggling ``enrich_markdown_code_fences``) stays visible.
+        has_rc_col = _db_has_retrieval_context_column(db_path)
+        llm_enrich_active = bool(config.indexing.enrich_chunk_context and config.llm.enabled)
+        structural_trim = (
+            _structural_context_trimmer(config) if (has_rc_col and llm_enrich_active) else None
+        )
+        compare_ctx = has_rc_col and (not llm_enrich_active or structural_trim is not None)
         writes_rows: dict[str, bool] = {}
         for candidate_path, key in covered:
             state = states.get(key)
@@ -2017,7 +2113,12 @@ def _analyze_dir(
             writes_rows[key] = rechunked.writes_rows
             if (
                 not state
-                or _confirm_stale(state, rechunked, compare_retrieval_context=compare_ctx)
+                or _confirm_stale(
+                    state,
+                    rechunked,
+                    compare_retrieval_context=compare_ctx,
+                    structural_trim=structural_trim,
+                )
                 != "stale"
             ):
                 continue
@@ -2038,7 +2139,12 @@ def _analyze_dir(
                 rechunked = _rechunk(engine, candidate_path)
                 writes_rows[key] = rechunked.writes_rows
                 if (
-                    _confirm_stale(fresh_state, rechunked, compare_retrieval_context=compare_ctx)
+                    _confirm_stale(
+                        fresh_state,
+                        rechunked,
+                        compare_retrieval_context=compare_ctx,
+                        structural_trim=structural_trim,
+                    )
                     != "stale"
                 ):
                     continue

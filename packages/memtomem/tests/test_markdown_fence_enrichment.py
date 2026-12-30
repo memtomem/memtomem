@@ -1157,6 +1157,25 @@ class TestMarkdownFenceEnrichmentBoundedAndSearch:
                 max_boost=1.5,
             )
             assert prose_scored[0].score == pytest.approx(0.5)
+
+            # Foreign bundle smuggling a secret in open_code_fence is blocked by
+            # ADR-0006 Axis F.3 metadata redaction scan.
+            from memtomem.tools.export_import import ImportPrivacyError
+
+            foreign_payload = dict(raw_payload)
+            foreign_payload.pop("provenance", None)
+            foreign_chunks = [dict(rec) for rec in raw_payload["chunks"]]
+            foreign_chunks[1]["open_code_fence"] = "```ghp_" + "a" * 36
+            foreign_payload["chunks"] = foreign_chunks
+            foreign_bundle_path = tmp_path / "foreign_secret_fence.json"
+            foreign_bundle_path.write_text(_json.dumps(foreign_payload), encoding="utf-8")
+            with pytest.raises(ImportPrivacyError):
+                await import_chunks(
+                    storage,
+                    NoopEmbedder(),
+                    foreign_bundle_path,
+                    extract_entities=False,
+                )
         finally:
             await storage.close()
 

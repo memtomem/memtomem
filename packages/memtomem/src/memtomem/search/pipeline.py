@@ -2,8 +2,10 @@
 
 Stage order (keyword path, fixed — see ``CLAUDE.md`` invariants):
 expansion → BM25 + dense (parallel, with always-on scope-context filter
-per ADR-0011 §6 and the tag filter per #2191) → RRF fusion →
-cross-encoder rerank (optional) → source filter → validity filter →
+per ADR-0011 §6 and the tag filter per #2191; BM25 also pushes down
+``as_of_unix`` validity and ``exclude_source_roots``) → RRF fusion →
+cross-encoder rerank (optional) → source filter (defensive recheck) →
+validity filter (filters dense rows; defensive recheck for BM25 rows) →
 time-decay → access-freq boost → importance boost → entity-match boost →
 MMR → context-window expansion.
 
@@ -143,16 +145,54 @@ class _MetadataKwargs(TypedDict, total=False):
     metadata_filter: SearchMetadataFilter
 
 
-class _AsOfKwargs(TypedDict, total=False):
-    """``as_of_unix`` for BM25 reads, present when an effective instant is pinned."""
+class _Bm25PushdownKwargs(TypedDict, total=False):
+    """Optional ``as_of_unix`` and ``exclude_source_roots`` pushdowns accepted by ``bm25_search``."""
 
     as_of_unix: int
-
-
-class _ExcludeRootsKwargs(TypedDict, total=False):
-    """``exclude_source_roots`` for BM25 reads, present when exclusion roots are active."""
-
     exclude_source_roots: tuple[Path, ...]
+
+
+@lru_cache(maxsize=64)
+def _bm25_accepted_extra_kwargs(target: object) -> frozenset[str]:
+    """Return which of ``{'as_of_unix', 'exclude_source_roots'}`` *target* accepts."""
+    try:
+        sig = inspect.signature(target)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return frozenset({"as_of_unix", "exclude_source_roots"})
+    params = sig.parameters.values()
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return frozenset({"as_of_unix", "exclude_source_roots"})
+    named = {
+        p.name
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return frozenset(named & {"as_of_unix", "exclude_source_roots"})
+
+
+def _build_bm25_pushdown_kwargs(
+    bm25_fn: object,
+    *,
+    as_of_unix: int | None,
+    exclude_source_roots: tuple[Path, ...] = (),
+) -> tuple[_Bm25PushdownKwargs, bool]:
+    """Build supported ``as_of_unix`` / ``exclude_source_roots`` kwargs for *bm25_fn*.
+
+    Returns ``(kwargs, pushed_as_of)`` so custom ``StorageBackend`` adapters
+    implementing the previous ``bm25_search`` signature neither raise
+    ``TypeError`` before ``asyncio.create_task`` nor let unfiltered expired
+    BM25 rows enter RRF fusion.
+    """
+    cache_target = getattr(bm25_fn, "__func__", bm25_fn)
+    accepted = _bm25_accepted_extra_kwargs(cache_target)
+    kwargs: _Bm25PushdownKwargs = {}
+    pushed_as_of = False
+    if as_of_unix is not None and "as_of_unix" in accepted:
+        kwargs["as_of_unix"] = as_of_unix
+        pushed_as_of = True
+    if exclude_source_roots and "exclude_source_roots" in accepted:
+        kwargs["exclude_source_roots"] = exclude_source_roots
+    return kwargs, pushed_as_of
 
 
 # Fallback for the rescue leg's RRF weight when no SessionSummaryConfig
@@ -1050,6 +1090,14 @@ class SearchPipeline:
             if effective_rrf_weights is not None
             else tuple(self._config.rrf_weights)
         )
+        exempt_code = bool(getattr(self._decay_config, "exempt_code_chunks", False))
+        eb_cfg = self._entity_boost_config
+        eb_enabled = bool(eb_cfg and getattr(eb_cfg, "enabled", False))
+        eb_max = getattr(eb_cfg, "max_boost", 1.0) if eb_enabled else 1.0
+        eb_min_conf = getattr(eb_cfg, "min_confidence", 0.0) if eb_enabled else 0.0
+        eb_types = tuple(getattr(eb_cfg, "query_entity_types", ())) if eb_enabled else ()
+        sym_enabled = bool(eb_cfg and getattr(eb_cfg, "symbol_boost_enabled", False))
+        sym_max = getattr(eb_cfg, "symbol_max_boost", 1.0) if sym_enabled else 1.0
         # ``!r``: the string ``"['a,b']"`` is a comma list and the list
         # ``["a,b"]`` one literal name, and both print as ``['a,b']``.
         raw = (
@@ -1057,7 +1105,8 @@ class SearchPipeline:
             f"|bm25={self._config.enable_bm25}:{self._config.bm25_candidates}"
             f"|dense={self._config.enable_dense}:{self._config.dense_candidates}"
             f"|rrf_k={self._config.rrf_k}|w={cache_rrf_weights}"
-            f"|decay={self._decay_config.enabled}:{self._decay_config.half_life_days}"
+            f"|decay={self._decay_config.enabled}:{self._decay_config.half_life_days}:{exempt_code}"
+            f"|eb={eb_enabled}:{eb_max}:{eb_min_conf}:{eb_types}|sym_eb={sym_enabled}:{sym_max}"
             f"|mmr={self._mmr_config.enabled}:{self._mmr_config.lambda_param}"
             f"|ctx_win={ctx_win}"
             f"|rerank={rerank_signal}"
@@ -1131,9 +1180,11 @@ class SearchPipeline:
             return set()
 
         archive_filter = NamespaceFilter(pattern="archive:session:*")
-        as_of_kwargs: _AsOfKwargs = {"as_of_unix": as_of_unix} if as_of_unix is not None else {}
-        excl_kwargs: _ExcludeRootsKwargs = (
-            {"exclude_source_roots": exclude_source_roots} if exclude_source_roots else {}
+        effective_as_of = int(time.time()) if as_of_unix is None else as_of_unix
+        summary_pushdown_kwargs, summary_pushed_as_of = _build_bm25_pushdown_kwargs(
+            self._storage.bm25_search,
+            as_of_unix=as_of_unix,
+            exclude_source_roots=exclude_source_roots,
         )
         try:
             summary_hits = await self._storage.bm25_search(
@@ -1145,8 +1196,7 @@ class SearchPipeline:
                 probe_namespace=True,
                 scope_filter=scope_filter,
                 project_context_root=project_context_root,
-                **as_of_kwargs,
-                **excl_kwargs,
+                **summary_pushdown_kwargs,
             )
         except SearchDeadlineExceeded:
             raise
@@ -1155,6 +1205,11 @@ class SearchPipeline:
             if report_failure is not None:
                 report_failure()
             return set()
+
+        if not summary_pushed_as_of and summary_hits:
+            summary_hits = _apply_validity_filter(summary_hits, effective_as_of)
+        if exclude_source_roots and summary_hits:
+            summary_hits = _exclude_source_roots(summary_hits, exclude_source_roots)
 
         threshold = cfg.expansion_score_threshold
         candidate_summaries = [
@@ -1209,7 +1264,11 @@ class SearchPipeline:
                 report_failure()
             return set()
 
-        return {str(c.metadata.source_file) for c in targets}
+        return {
+            str(c.metadata.source_file)
+            for c in targets
+            if chunk_valid_at(c.metadata, effective_as_of)
+        }
 
     async def _rescue_retrieval(
         self,
@@ -1294,18 +1353,17 @@ class SearchPipeline:
             {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
         )
         rescue_deadline: _DeadlineKwargs = {"deadline": deadline} if deadline is not None else {}
-        rescue_as_of_kwargs: _AsOfKwargs = (
-            {"as_of_unix": as_of_unix} if as_of_unix is not None else {}
-        )
-        rescue_excl_kwargs: _ExcludeRootsKwargs = (
-            {"exclude_source_roots": exclude_source_roots} if exclude_source_roots else {}
+        rescue_pushdown_kwargs, rescue_pushed_as_of = _build_bm25_pushdown_kwargs(
+            self._storage.bm25_search,
+            as_of_unix=as_of_unix,
+            exclude_source_roots=exclude_source_roots,
         )
 
         async def _bm25_leg() -> list[SearchResult]:
             if not use_bm25:
                 return []
             try:
-                return await self._storage.bm25_search(
+                hits = await self._storage.bm25_search(
                     query,
                     top_k=oversample,
                     namespace_filter=namespace_filter,
@@ -1313,8 +1371,7 @@ class SearchPipeline:
                     project_context_root=project_context_root,
                     metadata_filter=bm25_filter,
                     source_filter=source_filter,
-                    **rescue_as_of_kwargs,
-                    **rescue_excl_kwargs,
+                    **rescue_pushdown_kwargs,
                     **rescue_deadline,
                 )
             except SearchDeadlineExceeded:
@@ -1324,6 +1381,9 @@ class SearchPipeline:
                 if report_failure is not None:
                     report_failure()
                 return []
+            if not rescue_pushed_as_of and hits and as_of_unix is not None:
+                hits = _apply_validity_filter(hits, as_of_unix)
+            return hits
 
         async def _dense_leg() -> list[SearchResult]:
             if not use_dense or not query_embedding:
@@ -1990,11 +2050,6 @@ class SearchPipeline:
                 if retrieval_metadata_filter is not None
                 else {}
             )
-            exclude_roots_kwargs: _ExcludeRootsKwargs = (
-                {"exclude_source_roots": normalized_exclusion_roots}
-                if normalized_exclusion_roots
-                else {}
-            )
 
             # ``use_bm25 or use_dense`` guards the auxiliary retrieval
             # stages below (expansion, session-summary rescue): with every
@@ -2093,6 +2148,15 @@ class SearchPipeline:
             dense_error: str | None = None
             dense_error_code: str | None = None
             bm25_task: asyncio.Task[list[SearchResult]] | None = None
+            bm25_pushdown_kwargs, bm25_pushed_as_of = (
+                _build_bm25_pushdown_kwargs(
+                    self._storage.bm25_search,
+                    as_of_unix=effective_as_of,
+                    exclude_source_roots=normalized_exclusion_roots,
+                )
+                if use_bm25
+                else ({}, True)
+            )
             try:
                 if use_bm25:
                     bm25_task = asyncio.create_task(
@@ -2103,9 +2167,8 @@ class SearchPipeline:
                             scope_filter=scope_filter,
                             project_context_root=project_context_root,
                             source_filter=source_filter,
-                            as_of_unix=effective_as_of,
                             **metadata_kwargs,
-                            **exclude_roots_kwargs,
+                            **bm25_pushdown_kwargs,
                             **deadline_kwargs,
                         )
                     )
@@ -2161,6 +2224,8 @@ class SearchPipeline:
                 elif bm25_task is not None and not bm25_task.cancelled():
                     bm25_task.exception()  # retrieved, so a failure here is never "lost"
 
+            if not bm25_pushed_as_of and bm25_results:
+                bm25_results = _apply_validity_filter(bm25_results, effective_as_of)
             bm25_results = _exclude_source_roots(bm25_results, normalized_exclusion_roots)
             dense_results = _exclude_source_roots(dense_results, normalized_exclusion_roots)
 

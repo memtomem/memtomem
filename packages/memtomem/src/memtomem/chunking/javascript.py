@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace as dataclass_replace
 import logging
 from collections.abc import Callable
 from pathlib import Path
@@ -19,6 +18,7 @@ from memtomem.chunking.code_ast import (
     extract_js_declaration_name,
     is_js_namespace_statement,
     mark_partial_comment_spans_read_only,
+    mark_shared_physical_lines_read_only,
     node_line_span,
     unwrap_js_declaration,
 )
@@ -37,6 +37,7 @@ _TS_DECLARATION_TYPES = frozenset(
         "interface_declaration",
         "type_alias_declaration",
         "enum_declaration",
+        "function_signature",
     }
 )
 
@@ -62,9 +63,9 @@ _COMMENT_NODE_TYPES = frozenset({"comment", "hash_bang_line"})
 class JavaScriptChunker:
     """Chunks JS/TS files by top-level declarations and statements.
 
-    Standalone top-level comments outside statements/declarations are omitted
-    (matching historical AST chunking), while all lines inside container
-    declarations are preserved. Classifies classes/interfaces/enums/namespaces as
+    Adjacent leading comments and decorators attach to their top-level
+    declaration, while standalone unclaimed comments and module statements are
+    preserved as ``CODE_BLOCK`` chunks. Classifies classes/interfaces/enums/namespaces as
     ``CODE_CLASS``, callable functions and arrow-function bindings as
     ``JS_FUNCTION``, and imports, non-callable constants, type aliases, and
     top-level expression statements as ``CODE_BLOCK``. Oversized containers
@@ -144,23 +145,22 @@ class JavaScriptChunker:
         last_emitted_line = 0
         shared_physical_lines: set[int] = set()
 
-        def flush_statements() -> None:
+        def flush_gap(gap_end: int) -> None:
             nonlocal stmt_start, stmt_end, last_emitted_line
-            if stmt_start is not None and stmt_end is not None:
-                s = max(stmt_start, last_emitted_line + 1)
-                if s <= stmt_end:
-                    chunks.extend(
-                        self._fallback.chunk_line_range(
-                            file_path,
-                            lines,
-                            s,
-                            stmt_end,
-                            language=lang_name,
-                            chunk_type=ChunkType.CODE_BLOCK,
-                        )
+            gap_start = last_emitted_line + 1
+            if gap_start <= gap_end:
+                chunks.extend(
+                    self._fallback.chunk_line_range(
+                        file_path,
+                        lines,
+                        gap_start,
+                        gap_end,
+                        language=lang_name,
+                        chunk_type=ChunkType.CODE_BLOCK,
                     )
-                    last_emitted_line = max(last_emitted_line, stmt_end)
-                stmt_start = stmt_end = None
+                )
+                last_emitted_line = max(last_emitted_line, gap_end)
+            stmt_start = stmt_end = None
 
         top_nodes = [n for n in tree.root_node.children if n.is_named]
         for idx, node in enumerate(top_nodes):
@@ -200,7 +200,7 @@ class JavaScriptChunker:
                 total_lines=total_lines,
                 source=source,
             )
-            flush_statements()
+            flush_gap(start_line - 1)
             name = extract_js_declaration_name(node, source)
             _sym_kind, ctype, body_node = classify_js_declaration(node)
             hierarchy = (module_stem, name) if name else (module_stem,)
@@ -242,16 +242,10 @@ class JavaScriptChunker:
             )
             last_emitted_line = max(last_emitted_line, end_line)
 
-        flush_statements()
+        flush_gap(total_lines)
         if not chunks:
             chunks = self._code_block_fallback(file_path, content, language=lang_name)
-        if shared_physical_lines:
-            for chunk in chunks:
-                if any(
-                    chunk.metadata.start_line <= ln <= chunk.metadata.end_line
-                    for ln in shared_physical_lines
-                ):
-                    chunk.metadata = dataclass_replace(chunk.metadata, source_read_only=True)
+        mark_shared_physical_lines_read_only(chunks, shared_physical_lines)
         return mark_partial_comment_spans_read_only(tree.root_node, chunks, total_lines)
 
     def _subdivide_container(
@@ -340,7 +334,8 @@ class JavaScriptChunker:
                     total_lines=total_lines,
                     source=source,
                 )
-            if m_end >= raw_outer_end and body_node.end_point[0] + 1 == m_end:
+            _, body_close_line = node_line_span(body_node, total_lines)
+            if m_end >= body_close_line:
                 local_shared.add(m_end)
             members.append((m_start, m_end, m_name, m_type))
             last_m_end = max(last_m_end, m_end)
