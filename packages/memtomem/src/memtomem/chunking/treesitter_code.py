@@ -22,9 +22,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# C/C++ preprocessor wrappers (e.g. ``#ifndef FOO_H ... #endif`` include guards)
-# whose direct children should be inspected as top-level declarations.
-_TRANSPARENT_TOP_LEVEL_WRAPPERS: frozenset[str] = frozenset({"preproc_ifdef", "preproc_if"})
+# Wrappers whose direct children should be inspected as top-level declarations:
+# C/C++ preprocessor blocks (e.g. ``#ifndef FOO_H ... #endif`` include guards), and
+# ``namespace Demo;`` in C#, which holds the types after it since tree-sitter-c-sharp
+# 0.25 and stands beside them before that.
+_TRANSPARENT_TOP_LEVEL_WRAPPERS: frozenset[str] = frozenset(
+    {"preproc_ifdef", "preproc_if", "file_scoped_namespace_declaration"}
+)
 
 # Non-code C AST nodes skipped when checking whether a ``.h`` file uses C++
 # keywords (so comments like ``/* this class of bugs */`` stay labelled ``c``).
@@ -230,7 +234,7 @@ class TreeSitterCodeChunker:
         module_stem = file_path.stem
 
         # Collect non-overlapping top-level symbol spans (1-based inclusive lines),
-        # unwrapping C/C++ include guards (``#ifndef ... #endif``).
+        # looking through ``_TRANSPARENT_TOP_LEVEL_WRAPPERS``.
         symbols: list[tuple[int, int, str, ChunkType]] = []
         last_end = 0
         for node in self._iter_top_level_nodes(tree.root_node):
