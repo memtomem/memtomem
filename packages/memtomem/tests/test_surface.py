@@ -102,6 +102,15 @@ def test_a_memory_goes_before_a_commit_and_has_to_fit_like_one(project: Path) ->
     assert commit.key.startswith("commit:")
 
 
+def test_a_memory_is_enough_without_a_commit(project: Path) -> None:
+    # The history has nothing about a kiosk, and the memory has it all.
+    text = "The kiosk prints blurry receipts when thermalHead is cold."
+    [note] = surface(project).for_prompt(
+        "why are the receipts of the kiosk blurry when thermalHead is cold?", [("1", "Kiosk", text)]
+    )
+    assert note.key == "memory:1" and text in note.text
+
+
 LONG_QUESTION = (
     "the overloaded gateway ignored the header, stayed in a burst of clients and answers retryBudget; "
     "compare zebra, walrus, lantern, violin, cactus and pretzel"
@@ -302,8 +311,10 @@ async def test_a_note_is_remembered_when_its_session_is_dropped_meanwhile(
         ]
 
     monkeypatch.setattr(action.tool, "_memories", memories)
+    record = action.tool._seen_in("a")
     ask = {"event": "UserPromptSubmit", "prompt": ASKED, "session": "a"}
     assert (await action.call(**ask))["systemMessage"].startswith("memtomem: memory: ")
+    assert action.tool._seen["a"] is not record  # It was dropped, and there is a new one.
     assert (await action.call(**ask))["systemMessage"].startswith("memtomem: commit:")
 
 

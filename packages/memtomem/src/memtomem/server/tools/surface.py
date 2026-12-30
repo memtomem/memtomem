@@ -44,8 +44,9 @@ async def mem_surface(
     """For hooks: one short note that bears on a prompt or an edit, or nothing.
 
     Returns the JSON that a Claude Code hook prints. Most calls return ``{}``,
-    and so does every failure. To ask something yourself, use ``why`` or
-    ``mem_search``. Reads only, and records nothing.
+    and so does a failure, except that commits are still tried when the memories
+    cannot be searched. To ask something yourself, use ``why`` or ``mem_search``.
+    Writes nothing to the store; the server remembers what a session was shown.
 
     Args:
         event: "UserPromptSubmit" (with prompt) or "PreToolUse" (with path, old_text and new_text)
