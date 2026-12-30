@@ -353,6 +353,7 @@ def kiwi(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Start from a process that has not tried to import ``kiwipiepy``, and choose the result."""
     monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)
     monkeypatch.setattr(fts_tokenizer, "_kiwi_unavailable", False)
+    monkeypatch.setattr(fts_tokenizer, "_kiwi_version", None)
 
     def install(module: Any) -> None:
         monkeypatch.setitem(sys.modules, "kiwipiepy", module)
@@ -371,6 +372,54 @@ def test_the_index_knows_the_tokenizer_that_made_it(project: Path, kiwi: Any) ->
     with closing(sqlite3.connect(project / ".memtomem" / "history" / "index.db")) as db:
         [settings] = db.execute("SELECT settings FROM state").fetchone()
     assert settings.split("\0")[1] == "unicode61"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "made_again"),
+    [
+        ("0.25.1", "0.26.0", True),
+        ("0.26.0", "0.25.1", True),
+        ("0.26.0", "0.26.3", False),
+        (None, None, False),
+    ],
+)
+def test_another_minor_version_of_kiwipiepy_makes_the_index_again(
+    project: Path,
+    kiwi: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    after: str | None,
+    made_again: bool,
+) -> None:
+    (project / ".memtomem").mkdir()
+    commit(project, "게이트웨이는 먼저 닫는다\n\n열린 채로 두면 요청이 계속 들어온다")
+    repo = find_repository(project)
+    assert repo is not None
+    split: list[str] = []
+
+    def ask_with(version: str | None) -> list[str]:
+        class Kiwi:
+            def tokenize(self, text: str) -> list[Any]:
+                split.append(text)
+                # The older version cuts the word in two.
+                old = version is not None and version.startswith("0.25.")
+                text = text.replace("게이트웨이는", "게이트 웨이 는" if old else "게이트웨이 는")
+                return [SimpleNamespace(form=form) for form in text.split()]
+
+        module = SimpleNamespace(Kiwi=Kiwi)
+        if version is not None:
+            module.__version__ = version
+        monkeypatch.setattr(fts_tokenizer, "_kiwi_instance", None)  # A new process.
+        kiwi(module)
+        split.clear()
+        return [said.title for said in why._History(repo, "kiwipiepy").search("게이트웨이는 먼저")]
+
+    assert ask_with(before) == ["게이트웨이는 먼저 닫는다"]
+    assert any("닫는다" in text for text in split)
+    assert ask_with(after) == ["게이트웨이는 먼저 닫는다"]
+    assert any("닫는다" in text for text in split) is made_again
+    ask_with(after)
+    assert not any("닫는다" in text for text in split)
 
 
 def test_particles_that_the_tokenizer_splits_off_are_not_searched(project: Path, kiwi: Any) -> None:
