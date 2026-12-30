@@ -55,9 +55,8 @@ async def mem_surface(
         new_text: The text that replaces it
         session: Identifies the session, in which each note is shown once
     """
-    seen = _seen_in(session)
     kinds: dict[str, Callable[[AppContext], Awaitable[list[Note]]]] = {
-        "UserPromptSubmit": lambda app: _for_prompt(app, prompt, seen),
+        "UserPromptSubmit": lambda app: _for_prompt(app, prompt, frozenset(_seen.get(session, ()))),
         "PreToolUse": lambda app: _for_edit(app, path, old_text, new_text),
     }
     if event not in kinds:
@@ -71,6 +70,8 @@ async def mem_surface(
     except Exception:  # A hook must never get in the way of the work.
         logger.warning("Looking for something to show failed", exc_info=True)
         return NOTHING
+    # Only now: while this one waited, other sessions can have pushed the record of it out.
+    seen = _seen_in(session)
     note = next((note for note in notes if note.key not in seen), None)
     if note is None:
         return NOTHING
@@ -116,7 +117,7 @@ async def _surface(app: AppContext) -> Surface | None:
     return await asyncio.to_thread(find)
 
 
-async def _for_prompt(app: AppContext, prompt: str, seen: set[str]) -> list[Note]:
+async def _for_prompt(app: AppContext, prompt: str, seen: frozenset[str]) -> list[Note]:
     # Too short to say what it is about, or a command of the client.
     if len(prompt.strip()) < 15 or prompt.lstrip().startswith("/"):
         return []
@@ -124,7 +125,7 @@ async def _for_prompt(app: AppContext, prompt: str, seen: set[str]) -> list[Note
     if surface is None:
         return []
     memories = await _memories(app, prompt[:1_500])
-    note = await asyncio.to_thread(surface.for_prompt, prompt, memories, frozenset(seen))
+    note = await asyncio.to_thread(surface.for_prompt, prompt, memories, seen)
     return [note] if note else []
 
 

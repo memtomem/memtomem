@@ -102,12 +102,29 @@ def test_a_memory_goes_before_a_commit_and_has_to_fit_like_one(project: Path) ->
     assert found is not None and found.key.startswith("commit:")
 
 
-def test_a_memory_that_does_not_fit_as_shown_leaves_room_for_the_commit(project: Path) -> None:
-    # Each paragraph holds one word of the prompt and fills a note, so no excerpt holds enough.
+LONG_QUESTION = (
+    "the overloaded gateway ignored the header, stayed in a burst of clients and answers retryBudget; "
+    "compare zebra, walrus, lantern, violin, cactus and pretzel"
+)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "paragraphs"),
+    [
+        # Two words of seven are a fair share of the prompt, and too little in all.
+        (ASKED, ("retryBudget wait", "overloaded gateway")),
+        # Three words are enough in all, and a small share of so long a prompt.
+        (LONG_QUESTION, ("retryBudget overloaded gateway", "ignored header burst")),
+    ],
+    ids=["mass", "share"],
+)
+def test_a_memory_that_does_not_fit_as_shown_leaves_room_for_the_commit(
+    project: Path, prompt: str, paragraphs: tuple[str, ...]
+) -> None:
+    # Each paragraph fills a note, so what is shown never holds the words of two.
     filler = "plain filler sentence about colours and shapes " * 7
-    words = ("retryBudget", "wait", "header", "overloaded", "gateway")
-    scattered = ("1", "Notes", "\n\n".join(f"{word} {filler}" for word in words))
-    found = surface(project).for_prompt(ASKED, [scattered])
+    scattered = ("1", "Notes", "\n\n".join(f"{words} {filler}" for words in paragraphs))
+    found = surface(project).for_prompt(prompt, [scattered])
     assert found is not None and found.key.startswith("commit:")
 
 
@@ -241,6 +258,29 @@ async def test_a_memory_seen_before_makes_way_for_the_commit(
     assert (await action.call(**ask))["systemMessage"].startswith("memtomem: memory: ")
     assert (await action.call(**ask))["systemMessage"].startswith("memtomem: commit:")
     assert await action.call(**ask) == {}
+
+
+async def test_a_note_is_remembered_when_its_session_is_dropped_meanwhile(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    others = iter([action.tool._SESSIONS, 0])
+
+    async def memories(*_: Any) -> list[tuple[str, str, str]]:
+        for n in range(next(others)):
+            action.tool._seen_in(f"other {n}")
+        return [
+            ("1", "Gateway", "retryBudget waits for Retry-After, or the gateway is overloaded.")
+        ]
+
+    monkeypatch.setattr(action.tool, "_memories", memories)
+    ask = {"event": "UserPromptSubmit", "prompt": ASKED, "session": "a"}
+    assert (await action.call(**ask))["systemMessage"].startswith("memtomem: memory: ")
+    assert (await action.call(**ask))["systemMessage"].startswith("memtomem: commit:")
+
+
+async def test_a_refused_event_takes_no_place_among_the_sessions(action: Any) -> None:
+    assert (await ACTIONS["surface"].fn(event="Stop", session="a")).startswith("Error: ")
+    assert not action.tool._seen
 
 
 async def test_a_failed_memory_search_leaves_the_commits(
