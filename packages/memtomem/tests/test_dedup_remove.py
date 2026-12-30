@@ -844,6 +844,83 @@ async def _web_remove(comp, removed, kept, **options):
         )
 
 
+def _set_embedding_mismatch(comp, monkeypatch):
+    mismatch = {"stored": {"model": "old"}, "configured": {"model": "new"}}
+    monkeypatch.setattr(type(comp.storage), "embedding_mismatch", property(lambda _: mismatch))
+
+
+@pytest.mark.parametrize("surface", ["web", "mcp"])
+async def test_embedding_mismatch_refuses_before_rewrite(pair, monkeypatch, surface):
+    from unittest.mock import Mock
+
+    from memtomem.tools import memory_writer
+
+    comp, a, b, removed, kept = pair
+    before = _snapshot(comp, a, b)
+    _set_embedding_mismatch(comp, monkeypatch)
+    rewrite = Mock(wraps=memory_writer.remove_lines)
+    monkeypatch.setattr(memory_writer, "remove_lines", rewrite)
+
+    if surface == "web":
+        response = await _web_remove(comp, removed.id, kept.id)
+        assert response.status_code == 409, response.text
+        detail = response.json()["detail"]
+        assert "embedding" in detail.lower() and str(a.parent) not in detail
+    else:
+        result = await _remove(comp, removed.id, kept.id)
+        assert result.startswith("Error:") and "embedding" in result.lower(), result
+    rewrite.assert_not_called()
+    assert _snapshot(comp, a, b) == before
+
+
+@pytest.mark.parametrize("failure", ["errors", "no_work", "late_mismatch"])
+async def test_web_removal_rolls_back_if_the_row_survives(pair, monkeypatch, failure):
+    from memtomem.models import IndexingStats
+
+    comp, a, b, removed, kept = pair
+    before = _snapshot(comp, a, b)
+    index = comp.index_engine.index_file
+
+    async def skip_rewrite_index(*args, **kwargs):
+        if failure == "late_mismatch":
+            # The real indexer now refuses both the rewrite and the rollback pass.
+            _set_embedding_mismatch(comp, monkeypatch)
+        elif kwargs.get("written_source"):
+            errors = () if failure == "no_work" else (f"internal error at {a}",)
+            return IndexingStats(0, 0, 0, 0, 0, 0.0, errors=errors)
+        return await index(*args, **kwargs)
+
+    monkeypatch.setattr(comp.index_engine, "index_file", skip_rewrite_index)
+    response = await _web_remove(comp, removed.id, kept.id)
+    assert response.status_code == (500 if failure == "late_mismatch" else 409), response.text
+    detail = response.json()["detail"]
+    assert str(a.parent) not in detail and "internal error" not in detail
+    assert ("index" if failure == "late_mismatch" else "rolled back") in detail
+    assert _snapshot(comp, a, b) == before
+
+
+async def test_web_removal_warns_when_index_reports_errors_after_deleting_row(pair, monkeypatch):
+    from dataclasses import replace
+
+    comp, a, b, removed, kept = pair
+    index = comp.index_engine.index_file
+
+    async def with_errors(*args, **kwargs):
+        stats = await index(*args, **kwargs)
+        return replace(stats, errors=(f"internal error at {a}",))
+
+    monkeypatch.setattr(comp.index_engine, "index_file", with_errors)
+    response = await _web_remove(comp, removed.id, kept.id)
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted"] == 1
+    warning = response.json()["warning"]
+    assert warning and "index" in warning.lower()
+    assert str(a.parent) not in warning and "internal error" not in warning
+    assert BODY not in a.read_text(encoding="utf-8") and BODY in b.read_text(encoding="utf-8")
+    assert await comp.storage.get_chunk(removed.id) is None
+    assert await comp.storage.get_chunk(kept.id) is not None
+
+
 async def test_web_removal_survives_reindex(pair):
     comp, a, b, removed, kept = pair
     await _index(comp, a, force=True, ingress_guarded=True)
@@ -851,6 +928,7 @@ async def test_web_removal_survives_reindex(pair):
     response = await _web_remove(comp, removed.id, kept.id)
     assert response.status_code == 200, response.text
     assert response.json()["deleted"] == 1
+    assert response.json()["warning"] is None
     assert BODY not in a.read_text(encoding="utf-8")
     assert b.read_bytes() == before
     await _index(comp, a)

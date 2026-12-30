@@ -202,7 +202,16 @@ class ChunkFailure:
 
     message: str
     kind: (
-        Literal["refused", "not_found", "locked", "moving", "confirmation", "stale"]
+        Literal[
+            "refused",
+            "not_found",
+            "locked",
+            "moving",
+            "confirmation",
+            "stale",
+            "embedding_mismatch",
+            "index_unconfirmed",
+        ]
         | RestoreOutcome
     ) = "refused"
 
@@ -843,6 +852,7 @@ async def _mutate_file_and_reindex(
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
     postcheck: _Postcheck | None = None,
+    verify_removed_id: UUID | None = None,
     replacement: EntryReplacement | None = None,
 ) -> tuple[IndexingStats | None, ChunkFailure | None]:
     """Backup-read → ``mutate`` → incremental re-index, rolling back on failure.
@@ -901,6 +911,10 @@ async def _mutate_file_and_reindex(
     (ADR-0051), after every gate and on the same pre-image. It has its own
     answers and nothing is rolled back for it. ``postcheck`` is not for it:
     ``mem_dedup_remove`` refuses such a file.
+
+    For checked duplicate removal, ``verify_removed_id`` names the row that
+    must disappear before the rewrite commits. A deliberate hold keeps rows
+    and has its own notice.
 
     Returns ``(stats, None)`` on success or ``(None, error_message)`` after
     a refusal or a rollback; ``op`` ("edit"/"delete") only shapes the messages.
@@ -1040,6 +1054,15 @@ async def _mutate_file_and_reindex(
                 purge_if_excluded=True,
                 written_source=WrittenSource(source_path, pre_image.identity),
             )
+            # index_file may report errors or do no work without raising.
+            # Verify under the same locks while the pre-image is still available.
+            if (
+                verify_removed_id is not None
+                and not stats.scope_held
+                and not stats.relinked_files
+                and await app.storage.get_chunk(verify_removed_id, read_writer=True) is not None
+            ):
+                raise IndexingError("The duplicate is still in the index after re-indexing.")
             app.search_pipeline.invalidate_cache()
             await flag_untracked_write(app, provenance_session_id)
             return stats, None
@@ -1138,6 +1161,16 @@ async def _mutate_file_and_reindex(
                 exc,
                 exc_info=True,
             )
+            if (
+                verify_removed_id is not None
+                and outcome is RestoreOutcome.restored
+                and not reconciled
+            ):
+                return None, ChunkFailure(
+                    "Error: the source file was restored, but the index may be out of date. "
+                    "Reindex the source before retrying.",
+                    "index_unconfirmed",
+                )
             if outcome is RestoreOutcome.restored and isinstance(exc, RetryableError):
                 # Rolled back cleanly, and the cause was transient — re-raise so
                 # ``tool_handler`` labels it ``Error (retryable):``. Flattening it
@@ -2779,6 +2812,7 @@ async def _delete_chunk(
             op="delete",
             stored=meta,
             postcheck=postcheck,
+            verify_removed_id=uid if precheck is not None else None,
             replacement=replacement,
         )
         if mutate_err:
@@ -2790,11 +2824,17 @@ async def _delete_chunk(
                 "- The file stays in the repository as one line so that other changes to it merge",
                 _rewrite_notices("delete", stats, meta.source_file),
             )
+        notices = _rewrite_notices("delete", stats, meta.source_file)
+        if precheck is not None and stats.errors:
+            notices += (
+                "The lines were removed, but indexing reported errors. "
+                "Check the source and reindex it before scanning for duplicates again.",
+            )
         return ChunkDeletion(
             f"Memory deleted from {meta.source_file}\n"
             f"- Lines {meta.start_line}-{meta.end_line} removed\n"
             f"- Re-indexed: {stats.indexed_chunks} chunks",
-            _rewrite_notices("delete", stats, meta.source_file),
+            notices,
         )
 
 

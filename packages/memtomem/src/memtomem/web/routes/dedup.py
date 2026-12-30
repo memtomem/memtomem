@@ -143,6 +143,16 @@ _REMOVAL_ERRORS = {
     "not_found": (404, "Chunk not found"),
     "locked": (503, MEMORY_FILE_LOCKED_DETAIL),
     "moving": (503, "The source file is being moved. Refresh and try again."),
+    "embedding_mismatch": (
+        409,
+        "The embedding settings do not match the index. No lines were removed. "
+        "Resolve the mismatch before removing duplicates.",
+    ),
+    "index_unconfirmed": (
+        500,
+        "The source file was restored, but the index may be out of date. "
+        "Reindex the source before retrying.",
+    ),
     "stale": (
         409,
         "The index may be out of date. No lines were removed. "

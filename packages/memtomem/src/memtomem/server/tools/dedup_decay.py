@@ -565,6 +565,12 @@ async def _check_pair(
     kept_key = str(keeper.metadata.source_file)
     keys = [("removed", str(removed.metadata.source_file)), ("kept", kept_key)]
     storage = cast("SqliteBackend", app.storage)
+    # index_file cannot remove the old row while a mismatch blocks indexing.
+    if storage.embedding_mismatch is not None:
+        return ChunkFailure(
+            "Error: embedding mismatch blocks indexing. Resolve it before removing duplicates.",
+            "embedding_mismatch",
+        )
     dimension = app.embedder.dimension
     async with _busy_is_retryable(), app.storage.transaction(wait=WRITER_WAIT_S):
         current = await app.storage.get_chunk(keep_uuid, exclude_withheld=True, read_writer=True)
