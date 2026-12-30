@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -228,7 +229,7 @@ def action(project: Path, components: Any, monkeypatch: pytest.MonkeyPatch) -> A
     async def initialized(_ctx: Any) -> Any:
         return app
 
-    monkeypatch.setattr(tool, "_get_app_initialized", initialized)
+    monkeypatch.setattr(tool, "_get_app_initialized_apart", initialized)
     monkeypatch.setattr(tool, "_SECONDS", 60)
     tool._seen.clear()
 
@@ -357,6 +358,61 @@ async def test_a_file_of_another_repository_is_not_read(action: Any, tmp_path: P
             event="PreToolUse", path=path, old_text="    waitForHeader(retryBudget)", new_text=""
         )
         assert said == {}
+
+
+async def test_a_server_that_starts_slowly_does_not_hold_a_hook_up(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def starting(_ctx: Any) -> Any:
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(action.tool, "_get_app_initialized_apart", starting)
+    monkeypatch.setattr(action.tool, "_SECONDS", 0.01)
+    async with asyncio.timeout(5):
+        assert await action.call(event="UserPromptSubmit", prompt=ASKED) == {}
+
+
+async def test_the_start_goes_on_after_a_hook_gave_up_and_serves_the_next_one(
+    project: Path, components: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real action over a real context, whose store takes its time to open."""
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools import surface as tool
+
+    opened = asyncio.Event()
+    starts = 0
+
+    async def create(*_: Any, **__: Any) -> Any:
+        nonlocal starts
+        starts += 1
+        await opened.wait()
+        return components
+
+    watcher = MagicMock(start=AsyncMock(), stop=AsyncMock())
+    monkeypatch.setattr("memtomem.indexing.watcher.FileWatcher", lambda *_, **__: watcher)
+    monkeypatch.setattr("memtomem.server.component_factory.create_components", create)
+    app = AppContext(config=components.config)
+    app.client_cwd = project
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
+
+    async def ask() -> dict[str, Any]:
+        async with asyncio.timeout(30):  # Of its own, or a missing limit would stall this.
+            said = await ACTIONS["surface"].fn(event="UserPromptSubmit", prompt=ASKED, ctx=ctx)
+        return json.loads(said)
+
+    monkeypatch.setattr(tool, "_SECONDS", 0.05)
+    try:
+        for _ in range(2):
+            assert await ask() == {}
+            assert starts == 1 and app._init_task is not None and not app._init_task.done()
+        opened.set()
+        monkeypatch.setattr(tool, "_SECONDS", 60)
+        assert (await ask())["systemMessage"].startswith("memtomem: commit:")
+        assert starts == 1
+    finally:
+        opened.set()
+        app._owns_components = False  # The fixture closes them.
+        await app.close()
 
 
 async def test_a_failure_or_a_slow_answer_shows_nothing(
