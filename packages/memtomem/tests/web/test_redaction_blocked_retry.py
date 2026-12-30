@@ -206,7 +206,7 @@ def test_api_upload_per_file_redaction_triggers_batch_retry_with_query_param(
     fixture = tmp_path / "secret.md"
     fixture.write_text("# Secret notes\n\nsk-ant-test-fake-1234567890abcdef\n")
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-upload").click()
     page.locator("#upload-input").set_input_files(str(fixture))
@@ -306,7 +306,7 @@ def test_api_upload_mixed_batch_retries_only_blocked_file(
     secret = tmp_path / "secret.md"
     secret.write_text("# Secret notes\n\nsk-ant-test-fake-1234567890abcdef\n")
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-upload").click()
     page.locator("#upload-input").set_input_files([str(clean), str(secret)])
@@ -427,7 +427,7 @@ def test_api_upload_retry_with_persistent_error_row_does_not_claim_bypassed(
     fixture = tmp_path / "secret.md"
     fixture.write_text("# Secret notes\n\nsk-ant-test-fake-1234567890abcdef\n")
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-upload").click()
     page.locator("#upload-input").set_input_files(str(fixture))
@@ -540,7 +540,7 @@ def test_api_upload_retry_with_truncated_row_count_does_not_claim_bypassed(
     b = tmp_path / "b.md"
     b.write_text("# b\n\nsk-ant-test-fake-2222222222222222\n")
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-upload").click()
     page.locator("#upload-input").set_input_files([str(a), str(b)])
@@ -656,7 +656,7 @@ def test_api_upload_retry_with_extra_row_count_clamps_succeeded_count(
     fixture = tmp_path / "secret.md"
     fixture.write_text("# Secret notes\n\nsk-ant-test-fake-1234567890abcdef\n")
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-upload").click()
     page.locator("#upload-input").set_input_files(str(fixture))
@@ -735,7 +735,7 @@ def test_api_add_403_cancel_does_not_retry_or_emit_bypass_toast(page, mm_web_url
 
     page.route("**/api/add", _add_handler)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-compose").click()
     page.locator("#add-content").fill("sk-ant-test-fake-1234567890abcdef")
@@ -814,7 +814,7 @@ def test_api_upload_mixed_batch_cancel_refreshes_stale_state(
     secret = tmp_path / "secret.md"
     secret.write_text("# Secret notes\n\nsk-ant-test-fake-1234567890abcdef\n")
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-upload").click()
     page.locator("#upload-input").set_input_files([str(clean), str(secret)])
@@ -897,7 +897,7 @@ def test_api_upload_mixed_batch_cancel_prunes_landed_clean_file_from_selection(
     secret = tmp_path / "secret.md"
     secret.write_text("# Secret notes\n\nsk-ant-test-fake-1234567890abcdef\n")
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-upload").click()
     page.locator("#upload-input").set_input_files([str(clean), str(secret)])
@@ -1016,7 +1016,7 @@ def test_api_upload_mixed_batch_partial_bypass_prunes_landed_clean_file(
     bad = tmp_path / "bad.md"
     bad.write_text("# Bad\n\nsk-ant-test-fake-2222222222222222\n")
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-index").click()
     page.locator("#index-mode-upload").click()
     page.locator("#upload-input").set_input_files([str(clean), str(ok), str(bad)])

@@ -83,6 +83,13 @@ from memtomem.embedding.embeddinggemma import (
 )
 from memtomem.embedding.fastembed_cache import fastembed_offline
 from memtomem.embedding.gte_reranker import GTE_MULTILINGUAL_RERANKER, GTE_REVISION, GTE_SHA256
+from memtomem.embedding.memtomem_small import (
+    MEMTOMEM_SMALL_HUB_REPO,
+    MEMTOMEM_SMALL_HUB_REVISION,
+    MEMTOMEM_SMALL_SHA256,
+    is_memtomem_small,
+    loads_from_directory,
+)
 
 # Files a snapshot needs besides its model files, by how the model is loaded.
 #
@@ -161,6 +168,13 @@ def _pinned_spec(model_id: str) -> _CacheSpec | None:
             tuple(EMBEDDINGGEMMA2_SHA256),
             markers=(),
         )
+    if is_memtomem_small(model_id):
+        return _CacheSpec(
+            MEMTOMEM_SMALL_HUB_REPO,
+            MEMTOMEM_SMALL_HUB_REVISION,
+            tuple(MEMTOMEM_SMALL_SHA256),
+            markers=(),
+        )
     if model_id.lower() == GTE_MULTILINGUAL_RERANKER:
         return _CacheSpec(GTE_MULTILINGUAL_RERANKER, GTE_REVISION, tuple(GTE_SHA256), markers=())
     return None
@@ -227,23 +241,29 @@ def _snapshot_complete(
     return all((snap / name).is_file() for name in model_files)
 
 
-def model_snapshot_present(cache_dir: Path, model_id: str) -> bool:
+def model_snapshot_present(cache_dir: Path, model_id: str, artifact_path: str = "") -> bool:
     """Return True iff a complete fastembed snapshot for ``model_id`` exists.
 
     Resolves the repository, revision and model files the loader will use:
-    the pinned ones for E5, MiniLM, EmbeddingGemma 2 and the GTE reranker, else
-    fastembed's catalog entry (``sources.hf``, ``model_file``,
+    the pinned ones for E5, MiniLM, EmbeddingGemma 2, ``memtomem-embed-small`` and
+    the GTE reranker, else fastembed's catalog entry (``sources.hf``, ``model_file``,
     ``additional_files``), else the model id with a flat or nested
     ``model.onnx``. With ``HF_HUB_OFFLINE`` set, a catalog model is also
     present when the directory fastembed unpacks its GCS tarball to is
     complete (#2594); pinned models never reach it. Only the default fp32
     load is described; an int8 variant loads from its local artifact path,
-    which this probe does not see. See the module docstring for the cases
-    where this differs from what fastembed loads.
+    which this probe does not see. ``memtomem-embed-small`` is looked for in
+    *artifact_path* (``embedding.onnx_artifact_path``) when it loads from there.
+    See the module docstring for the cases where this differs from what fastembed
+    loads.
 
     Filesystem and catalog errors propagate; the readiness endpoint catches
     them and reports the cache as absent.
     """
+    if loads_from_directory(model_id, artifact_path):
+        return _snapshot_complete(
+            Path(artifact_path).expanduser(), tuple(MEMTOMEM_SMALL_SHA256), ()
+        )
     spec = _cache_spec(model_id)
     if _hf_snapshot_present(cache_dir, spec):
         return True

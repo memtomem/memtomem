@@ -114,6 +114,7 @@ from memtomem.search.visibility import chunk_valid_at, neighbor_visible
 from memtomem.search.reranker.base import close_reranker_safely
 from memtomem.search.reranker.language import reranker_reads_query
 from memtomem.storage.base import ContextWindowRows, SearchMetadataFilter, parse_tag_filter
+from memtomem.storage.fts_tokenizer import is_question
 from memtomem.storage.sqlite_helpers import (
     WINERROR_CANT_RESOLVE_FILENAME,
     fold_path_form,
@@ -137,6 +138,12 @@ class _DeadlineKwargs(TypedDict, total=False):
     """``deadline`` for storage reads, present only when the search has a budget."""
 
     deadline: float
+
+
+class _AnyWordKwargs(TypedDict, total=False):
+    """``any_word`` for every BM25 call of a search, present only when it holds."""
+
+    any_word: bool
 
 
 class _MetadataKwargs(TypedDict, total=False):
@@ -1176,6 +1183,7 @@ class SearchPipeline:
         project_context_root: Path | None = None,
         report_failure: Callable[[], None] | None = None,
         namespace_filter: NamespaceFilter | None = None,
+        any_word_kwargs: _AnyWordKwargs | None = None,
     ) -> set[str]:
         """Stage-1 enrichment lookup against ``archive:session:*``.
 
@@ -1226,6 +1234,7 @@ class SearchPipeline:
                 probe_namespace=True,
                 scope_filter=scope_filter,
                 project_context_root=project_context_root,
+                **(any_word_kwargs or {}),
             )
         except SearchDeadlineExceeded:
             raise
@@ -1301,6 +1310,7 @@ class SearchPipeline:
         exhaustive: bool = False,
         report_failure: Callable[[], None] | None = None,
         namespace_filter: NamespaceFilter | None = None,
+        any_word_kwargs: _AnyWordKwargs | None = None,
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """Parallel BM25+dense retrieval restricted to boost_sources.
@@ -1380,6 +1390,7 @@ class SearchPipeline:
                     project_context_root=project_context_root,
                     metadata_filter=bm25_filter,
                     source_filter=source_filter,
+                    **(any_word_kwargs or {}),
                     **rescue_deadline,
                 )
             except SearchDeadlineExceeded:
@@ -2149,6 +2160,15 @@ class SearchPipeline:
             dense_error: str | None = None
             dense_error_code: str | None = None
             bm25_task: asyncio.Task[list[SearchResult]] | None = None
+            # ``use_dense`` is also True for a store without vectors, whose
+            # dense search returns nothing. Decided once, from the query as the
+            # caller wrote it: expansion can move its question mark. A dense
+            # search that fails below keeps the all-words order, since changing
+            # it would take a second full BM25 query on an error path.
+            dense_runs = use_dense and getattr(self._storage, "dense_enabled", True) is not False
+            any_word_kwargs: _AnyWordKwargs = (
+                {"any_word": True} if not dense_runs and is_question(original_query) else {}
+            )
             try:
                 if use_bm25:
                     bm25_task = asyncio.create_task(
@@ -2159,6 +2179,7 @@ class SearchPipeline:
                             scope_filter=scope_filter,
                             project_context_root=project_context_root,
                             source_filter=source_filter,
+                            **any_word_kwargs,
                             **metadata_kwargs,
                             **deadline_kwargs,
                         )
@@ -2276,6 +2297,7 @@ class SearchPipeline:
                         project_context_root=project_context_root,
                         report_failure=_mark_rescue_failed,
                         namespace_filter=ns_filter,
+                        any_word_kwargs=any_word_kwargs,
                     )
                     if boost_sources:
                         rescue_results = await self._rescue_retrieval(
@@ -2292,6 +2314,7 @@ class SearchPipeline:
                             exhaustive=exhaustive,
                             report_failure=_mark_rescue_failed,
                             namespace_filter=ns_filter,
+                            any_word_kwargs=any_word_kwargs,
                             **deadline_kwargs,
                         )
                         rescue_chunk_ids = {r.chunk.id for r in rescue_results}

@@ -168,6 +168,12 @@ class EmbeddingConfig(ConfigModel):
             embeddinggemma2_contract_error,
             is_embeddinggemma2,
         )
+        from memtomem.embedding.memtomem_small import (
+            MEMTOMEM_SMALL_DIMENSION,
+            MEMTOMEM_SMALL_MAX_TOKENS,
+            is_memtomem_small,
+            memtomem_small_contract_error,
+        )
         from memtomem.embedding.profiles import e5_contract_error, is_bge_m3, is_e5
 
         auto_selected = self.provider.lower() == "onnx" and not self.model
@@ -196,8 +202,24 @@ class EmbeddingConfig(ConfigModel):
             error = embeddinggemma2_contract_error(self.model, self.dimension, self.onnx_variant)
             if error:
                 raise ValueError(error)
-        if self.onnx_variant == "fp32" and self.onnx_artifact_path:
-            raise ValueError("onnx_artifact_path is only used for explicit quantized variants")
+        small = self.provider.lower() == "onnx" and is_memtomem_small(self.model)
+        if small:
+            for key, value in {
+                "dimension": MEMTOMEM_SMALL_DIMENSION,
+                "max_sequence_tokens": MEMTOMEM_SMALL_MAX_TOKENS,
+            }.items():
+                if key not in self.model_fields_set:
+                    object.__setattr__(self, key, value)
+            error = memtomem_small_contract_error(
+                self.model, self.dimension, self.max_sequence_tokens, self.onnx_variant
+            )
+            if error:
+                raise ValueError(error)
+        if self.onnx_variant == "fp32" and self.onnx_artifact_path and not small:
+            raise ValueError(
+                "onnx_artifact_path is only used for explicit quantized variants "
+                "and memtomem-embed-small"
+            )
         if self.onnx_variant != "fp32":
             if self.provider.lower() != "onnx" or not (is_e5(self.model) or is_bge_m3(self.model)):
                 raise ValueError("quantized CPU profiles support ONNX E5-small and BGE-M3 only")
@@ -248,6 +270,7 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
     provider = config.provider.strip().lower() or "none"
     if provider == "onnx":
         from memtomem.embedding.embeddinggemma import embeddinggemma2_policy, is_embeddinggemma2
+        from memtomem.embedding.memtomem_small import is_memtomem_small, memtomem_small_policy
         from memtomem.embedding.profiles import (
             E5_REVISION,
             E5_TOKENIZER_SHA256,
@@ -260,6 +283,8 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
             extra = f":e5={E5_REVISION}:tokenizer={E5_TOKENIZER_SHA256}:mean:l2:query-passage:v1"
         elif is_embeddinggemma2(config.model):
             extra = embeddinggemma2_policy()
+        elif is_memtomem_small(config.model):
+            extra = memtomem_small_policy()
         variant = getattr(config, "onnx_variant", "fp32")
         if variant != "fp32":
             extra += f":{variant}:{variant_identity(config.onnx_artifact_path)}"
@@ -282,21 +307,23 @@ def stored_policy_variant_conflict(
     vectors, and a backfill never writes one. Callers check only stores that
     hold vectors; an empty store has nothing to protect.
 
-    EmbeddingGemma 2 is compared whole instead. Every policy written for its
-    vectors names the pinned revision and prompts, so any other policy means
-    the vectors came from somewhere else.
+    EmbeddingGemma 2 and memtomem's own small model are compared whole instead.
+    Every policy written for their vectors names the pinned files and prompts, so
+    any other policy means the vectors came from somewhere else.
     """
     from memtomem.embedding.embeddinggemma import is_embeddinggemma2
+    from memtomem.embedding.memtomem_small import MEMTOMEM_SMALL_MODEL, is_memtomem_small
     from memtomem.embedding.profiles import CPU_VARIANTS, variant_identity
 
     quantized = frozenset(CPU_VARIANTS[1:])
     policy = stored_policy or ""
-    if rebuilt.provider.strip().lower() == "onnx" and is_embeddinggemma2(rebuilt.model):
+    small = is_memtomem_small(rebuilt.model)
+    if rebuilt.provider.strip().lower() == "onnx" and (small or is_embeddinggemma2(rebuilt.model)):
         if policy == embedding_policy_fingerprint(rebuilt):
             return None
         return (
             f"the stored vectors (policy {policy!r}) were not built with this version's "
-            "embeddinggemma-2 files and prompts, so they cannot be reused; configure the model you "
+            f"{MEMTOMEM_SMALL_MODEL if small else 'embeddinggemma-2'} files and prompts, so they cannot be reused; configure the model you "
             "want, run apply_current, which deletes the stored vectors, then "
             "'mm index --force <path>' to re-embed"
         )
@@ -695,14 +722,10 @@ class IndexingConfig(ConfigModel):
         Nesting is rejected in *both* directions: a read-only root inside a
         writable one would be written through the parent, and a writable root
         inside a read-only one would punch a hole in the protected subtree.
-        Comparison goes through :func:`norm_dir_prefix` so ``~`` expansion,
-        symlink aliases, the Unicode-form fold (macOS only) and the
-        trailing-separator rule (so
-        ``/vault`` does not claim ``/vault2``) are the same ones the engine's
-        own predicate uses — a second spelling of this rule would be free to
-        drift from the one that enforces it.
+        Use the indexer's root comparison, including alternate case spellings
+        that the filesystem identifies as the same directory.
         """
-        from memtomem.storage.sqlite_helpers import norm_dir_prefix
+        from memtomem.storage.sqlite_helpers import norm_dir_prefix, root_relative_path
 
         if not self.read_only_memory_dirs:
             return self
@@ -713,7 +736,10 @@ class IndexingConfig(ConfigModel):
         for ro in self.read_only_memory_dirs:
             ro_prefix = norm_dir_prefix(ro)
             for w, w_prefix in writable:
-                if ro_prefix.startswith(w_prefix) or w_prefix.startswith(ro_prefix):
+                if (
+                    root_relative_path(ro_prefix, w_prefix) is not None
+                    or root_relative_path(w_prefix, ro_prefix) is not None
+                ):
                     raise ValueError(
                         f"read_only_memory_dirs entry {ro} overlaps the writable index root "
                         f"{w}. A read-only root must be disjoint from every entry in "
@@ -1355,6 +1381,17 @@ class MaintenanceConfig(ConfigModel):
     experimental_duplicate_brief: bool = False
 
 
+class MemoryConfig(ConfigModel):
+    """Settings for the entries memtomem writes."""
+
+    # Who a write to a repository that keeps one file per entry is tagged as
+    # (``author:<value>``, ADR-0051). Empty, the default, takes ``git config
+    # user.name`` in that repository. Outside ``MUTABLE_FIELDS``: it names the
+    # person whose machine this is, so it is set in ``config.json`` or the
+    # environment, not by a tool call.
+    author: str = ""
+
+
 class SessionTraceConfig(ConfigModel):
     """Configuration for session command execution tracing."""
 
@@ -1445,6 +1482,7 @@ class Mem2MemConfig(BaseSettings):
     context_gateway: ContextGatewayConfig = Field(default_factory=ContextGatewayConfig)
     hooks: HooksConfig = Field(default_factory=HooksConfig)
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     session_trace: SessionTraceConfig = Field(default_factory=SessionTraceConfig)
 
     # Sections the loaders read, rejected and therefore ignored (#2385 item 3).
@@ -1463,6 +1501,9 @@ class Mem2MemConfig(BaseSettings):
     # that loses it rebuilds a config from a dump (``quality/profiles.py``);
     # nothing reads diagnostics off that transient stack.
     _load_diagnostics: list[ConfigLoadDiagnostic] = PrivateAttr(default_factory=list)
+    _override_sets_memory_dirs: bool = PrivateAttr(default=False)
+    # ``memory_dirs`` as a deferred ``auto_discover`` migration left it in memory.
+    _deferred_memory_dirs: tuple[Path, ...] | None = PrivateAttr(default=None)
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
@@ -2458,16 +2499,35 @@ def _rejected_sections(config: object, section: str) -> list[str]:
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
         if entry.section in (None, section):
-            name = Path(entry.path).name
-            label = f"config.d/{name}" if entry.layer == "config.d" else name
             prefix = "" if entry.section is None else f"[{section}] in "
-            lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
+            lines.append(scrub_text(f"{prefix}{_config_file_label(entry)}: {entry.error}"))
     return lines
+
+
+def _config_file_label(entry: ConfigLoadDiagnostic) -> str:
+    """The file's name without its directory."""
+    name = Path(entry.path).name
+    return f"config.d/{name}" if entry.layer == "config.d" else name
 
 
 def rejected_embedding_sections(config: object) -> list[str]:
     """One line per file whose embedding settings could not be used."""
     return _rejected_sections(config, "embedding")
+
+
+def rejected_embedding_files(config: object) -> list[str]:
+    """The files :func:`rejected_embedding_sections` lists, by name only.
+
+    For advice that travels further than the diagnostics do: a reason can quote
+    the rejected value, and ``mm config show`` gives it (#4458).
+    """
+    return list(
+        dict.fromkeys(
+            scrub_text(_config_file_label(entry))
+            for entry in getattr(config, "load_diagnostics", ())
+            if entry.section in (None, "embedding")
+        )
+    )
 
 
 def incomplete_embedding_identity_reason(config: object) -> str | None:
@@ -2565,7 +2625,8 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
         return (
             "Embedding reset refused; no vectors were deleted. Part of the config could not be "
             f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
-            f"Fix each file named here, then {after_fix}."
+            "Fix each file named here. If that restores the stored settings, restart any "
+            f"running server and do not reset. Otherwise {after_fix}."
         )
     incomplete = incomplete_embedding_identity_reason(config)
     if incomplete is not None:
@@ -2608,6 +2669,9 @@ def _reset_load_diagnostics(config: object, layer: Literal["config.json", "confi
     ``load_config_overrides`` on any given object (verified across all call
     sites), so neither ordering loses a live entry.
     """
+    if layer == "config.json" and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
+        config._deferred_memory_dirs = None
     diagnostics = getattr(config, "_load_diagnostics", None)
     if diagnostics is None:
         return
@@ -3139,6 +3203,8 @@ def _apply_override_snapshot(
             # representation semantics, as the config.d loader does.
             _log.warning("%s", scrub_text(msg % args))
 
+    if report and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
     path = snapshot.path
     if not snapshot.exists:
         return False
@@ -3296,6 +3362,12 @@ def _apply_override_snapshot(
                 )
             else:
                 setattr(config, section_name, validated_section)
+                if (
+                    section_name == "indexing"
+                    and "memory_dirs" in applied_keys
+                    and isinstance(config, Mem2MemConfig)
+                ):
+                    config._override_sets_memory_dirs = True
                 for w in caught:
                     # The captured message may describe an auto-migration (e.g.
                     # "migrating rerank.top_k to min_pool"), but this validation
@@ -4147,6 +4219,14 @@ def _canonical_provider_dirs() -> list[Path]:
     return [d for cat in PROVIDER_DIR_CATEGORIES for d in grouped[cat]]
 
 
+def _has_ignored_fragment_for_indexing(config: object) -> bool:
+    """Whether a ``config.d`` fragment's ``indexing`` values (or whole file) were ignored."""
+    return any(
+        entry.layer == "config.d" and entry.section in (None, "indexing")
+        for entry in getattr(config, "load_diagnostics", ())
+    )
+
+
 def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     """One-shot migration from legacy ``indexing.auto_discover`` to explicit
     ``memory_dirs`` entries.
@@ -4161,7 +4241,9 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     For existing installs with the legacy flag still True, this helper:
 
     1. Enumerates :func:`_canonical_provider_dirs` (narrowed scope).
-    2. Appends each one not already in ``memory_dirs``.
+    2. Appends each one not already in ``memory_dirs``, except those that
+       overlap a ``read_only_memory_dirs`` entry. With both saved, the next
+       load can fail or ignore this file's ``indexing`` section (#4524).
     3. Flips ``auto_discover`` to False in-memory.
     4. Persists the result to ``~/.memtomem/config.json`` (atomic write)
        so subsequent startups see the explicit entries and skip migration.
@@ -4170,6 +4252,10 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     is the only path that adds provider dirs there. The flag's deprecated
     True default still applies in-memory but never triggers without a
     config.json on disk to update — startup runtime no longer reads it.
+
+    Entries that an environment variable hides count as protected too: they
+    apply again once it is unset. The migration waits, flag and file unchanged,
+    while they cannot be read or overlap the list in use, which it would save.
     """
     if not config.indexing.auto_discover:
         return  # already migrated, or explicitly opted out
@@ -4186,10 +4272,55 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     if not config_path.exists():
         return  # fresh install — wizard handles provider dirs explicitly
 
+    import logging
+
+    from memtomem.config_signature import _build_config
+    from memtomem.errors import ConfigError
+    from memtomem.storage.sqlite_helpers import roots_overlap
+
+    _log = logging.getLogger(__name__)
+    bare, variables = environment_without_indexing_fields(os.environ, {_PROTECTION_FIELD})
+    names = " and ".join(variables)
+    hidden: list[Path] = []
+    try:
+        if variables:
+            hidden = _build_config(
+                quiet=True, strict_overrides=False, validate_profile=False, _environ=bare
+            ).indexing.read_only_memory_dirs
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        # Paths and validator messages come from the files.
+        _log.warning(
+            "%s",
+            scrub_text(
+                "Skipped the auto_discover migration: the saved read_only_memory_dirs "
+                f"cannot be read without {names}: {exc}"
+            ),
+        )
+        return
+    if any(roots_overlap(d, entry) for d in config.indexing.memory_dirs for entry in hidden):
+        _log.warning(
+            "Skipped the auto_discover migration: memory_dirs overlaps a saved "
+            "read_only_memory_dirs entry that %s replaces",
+            names,
+        )
+        return
+
     existing = {Path(d).expanduser().resolve() for d in config.indexing.memory_dirs}
-    new_dirs = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
+    found = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
+    protected = [*config.indexing.read_only_memory_dirs, *hidden]
+    new_dirs = [d for d in found if not any(roots_overlap(d, entry) for entry in protected)]
 
     config.indexing.memory_dirs.extend(new_dirs)
+    if not getattr(
+        config, "_override_sets_memory_dirs", False
+    ) and _has_ignored_fragment_for_indexing(config):
+        # A config.d fragment's indexing section (or whole file) was ignored and
+        # config.json did not supply memory_dirs. Keep discovered directories in
+        # memory for this load, but leave auto_discover set and skip writing
+        # config.json so the default list does not shadow the fragment once it
+        # is fixed (#4436). A later save compares with the list kept here.
+        config._deferred_memory_dirs = tuple(config.indexing.memory_dirs)
+        return
     config.indexing.auto_discover = False
 
     # Persist the full post-migration memory_dirs list (factory default + any
@@ -4202,12 +4333,12 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     if not _persist_auto_discover_migration(config_path, config):
         return
 
-    import logging
-
-    logging.getLogger(__name__).info(
-        "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s). "
+    _log.info(
+        "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s), left out %d "
+        "that read_only_memory_dirs protects. "
         "See %s (auto_discover is deprecated and will be removed).",
         len(new_dirs),
+        len(found) - len(new_dirs),
         config_path,
     )
 
@@ -4738,6 +4869,14 @@ def save_config_overrides(
         live_view = config.model_copy(deep=True)
         live_view.embedding = rebase_embedding(identity, config.embedding)
         fill_e5_defaults(live_view)
+        # Directories that a deferred migration added are nobody's edit. Saved, the
+        # list would hide the ignored fragment's once that is fixed (#4436).
+        if (
+            requested is None
+            and config._deferred_memory_dirs == tuple(config.indexing.memory_dirs)
+            and "memory_dirs" not in existing.get("indexing", {})
+        ):
+            live_view.indexing.memory_dirs = list(comparand.indexing.memory_dirs)
 
         # Union with dedicated-endpoint fields (memory_dirs). No exemption —
         # env-dependent factory output is already part of the comparand, so
@@ -4803,6 +4942,16 @@ def save_config_overrides(
                     # sets, so this match does not make that value redundant.
                     if requested is None and env_var_owning(section_name, key) is not None:
                         continue
+                    # The same holds for a saved ``rerank.top_k`` behind a variable of
+                    # that name. It does not hide a saved ``min_pool``, so a value the
+                    # load does not give is an edit (#4452).
+                    if (
+                        requested is None
+                        and (section_name, key) == ("rerank", "min_pool")
+                        and env_var_owning("rerank", "top_k") is not None
+                        and live_val == saved.rerank.min_pool
+                    ):
+                        continue
                     # Nor does it while config.d content for the section is ignored.
                     # A live value the file does not give is an edit, not a kept entry.
                     if (
@@ -4815,6 +4964,11 @@ def save_config_overrides(
                     section_data.pop(key, None)
                 else:
                     section_data[key] = live_val
+                # ``rerank.top_k`` migrates to ``min_pool`` when ``min_pool`` is
+                # absent on load, so pruning or saving ``min_pool`` must also
+                # retire the deprecated alias (#4452).
+                if section_name == "rerank" and key == "min_pool":
+                    section_data.pop("top_k", None)
 
             if section_data:
                 existing[section_name] = section_data
@@ -4947,8 +5101,22 @@ def _resolved_dirs(dirs: Iterable[object]) -> set[str]:
     }
 
 
-def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
-    """Whether :func:`register_project_memory_dir` would leave the config as it is.
+@dataclass(frozen=True)
+class ProjectDirRegistration:
+    """What :func:`register_project_memory_dir` would find and write."""
+
+    registered: bool
+    new_roots: tuple[Path, ...]
+    """Roots a registration would write that config.json does not hold yet, the target first."""
+
+
+def inspect_project_memory_dir(
+    target_dir: Path, config_path: Path | None = None
+) -> ProjectDirRegistration:
+    """What a registration of *target_dir* would do, from one read of config.json.
+
+    Without a saved list a registration writes the whole list in use, so every
+    entry of that list is a new root, not only the tier.
 
     Takes no lock, since writers publish config.json with an atomic replace,
     so the answer can be stale by the time a registration runs. It is not
@@ -4958,7 +5126,21 @@ def project_memory_dir_registered(target_dir: Path, config_path: Path | None = N
     resolved = canonical_project_tier_dir(target_dir)
     path = config_path if config_path is not None else _override_path()
     existing = _read_registration_config(path)
-    return str(resolved) in _resolved_dirs(_registration_list(existing, path))
+    entries = _registration_list(existing, path)
+    if str(resolved) in _resolved_dirs(entries):
+        return ProjectDirRegistration(registered=True, new_roots=())
+    if isinstance(existing["indexing"].get("project_memory_dirs"), list):
+        return ProjectDirRegistration(registered=False, new_roots=(resolved,))
+    in_use = (Path(str(entry)) for entry in entries)
+    return ProjectDirRegistration(registered=False, new_roots=(resolved, *in_use))
+
+
+def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
+    """Whether :func:`register_project_memory_dir` would leave the config as it is.
+
+    Reads as :func:`inspect_project_memory_dir` does.
+    """
+    return inspect_project_memory_dir(target_dir, config_path).registered
 
 
 def register_project_memory_dir(target_dir: Path, config_path: Path | None = None) -> bool:

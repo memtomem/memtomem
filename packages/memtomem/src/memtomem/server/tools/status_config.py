@@ -57,6 +57,8 @@ from memtomem.server.helpers import (
     mcp_saved_fields,
 )
 from memtomem.secret_masking import mask_secrets
+from memtomem.storage.fts_tokenizer import tokenizer_identity
+from memtomem.storage.fts_tokenizer_record import compare_fts_tokenizers
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
 if TYPE_CHECKING:
@@ -342,10 +344,10 @@ def _tokenizer_warning(configured: str, storage: SqliteBackend) -> dict | None:
 def _tokenizer_switch_pending_warning(configured: str, live: str, storage: SqliteBackend) -> dict:
     """``search.tokenizer`` names *configured* but the backend still runs *live* (#3936).
 
-    It states the runtime drift only: status cannot tell which tokenizer built
-    the keyword index (#3404), and another process may have rebuilt it. The
-    ``fix`` names the target and what it needs, not a rebuild command — the
-    retry belongs to the switch path (#3193).
+    It states the runtime drift only. What wrote the keyword index is a separate
+    question, answered by ``keyword_index_tokenizer_mismatch`` beside this one
+    (#3404). The ``fix`` names the target and what it needs, not a rebuild
+    command — the retry belongs to the switch path (#3193).
     """
     active = storage.fts_tokenizer_effective
     backend = live if active == live else f"{live} (it tokenizes with {active})"
@@ -420,8 +422,8 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
         # without the extra, or configured with another tokenizer, writes
         # unicode61 rows into the rebuilt index, so the restart is stated as a
         # rule; the writers named are examples, not a list. Only MCP servers can
-        # be checked from here: the store does not record which tokenizer built
-        # its keyword index.
+        # be checked from here: the store records which tokenizers wrote to its
+        # keyword index, not which processes did.
         # The status check comes before the rebuild: the rebuild's reply names
         # the tokenizer it used, but only after it has rewritten the whole index
         # with it. The check asks for the tokenizer as well as a clean warning:
@@ -434,15 +436,80 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
         "`search.tokenizer` set to kiwipiepy — MCP servers, `mm web`, `mm shell` and "
         "applications embedding memtomem, for example. Check `mem_status()` on each "
         "MCP server and continue only once it shows `search.tokenizer` as kiwipiepy "
-        "and neither this warning nor `tokenizer_switch_pending` is shown there (a "
+        "and the same version after `Keyword search:` as every other server (`mm web` and "
+        "applications need that version too), and "
+        "neither this warning nor `tokenizer_switch_pending` is shown there (a "
         "kiwipiepy setting that was never saved is "
         "lost on restart, and the warning with it). Then rebuild the keyword index "
         "once, from one of those servers through an MCP client connected to it: "
         '`mem_do(action="config", params={"key": "search.tokenizer", "value": '
         '"kiwipiepy"})`; its reply should say `FTS index rebuilt with kiwipiepy`. '
         "`mm config set search.tokenizer kiwipiepy` does the same only where that "
-        "`mm` has the korean extra and opens the same store (same config, environment "
-        "and working directory)",
+        "`mm` has the korean extra, shows the same version in `mm status` and opens the "
+        "same store (same config, environment and working directory), and where no "
+        "environment variable sets the tokenizer",
+    }
+
+
+def _keyword_tokenizer_identity(storage: SqliteBackend) -> str:
+    """What this process's keyword search tokenizes with, as the store records it.
+
+    A kiwipiepy backend whose module cannot be found counts as ``unicode61``,
+    which its first keyword call will make it.
+    """
+    active = storage.fts_tokenizer_effective
+    if active == "kiwipiepy" and not _dependency_state("kiwipiepy")["available"]:
+        return "unicode61"
+    return tokenizer_identity(active)
+
+
+def _keyword_index_tokenizer_warning(
+    configured: str,
+    storage: SqliteBackend,
+    recorded: frozenset[str] | None,
+    identity: str | None = None,
+) -> dict | None:
+    """What the store's record of its keyword index's writers calls for (#3404, #4602).
+
+    Compared with what the backend tokenizes with, not with *configured*: while
+    a switch is pending those differ, and keyword search follows the backend.
+    A kiwipiepy store without a record is asked for one rebuild, since it can
+    hold the words of another version. Not when this process cannot tell its own
+    version. The ``fix`` names the guide and no command, because every process
+    that uses the store has to agree before one of them rebuilds. *identity* is
+    :func:`_keyword_tokenizer_identity` where the caller has already asked.
+    """
+    identity = identity or _keyword_tokenizer_identity(storage)
+    state = compare_fts_tokenizers(recorded, identity)
+    fix = (
+        "give every process that uses this store the same tokenizer, and for kiwipiepy the same "
+        "minor version, then rebuild the keyword index once, following the steps in the guide"
+    )
+    doc = "docs/guides/configuration.md#rebuild-the-keyword-index"
+    if state == "unrecorded" and identity.startswith("kiwipiepy "):
+        return {
+            "kind": "keyword_index_tokenizer_unknown",
+            "configured": configured,
+            "active": storage.fts_tokenizer_effective,
+            "detail": f"This process's keyword search tokenizes with {identity}, but the store "
+            "does not say which version wrote its keyword index. Another minor version splits "
+            "some Korean words differently, so keyword search can miss notes.",
+            "fix": fix,
+            "doc": doc,
+        }
+    if state != "mismatch" or recorded is None:
+        return None
+    names = sorted(recorded)
+    return {
+        "kind": "keyword_index_tokenizer_mismatch",
+        "configured": configured,
+        "active": storage.fts_tokenizer_effective,
+        "recorded": names,
+        "detail": f"This process's keyword search tokenizes with {identity}, but the "
+        f"store's keyword index has been written with {' and '.join(names)} since it was last "
+        "empty or rebuilt. Keyword search can miss notes written with another tokenizer.",
+        "fix": fix,
+        "doc": doc,
     }
 
 
@@ -738,14 +805,39 @@ async def collect_status_report(app: AppContext) -> dict:
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
         )
+    # Awaited before the backend's tokenizer is looked at, so no switch on this
+    # event loop lands between the two warnings below. An advisory: a failed read reports nothing.
+    recorded_tokenizers = None
+    try:
+        recorded_tokenizers = await app.storage.keyword_index_tokenizers()
+    except Exception:
+        logger.debug("keyword index tokenizer read failed", exc_info=True)
     # Read once: the report shows this value below, after awaits a config
     # edit could land in, and the warning must describe the same setting.
     configured_tokenizer = config.search.tokenizer
     tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
+    keyword_tokenizer = _keyword_tokenizer_identity(app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
-    else:
-        # Not beside a tokenizer warning: both of those remedies end in a
+    # Not beside a fallback, whose fix already covers every process and ends in
+    # a rebuild. Beside a pending switch it is shown: that fix is about this
+    # server only.
+    index_warning = None
+    if tokenizer_warning is None or tokenizer_warning["kind"] == "tokenizer_switch_pending":
+        index_warning = _keyword_index_tokenizer_warning(
+            configured_tokenizer, app.storage, recorded_tokenizers, keyword_tokenizer
+        )
+    if (
+        tokenizer_warning is not None
+        and index_warning is not None
+        and index_warning["kind"] == "keyword_index_tokenizer_unknown"
+    ):
+        # The switch decides first which tokenizer the store should have.
+        index_warning = None
+    if index_warning is not None:
+        warnings.append(index_warning)
+    if tokenizer_warning is None and index_warning is None:
+        # Not beside a tokenizer warning: all of those remedies end in a
         # rebuild of the keyword index, and every rebuild creates the table
         # with the prefix index. A store still without it shows this in the
         # next report. An advisory, so a failed read reports nothing.
@@ -858,6 +950,7 @@ async def collect_status_report(app: AppContext) -> dict:
                 if through_worktree
                 else "cwd"
             ),
+            "keyword_tokenizer": keyword_tokenizer,
             **_shared_daemon_runtime(app),
         },
         "index": {
@@ -1258,6 +1351,12 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
             ),
         ),
     ]
+    if "keyword_tokenizer" in runtime:
+        lines.append(
+            StatusLine(
+                "kv", key="Keyword search:".ljust(17), value=str(runtime["keyword_tokenizer"])
+            )
+        )
     # Its own line: workflows read ``Project root:`` as a path with at most a
     # trailing `` (bound)``.
     if runtime.get("project_context_source") == "linked_worktree":

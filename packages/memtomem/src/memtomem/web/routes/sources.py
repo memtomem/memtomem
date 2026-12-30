@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,7 +13,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from memtomem.config import MemoryDirKind, TargetScope, memory_dir_kind
 from memtomem.indexing.engine import norm_dir_prefix
 from memtomem.indexing.summarizer import regenerate_for_paths
-from memtomem.storage.sqlite_helpers import fold_path_form, norm_path
+from memtomem.storage.sqlite_helpers import (
+    RootMatchCache,
+    fold_path_form,
+    norm_path,
+    root_relative_path,
+)
 from memtomem.web.deps import (
     get_config,
     get_search_pipeline,
@@ -106,10 +112,8 @@ async def list_sources(
     visibility = await load_source_visibility(storage, config)
 
     # Pre-compute (prefix, dir_path, kind) once per request so the
-    # per-source classification stays O(D × startswith) instead of
-    # O(D × Path.resolve()). For ~30 dirs × ~300 sources that drops
-    # ~9000 syscalls / Unicode-form folds off the hot path of
-    # ``GET /api/sources``. Sorted by prefix length descending so the
+    # per-source classification need not resolve each configured root.
+    # Sorted by directory depth descending so the
     # first match in the inner loop is the longest-prefix-wins one —
     # matches :func:`resolve_owning_memory_dir`'s tie-break rule for
     # nested configured dirs without repeating the comparison logic.
@@ -132,9 +136,10 @@ async def list_sources(
             (norm_dir_prefix(d), Path(d).expanduser().resolve(), memory_dir_kind(d))
             for d in config.indexing.all_index_roots()
         ),
-        key=lambda t: -len(t[0]),
+        key=lambda t: -t[0].count(os.sep),
     )
 
+    memo = RootMatchCache()
     visible_rows: list[
         tuple[
             Path, int, str | None, str | None, int, int, int, str | None, MemoryDirKind | None, str
@@ -148,7 +153,7 @@ async def list_sources(
             (
                 (dir_path, dir_kind)
                 for prefix, dir_path, dir_kind in indexed_dirs
-                if target.startswith(prefix)
+                if root_relative_path(target, prefix, memo=memo)
             ),
             None,
         )
@@ -540,6 +545,31 @@ def read_resolved_source(path: Path) -> bytes:
     return data
 
 
+async def refuse_retired_entry(storage, path: Path, data: bytes) -> None:
+    """Refuse to serve a replaced or deleted shared memory whose rows are still there.
+
+    A merge can leave the old text in such a file (ADR-0051), and it was indexed
+    if the repository's marker arrived after it. The next index pass drops the
+    rows; until then its text is not served either.
+    """
+    from memtomem.indexing.redaction_exemption import indexer_text
+    from memtomem.memory_scope import holds_retired_line, is_retired_entry
+
+    text = indexer_text(data, errors="replace")
+    if not holds_retired_line(text):
+        return
+    if "project_shared" in await storage.list_scopes_by_source(path) and await asyncio.to_thread(
+        is_retired_entry, path, "project_shared", text
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This shared memory was replaced or deleted, and the index still holds it. "
+                "Run `mm index` on the project's .memtomem/memories directory."
+            ),
+        )
+
+
 @router.get("/content")
 async def source_content(
     path: str = Query(..., description="Absolute path of the source file"),
@@ -553,6 +583,7 @@ async def source_content(
     # stalled mount cannot hold other requests (#3094), and the bounded regular-
     # file reader still refuses a pipe without waiting (#3800).
     data = await asyncio.to_thread(read_resolved_source, request_path)
+    await refuse_retired_entry(storage, request_path, data)
     text = indexer_text(data, errors="replace")
     return {"path": str(request_path), "content": text, "size": len(data)}
 

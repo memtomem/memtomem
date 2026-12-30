@@ -53,7 +53,14 @@ from memtomem.indexing.differ import DiffResult, compute_diff
 from memtomem.indexing.append_attribution import AppendRegion, Attribution, attribute_append
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
-from memtomem.memory_scope import project_tier_dir, project_tier_is_relinked
+from memtomem.memory_scope import (
+    holds_retired_line,
+    keeps_entry_file,
+    project_tier_dir,
+    project_tier_is_relinked,
+    retired_entry_text,
+)
+from memtomem.shared_entry import stamp_entry_metadata
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats, stored_namespace
 from memtomem.session_provenance import chunk_context
 from memtomem.storage.base import WRITER_WAIT_S
@@ -63,7 +70,7 @@ from memtomem.source_provenance import UPLOAD_DIR
 from memtomem.storage.sqlite_helpers import is_under_any_root as _is_under_any_root
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
 from memtomem.storage.sqlite_helpers import resolves_under_any_root as _resolves_under_any_root
-from memtomem.storage.sqlite_helpers import resolve_path
+from memtomem.storage.sqlite_helpers import resolve_path, root_relative_path
 from memtomem.storage.sqlite_helpers import same_resolution as _same_resolution
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
@@ -230,6 +237,7 @@ def _exclude_match_keys(
     With an :class:`IndexRoots`, each root's resolution comes from the walk's
     memo, still inside the ``try`` so a ``ValueError`` skips that root as before.
     """
+    target = str(resolved)
     keys: list[str] = [resolved.as_posix().lower()]
     roots: IndexRoots | None = None
     dirs: Iterable[str | Path]
@@ -244,10 +252,11 @@ def _exclude_match_keys(
                 if roots is not None
                 else resolve_path(Path(mem_dir).expanduser())
             )
-            rel = resolved.relative_to(root)
+            rel = root_relative_path(target, str(root))
         except ValueError:
             continue
-        keys.append(rel.as_posix().lower())
+        if rel is not None:
+            keys.append(Path(rel).as_posix().lower())
     return keys
 
 
@@ -683,6 +692,7 @@ class IndexFileResult(_IndexFileBase, total=False):
     # True when the source was held instead of re-indexed because its project
     # rows would have changed scope or project root (#2923).
     scope_held: bool
+    retired_with_text: bool
     # True on the three returns after which the file's stored chunks describe
     # the content this call read: the committed write, the receipt hit, and the
     # emptied file whose rows were removed. Aggregated into
@@ -1190,6 +1200,7 @@ class IndexEngine:
             chunks_missing_vectors=missing_vectors,
             mutated=unreported_mutations or any(r.get("mutated", False) for r in file_results),
             scope_held=any(r.get("scope_held", False) for r in file_results),
+            retired_files_with_text=sum(bool(r.get("retired_with_text")) for r in file_results),
             unreported_mutations=unreported_mutations,
         )
 
@@ -1321,6 +1332,7 @@ class IndexEngine:
         exempt: bool = False,
         projection: IndexProjection | None = None,
         decision_path: Path | None = None,
+        entry_file: bool | None = None,
     ) -> list[Chunk]:
         """Chunk ``content`` exactly as indexing would, post-processing included.
 
@@ -1370,6 +1382,10 @@ class IndexEngine:
         points out of it. Left out, ``decision_path`` is taken here from
         ``file_path``, so a caller that hands over the same spelling the indexer
         was handed, with the filesystem as it was then, gets the same answer.
+
+        ``entry_file`` is what ``_index_file`` read of the repository's marker
+        (:func:`keeps_entry_file`). The receipt records that answer, so a marker
+        that changes during the pass must not give the chunks another one.
         """
         from memtomem.indexing.privacy_projection import IndexProjection
 
@@ -1381,7 +1397,17 @@ class IndexEngine:
         elif projection is None:
             _, _, _, projection = self._gate_inputs(decision_path, content)
         content = projection.content
+        if entry_file is None:
+            entry_file = keeps_entry_file(
+                decision_path, self._resolve_scope(decision_path, resolved=True)[0]
+            )
+        if entry_file and holds_retired_line(content):
+            # ADR-0051: a replaced or deleted shared memory, whatever else a merge
+            # left in the file. The caller drops its rows as for an empty file.
+            return []
         chunks = self._chunk_projected_content(file_path, content)
+        if entry_file:
+            stamp_entry_metadata(chunks, content)
         if projection.redaction_count:
             for chunk in chunks:
                 # Keep whatever retrieval text the chunker produced. On the
@@ -2294,6 +2320,7 @@ class IndexEngine:
             chunks_missing_vectors=await self._count_missing_vectors(self._unchanged_ids([result])),
             mutated=result.get("mutated", False),
             scope_held=result.get("scope_held", False),
+            retired_files_with_text=int(result.get("retired_with_text", False)),
             excluded_files=1 if result.get("excluded") else 0,
             relinked_files=1 if result.get("relinked") else 0,
             current_files=1 if result.get("current") else 0,
@@ -2711,7 +2738,10 @@ class IndexEngine:
                 resolved_roots = frozenset(
                     resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
                 )
-            if parent not in resolved_roots:
+            # A walk may reach a root under another case spelling (#2499).
+            if parent not in resolved_roots and not any(
+                root_relative_path(str(parent), str(root)) == "" for root in resolved_roots
+            ):
                 name = parent.name
                 if name and name not in (".", "") and self._addressable(name, "enable_auto_ns"):
                     return name, True
@@ -2806,17 +2836,12 @@ class IndexEngine:
         root.
         """
         best: Path | None = None
+        target = str(path)
         for d in self._config.all_index_roots():
             root = resolve_path(Path(d).expanduser())
-            try:
-                within = path.is_relative_to(root)
-            except TypeError:
-                try:
-                    path.relative_to(root)
-                    within = True
-                except ValueError:
-                    within = False
-            if within and (best is None or len(root.parts) > len(best.parts)):
+            if (best is None or len(root.parts) > len(best.parts)) and root_relative_path(
+                target, str(root)
+            ) is not None:
                 best = root
         return best
 
@@ -3454,6 +3479,8 @@ class IndexEngine:
         stored_scopes = self._stored_scope_rows(key_spellings(source_key), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
+        # ADR-0051, read once for the receipt, the chunks and the result.
+        entry_file = keeps_entry_file(decision_path, scope_val)
         receipt_policy = ""
         # Hash the text directly. ``digest()`` exists for structured policy
         # payloads and pushes its argument through ``json.dumps`` first, which
@@ -3477,6 +3504,11 @@ class IndexEngine:
         ):
             receipt_policy = digest(
                 {
+                    # Only for a file named like an entry file in a tier that
+                    # keeps them (ADR-0051): whether the retired line counts
+                    # there depends on the repository's marker, which is not in
+                    # the file. Every other receipt is what it was.
+                    **({"entry_files": True} if entry_file else {}),
                     "version": 2,  # Stored state pins content_hash in place of the chunk body.
                     # Code identity. Without it a receipt hit returns before
                     # ``chunk_content`` ever runs, so a chunker fix shipped in
@@ -3591,6 +3623,7 @@ class IndexEngine:
             exempt=masking_exempt,
             projection=projection,
             decision_path=decision_path,
+            entry_file=entry_file,
         )
         chunk_ms = (time.monotonic() - index_started) * 1000
 
@@ -3631,6 +3664,9 @@ class IndexEngine:
                 "errors": [],
                 "mutated": deleted > 0,
                 "current": True,
+                "retired_with_text": entry_file
+                and holds_retired_line(content)
+                and bool(retired_entry_text(content)),
             }
 
         if ns_decision.reason == "mixed_force_refused":
@@ -4297,6 +4333,7 @@ class IndexEngine:
             }
             any_mutated = False
             any_scope_held = False
+            retired_with_text = 0
             all_errors: list[str] = []
             retryable_errors: list[str] = []
             blocked_paths: list[str] = []
@@ -4425,6 +4462,7 @@ class IndexEngine:
                 agg["blocked_project_shared"] += result.get("blocked_project_shared", 0)
                 any_mutated = any_mutated or result.get("mutated", False)
                 any_scope_held = any_scope_held or result.get("scope_held", False)
+                retired_with_text += bool(result.get("retired_with_text"))
                 if result.get("exempted"):
                     agg["exempted"] += 1
                     exempted_paths.append(str(fp))
@@ -4477,6 +4515,7 @@ class IndexEngine:
                 "blocked_project_shared_files": agg["blocked_project_shared"],
                 "mutated": any_mutated,
                 "scope_held": any_scope_held,
+                "retired_files_with_text": retired_with_text,
                 "namespaces_preserved_against_rules": tally.preserved_against_rules,
                 "namespaces_reassigned": tally.reassigned,
                 "namespace_moves": list(tally.summary()),

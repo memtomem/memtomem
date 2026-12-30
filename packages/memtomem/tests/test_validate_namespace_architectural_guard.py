@@ -143,6 +143,7 @@ DEFERRED_NS_SURFACES: frozenset[tuple[str, str, str]] = frozenset(
         ("recall.py", "mem_recall", "namespace"),
         ("reflection.py", "mem_reflect", "namespace"),
         ("verify_code.py", "mem_verify_code", "namespace"),
+        ("why.py", "mem_why", "namespace"),
         ("search.py", "mem_search", "namespace"),
         ("temporal.py", "mem_timeline", "namespace"),
         ("temporal.py", "mem_activity", "namespace"),
@@ -180,6 +181,9 @@ DEFERRED_NS_SURFACES: frozenset[tuple[str, str, str]] = frozenset(
         # which arrives from the write surfaces classified above.
         ("memory_crud.py", "_day_file_retarget", "target"),
         ("memory_crud.py", "_namespace_mix_refusal", "target"),
+        # ADR-0051: ``mem_batch_add``'s own parts, handed the namespace it gated.
+        ("memory_crud.py", "_batch_add_entry_files", "namespace"),
+        ("memory_crud.py", "_batch_item_key", "namespace"),
     }
 )
 

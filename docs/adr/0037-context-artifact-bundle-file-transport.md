@@ -631,8 +631,8 @@ The rewrite covers the working manifest only, and frozen `versions/vN.md`
 snapshots are never rewritten (ADR-0022). For agents and commands that leaves a
 real hole, because a labeled sync resolves the snapshot's bytes and fans out
 under the name parsed from **them**: a bundle landing as `aaa` could carry a
-snapshot declaring `name: victim`, and a later `mm context sync --label v1`
-would write `victim`'s runtime target.
+snapshot declaring `name: victim`, and a later
+`mm context sync --include=agents,commands --label v1` would write `victim`'s runtime target.
 
 ADR-0023 §7 accepts the same mechanism for a renamed local copy — "restoring a
 pre-rename version resurrects the old name, which is versioning semantics, not

@@ -421,10 +421,11 @@ uptime probes and dashboards can pattern-match on the keys:
 
 | Key | Description |
 |-----|-------------|
-| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`), `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to) and `keyword_index_no_prefix_index` (a store of 10,000 chunks or more whose keyword index has no [prefix index](../configuration.md#prefix-index-of-the-keyword-table)). Consumers must tolerate unknown kinds. |
+| `kind` | Open enum; current values include `embedding_dim_mismatch`, `config_section_rejected` (a `config.json` or `config.d/` section that failed validation and was ignored; see [External edits](../configuration.md#external-edits-while-the-web-ui-is-running)), `config_file_unusable` (a whole file that could not be read or is not a JSON object), `tokenizer_fallback` (a `kiwipiepy` backend tokenizing, or about to tokenize, as `unicode61`), `tokenizer_switch_pending` (`search.tokenizer` differs from the tokenizer the server's backend is set to), `keyword_index_tokenizer_mismatch` (the store's keyword index was [written with a tokenizer](../configuration.md#rebuild-the-keyword-index) other than the one this process uses; not shown beside `tokenizer_fallback`), `keyword_index_tokenizer_unknown` (search uses a `kiwipiepy` whose version is known, and the store has keyword rows but no record of what wrote them; not shown beside another tokenizer entry) and `keyword_index_no_prefix_index` (a store of 10,000 chunks or more whose keyword index has no [prefix index](../configuration.md#prefix-index-of-the-keyword-table)). Consumers must tolerate unknown kinds. |
 | `stored` / `configured` | Present for embedding-mismatch entries; echoes the DB vs runtime provider/model/dimension. |
 | `chunks` | Present for embedding-mismatch and `keyword_index_no_prefix_index` entries; chunk rows in the store. |
 | `configured` / `active` | On tokenizer entries: `search.tokenizer`, and the backend's effective tokenizer when the report was collected — the tokenizer it is set to, except `unicode61` once a `kiwipiepy` backend has fallen back in that process. |
+| `recorded` | On `keyword_index_tokenizer_mismatch` only: the tokenizers that have written to the keyword index since it was last empty or rebuilt. `kiwipiepy` comes with its minor version, such as `kiwipiepy 0.26`, or without one if it is not known. |
 | `live` | On `tokenizer_switch_pending` only: the tokenizer the backend is set to; the warning is emitted when it differs from `configured`. |
 | `vectors` | Present for embedding-mismatch entries; raw `chunks_vec` rows the reset drops, orphans included (`0` when the table is absent, `null` when the count is unavailable). |
 | `detail` | Optional human-readable context; for embedding-mismatch entries, what the reset destroys and whether `mm index --force <path>` must follow. |
@@ -501,7 +502,7 @@ The complete v0.8.0 top-level command catalog is grouped below. Run `mm
 | Organization and automation | `tags`, `agent`, `session`, `activity`, `schedule`, `watchdog` |
 | Retrieval quality | `quality` |
 | Import and synchronization | `collection`, `ingest`, `context`, `wiki`, `sync-doctor` |
-| Interfaces and utilities | `web`, `shell`, `serve` |
+| Interfaces and utilities | `why`, `web`, `shell`, `serve` |
 
 For CI, use the exit code of `mm status --json` first. A successful report
 exits 0. A failure the command recognizes still prints JSON, a single
@@ -567,6 +568,7 @@ it on, the reasons a session does not join, and stopping a daemon.
 mm init                                # preset picker; `--advanced` opens the full 10-step wizard (b: back, q: quit)
 mm mem init                            # opt this project into project-tier memory: creates .memtomem/memories.local/ and registers it (run from the project root; needs a .git, and refuses unless Git ignores the directory and tracks no spelling alias of it under .memtomem)
 mm mem init --scope project_shared --confirm-project-shared   # same for the shared tier, which needs .git or pyproject.toml (memories written there land in git-tracked files)
+mm mem init --scope project_shared --entry-files --confirm-project-shared   # also keep one file per shared memory in this repository, so branches merge (see the team guide)
 mm mem init --dry-run                  # report the root, tier, registration and .gitignore state without writing (--json for one object)
 mm mem rescan --scope user             # read-only privacy re-scan of stored user-scope chunks (exit 1 on findings)
 mm mem rescan-files                    # read-only scan of historical imported/fetched/session files
@@ -702,7 +704,7 @@ mm context status                      # installed wiki assets + their drift sta
 mm context status --all-projects       # aggregated drift across enrolled on-disk projects (read-only; same data as GET /api/context/status-all)
 mm context sync                        # push context.md → agent files (project_shared default); no artifact kind
 mm context sync --include=skills       # push skills only; CLAUDE.md / AGENTS.md etc. are left as they are
-mm context sync --scope user           # fan out from ~/.memtomem/... → ~/.{claude,gemini,codex,kimi}/... (Codex: skills → ~/.agents/skills, commands → ~/.codex/prompts)
+mm context sync --include=agents,commands,skills --scope user   # fan out from ~/.memtomem/... → ~/.{claude,gemini,codex,kimi-code}/... (Codex skills → ~/.agents/skills; commands go to Claude and Gemini only)
 mm context sync --include=skills --scope user --force-unsafe   # bypass Gate A on a reviewed false positive (user/project_local only; project_shared hard-refuses)
 mm context sync --include=skills --scope project_local   # NO_FANOUT skip (no runtime per ADR §3)
 mm context sync --include=agents,commands --label production # push using the 'production' labeled version (agents/commands only)
@@ -824,6 +826,9 @@ mm ingest claude-memory --source PATH  # index Claude Code auto-memory
 mm ingest gemini-memory --source PATH  # index Gemini CLI memory
 mm ingest codex-memory --source PATH   # index Codex CLI memory
 
+# The reason behind code (see ../why.md)
+mm why "why is ..."                    # memories, and commits whose messages match
+
 # Utilities
 mm shell                               # interactive REPL
 mm web                                 # launch Web UI (prod surface)
@@ -832,7 +837,7 @@ mm web --dev                           # Web UI with opt-in maintainer pages
 
 `mm mem init --dry-run` reports the state it finds. It does not predict a later run, which checks
 everything again. It exits 0 whenever it prints a report, including one with a `refusal`, and 1 when
-the configuration cannot be read (`--json` then prints `{"error": ...}`). A script that asks before
+the configuration cannot be read or does not load (`--json` then prints `{"error": ...}`). A script that asks before
 running the command should:
 
 1. Run `mm mem init --dry-run --json --scope <scope>`. Stop on a non-zero exit, output that is not
@@ -843,6 +848,12 @@ running the command should:
    `--confirm-project-shared` only if the answer authorized it. Stop on anything step 1 stops on, on
    `needs_confirmation`, or if `scope`, `project_root`, `tier_dir` or `config_dir_resolved` changed.
 4. Run the same command without `--dry-run --json`.
+
+The `tier_protected` refusal means that the tier, registered already or not, or another directory
+that registering would newly save overlaps an
+[`indexing.read_only_memory_dirs`](../configuration.md#read_only_memory_dirs--index-it-never-write-it)
+entry. Its message names both. An overlap with an entry in use is reported first, so a configuration
+that would not load without an environment variable can show up only after that overlap is gone.
 
 A field that was not looked at because of a `refusal` is `null`. `registered` is the membership a
 run decides on: the list saved in `config.json`, or, when none is saved there, the list `config.d`
@@ -902,11 +913,13 @@ happen to the source:
 | flat→dir layout adoption | no | no | yes (its original job, `--to` omitted) |
 | MCP server definitions (`mcp-servers`) | no | yes (cross-project only) | no |
 
-Shared rules, all verbs: destination collisions always refuse (no
+Shared rules for all three verbs, except the flat→dir adoption (`migrate`
+without `--to`) and `migrate memory`: destination collisions always refuse (no
 `--force` valve); destination runtime fan-out is **not** generated —
 the result prints the exact follow-up `mm context sync` command (for
 `mcp-servers`, `cd <dst> && mm context sync --include=mcp-servers
---scope project_shared`, with web Push as an equivalent option); a
+--scope project_shared`, with web Push as an equivalent option), except for a
+`project_local` destination, which has no runtime fan-out; a
 `project_shared` landing runs the privacy scan (Gate A,
 no bypass) and requires `--confirm-project-shared` with `--apply`;
 default is always a dry-run preview.
@@ -925,7 +938,7 @@ mm context copy agents reviewer --to-project p-1a2b3c4d5e6f
 mm context copy agents reviewer --to-project p-1a2b3c4d5e6f --apply --confirm-project-shared
 
 # The result names the follow-up — destination fan-out is push's job:
-cd ~/work/other-proj && mm context sync --scope project_shared
+cd ~/work/other-proj && mm context sync --include=agents --scope project_shared
 ```
 
 A paused destination refuses (`mm context projects resume <scope_id>`
@@ -936,8 +949,8 @@ memtomem project (`mm context init` there first).
 
 `move` and `copy` run from the CLI or the web transfer route, and `migrate`
 from the CLI; none has an MCP tool. A transfer can land in the user tier, from
-which a user-scope `mm context sync` copies it into the agents' own
-configuration, and a consent flag an agent passes as a tool argument is not the
+which a user-scope `mm context sync` that names its kind in `--include` copies it
+into the agents' own configuration, and a consent flag an agent passes as a tool argument is not the
 person's consent. An agent with a shell runs the `mm context` command instead,
 which goes through the client's own command approval.
 

@@ -579,7 +579,7 @@ def test_context_list_non_shared_tier_click_threads_target_scope(page, mm_web_ur
         _on_detail,
     )
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#ctx-control-bar .ctx-tier-filter button[data-scope='project_local']").click()
@@ -642,7 +642,7 @@ def test_q_pr4_langchange_rerenders_runtime_only_banner(page, mm_web_url: str) -
         },
     )
     _stub_skills_wide(page, _CWD_SKILLS_RUNTIME_ONLY)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.wait_for_selector(
@@ -705,7 +705,7 @@ def test_missing_canonical_remediation_lists_project_shared_cli_commands(
         },
     )
     _stub_skills_wide(page, _CWD_SKILLS_RUNTIME_ONLY)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     banner = page.locator(
@@ -732,7 +732,7 @@ def test_q_pr4_langchange_clears_import_status_box(page, mm_web_url: str) -> Non
     install_default_stubs(page)
     _stub_projects(page, _CWD_PROJECTS_WITH_NON_CWD_MISSING)
     _stub_skills(page, _CWD_SKILLS_ITEMS)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     # Inject a fake import receipt directly into the status box — exercising
@@ -805,7 +805,7 @@ def test_q_pr4_langchange_preserves_unsaved_edit_buffer(page, mm_web_url: str) -
             ),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
     page.wait_for_function(
         "() => document.querySelectorAll("
@@ -907,7 +907,7 @@ def test_q_pr4_langchange_preserves_mtime_for_dirty_buffer(page, mm_web_url: str
         route.fulfill(status=200, content_type="application/json", body=body)
 
     page.route("**/api/context/skills/demo-skill**", _detail_handler)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
     page.wait_for_function(
         "() => document.querySelectorAll("
@@ -1004,7 +1004,7 @@ def test_q_pr4_rapid_toggle_preserves_edit_buffer(page, mm_web_url: str) -> None
             ),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
     page.wait_for_function(
         "() => document.querySelectorAll("
@@ -1102,7 +1102,7 @@ def test_q_pr4_langchange_rerenders_diff_pane(page, mm_web_url: str) -> None:
             status=200, content_type="application/json", body=json.dumps(_DIFF_OUT_OF_SYNC)
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
     page.wait_for_function(
         "() => document.querySelectorAll("
@@ -1195,7 +1195,7 @@ def test_q_pr4_langchange_rerenders_runtime_only_detail(page, mm_web_url: str) -
             status=200, content_type="application/json", body=json.dumps(_DIFF_RUNTIME_ONLY)
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
     page.wait_for_function(
         "() => document.querySelectorAll("
@@ -1259,7 +1259,7 @@ def test_q_pr4_langchange_off_section_does_not_call_loadCtxList(page, mm_web_url
     # below would pass vacuously.
     page.route("**/api/context/projects**", _projects_handler)
     _stub_skills(page, _CWD_SKILLS_ITEMS)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.locator("#tabbtn-search").click()
     page.wait_for_selector("#tabbtn-search.active", timeout=2_000)
     assert projects_calls == [], (
@@ -1338,7 +1338,7 @@ def _open_skills_with_query(page, mm_web_url: str, query: str) -> None:
     cards — both modes paint the banner, and a missing-link case has no
     cards at all to wait on.
     """
-    page.goto(f"{mm_web_url}/{query}")
+    goto_after_i18n_init(page, f"{mm_web_url}/{query}", lang="en")
     page.evaluate("() => activateTab('settings')")
     page.evaluate("() => switchSettingsSection('ctx-skills')")
     page.wait_for_function(
@@ -1430,7 +1430,7 @@ def test_deep_link_unknown_filter_is_treated_as_no_filter(page, mm_web_url: str)
     install_default_stubs(page)
     _stub_projects(page, _CWD_PROJECTS_WITH_NON_CWD_MISSING)
     _stub_skills(page, _CWD_SKILLS_THREE)
-    page.goto(f"{mm_web_url}/?section=ctx-skills&filter=bogus_value")
+    goto_after_i18n_init(page, f"{mm_web_url}/?section=ctx-skills&filter=bogus_value", lang="en")
     page.evaluate("() => activateTab('settings')")
     page.evaluate("() => switchSettingsSection('ctx-skills')")
     # Wait on the cards rather than the banner (the bogus filter is
@@ -1569,7 +1569,7 @@ def test_q956_empty_hint_user_tier_paths_to_user_canonical(page, mm_web_url: str
     install_default_stubs(page)
     _stub_projects_wide(page, _CWD_PROJECTS_WITH_NON_CWD_MISSING)
     _stub_skills_wide(page, _CWD_SKILLS_EMPTY)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#ctx-control-bar .ctx-tier-filter button[data-scope='user']").click()
@@ -1586,6 +1586,7 @@ def test_q956_empty_hint_user_tier_paths_to_user_canonical(page, mm_web_url: str
     assert "~/.memtomem/skills" in hint, (
         f"user-tier empty hint should reference ~/.memtomem/skills: {hint!r}"
     )
+    assert "`mm context sync --include=skills --scope user`" in hint, hint
     assert "within this project" not in hint, (
         f"user-tier empty hint must not say 'within this project': {hint!r}"
     )
@@ -1600,7 +1601,7 @@ def test_q956_empty_hint_project_tier_preserves_existing_copy(page, mm_web_url: 
     install_default_stubs(page)
     _stub_projects_wide(page, _CWD_PROJECTS_WITH_NON_CWD_MISSING)
     _stub_skills_wide(page, _CWD_SKILLS_EMPTY)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.wait_for_selector("#ctx-skills-list .empty-state", timeout=5_000)
@@ -1622,7 +1623,7 @@ def test_q956_empty_hint_user_tier_ko_locale(page, mm_web_url: str) -> None:
     install_default_stubs(page)
     _stub_projects_wide(page, _CWD_PROJECTS_WITH_NON_CWD_MISSING)
     _stub_skills_wide(page, _CWD_SKILLS_EMPTY)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     page.locator("#ctx-control-bar .ctx-tier-filter button[data-scope='user']").click()
@@ -1647,6 +1648,7 @@ def test_q956_empty_hint_user_tier_ko_locale(page, mm_web_url: str) -> None:
     assert "사용자 저장소" in hint, (
         f"KO user-store empty hint should contain '사용자 저장소': {hint!r}"
     )
+    assert "`mm context sync --include=skills --scope user`" in hint, hint
     assert "이 프로젝트의" not in hint, (
         f"KO user-tier empty hint must not say '이 프로젝트의': {hint!r}"
     )
@@ -1672,7 +1674,7 @@ def test_mcp_user_tier_empty_hint_says_project_only(page, mm_web_url: str) -> No
             body=json.dumps({"mcp-servers": [], "scanned_dirs": []}),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.evaluate("() => activateTab('settings')")
     page.evaluate("() => switchSettingsSection('ctx-mcp-servers')")
     page.wait_for_function(
@@ -1707,7 +1709,7 @@ def test_import_receipt_priority_line_only_with_rows(page, mm_web_url: str) -> N
     install_default_stubs(page)
     _stub_projects(page, _CWD_PROJECTS_WITH_NON_CWD_MISSING)
     _stub_skills(page, _CWD_SKILLS_ITEMS)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills_list(page)
 
     empty_html = page.evaluate("() => renderImportResult({imported: [], skipped: []})")

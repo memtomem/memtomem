@@ -113,10 +113,10 @@ Checks (per configured ``memory_dir``):
   not list. Distinct from ``db_coverage``: "not in the TOC" ≠ "not indexed".
 * **ambiguous_index_line** — a pointer line naming something we won't resolve
   on a guess: a link target that isn't a plain relative path (it carries a
-  query, a percent-escape, a scheme or a space), link syntax that resolved to
-  no link at all, or a wholly-bracketed link label the raw source cannot
-  attribute (a same-named genuine wikilink and escaped pointer sharing a
-  line, #1774). Left unclassified rather than guessed at, so the line is
+  query, a percent-escape, a scheme or whitespace, or starts with ``~``),
+  link syntax that resolved to no link at all, or a wholly-bracketed link
+  label the raw source cannot attribute (a same-named genuine wikilink and
+  escaped pointer sharing a line, #1774). Left unclassified rather than guessed at, so the line is
   reported for a human instead of being link-checked, counted as listed, or
   offered to ``--fix``.
 * **budget** — the index file exceeds its UTF-16-unit / line / per-line-char budget
@@ -196,14 +196,17 @@ if TYPE_CHECKING:
 # them. The file total is measured in UTF-16 code units of the text trimmed the
 # way JavaScript ``trim()`` does — what Claude Code compares with its 25,000
 # cap — so CJK prose isn't double-counted as UTF-8 bytes (24,400 leaves a
-# 600-unit margin). The per-line cap is measured in characters.
+# 600-unit margin). The line cap is Claude Code's too, and counts the lines of
+# that trimmed text. The per-line cap is this command's own target: Claude Code
+# loads a longer line whole. It is measured in characters.
 _INDEX_MAX_UNITS = 24_400
 _INDEX_MAX_LINES = 200
 _INDEX_MAX_LINE_CHARS = 200
 # The largest index file this command accepts. The time goes into parsing and
 # link checks, and ``--fix`` compares every dead line with every entry, so a
-# limit on the read is what bounds them. A file inside the two line caps above
-# is about 160 KB at most (four bytes a character), so it is always read.
+# limit on the read is what bounds them. It is no part of the budget: text inside
+# the unit cap is 73,200 bytes at most (three a unit), but blank ends are not
+# counted there and do count here.
 _INDEX_READ_LIMIT_BYTES = 256 * 1024
 
 Severity = Literal["error", "warn", "info"]
@@ -277,9 +280,9 @@ class IndexEntry:
 class ParsedIndex:
     """Parsed index file: pointer entries plus every other (preserved) line.
 
-    ``other_lines`` keeps prose / comments / blanks verbatim with their line
-    numbers so a future write phase can round-trip the file; Tier 1 only reads
-    them for the budget measurement.
+    ``other_lines`` keeps prose / comments / blanks with their line numbers,
+    without their terminators, so the file cannot be rebuilt from them
+    (:func:`_splice_lines`).
 
     ``unresolved_syntax_lines`` holds the 1-based numbers of lines that meant a
     pointer the parser could not resolve to a link (an unclosed ``[B](b.md``).
@@ -339,9 +342,11 @@ _UNRESOLVED_LINK_SYNTAX_RE = re.compile(r"(?<!\])\]\(")
 # willing to treat as a filename. A destination carrying URI machinery (``?``
 # query, ``%`` escape, ``:`` scheme) may name a different file than its literal
 # text does, and the index convention is plain relative filenames anyway, so
-# anything else is left for a human rather than resolved on a guess. ``url`` and
-# ``anchor`` targets never reach this test — they are not path-resolved.
-_PLAIN_RELATIVE_TARGET_RE = re.compile(r"^[^\s?%:]+$")
+# anything else is left for a human rather than resolved on a guess. A leading
+# ``~`` is a home directory to a shell and a plain character to Markdown.
+# ``url`` and ``anchor`` targets never reach this test — they are not
+# path-resolved. For ``fullmatch``: ``$`` would let a final newline through.
+_PLAIN_RELATIVE_TARGET_RE = re.compile(r"(?!~)[^\s?%:]+")
 
 # A link label that is itself a whole ``[[wikilink]]``. CommonMark has no
 # wikilinks, so it reads ``[[note]](미커밋)`` as an ordinary link — label
@@ -740,6 +745,24 @@ def _own_inlines(body: list[Token]) -> list[Token]:
     return inlines
 
 
+# What markdown-it ends a source line at: its normalize step folds these to
+# ``\n`` and the source map counts nothing else.
+_INDEX_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+")
+
+
+def _index_lines(text: str, *, keepends: bool = False) -> list[str]:
+    """Split *text* into the lines a parser ``line_no`` counts.
+
+    ``str.splitlines`` also ends a line at U+2028, U+0085, ``\\x0c`` and five
+    other characters, so after one of those every number named an earlier line,
+    and ``--fix --apply`` removed a live pointer (#4469).
+    ``chunking.base.split_source_lines`` does not fit either: it does not end a
+    line at a lone ``\\r``, which the parser does.
+    """
+    lines = _INDEX_LINE_RE.findall(text)
+    return lines if keepends else [line.rstrip("\r\n") for line in lines]
+
+
 def _item_is_one_line(body: list[Token], inline: Token) -> bool:
     """Whether a list item is exactly the one line its pointer sits on.
 
@@ -762,11 +785,22 @@ def _item_is_one_line(body: list[Token], inline: Token) -> bool:
 
 
 def _target_is_unreadable(target: str) -> bool:
-    """Whether *target* will be path-resolved but may not be the path it reads as."""
+    """Whether *target* will be path-resolved but may not be the path it reads as.
+
+    *target* is what the parser gave. Whitespace at its edges is part of the name
+    there (``<live.md >``), so it is only ignored to tell an anchor or a url:
+    without it another path was probed, and ``--fix`` removed a live pointer
+    (#4537).
+    """
     t = target.strip()
     if not t or t.startswith("#") or _is_url(t):
         return False  # anchor / url — never resolved against the filesystem
-    return not _PLAIN_RELATIVE_TARGET_RE.match(t)
+    return _PLAIN_RELATIVE_TARGET_RE.fullmatch(target) is None
+
+
+def _shown_target(target: str) -> str:
+    """*target* for a report item, quoted when printing it would hide or break something."""
+    return target if target == target.strip() and target.isprintable() else repr(target)
 
 
 def parse_memory_index(text: str) -> ParsedIndex:
@@ -784,7 +818,7 @@ def parse_memory_index(text: str) -> ParsedIndex:
     line ``--fix`` splices by (ADR-0020 §2), and reference definitions resolve
     because the document is read as one.
     """
-    lines = text.splitlines()
+    lines = _index_lines(text)
     entries: list[IndexEntry] = []
     unresolved_syntax: set[int] = set()
     multiline: set[int] = set()
@@ -817,7 +851,7 @@ def parse_memory_index(text: str) -> ParsedIndex:
                 IndexEntry(
                     line_no=line_no,
                     title=title,
-                    target=target.strip(),
+                    target=target,
                     raw=lines[line_no - 1],
                     # Target-shape doubt wins the wording when both hold: a
                     # target we can't resolve is the stronger claim, and
@@ -916,7 +950,9 @@ def _classify_link(target: str, *, root: Path, source_dir: Path) -> tuple[LinkCl
     path_part = t.split("#", 1)[0]  # strip ``file.md#section`` anchor suffix
     if not path_part:
         return "anchor", None
-    raw = Path(path_part).expanduser()
+    # Not ``expanduser``: a name is relative to the memory dir, and it raises for
+    # ``~name`` when there is no such user, which ended the whole report.
+    raw = Path(path_part)
     base = raw if raw.is_absolute() else (source_dir / raw)
     # A refusal is looked for on the target as written, which the OS follows
     # itself: the non-strict resolution below drops a component it cannot
@@ -951,7 +987,9 @@ def _classify_link(target: str, *, root: Path, source_dir: Path) -> tuple[LinkCl
 class BudgetMeasure:
     utf16_units: int
     line_count: int
-    overlong_lines: tuple[int, ...]  # 1-based line numbers exceeding the char cap
+    # 1-based numbers of the file's lines exceeding the char cap. Not limited by
+    # ``line_count``, which leaves out blank lines at either end.
+    overlong_lines: tuple[int, ...]
 
     @property
     def over_budget(self) -> bool:
@@ -980,18 +1018,24 @@ def measure_budget(text: str) -> BudgetMeasure:
 
     ``text`` is the file as decoded, with its newlines intact (Claude Code does
     not fold CRLF before measuring). The total is the UTF-16 code-unit length of
-    the JS-trimmed text; lines are counted from ``splitlines``; per-line length
-    is character count (``len``) so a CJK line isn't penalised for its
-    multi-byte encoding.
+    the JS-trimmed text.
+
+    ``line_count`` is the number Claude Code compares with its cap: the lines of
+    the trimmed text, ended by LF only (measured on 2.1.354, #4538). An empty
+    text has none. Claude Code first leaves out a leading ``---`` block and HTML
+    comments; both are still counted here, in the total too (#4563).
+
+    ``overlong_lines`` names lines of the file as every other finding does
+    (:func:`_index_lines`), from the text as it is. Length is character count
+    (``len``) so a CJK line isn't penalised for its multi-byte encoding.
     """
-    lines = text.splitlines()
     overlong = tuple(
-        i for i, line in enumerate(lines, start=1) if len(line) > _INDEX_MAX_LINE_CHARS
+        i for i, line in enumerate(_index_lines(text), start=1) if len(line) > _INDEX_MAX_LINE_CHARS
     )
     trimmed = text.strip(_JS_TRIM_CHARS)
     return BudgetMeasure(
         utf16_units=len(trimmed.encode("utf-16-le", errors="surrogatepass")) // 2,
-        line_count=len(lines),
+        line_count=trimmed.count("\n") + 1 if trimmed else 0,
         overlong_lines=overlong,
     )
 
@@ -1351,6 +1395,26 @@ def _read_source_or_refusal(path: Path) -> tuple[str | None, str | None, str | N
     if "\x00" in content[:8192]:
         return None, "binary", None
     return content, None, None
+
+
+def _is_retired(path: Path, content: str, config: Mem2MemConfig) -> bool:
+    """Whether the index leaves ``path`` out as a replaced or deleted entry file.
+
+    Not when its tier cannot be told: ``mm index`` then refuses the file and names the cause.
+    """
+    from memtomem.config import classify_scope
+    from memtomem.errors import ProjectDirUnavailable
+    from memtomem.memory_scope import holds_retired_line, is_retired_entry
+    from memtomem.storage.sqlite_helpers import resolve_path
+
+    if not holds_retired_line(content):
+        return False
+    source = resolve_path(path)
+    try:
+        scope, _ = classify_scope(source, config.indexing.project_memory_dirs, resolved=True)
+    except ProjectDirUnavailable:
+        return False
+    return is_retired_entry(source, scope, content)
 
 
 def _read_indexable_content(path: Path) -> str | None:
@@ -2238,11 +2302,12 @@ def _analyze_dir(
     # 2. db_coverage / db_coverage_skipped — on disk, no chunks (including
     # any the staleness re-confirm just found emptied). Files the indexer
     # refuses before chunking (over the size limit, binary, non-regular) are
-    # split out so we don't advise ``mm index <dir>`` for them (#4435).
+    # split out so we don't advise ``mm index <dir>`` for them (#4435). A replaced
+    # or deleted entry file has no chunks by design (ADR-0051), so it is not counted.
     uncovered_all = sorted(p for k, p in disk_norm.items() if k not in db_norm or k in emptied)
     uncovered: list[Path] = []
     skipped_uncovered: list[tuple[Path, str]] = []
-    not_counted = 0  # could not be read, or gone since the walk listed it
+    not_counted = 0  # could not be read, gone since the walk listed it, or retired
     for p in uncovered_all:
         content, reason, err = _read_source_or_refusal(p)
         if err is not None:
@@ -2250,7 +2315,7 @@ def _analyze_dir(
             not_counted += 1
         elif reason is not None:
             skipped_uncovered.append((p, reason))
-        elif content is None:
+        elif content is None or _is_retired(p, content, config):
             not_counted += 1
         else:
             uncovered.append(p)
@@ -2515,7 +2580,9 @@ def _analyze_index_file(
     listed_norm: set[str] = set()
     for entry in parsed.entries:
         if entry.unreadable:
-            ambiguous_items.append(f"L{entry.line_no} [{entry.unreadable_reason}] {entry.target}")
+            ambiguous_items.append(
+                f"L{entry.line_no} [{entry.unreadable_reason}] {_shown_target(entry.target)}"
+            )
             ambiguous_line_nos.add(entry.line_no)
             continue
         cls, error = _classify_link(entry.target, root=root, source_dir=root)
@@ -2535,7 +2602,7 @@ def _analyze_index_file(
     # beside a live ``[A](a.md)`` is the same pointer-hiding-behind-its-company
     # shape as above, and the line yields no --fix candidate to surface it
     # either.
-    raw_lines = text.splitlines()
+    raw_lines = _index_lines(text)
     for line_no in sorted(parsed.unresolved_syntax_lines):
         ambiguous_items.append(f"L{line_no} [unreadable link syntax] {raw_lines[line_no - 1]}")
         ambiguous_line_nos.add(line_no)
@@ -2557,9 +2624,10 @@ def _analyze_index_file(
                 summary=(
                     f"{len(ambiguous_line_nos)} line(s) in {index_file_name} name a target this "
                     "command will not resolve on a guess (it carries a query, percent-escape, "
-                    "scheme or space), hold link syntax that resolved to no link, or carry a "
-                    "wikilink-shaped label the raw source cannot attribute — they are "
-                    "neither link-checked nor counted as listed, and --fix will not touch them; "
+                    "scheme or whitespace, or starts with ~), hold link syntax that resolved to "
+                    "no link, or carry a wikilink-shaped label the raw source cannot attribute "
+                    "— those links are neither checked nor counted as listed, and --fix will "
+                    "not touch their lines; "
                     "rewrite the target as a plain relative filename, or rename the wholly "
                     "bracketed label if the link is a pointer (un-escaping it makes it a "
                     "wikilink instead)"
@@ -2629,11 +2697,14 @@ def _analyze_index_file(
     budget = measure_budget(raw)
     if budget.over_budget:
         parts = [f"{budget.utf16_units} UTF-16 units (cap {_INDEX_MAX_UNITS})"]
-        parts.append(f"{budget.line_count} lines (cap {_INDEX_MAX_LINES})")
+        parts.append(
+            f"{budget.line_count} lines without blank ones at either end (cap {_INDEX_MAX_LINES})"
+        )
         if budget.overlong_lines:
             shown = ", ".join(f"L{n}" for n in budget.overlong_lines[:_SAMPLE_LIMIT])
             parts.append(
-                f"{len(budget.overlong_lines)} line(s) over {_INDEX_MAX_LINE_CHARS} chars ({shown})"
+                f"{len(budget.overlong_lines)} line(s) over {_INDEX_MAX_LINE_CHARS} chars "
+                f"(in the file: {shown})"
             )
         report.findings.append(
             Finding(
@@ -3092,16 +3163,16 @@ def _splice_lines(original_text: str, remove_line_nos: set[int]) -> str:
     """Return *original_text* with the given 1-based lines removed, byte-exact.
 
     ADR-0020 §2: every surviving line keeps its exact end-of-line terminator
-    (LF vs CRLF) and the file's trailing-newline state is untouched. The
-    mechanism is a *splice* of the original text — ``splitlines(keepends=True)``
-    has the same 1-based line indexing as the parser's terminator-stripped
-    ``splitlines()``, so a parser ``line_no`` maps directly to an index here —
-    NOT a reconstruction from ``IndexEntry.raw`` / ``other_lines`` (which are
-    terminator-stripped and could not round-trip CRLF or the EOF newline).
+    (LF vs CRLF), so the file ends as its last surviving line did. The
+    mechanism is a *splice* of the original text — :func:`_index_lines` ends a
+    line where the parser does, so a parser ``line_no`` maps directly to an
+    index here — NOT a reconstruction from ``IndexEntry.raw`` / ``other_lines``
+    (which are terminator-stripped and could not round-trip CRLF or the EOF
+    newline).
     """
     return "".join(
         line
-        for i, line in enumerate(original_text.splitlines(keepends=True), start=1)
+        for i, line in enumerate(_index_lines(original_text, keepends=True), start=1)
         if i not in remove_line_nos
     )
 

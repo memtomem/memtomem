@@ -914,6 +914,7 @@ Runtime context
 ---------------
 CWD:             {cwd_display}
 Project root:    (none registered for CWD)
+Keyword search:  unicode61
 User sources:    1
   - {Path("~") / ".memtomem" / "memories"}
 Project sources: 1
@@ -979,7 +980,13 @@ class TestStatusJson:
             "rerank": {"enabled": False, "provider": "fastembed"},
             "remote_endpoints": [],
         }
-        assert set(data["runtime"]) == {"cwd", "project_context_root", "project_context_source"}
+        assert set(data["runtime"]) == {
+            "cwd",
+            "project_context_root",
+            "project_context_source",
+            "keyword_tokenizer",
+        }
+        assert data["runtime"]["keyword_tokenizer"] == "unicode61"
         assert data["runtime"]["cwd"] == str(Path.cwd().resolve())
         assert data["index"]["total_chunks"] == 42
         assert data["index"]["dense_coverage"] == {
@@ -1911,3 +1918,32 @@ class TestStatusRemoteInference:
             "  - embedding (openai) -> xn--a.example: sends note text and search queries"
             in text.splitlines()
         )
+
+    def test_a_base_url_that_cannot_be_read_does_not_break_the_report(self) -> None:
+        data, text = self._report(
+            Mem2MemConfig(
+                embedding={
+                    "provider": "openai",
+                    "model": "text-embedding-3-small",
+                    "base_url": "http://[fe80::1%이더넷]/v1",
+                },
+                llm={
+                    "enabled": True,
+                    "provider": "openai",
+                    "base_url": "https://h.example/" + "한" * 7400 + "/v1",
+                },
+            )
+        )
+        assert [
+            (e["component"], e["provider"], e["host"])
+            for e in data["inference"]["remote_endpoints"]
+        ] == [
+            ("embedding", "openai", "an unreadable URL"),
+            ("llm", "openai", "an unreadable URL"),
+        ]
+        lines = text.splitlines()
+        assert (
+            "  - embedding (openai) -> an unreadable URL: sends note text and search queries"
+            in lines
+        )
+        assert "LLM:       openai" in lines
