@@ -102,6 +102,15 @@ def test_a_memory_goes_before_a_commit_and_has_to_fit_like_one(project: Path) ->
     assert found is not None and found.key.startswith("commit:")
 
 
+def test_a_memory_that_does_not_fit_as_shown_leaves_room_for_the_commit(project: Path) -> None:
+    # Each paragraph holds one word of the prompt and fills a note, so no excerpt holds enough.
+    filler = "plain filler sentence about colours and shapes " * 7
+    words = ("retryBudget", "wait", "header", "overloaded", "gateway")
+    scattered = ("1", "Notes", "\n\n".join(f"{word} {filler}" for word in words))
+    found = surface(project).for_prompt(ASKED, [scattered])
+    assert found is not None and found.key.startswith("commit:")
+
+
 def test_a_young_history_says_nothing_about_prompts(tmp_path: Path) -> None:
     root = tmp_path / "young"
     root.mkdir()
@@ -217,6 +226,43 @@ async def test_a_session_sees_a_note_once(action: Any, project: Path) -> None:
     assert await action.call(**edit, session="a") == {}
     assert await action.call(event="UserPromptSubmit", prompt=ASKED, session="a") == {}
     assert await action.call(**edit, session="b")
+
+
+async def test_a_memory_seen_before_makes_way_for_the_commit(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def memories(*_: Any) -> list[tuple[str, str, str]]:
+        return [
+            ("1", "Gateway", "retryBudget waits for Retry-After, or the gateway is overloaded.")
+        ]
+
+    monkeypatch.setattr(action.tool, "_memories", memories)
+    ask = {"event": "UserPromptSubmit", "prompt": ASKED, "session": "a"}
+    assert (await action.call(**ask))["systemMessage"].startswith("memtomem: memory: ")
+    assert (await action.call(**ask))["systemMessage"].startswith("memtomem: commit:")
+    assert await action.call(**ask) == {}
+
+
+async def test_a_failed_memory_search_leaves_the_commits(
+    action: Any, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    searched = []
+
+    async def fails(*_: Any, **__: Any) -> Any:
+        searched.append(1)
+        raise RuntimeError("no")
+
+    monkeypatch.setattr("memtomem.services.search_service.run_search", fails)
+    said = await action.call(event="UserPromptSubmit", prompt=ASKED)
+    assert said["systemMessage"].startswith("memtomem: commit:")
+    said = await action.call(
+        event="PreToolUse",
+        path=str(project / "client.py"),
+        old_text="    waitForHeader(retryBudget)",
+        new_text="    pass",
+    )
+    assert said["systemMessage"].startswith("memtomem: commit:")
+    assert len(searched) == 2
 
 
 async def test_a_file_of_another_repository_is_not_read(action: Any, tmp_path: Path) -> None:
