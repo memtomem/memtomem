@@ -256,6 +256,8 @@ class AppContext:
     # The initialization that ``wait_initialized`` runs apart from its caller.
     # On the owner only. ``close()`` cancels it, as it does the warmup.
     _init_task: asyncio.Task[Components] | None = field(default=None, init=False, repr=False)
+    # Set when ``close()`` begins, so that no such task starts behind its back.
+    _closing: bool = field(default=False, init=False, repr=False)
     # Held instance-registry sentinel (#1935); populated only when
     # ``register_server_instance`` is set and storage init succeeded.
     _instance_registration: RegisteredInstance | None = field(default=None, init=False, repr=False)
@@ -912,21 +914,26 @@ class AppContext:
         not keep a later call from trying again.
         """
         owner = self._runtime_owner or self
+        if owner._closing:
+            raise RuntimeError("the server is closing")
         task = owner._init_task
         if task is None or task.done():
             task = asyncio.create_task(owner.ensure_initialized(), name="memtomem-init")
             task.add_done_callback(bg_task_error_cb)
             owner._init_task = task
-        # ``wait`` leaves the task alone when this caller is cancelled.
-        await asyncio.wait({task})
+        try:
+            # ``wait`` leaves the task alone when this caller is cancelled.
+            await asyncio.wait({task})
+        finally:
+            # As in ``ensure_initialized``: this connection's copies, also when
+            # the initialization fails after it has replaced them.
+            self.config = owner.config
+            self.webhook_manager = owner.webhook_manager
         if task.cancelled():
             # Not this caller's cancellation, so it must not look like one.
             raise RuntimeError("the server closed while it was starting")
         components = task.result()
         if owner is not self:
-            # As in ``ensure_initialized``: this connection's copies.
-            self.config = owner.config
-            self.webhook_manager = owner.webhook_manager
             self._components = components
             self._watcher = owner._watcher
 
@@ -1490,6 +1497,7 @@ class AppContext:
         the watcher stop would skip the component close and leave the
         sentinel advertising an open store.
         """
+        self._closing = True
         if self._runtime_owner is not None:
             # The lifespan refcount closes the owner after the final
             # connection exits.  This context owns only request/session state.
