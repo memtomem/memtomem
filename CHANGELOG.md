@@ -286,6 +286,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An edit of `config.json` or a `config.d` file saved while `mm web` starts is no longer lost
+  (#4617).** The server took the edit as already loaded, kept the old values, and a later save from
+  the Web UI could write them over it. Now the next settings request loads the edit. The one-time
+  `auto_discover` migration, which writes `config.json` during the start, is not taken for an edit.
+
 - **The MCP server answers pings and keeps time limits while its first initialization waits for
   `config.json` (#4614).** The one-time `auto_discover` migration waited up to 5 seconds for the
   file's lock on the event loop. It waits in a thread now. A tool that needs the initialization

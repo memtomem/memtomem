@@ -288,9 +288,24 @@ def _tell_storage_rejected_files(app: FastAPI) -> None:
         record(rejected_embedding_files(app.state.config))
 
 
-def initialize_reload_state(app: FastAPI) -> None:
-    """Seed the lifespan-loaded config as the current on-disk view."""
-    _set_last_signature(app, current_signature())
+def initialize_reload_state(app: FastAPI, signature: Signature | None = None) -> None:
+    """Seed ``app.state.config`` as the current on-disk view.
+
+    *signature* is the one sampled before that config was loaded, so an edit
+    saved since then still reads as a change (#4617). Leave it out only when
+    nothing can have written the files since the load.
+
+    The load itself writes ``config.json`` when it migrates ``auto_discover``.
+    The config already holds that write, so its mtime replaces the sampled one.
+    A reload for it would be more than redundant: it is strict where startup is
+    tolerant, and could block every save over a section startup only reports.
+    """
+    if signature is None:
+        signature = current_signature()
+    elif (migrated := getattr(app.state.config, "_migration_mtime_ns", None)) is not None:
+        override = str(_override_path())
+        signature = tuple((p, migrated if p == override else m) for p, m in signature)
+    _set_last_signature(app, signature)
     _set_reload_error(app, None)
 
 
