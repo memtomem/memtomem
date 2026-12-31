@@ -15,7 +15,15 @@ from typing import TYPE_CHECKING, Any
 from mcp.server.mcpserver import Context
 
 from memtomem._store_identity import resolve_store_path as resolve_store_path
-from memtomem.config import Mem2MemConfig, RelativeConfigPathError
+from memtomem.config import (
+    Mem2MemConfig,
+    RelativeConfigPathError,
+    _apply_auto_discover_migration,
+    _override_path,
+    _persist_auto_discover_migration,
+    _plan_auto_discover_migration,
+    _read_config_file,
+)
 from memtomem.config_signature import Signature, build_fresh_config, current_signature
 from memtomem.constants import validate_namespace
 from memtomem.server.background import bg_task_error_cb
@@ -740,7 +748,7 @@ class AppContext:
                 # its handshake-era values. Keep startup's tolerant override
                 # behavior so malformed config remains repairable.
                 try:
-                    self.config = build_fresh_config(migrate=True, strict_overrides=False)
+                    self.config = await _load_migrated_config()
                 except RelativeConfigPathError as exc:
                     # Only a shared daemon refuses relative paths; to it this is
                     # terminal, like a changed store below.
@@ -1585,6 +1593,33 @@ class AppContext:
 # request object (a Starlette ``Request`` over HTTP, absent over stdio), which
 # no handler here touches.
 CtxType = Context[AppContext, Any] | None
+
+
+async def _load_migrated_config() -> Mem2MemConfig:
+    """``build_fresh_config(migrate=True, strict_overrides=False)`` for the event loop.
+
+    The migration can wait seconds for the lock on ``config.json``, so that part
+    runs in a thread (#4614). Loading stays here: the loaders swap the
+    process-wide warning filters, which two threads must not do at once.
+
+    A cancellation waits for a write that has begun and is then raised.
+    """
+    from memtomem._settlement import settle_thread_write
+
+    snapshot = _read_config_file(_override_path(), optional=True)
+    config = build_fresh_config(migrate=False, strict_overrides=False, _override_snapshot=snapshot)
+    migration = _plan_auto_discover_migration(config, snapshot)
+    if migration is None:
+        return config
+    outcome, cancelled = await settle_thread_write(
+        "auto_discover migration", _persist_auto_discover_migration, migration, config
+    )
+    if cancelled is not None:
+        raise cancelled
+    if not _apply_auto_discover_migration(migration, config, outcome):
+        # config.json may have changed since it was read above.
+        return build_fresh_config(migrate=False, strict_overrides=False)
+    return config
 
 
 def _get_app(ctx: CtxType) -> AppContext:
