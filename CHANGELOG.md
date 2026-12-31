@@ -20,12 +20,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **The first start after the upgrade rewrites part of the keyword index once, and keyword search
   returns other results for file paths and code names.** The first process that opens a store
   adds the parts of `camelCase` names to the keyword rows of code chunks, and a file-name key to
-  every chunk. On a copy of a store with 57,806 chunks, 8,234 of them Python, that took about 5
-  seconds (4.8 to 5.3 in three runs) and the file grew by 9 MB. A run that is interrupted goes on
-  at the next start. Notes keep their words as written: with the parts on every chunk, `PostgreSQL`
+  every chunk. On a copy of a store with 57,932 chunks that took 6 to 7 seconds in three runs, 1.4
+  of them with the database locked for other writers, and the file grew by 9 MB. A run that is
+  interrupted goes on at the next start. Notes keep their words as written: with the parts on every chunk, `PostgreSQL`
   and `ConfigMap` in prose matched by their halves, 132 of the 240 queries of the hybrid retrieval
   benchmark returned other results, and its Korean track fell below a floor.
-  Measured on that copy with keyword search alone, 40 queries of each kind built from the store's
+  Measured on an earlier copy of the same store (57,806 chunks) with keyword search alone, 40 queries of each kind built from the store's
   own Python files, top 10, this release against the one before:
   - A path, such as `search/pipeline.py`: a chunk of that file came first for 32 queries and was
     returned for 39. Before it was returned for none, and 26 queries found nothing. Median 2.1 ms

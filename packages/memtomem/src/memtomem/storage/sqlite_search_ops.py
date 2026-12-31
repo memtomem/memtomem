@@ -3204,8 +3204,14 @@ class SearchOpsMixin:
                 # Not when the citation took every word of the query: any word
                 # of a file name would then match as content.
                 if any_word_only and not resolved.clear_remaining_query:
-                    leg_bodies = ordinary_bodies
-                    leg_fallback_bodies = content_fallback_bodies[-1:]
+                    if content_or_override_bodies is None:
+                        leg_bodies = ordinary_bodies
+                        leg_fallback_bodies = content_fallback_bodies[-1:]
+                    else:
+                        # ``My plan.md timeout?``: ``My`` belongs to the file
+                        # name, and only the words left over are asked for.
+                        leg_bodies = content_or_override_bodies[-1:]
+                        leg_fallback_bodies = []
                 content_rows, content_queries_with_hits = _query_cited_content_leg(
                     conn,
                     bodies=leg_bodies,

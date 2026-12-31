@@ -7165,7 +7165,9 @@ def test_every_statement_that_moves_a_chunk_also_writes_its_stem_key() -> None:
     import re
 
     src = Path(code_refs.__file__).resolve().parents[1]
-    moves = re.compile(r"UPDATE\s+chunks\s+SET\b[^;]*?\bsource_file\s*=", re.IGNORECASE | re.DOTALL)
+    update = r"UPDATE\s+chunks\s+SET\b(?:(?!\bWHERE\b)[^;])*?\b"
+    moves = re.compile(update + r"source_file\s*=", re.IGNORECASE | re.DOTALL)
+    writes_key = re.compile(update + r"source_stem_cf\s*=", re.IGNORECASE | re.DOTALL)
     found: list[str] = []
     missing: list[str] = []
     for path in sorted(src.rglob("*.py")):
@@ -7182,7 +7184,7 @@ def test_every_statement_that_moves_a_chunk_also_writes_its_stem_key() -> None:
                 continue
             where = f"{path.relative_to(src)}::{func.name}"
             found.append(where)
-            if not any("source_stem_cf" in text for text in texts):
+            if not any(writes_key.search(text) for text in texts):
                 missing.append(where)
     assert len(found) >= 4, found
     assert missing == []
@@ -7248,8 +7250,145 @@ async def test_only_code_chunks_get_name_parts_from_every_writer(tmp_path: Path)
     await backend.initialize()
     try:
         migrated = fts_rows(backend._get_db())
-        assert migrated["markdown_section"] == note.content
-        assert migrated["python_class"].endswith(upserted["python_class"].split("\ue000", 1)[1])
+        assert migrated == upserted
         assert [r.chunk.id for r in await backend.bm25_search("pipeline", top_k=5)] == [code.id]
+    finally:
+        await backend.close()
+
+
+async def _store_at_version_3(
+    config: StorageConfig, chunk: Chunk, fts_content: str, *, marker: str | None
+) -> None:
+    """A store with *chunk* whose keyword row reads *fts_content*, stamped 3."""
+    import sqlite3
+
+    backend = SqliteBackend(config, dimension=0, fts_tokenizer="unicode61")
+    await backend.initialize()
+    await backend.upsert_chunks([chunk])
+    await backend.close()
+    db = sqlite3.connect(config.sqlite_path)
+    db.execute("UPDATE chunks_fts SET content = ?", (fts_content,))
+    db.execute("UPDATE _memtomem_meta SET value = '3' WHERE key = 'schema_version'")
+    db.execute("DELETE FROM _memtomem_meta WHERE key = 'fts_subtokens_v1'")
+    if marker is not None:
+        db.execute("INSERT INTO _memtomem_meta VALUES ('fts_subtokens_v1', ?)", (marker,))
+    db.commit()
+    db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["done", "cursor:999", None])
+async def test_moving_to_version_4_repairs_rows_behind_the_earlier_passes(
+    tmp_path: Path, marker: str | None
+) -> None:
+    """The marker says the pass ran, not that no older writer came after it."""
+    config = StorageConfig(sqlite_path=tmp_path / "code.db")
+    code = _make_chunk(
+        tmp_path / "http.py",
+        "def fetchClient(): pass",
+        chunk_type=ChunkType.PYTHON_FUNCTION,
+        language="python",
+    )
+    await _store_at_version_3(config, code, code.content, marker=marker)
+    backend = SqliteBackend(config, dimension=0, fts_tokenizer="unicode61")
+    await backend.initialize()
+    try:
+        assert [r.chunk.id for r in await backend.bm25_search("Client", top_k=5)] == [code.id]
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["done", None])
+async def test_moving_to_version_4_takes_an_earlier_builds_tail_off_a_note(
+    tmp_path: Path, marker: str | None
+) -> None:
+    config = StorageConfig(sqlite_path=tmp_path / "note.db")
+    note = _make_chunk(
+        tmp_path / "db.md", "We moved to PostgreSQL.", chunk_type=ChunkType.MARKDOWN_SECTION
+    )
+    tailed = f"{note.content}\n\ue000\ue001 postgre \ue000 sql"
+    await _store_at_version_3(config, note, tailed, marker=marker)
+    backend = SqliteBackend(config, dimension=0, fts_tokenizer="unicode61")
+    await backend.initialize()
+    try:
+        assert await backend.bm25_search("sql", top_k=5) == []
+        rows = backend._get_db().execute("SELECT content FROM chunks_fts").fetchall()
+        assert rows == [(note.content,)]
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_a_row_written_between_the_passes_and_the_stamp_is_repaired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An older process writes after both passes finished and before the stamp moves."""
+    import sqlite3
+
+    from memtomem.storage import sqlite_schema
+
+    config = StorageConfig(sqlite_path=tmp_path / "race.db")
+    code = _make_chunk(
+        tmp_path / "http.py",
+        "def fetchClient(): pass",
+        chunk_type=ChunkType.PYTHON_FUNCTION,
+        language="python",
+    )
+    await _store_at_version_3(config, code, code.content, marker=None)
+    real = sqlite_schema._rewrite_fts_subtokens
+    wrote: list[int] = []
+
+    def then_an_older_writer(db, meta):
+        done = real(db, meta)
+        if not wrote:
+            db.commit()
+            other = sqlite3.connect(config.sqlite_path)
+            wrote.append(other.execute("UPDATE chunks SET source_stem_cf = NULL").rowcount)
+            other.execute("UPDATE chunks_fts SET content = ?", (code.content,))
+            other.commit()
+            other.close()
+        return done
+
+    monkeypatch.setattr(sqlite_schema, "_rewrite_fts_subtokens", then_an_older_writer)
+    backend = SqliteBackend(config, dimension=0, fts_tokenizer="unicode61")
+    await backend.initialize()
+    try:
+        assert wrote == [1]
+        assert [r.chunk.id for r in await backend.bm25_search("Client", top_k=5)] == [code.id]
+        assert [r.chunk.id for r in await backend.bm25_search("http.py", top_k=5)] == [code.id]
+    finally:
+        await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "after", "found"),
+    [
+        (ChunkType.MARKDOWN_SECTION, ChunkType.CODE_BLOCK, True),
+        (ChunkType.CODE_BLOCK, ChunkType.MARKDOWN_SECTION, False),
+    ],
+)
+async def test_a_chunk_that_only_changes_its_type_gets_the_row_of_its_new_type(
+    tmp_path: Path, before: ChunkType, after: ChunkType, found: bool
+) -> None:
+    """An unchanged chunk is refreshed by ``update_chunk_line_ranges``, not upserted."""
+    import dataclasses
+
+    chunk = _make_chunk(tmp_path / "s.txt", "class SearchPipeline: pass", chunk_type=before)
+    backend = SqliteBackend(
+        StorageConfig(sqlite_path=tmp_path / "type.db"), dimension=0, fts_tokenizer="unicode61"
+    )
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([chunk])
+        retyped = dataclasses.replace(
+            chunk, metadata=dataclasses.replace(chunk.metadata, chunk_type=after)
+        )
+        assert await backend.update_chunk_line_ranges([retyped]) == 1
+        assert bool(await backend.bm25_search("pipeline", top_k=5)) is found
+        refreshed = backend._get_db().execute("SELECT content FROM chunks_fts").fetchall()
+        await backend.rebuild_fts()
+        assert backend._get_db().execute("SELECT content FROM chunks_fts").fetchall() == refreshed
     finally:
         await backend.close()

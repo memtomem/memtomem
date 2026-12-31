@@ -1282,6 +1282,8 @@ def create_tables(
     prior_row = db.execute(
         "SELECT value FROM _memtomem_meta WHERE key = ?", (_SCHEMA_VERSION_KEY,)
     ).fetchone()
+    if (read_schema_version(db) or 0) < 4:
+        _complete_code_search_columns(db)
     stamped = db.execute(
         """
         INSERT INTO _memtomem_meta(key, value) VALUES(?, ?)
@@ -1817,10 +1819,9 @@ def _desired_fts_with_subtokens(
         if ("\ue000" in raw_source or "\ue001" in raw_source)
         else raw_source
     )
-    subtokens = (
-        extract_camel_subtokens(clean_raw_retrieval) if indexes_name_parts(chunk_type) else []
-    )
-    expected_tail = _SUBTOKEN_SEP.join(subtokens)
+    # Computed for every chunk type: a note that an earlier build gave a tail
+    # has to lose it, and only the tail it would have got identifies it.
+    expected_tail = _SUBTOKEN_SEP.join(extract_camel_subtokens(clean_raw_retrieval))
     if expected_tail and _SUBTOKEN_SENTINEL in base_fts:
         candidate_head, candidate_tail = base_fts.rsplit(_SUBTOKEN_SENTINEL, 1)
         is_generated_tail = (
@@ -1837,9 +1838,49 @@ def _desired_fts_with_subtokens(
     else:
         raw_head = base_fts
     head = raw_head.replace("\ue000", " ").replace("\ue001", " ")
-    if not expected_tail:
+    if not expected_tail or not indexes_name_parts(chunk_type):
         return head
     return f"{head}{_SUBTOKEN_SENTINEL}{expected_tail}"
+
+
+def _rewrite_subtoken_batch(db: sqlite3.Connection, after: int) -> tuple[int, int, bool]:
+    """Bring one batch of FTS rows past rowid *after* to the shared rule.
+
+    Returns the last rowid read, the rows rewritten, and whether that was the end.
+    """
+    rows = db.execute(
+        "SELECT f.rowid, f.content, c.content, c.heading_hierarchy, c.retrieval_context, "
+        "c.chunk_type "
+        "FROM chunks_fts f JOIN chunks c ON c.rowid = f.rowid "
+        "WHERE f.rowid > ? ORDER BY f.rowid LIMIT ?",
+        (after, _FTS_SUBTOKEN_BATCH),
+    ).fetchall()
+    changes = [
+        (desired, rowid)
+        for rowid, current_fts, c_content, c_heading, c_ctx, c_type in rows
+        if (
+            desired := _desired_fts_with_subtokens(current_fts, c_content, c_heading, c_ctx, c_type)
+        )
+        != current_fts
+    ]
+    if changes:
+        db.executemany("UPDATE chunks_fts SET content = ? WHERE rowid = ?", changes)
+    return (rows[-1][0] if rows else after), len(changes), len(rows) < _FTS_SUBTOKEN_BATCH
+
+
+def _complete_code_search_columns(db: sqlite3.Connection) -> None:
+    """Check every row once more, in the transaction that moves the stamp to 4.
+
+    The passes before this one commit as they go. Until the stamp moves, a
+    process of an earlier release can still write a row without a stem key or a
+    tail behind them, also after ``done`` was recorded, and nothing looks for
+    such a row afterwards. Under the write lock no writer can: this reads all
+    rows and writes only the ones that differ, few after the earlier passes.
+    """
+    _backfill_source_stem_cf(db)
+    after, done = 0, False
+    while not done:
+        after, _changed, done = _rewrite_subtoken_batch(db, after)
 
 
 def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
@@ -1865,9 +1906,10 @@ def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
     transaction, keeping per-batch write-lock hold times well below SQLite's
     busy timeout on large stores.
 
-    Once ``done`` is recorded nothing looks for rows without a tail again.
-    ``SCHEMA_VERSION`` 4 is what keeps that true: a binary from before this
-    pass would write such rows, and it can no longer open the store.
+    This pass does the bulk of the work in short transactions and is not the
+    last word: ``_complete_code_search_columns`` checks every row again when the
+    stamp moves to 4. After that a binary that would write such rows can no
+    longer open the store.
     """
     state = meta.get_meta(_FTS_SUBTOKENS_KEY)
     if state == "done":
@@ -1890,32 +1932,8 @@ def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
                     db.execute("COMMIT")
                 return rewritten
             after = max(after, _parse_fts_subtoken_cursor(live_val))
-            rows = db.execute(
-                "SELECT f.rowid, f.content, c.content, c.heading_hierarchy, c.retrieval_context, "
-                "c.chunk_type "
-                "FROM chunks_fts f JOIN chunks c ON c.rowid = f.rowid "
-                "WHERE f.rowid > ? ORDER BY f.rowid LIMIT ?",
-                (after, _FTS_SUBTOKEN_BATCH),
-            ).fetchall()
-            if rows:
-                after = rows[-1][0]
-                changes = [
-                    (desired, rowid)
-                    for rowid, current_fts, c_content, c_heading, c_ctx, c_type in rows
-                    if (
-                        desired := _desired_fts_with_subtokens(
-                            current_fts, c_content, c_heading, c_ctx, c_type
-                        )
-                    )
-                    != current_fts
-                ]
-                if changes:
-                    db.executemany(
-                        "UPDATE chunks_fts SET content = ? WHERE rowid = ?",
-                        changes,
-                    )
-                    rewritten += len(changes)
-            done = len(rows) < _FTS_SUBTOKEN_BATCH
+            after, changed, done = _rewrite_subtoken_batch(db, after)
+            rewritten += changed
             db.execute(
                 "INSERT OR REPLACE INTO _memtomem_meta(key, value) VALUES (?, ?)",
                 (_FTS_SUBTOKENS_KEY, "done" if done else f"cursor:{after}"),

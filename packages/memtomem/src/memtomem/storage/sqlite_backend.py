@@ -2617,8 +2617,10 @@ class SqliteBackend(
 
         Incremental indexing reuses the stored UUID when content hashes match.
         A sibling edit can still shift that chunk's source lines, though, so the
-        diff path must refresh ``start_line`` / ``end_line`` while leaving FTS,
-        vectors, timestamps, and personalization untouched (#1788). The original
+        diff path must refresh ``start_line`` / ``end_line`` while leaving
+        vectors, timestamps, and personalization untouched (#1788). The keyword
+        row is written again only when the chunk type changes between one that
+        has name parts and one that has not. The original
         source-span hash is refreshed in the same transaction, even when only
         that evidence changed or was missing on a legacy row (#2371).
 
@@ -2696,6 +2698,34 @@ class SqliteBackend(
                     for chunk, _ in changed
                 ],
             )
+            stored_type = {row[1]: row[6] for row in rows}
+            retyped = [
+                (chunk, rowid)
+                for chunk, rowid in changed
+                if _fts.indexes_name_parts(stored_type[rowid])
+                != _fts.indexes_name_parts(chunk.metadata.chunk_type)
+            ]
+            if retyped:
+                tokenizer = self._fts_tokenizer
+                db.executemany(
+                    "UPDATE chunks_fts SET content=? WHERE rowid=?",
+                    [
+                        (
+                            _fts.tokenize_for_fts(
+                                chunk.retrieval_content,
+                                tokenizer=tokenizer,
+                                camel_subtokens=_fts.indexes_name_parts(chunk.metadata.chunk_type),
+                            ),
+                            rowid,
+                        )
+                        for chunk, rowid in retyped
+                    ],
+                )
+                note_fts_rows_written(
+                    db,
+                    _fts.tokenizer_identity(_fts.usable_tokenizer(tokenizer)),
+                    index_was_empty=False,
+                )
             if not self._in_transaction:
                 db.commit()
         except Exception as exc:

@@ -148,6 +148,19 @@ async def test_a_question_that_is_only_a_file_name_matches_no_note_by_its_words(
     assert await _found(storage, query, any_word=True) == {cited}
 
 
+async def test_a_question_does_not_match_the_words_of_the_file_name_it_cites(storage):
+    """``My plan.md timeout?``: ``My`` is part of the name, ``timeout`` is what is asked."""
+    cited, diary, answer = "milestones", "My personal diary", "The timeout is ten seconds."
+    await storage.upsert_chunks(
+        [
+            make_chunk(cited, source="docs/My plan.md"),
+            make_chunk(diary, source="a.md"),
+            make_chunk(answer, source="b.md"),
+        ]
+    )
+    assert await _found(storage, "My plan.md timeout?", any_word=True) == {cited, answer}
+
+
 async def test_a_file_name_still_needs_every_word(storage):
     chunks = [make_chunk("unrelated", source="my-plan.md"), make_chunk("x", source="my-other.md")]
     await storage.upsert_chunks(chunks)
