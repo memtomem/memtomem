@@ -367,6 +367,13 @@ content. The dispatcher runs through `uv`, including on Windows where a
 may be an older system Python: it needs Python 3.8 or newer, while `mm` itself
 needs Python 3.12 or newer, which its install command asks uv for.
 
+The plugin also has an option called **Quiet memory**, off by default. It saves
+decisions and fixes from the messages of commits, and what you settle in the
+conversation, as Markdown files, and replaces the prompt search with one that stays silent unless a note matches the
+current work. The
+[plugin README](../../../packages/memtomem-claude-automation-plugin/README.md#quiet-memory-off-by-default)
+says how to turn it on, what it saves, and how to undo it.
+
 <details>
 <summary>Which settings file gets written? (hook tiers)</summary>
 
@@ -391,7 +398,13 @@ needs Python 3.12 or newer, which its install command asks uv for.
 | `SessionStart` | When a Claude Code session starts | Validate the exact `mm` dependency; do not create an episodic session |
 | `UserPromptSubmit` | Before a prompt is processed | Search prompts longer than 20 characters and return up to three results as `additionalContext` |
 | `PostToolUse` (`Write|Edit`) | After a Write/Edit tool call | Validate the path and queue supported source files with a 5-second debounce window |
+| `PostToolUse` (`Bash` or `PowerShell`, `git` commands only) | After Claude runs git | Nothing unless quiet memory is on |
 | `Stop` | After each completed response | Flush the index queue; never close the memtomem session |
+
+The table describes the default. With quiet memory on, `UserPromptSubmit` and
+`Write|Edit` show matching notes instead of search results, a diff that
+Claude reads with git can show a note about it, commits can be saved as notes, and
+indexing runs without making Claude wait.
 
 ### Important Caveats
 
@@ -585,6 +598,7 @@ When users ask about past records or decisions ("previously", "what was decided"
 ### Scenario A: Optional Automation Pipeline
 
 With `memtomem-automation` installed, retrieval and indexing run automatically.
+This is the default, with quiet memory off.
 
 ```
 User: "Refactor the auth middleware"
@@ -658,7 +672,7 @@ Agent:
 No. memtomem operates as separate MCP tools (`mem_search`, etc.) and coexists independently with the existing system. Continue using CLAUDE.md for project instructions as before.
 
 **Q: Do hooks slow down Claude Code?**
-Only the optional automation plugin installs hooks. Prompt search runs before Claude processes the prompt and has a five-second cap; failures are fail-open. Diagnostics are written under `${CLAUDE_PLUGIN_DATA}/hook.log`.
+Only the optional automation plugin installs hooks. Prompt search runs before Claude processes the prompt and has a five-second cap; failures are fail-open. With the plugin's quiet memory option on, a local lookup of saved notes replaces that search. Diagnostics are written under `${CLAUDE_PLUGIN_DATA}/hook.log`.
 
 **Q: It doesn't work after changing `.mcp.json`.**
 Restart Claude Code or use the `/mcp` command to reconnect to MCP servers. Old processes may be using cached modules.

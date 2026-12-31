@@ -8,5 +8,13 @@
   },
   "repository": "https://github.com/memtomem/memtomem",
   "license": "Apache-2.0",
-  "keywords": ["memory", "hooks", "automation", "indexing"]
+  "keywords": ["memory", "hooks", "automation", "indexing"],
+  "userConfig": {
+    "quiet_memory": {
+      "type": "boolean",
+      "title": "Quiet memory",
+      "description": "Save decisions and fixes from the messages of commits Claude makes, and what you settle in the conversation, as Markdown files on this machine, and show one only when it matches the current work. Replaces the search on every prompt. Every save is announced and can be undone.",
+      "default": false
+    }
+  }
 }

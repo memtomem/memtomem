@@ -64,6 +64,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **The Claude Code automation plugin can save decisions and fixes while you code, and show one
+  only when it matches the current work.** The new option, **Quiet memory**, is off by default;
+  installing or upgrading the plugin saves and shows nothing until you turn it on in the plugin's
+  options or `/config`. With the option off, the plugin does start a short process for each `git`
+  command Claude runs, which exits without doing anything. When on, it saves short notes from the
+  messages of commits Claude makes. A commit typed `test:` or `docs:` gets one only when its
+  message gives a reason. It also asks Claude to end a reply with a line `Saved for later: ...` when
+  you settle something that no commit will say, and saves that line. Each note is a Markdown file under
+  `~/.memtomem/quiet-memory/<project>/`, which `mm search` does not see. While it is on, the
+  search on every prompt is replaced by a local lookup that adds nothing unless rare words, names,
+  files or code lines match, and never more than 500 characters. A diff that Claude reads with git is
+  looked up like an edit, because files are often changed by shell commands. A line tells you what
+  was saved or shown and why. `/memtomem-automation:memories` lists the notes,
+  `/memtomem-automation:undo` takes back the last save, a session's or all of them, and
+  `/memtomem-automation:restore` reverses that. It uses no language model and no network. A commit
+  whose message or file names seem to contain a password, key or token is not saved. When only its
+  changed lines do, the commit keeps its message and file names and nothing from the lines of any
+  file, and it is not saved if the message or a file name seems to repeat what was found. Lock
+  files, other generated files and changes beyond 60,000 characters are not checked, and none of
+  their lines is stored in any form.
+
 - **`mem_do(action="surface")` gives a client's hook one note that fits, or nothing.** On a prompt,
   that is a memory or a commit message that shares enough rare words with it, and a name from the
   code if the prompt has one. Before an edit, it is the reason that a commit gave for the lines the

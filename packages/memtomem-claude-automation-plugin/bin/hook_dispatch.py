@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    import subprocess
+
+# Modules only some events need are imported where they are used: every hook starts a new process.
 
 
 CORE_VERSION = "0.8.0"
@@ -79,18 +81,21 @@ def _data_dir() -> Path:
 
 
 def _log(message: str) -> None:
+    from datetime import datetime, timezone
+
     try:
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with (_data_dir() / "hook.log").open("a", encoding="utf-8") as handle:
             handle.write(f"{stamp} {message}\n")
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: there is no home directory
         pass
 
 
 def _read_payload() -> dict[str, Any] | None:
     try:
-        value = json.load(sys.stdin)
-    except (json.JSONDecodeError, OSError) as exc:
+        # Bytes: the text is UTF-8, which is not what every Windows console encoding reads.
+        value = json.loads(sys.stdin.buffer.read())
+    except (ValueError, OSError) as exc:
         _log(f"invalid input: {exc}")
         return None
     if not isinstance(value, dict):
@@ -105,6 +110,9 @@ def _version_from(output: str) -> str | None:
 
 
 def _probe_mm() -> tuple[str | None, str | None]:
+    import shutil
+    import subprocess
+
     executable = shutil.which("mm")
     if not executable:
         return None, None
@@ -148,6 +156,8 @@ def _mm_probe(*, refresh: bool = False) -> tuple[str | None, str | None]:
 
 
 def _run(mm: str, args: list[str], timeout: float) -> subprocess.CompletedProcess[str] | None:
+    import subprocess
+
     subcommand = args[0] if args else "unknown"
     try:
         completed = subprocess.run(
@@ -175,18 +185,25 @@ def _emit_context(event: str, context: str) -> None:
     print(json.dumps(payload, ensure_ascii=False))
 
 
-def _session_start() -> None:
+def _missing_mm() -> str:
+    """What to tell about ``mm``, or "" when the pinned one is there."""
     executable, version = _mm_probe(refresh=True)
     if executable and version == CORE_VERSION:
-        return
+        return ""
     if not executable:
-        detail = (
+        return (
             "Install the optional automation dependency with "
             f"`uv tool install --python 3.12 memtomem=={CORE_VERSION}`."
         )
-    else:
-        detail = f"memtomem automation requires mm {CORE_VERSION}; found {version or 'an unknown version'}."
-    _emit_context("SessionStart", detail)
+    return (
+        f"memtomem automation requires mm {CORE_VERSION}; found {version or 'an unknown version'}."
+    )
+
+
+def _session_start() -> None:
+    detail = _missing_mm()
+    if detail:
+        _emit_context("SessionStart", detail)
 
 
 def _user_prompt(payload: dict[str, Any], mm: str) -> None:
@@ -199,7 +216,39 @@ def _user_prompt(payload: dict[str, Any], mm: str) -> None:
         _emit_context("UserPromptSubmit", completed.stdout.strip())
 
 
-def _post_tool_use(payload: dict[str, Any], mm: str) -> None:
+def _is_quiet_note(path: Path) -> bool:
+    """Whether *path* really lies in one of quiet memory's two folders, however it is spelled.
+
+    Its notes belong to one project; ``mm search`` would show them in every one.
+    """
+    folders = set()
+    for name in ("quiet-memory", "quiet-memory-trash"):
+        try:
+            root = Path.home() / ".memtomem" / name
+            for folder in (root, *root.iterdir()):  # a project's folder may be a link itself
+                if folder.is_dir():
+                    info = folder.stat()
+                    folders.add((info.st_dev, info.st_ino))
+        except (OSError, RuntimeError):
+            continue
+    for parent in path.resolve().parents if folders else ():
+        try:
+            info = parent.stat()
+        except OSError:
+            continue
+        if (info.st_dev, info.st_ino) in folders:
+            return True
+    return False
+
+
+def _run_detached(mm: str, args: list[str], timeout: float) -> None:
+    """Start ``mm`` without waiting for it. Used only while quiet memory is on."""
+    import quiet_memory
+
+    quiet_memory.detach([mm, *args])
+
+
+def _post_tool_use(payload: dict[str, Any], mm: str, run: Callable[..., Any] = _run) -> None:
     if payload.get("tool_name") not in {"Write", "Edit"}:
         return
     tool_input = payload.get("tool_input")
@@ -211,17 +260,67 @@ def _post_tool_use(payload: dict[str, Any], mm: str) -> None:
     path = Path(raw_path).expanduser()
     if path.suffix.lower() not in SUPPORTED_SUFFIXES or EXCLUDED_PARTS.intersection(path.parts):
         return
-    _run(mm, ["index", "--debounce-window", "5", str(path)], 8)
+    if _is_quiet_note(path):
+        return
+    run(mm, ["index", "--debounce-window", "5", str(path)], 8)
 
 
-def _stop(mm: str) -> None:
-    _run(mm, ["index", "--flush"], 9)
+def _stop(mm: str, run: Callable[..., Any] = _run) -> None:
+    run(mm, ["index", "--flush"], 9)
+
+
+def _quiet_on() -> bool:
+    """The plugin's one switch: ``userConfig.quiet_memory``, off unless the user turned it on."""
+    value = os.environ.get("CLAUDE_PLUGIN_OPTION_QUIET_MEMORY", "")
+    return value.strip().lower() in {"true", "1", "yes", "on"}
+
+
+def _quiet(event: str, payload: dict[str, Any]) -> None:
+    """Run quiet memory for *event*, then index edits without making the hook wait for ``mm``."""
+    # A response without the mark has nothing to save, and most have none.
+    if event != "Stop" or "Saved for later:" in str(payload.get("last_assistant_message")):
+        import quiet_memory
+
+        output = quiet_memory.handle(event, payload, str(_data_dir()), _log)
+        if output and event == "SessionStart":
+            # A hook prints one JSON object, and what mm lacks may have to go into it.
+            answer = json.loads(output)
+            said = answer.get("hookSpecificOutput", {}).get("additionalContext", "")
+            _emit_context(event, "\n\n".join(filter(None, [said, _missing_mm()])))
+            return
+        if output:
+            # Bytes, so a Windows console encoding cannot refuse the text.
+            sys.stdout.buffer.write(output.encode("utf-8") + b"\n")
+            sys.stdout.flush()
+
+    if event == "SessionStart":
+        _session_start()
+        return
+    edited = event == "PostToolUse" and payload.get("tool_name") in {"Write", "Edit"}
+    if not edited and event != "Stop":
+        return
+    executable, version = _mm_probe()
+    if not executable or version != CORE_VERSION:
+        return
+    if edited:
+        _post_tool_use(payload, executable, run=_run_detached)
+    else:
+        _stop(executable, run=_run_detached)
 
 
 def main() -> int:
     event = sys.argv[1] if len(sys.argv) == 2 else ""
     payload = _read_payload()
     if payload is None or payload.get("hook_event_name") != event:
+        return 0
+
+    if _quiet_on():
+        try:
+            _quiet(event, payload)
+        except Exception as exc:
+            _log(f"skipped {event}: {type(exc).__name__}")
+        return 0
+    if event == "PostToolUse" and payload.get("tool_name") not in {"Write", "Edit"}:
         return 0
 
     if event == "SessionStart":

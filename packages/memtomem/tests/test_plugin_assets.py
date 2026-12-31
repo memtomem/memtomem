@@ -22,6 +22,7 @@ import yaml
 _ROOT = Path(__file__).resolve().parents[3]
 _CONTRACT = _ROOT / "packages/memtomem-plugin-assets/contract.toml"
 _DISPATCHER = _ROOT / "packages/memtomem-claude-automation-plugin/bin/hook_dispatch.py"
+_QUIET_MEMORY = _DISPATCHER.with_name("quiet_memory.py")
 _RENDERER = _ROOT / "tools/render_plugin_assets.py"
 _DISPATCHER_SMOKE = _ROOT / "tools/automation_dispatcher_smoke.py"
 _HERMES_SKILLS = _ROOT / "packages/memtomem-hermes-plugin/skills"
@@ -3439,7 +3440,9 @@ def test_automation_dispatcher_floor_is_the_one_ci_runs_and_the_docs_state() -> 
     assert f"(Python {major}.{minor} smoke)" in docstring, docstring
 
 
-@pytest.mark.parametrize("path", [_DISPATCHER, _DISPATCHER_SMOKE], ids=lambda p: p.name)
+@pytest.mark.parametrize(
+    "path", [_DISPATCHER, _QUIET_MEMORY, _DISPATCHER_SMOKE], ids=lambda p: p.name
+)
 def test_automation_dispatcher_parses_at_its_floor(path: Path) -> None:
     # Syntax only; the CI job is what sees a newer standard-library name.
     ast.parse(path.read_text(encoding="utf-8"), feature_version=_dispatcher_floor())

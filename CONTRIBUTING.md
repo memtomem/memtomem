@@ -56,7 +56,7 @@ uv run mypy packages/memtomem/src packages/langchain-memtomem/src
 
 - `packages/memtomem/` — Core: MCP server, CLI, web UI, search, storage, indexing
 - `packages/memtomem-claude-plugin/` — Claude Code plugin: exact-pinned MCP server and slash-command workflows
-- `packages/memtomem-claude-automation-plugin/` — optional Claude Code hooks plugin (prompt search, write-time indexing)
+- `packages/memtomem-claude-automation-plugin/` — optional Claude Code hooks plugin (prompt search, write-time indexing, opt-in quiet memory)
 - `plugins/memtomem/` — Codex plugin
 - `packages/opencode-memtomem/` — OpenCode npm plugin
 - `packages/memtomem-kimi-skills/` — Kimi Code skill bundle (not a plugin)
