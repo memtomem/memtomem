@@ -46,7 +46,8 @@ What it returns is marked as quoted evidence, not as instructions.
   first line is left.
 - **A small index.** In a project with a `.memtomem/` directory it is
   `.memtomem/history/index.db`, which Git ignores, and it grows with new
-  commits. You can delete it at any time. Elsewhere nothing is written, and the
-  history is read again for each question.
+  commits. You can delete it at any time. With the Korean tokenizer it is made
+  again after a kiwipiepy upgrade that splits words differently. Elsewhere
+  nothing is written, and the history is read again for each question.
 
 In Korean questions it leaves out particles, so `재시도를` finds `재시도는`.
