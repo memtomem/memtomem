@@ -28,6 +28,7 @@ from memtomem.storage.sqlite_helpers import (
     MAX_QUERY_CITED_PINS,
     QUERY_CITATION_EXTENSIONS,
     cited_path_matches_source,
+    cited_source_stem_key,
     find_spaced_cited_matches,
     fts_source_text,
     matched_spaced_cited_path,
@@ -1863,7 +1864,10 @@ class TestCitedPathPreLimitAndInterleaving:
             await backend.upsert_chunks([chunk])
             win_stored = r"C:\Users\dev\repo\src\tools\code_refs.py"
             db = backend._get_db()
-            db.execute("UPDATE chunks SET source_file = ?", (win_stored,))
+            db.execute(
+                "UPDATE chunks SET source_file = ?, source_stem_cf = ?",
+                (win_stored, cited_source_stem_key(win_stored)),
+            )
             db.execute(
                 "UPDATE chunks_fts SET source_file = ?",
                 (fts_source_text(win_stored),),
@@ -7017,10 +7021,10 @@ def test_citation_regexes_compile_on_first_use_under_another_unicode_version():
 async def test_cited_path_lookups_never_read_the_whole_scope(tmp_path: Path) -> None:
     """A cited path's lookups are driven from the stem and source indexes.
 
-    Every filter carries ``scope = ?``. Left to itself the planner drove the
-    ``source_stem_cf IS NULL`` half, and any lookup naming several files, from
-    the scope index, and read every row of the scope: 64 ms of a 66 ms lookup
-    on a store of 57,806 chunks with no ``NULL`` stem.
+    Every filter carries ``scope = ?``. Left to itself the planner drove a
+    lookup that names several stems or several files from the scope index, and
+    read every row of the scope: 39 ms instead of 0.1 for six files on a store
+    of 57,806 chunks.
     """
     backend = SqliteBackend(
         StorageConfig(sqlite_path=tmp_path / "plan.db"), dimension=0, fts_tokenizer="unicode61"
@@ -7046,7 +7050,12 @@ async def test_cited_path_lookups_never_read_the_whole_scope(tmp_path: Path) -> 
         for conn in conns:
             conn.set_trace_callback(seen_sql.append)
         try:
-            for query in ("src/policy.py", "src/policy.py:12", "src/policy.py retry"):
+            for query in (
+                "src/policy.py",
+                "src/policy.py:12",
+                "src/policy.py retry",
+                "src/policy.py src/limits.py",
+            ):
                 assert await backend.bm25_search(query, top_k=5), query
         finally:
             for conn in conns:
@@ -7066,14 +7075,14 @@ async def test_cited_path_lookups_never_read_the_whole_scope(tmp_path: Path) -> 
 
         # Each statement shape, and the index every read of ``chunks`` in it uses.
         shapes = {
-            "stem": [s for s in lookups if "c.source_stem_cf IS NULL" in s],
+            "stem": [s for s in lookups if "c.source_stem_cf IN (" in s],
             "lines": [s for s in lookups if "json_each" in s and "_rng_ord" in s],
             "path": [s for s in lookups if "c.*, 0.0" in s],
         }
         assert all(shapes.values()), {name: len(found) for name, found in shapes.items()}
         assert sum(len(found) for found in shapes.values()) == len(lookups)
         expected = {
-            "stem": ["idx_chunks_source_stem_cf (source_stem_cf=?)"] * 2,
+            "stem": ["idx_chunks_source_stem_cf (source_stem_cf=?)"],
             "lines": ["idx_chunks_source_start (source_file=?"],
             "path": ["idx_chunks_source (source_file=?)"],
         }
@@ -7085,3 +7094,95 @@ async def test_cited_path_lookups_never_read_the_whole_scope(tmp_path: Path) -> 
                     assert f"USING INDEX {index}" in step, (name, step)
     finally:
         await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_a_move_that_keeps_the_file_name_keeps_its_stem_key(tmp_path: Path) -> None:
+    """Also on a store where a build from before schema version 4 left its trigger.
+
+    The trigger cleared ``source_stem_cf`` when a file moved and the key stayed
+    the same, which is every move that keeps the file name. Opening the store
+    drops it, and the moved file is still found by its name.
+    """
+    import dataclasses
+    import sqlite3
+
+    config = StorageConfig(sqlite_path=tmp_path / "move.db")
+    chunk = _make_chunk(
+        tmp_path / "old" / "pipeline.py",
+        "def run_pipeline():\n    return 1",
+        chunk_type=ChunkType.CODE_FUNCTION,
+        language="python",
+    )
+    backend = SqliteBackend(config, dimension=0, fts_tokenizer="unicode61")
+    await backend.initialize()
+    await backend.upsert_chunks([chunk])
+    await backend.close()
+
+    db = sqlite3.connect(config.sqlite_path)
+    db.execute("""
+        CREATE TRIGGER clear_source_stem_cf_on_source_update
+        AFTER UPDATE OF source_file ON chunks
+        WHEN NEW.source_file IS NOT OLD.source_file AND NEW.source_stem_cf IS OLD.source_stem_cf
+        BEGIN
+            UPDATE chunks SET source_stem_cf = NULL WHERE rowid = NEW.rowid;
+        END
+    """)
+    db.commit()
+    db.close()
+
+    backend = SqliteBackend(config, dimension=0, fts_tokenizer="unicode61")
+    await backend.initialize()
+    try:
+        moved = dataclasses.replace(
+            chunk,
+            metadata=dataclasses.replace(
+                chunk.metadata, source_file=tmp_path / "new" / "pipeline.py"
+            ),
+        )
+        await backend.upsert_chunks([moved])
+        db = backend._get_db()
+        triggers = {
+            row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+        }
+        assert "clear_source_stem_cf_on_source_update" not in triggers
+        (stored,) = db.execute("SELECT source_file, source_stem_cf FROM chunks").fetchall()
+        assert Path(stored[0]).parent.name == "new"
+        assert stored[1] == "pipeline"
+        hits = await backend.bm25_search("pipeline.py", top_k=5)
+        assert [hit.chunk.id for hit in hits] == [chunk.id]
+    finally:
+        await backend.close()
+
+
+def test_every_statement_that_moves_a_chunk_also_writes_its_stem_key() -> None:
+    """A moved file is found by its name only if ``source_stem_cf`` moved with it.
+
+    Nothing derives the key from ``source_file`` inside the database, so each
+    function whose SQL sets ``chunks.source_file`` has to set the key as well.
+    """
+    import ast
+    import re
+
+    src = Path(code_refs.__file__).resolve().parents[1]
+    moves = re.compile(r"UPDATE\s+chunks\s+SET\b[^;]*?\bsource_file\s*=", re.IGNORECASE | re.DOTALL)
+    found: list[str] = []
+    missing: list[str] = []
+    for path in sorted(src.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for func in ast.walk(tree):
+            if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            texts = [
+                node.value
+                for node in ast.walk(func)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            ]
+            if not any(moves.search(text) for text in texts):
+                continue
+            where = f"{path.relative_to(src)}::{func.name}"
+            found.append(where)
+            if not any("source_stem_cf" in text for text in texts):
+                missing.append(where)
+    assert len(found) >= 4, found
+    assert missing == []

@@ -125,19 +125,11 @@ _UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
 # can't DROP, or a trigger that repopulates a cleared table, falls outside that
 # envelope and DOES require a bump.
 # Older writers cannot maintain source_span_hash alongside line ranges (#2371),
-# and older readers cannot hide held/pending source chunks (#2498).
-SCHEMA_VERSION = 3
-
-# Columns of ``chunks`` that ``create_tables`` adds without a bump, so a store
-# stamped with the current version can still lack them, and the indexes that
-# search names with ``INDEXED BY``. A read-only open cannot add either, so it
-# looks for them instead.
-CHUNK_COLUMNS_WITHOUT_BUMP: tuple[str, ...] = ("open_code_fence", "source_stem_cf")
-CHUNK_INDEXES_SEARCH_NAMES: tuple[str, ...] = (
-    "idx_chunks_source",
-    "idx_chunks_source_start",
-    "idx_chunks_source_stem_cf",
-)
+# and older readers cannot hide held/pending source chunks (#2498). Older
+# writers also leave out what code search reads (#4604): the ``camelCase``
+# parts in ``chunks_fts.content``, ``chunks.source_stem_cf``, and
+# ``source_read_only`` on chunks that share a physical line.
+SCHEMA_VERSION = 4
 
 _SCHEMA_VERSION_KEY = "schema_version"
 SCHEMA_MIGRATED_AT_KEY = "schema_migrated_at"
@@ -622,14 +614,11 @@ def create_tables(
         CREATE INDEX IF NOT EXISTS idx_chunks_source_stem_cf
         ON chunks(source_stem_cf)
     """)
-    db.execute("""
-        CREATE TRIGGER IF NOT EXISTS clear_source_stem_cf_on_source_update
-        AFTER UPDATE OF source_file ON chunks
-        WHEN NEW.source_file IS NOT OLD.source_file AND NEW.source_stem_cf IS OLD.source_stem_cf
-        BEGIN
-            UPDATE chunks SET source_stem_cf = NULL WHERE rowid = NEW.rowid;
-        END
-    """)
+    # Builds of this change from before SCHEMA_VERSION 4 created a trigger
+    # that cleared the key when an older process moved a file. No older
+    # process writes to this store any more, and the trigger would clear the
+    # key on a move that keeps the file name.
+    db.execute("DROP TRIGGER IF EXISTS clear_source_stem_cf_on_source_update")
     _backfill_source_stem_cf(db)
     # Context-window expansion (#2237) seeks the rows adjacent to an anchor by
     # ``(source_file, start_line, rowid)`` and counts a file's rows in that
@@ -1869,10 +1858,9 @@ def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
     transaction, keeping per-batch write-lock hold times well below SQLite's
     busy timeout on large stores.
 
-    **No SCHEMA_VERSION bump**, matching :func:`_rewrite_fts_source_text`. The
-    residual: an older binary that inserts or updates chunks after ``done`` is
-    recorded writes FTS rows without the subtoken tail until a forced reindex
-    (``mm index --force``) or ``rebuild_fts`` rewrites them.
+    Once ``done`` is recorded nothing looks for rows without a tail again.
+    ``SCHEMA_VERSION`` 4 is what keeps that true: a binary from before this
+    pass would write such rows, and it can no longer open the store.
     """
     state = meta.get_meta(_FTS_SUBTOKENS_KEY)
     if state == "done":

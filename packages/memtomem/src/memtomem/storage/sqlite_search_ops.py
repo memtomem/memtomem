@@ -2235,14 +2235,14 @@ def _query_cited_candidate_sources(
     """Fetch distinct visible ``source_file`` strings matching *cited_paths*.
 
     Probes ``idx_chunks_source_stem_cf`` using Unicode D145 canonical caseless
-    filename stems (unioned with ``source_stem_cf IS NULL`` for mixed-version
-    rows) so non-ASCII parent directories (e.g. Korean workspace paths) never
-    widen candidate selection while ``Straße.py`` <-> ``STRASSE.py`` and NFC/NFD
-    stems resolve in $O(\\log N)$.
+    filename stems so non-ASCII parent directories (e.g. Korean workspace
+    paths) never widen candidate selection while ``Straße.py`` <->
+    ``STRASSE.py`` and NFC/NFD stems resolve in $O(\\log N)$. Every row has a
+    stem: the migration fills it before the schema stamp moves, and
+    ``SCHEMA_VERSION`` 4 keeps out the writers that would leave it empty.
 
-    ``INDEXED BY``: without it the planner drives the ``IS NULL`` half from the
-    scope index and reads every row of the scope, even when no stem is
-    ``NULL``.
+    ``INDEXED BY``: with more than one stem the planner otherwise drives from
+    the scope index and reads every row of the scope.
     """
     from memtomem.storage.sqlite_helpers import cited_source_stem_key
 
@@ -2251,18 +2251,8 @@ def _query_cited_candidate_sources(
         ph = placeholders(len(stem_keys))
         stem_sql = f"""SELECT DISTINCT c.source_file
                FROM chunks c INDEXED BY idx_chunks_source_stem_cf
-               WHERE c.source_stem_cf IN ({ph}) {filter_clauses}
-               UNION
-               SELECT DISTINCT c.source_file
-               FROM chunks c INDEXED BY idx_chunks_source_stem_cf
-               WHERE c.source_stem_cf IS NULL {filter_clauses}"""
-        return [
-            r[0]
-            for r in conn.execute(
-                stem_sql,
-                stem_keys + filter_params + filter_params,
-            ).fetchall()
-        ]
+               WHERE c.source_stem_cf IN ({ph}) {filter_clauses}"""
+        return [r[0] for r in conn.execute(stem_sql, stem_keys + filter_params).fetchall()]
     all_sources_sql = f"""SELECT DISTINCT c.source_file
            FROM chunks c
            WHERE 1=1 {filter_clauses}"""
@@ -2990,11 +2980,10 @@ class SearchOpsMixin:
             tokenizer = self._fts_tokenizer
             bodies = _fts_bodies(query, tokenizer=tokenizer)
             # The ordinary ladder: what each column is asked, in order. The
-            # cited-path legs below keep the whole ``bodies`` ladder while a
-            # cited file is found, since its chunks are returned beside
-            # whatever the content matches, so an all-words hit is never
-            # returned alone. A citation that names no visible file leaves a
-            # query like any other, and its content leg follows this ladder.
+            # content leg of a query that cites a path follows it too: a
+            # question's answer is spread over several notes whether or not it
+            # names a file, and the cited file's chunks are found by path, not
+            # by this ladder.
             ordinary_bodies = path_bodies = bodies
             any_word_only = any_word and tokenizer == "unicode61"
             if tokenizer == "unicode61":
@@ -3212,7 +3201,9 @@ class SearchOpsMixin:
                 )
                 leg_bodies: Sequence[str] = bodies
                 leg_fallback_bodies: Sequence[str] = content_fallback_bodies
-                if any_word_only and not any(sources_by_cited.values()):
+                # Not when the citation took every word of the query: any word
+                # of a file name would then match as content.
+                if any_word_only and not resolved.clear_remaining_query:
                     leg_bodies = ordinary_bodies
                     leg_fallback_bodies = content_fallback_bodies[-1:]
                 content_rows, content_queries_with_hits = _query_cited_content_leg(

@@ -2410,14 +2410,6 @@ class SqliteBackend(
                         for c, _ in to_update
                     ],
                 )
-                # ``clear_source_stem_cf_on_source_update`` clears ``source_stem_cf``
-                # whenever ``source_file`` changes while ``NEW.source_stem_cf`` equals
-                # ``OLD.source_stem_cf`` (same-filename directory move). Restore it in
-                # a statement that does not touch ``source_file``.
-                db.executemany(
-                    "UPDATE chunks SET source_stem_cf=? WHERE id=? AND source_stem_cf IS NULL",
-                    [(norm_stems[c.metadata.source_file], str(c.id)) for c, _ in to_update],
-                )
                 fts_updates = db.executemany(
                     "UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?",
                     [

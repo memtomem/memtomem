@@ -7,30 +7,38 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Upgrading
 
+- **The database moves to schema version 4, and earlier releases cannot open it afterwards.**
+  The first process of this release to open the database migrates it. An earlier binary then
+  stops with `This database has schema version 4, but this memtomem binary only supports up to 3`
+  and exit code 1, without touching the data, and says how to upgrade. Any client that
+  launches its own copy of the server, such as an MCP entry pinned to an earlier `memtomem==`
+  version, has to move to this release too. An earlier release would write rows that code search
+  cannot use: without the parts of `camelCase` names, without the file-name key, and without the
+  read-only mark on chunks that share a line. See
+  [Schema version errors after an upgrade](docs/guides/reference/operations.md#schema-version-errors-after-an-upgrade).
+
 - **The first start after the upgrade rewrites the keyword index once, and keyword search returns
   other results for file paths and code names.** The first process that opens a store adds the
   parts of `camelCase` names to every keyword row that holds one, and a file-name key to every
   chunk. On a copy of a store with 57,806 chunks that took between 8 and 34 seconds, depending on
   what the disk cache held, and the file grew by 18 MB. A run that is interrupted goes on at the
-  next start. Restart the other memtomem servers that use the store: one from an earlier release
-  writes its rows without the name parts, and they stay that way until `mm index --force` or
-  [a rebuild of the keyword index](docs/guides/configuration.md#rebuild-the-keyword-index).
+  next start.
   Measured on that copy with keyword search alone, 40 queries of each kind built from the store's
   own Python files, top 10, this release against the one before:
   - A path, such as `search/pipeline.py`: a chunk of that file came first for 32 queries and was
     returned for 39. Before it was returned for none, and 26 queries found nothing. Median 3.2 ms
-    before, 4.8 ms now.
+    before, 2.4 ms now.
   - A path and a line, such as `search/pipeline.py:1700`: the chunk that holds the line came
-    first for 37. Before, all 40 found nothing. 3.0 ms before, 9.3 ms now.
+    first for 37. Before, all 40 found nothing. 3.0 ms before, 4.9 ms now.
   - A path and a name, such as `code_refs.py::CodeVerifier`: the chunk that defines the name came
-    first for all 40. Before, all 40 found nothing. 7.6 ms before, 17.2 ms now.
+    first for all 40. Before, all 40 found nothing. 7.6 ms before, 10.1 ms now.
   - A path and two words from the file: a chunk of that file came first for 33, before for 9.
-    25 ms both.
+    25 ms before, 24 ms now.
   - Two words of a class name, such as `search pipeline` for `SearchPipeline`: the class's file was
-    returned for 28, before for 21, and came first for 12, before for 14. 5.1 ms before, 4.5 ms
+    returned for 28, before for 21, and came first for 12, before for 14. 5.1 ms before, 4.9 ms
     now.
   - Four words in a row from a note: the note was returned for 24 both times, and the ten results
-    differed for 11 queries, because a name part now matches a word. 6.5 ms before, 6.8 ms now.
+    differed for 11 queries, because a name part now matches a word. 6.5 ms before, 5.7 ms now.
 
 - **A store that uses `kiwipiepy` needs one rebuild of its keyword index (#4602).** kiwipiepy
   0.26 splits some Korean words differently from 0.25, and a new installation or a newly built
