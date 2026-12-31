@@ -669,6 +669,7 @@ class RetrievalStats:
 
 
 if TYPE_CHECKING:
+    from memtomem.config import Mem2MemConfig
     from memtomem.embedding.base import EmbeddingProvider
     from memtomem.llm.base import LLMProvider
     from memtomem.storage.base import StorageBackend
@@ -1160,6 +1161,26 @@ class SearchPipeline:
             f"|exclude_roots={tuple(str(root) for root in exclude_source_roots)}"
         )
         return hashlib.md5(raw.encode()).hexdigest()
+
+    def apply_config(self, config: Mem2MemConfig) -> None:
+        """Use the ``search``, ``decay`` and ``mmr`` sections of a reloaded *config*.
+
+        The pipeline shares these objects with the config, so a later in-place
+        edit reaches it as well. Synchronous on purpose: the caller installs
+        *config* and calls this with no await in between, so overlapping
+        reloads cannot leave the two on different configs.
+
+        ``rerank`` goes through :meth:`swap_reranker`, which guards the
+        searches that still use the old one. The other sections keep their
+        startup values: ``access``, ``importance`` and ``entity_boost`` take a
+        restart by decision (see ``EntityBoostConfig``), and
+        ``query_expansion`` depends on the LLM client built at startup.
+        """
+        self._config = config.search
+        self._decay_config = config.decay
+        self._mmr_config = config.mmr
+        self._cache_ttl = config.search.cache_ttl
+        self.invalidate_cache()
 
     def invalidate_cache(self) -> None:
         """Clear the search result TTL cache (call after data/config changes)."""

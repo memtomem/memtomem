@@ -282,6 +282,7 @@ def app(_isolated_config_paths: Path):
 
     # -- search pipeline mock --
     search_pipeline = AsyncMock()
+    search_pipeline.apply_config = MagicMock()  # synchronous on the real pipeline
     search_pipeline.invalidate_cache = MagicMock()
 
     # -- index engine mock --

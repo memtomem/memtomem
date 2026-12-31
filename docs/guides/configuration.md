@@ -141,6 +141,14 @@ This means:
 - `mm config set ...` or a manual editor save while the server is running
   becomes visible on the next UI interaction (or when the tab regains
   focus), without a restart.
+- The `search`, `decay`, `mmr` and `rerank` values read this way apply to the next search, with two
+  exceptions. A new `search.tokenizer` applies once the keyword index is rebuilt for it. When a new
+  reranker cannot be loaded, the server logs the error and searches keep using the previous one,
+  also when that one sends text to a remote provider.
+- The server keeps the embedding model and the LLM client it started with, and also the `access`,
+  `importance`, `entity_boost`, `query_expansion`, `context_window` and `session_summary` values.
+  Restart `mm web` after you change any of these. When you move `embedding` or `llm` to another
+  endpoint, restart before you search: until then queries can still go to the old one.
 - A subsequent UI save merges against the *current* disk state rather
   than overwriting the external change with a stale in-memory copy.
 - If `config.json` is truncated or otherwise invalid when the server
