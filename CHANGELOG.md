@@ -279,6 +279,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The MCP server answers pings and keeps time limits while its first initialization waits for
+  `config.json` (#4614).** The one-time `auto_discover` migration waited up to 5 seconds for the
+  file's lock on the event loop. It waits in a thread now. A tool that needs the initialization
+  still waits for it. When the initialization is cancelled, a write that has begun is finished first.
+
 - **An edit of `config.json` saved while the one-time `auto_discover` migration waits for the file
   is no longer lost (#4570).** The migration wrote the `memory_dirs` list it had computed before the
   wait. Now it saves and uses its list only when the file is still the one it read. If the file

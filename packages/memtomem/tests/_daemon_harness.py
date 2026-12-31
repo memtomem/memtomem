@@ -10,7 +10,7 @@ before ``main`` runs, selected by the JSON in ``MMD_HARNESS``:
   owner's first initialization rolls back.
 * ``gate_init``: ``create_components`` waits until this file exists.
 * ``gate_rebuild``: first initialization's config rebuild waits until this
-  file exists (it blocks the event loop; only the warmup test uses it).
+  file exists.
 * ``gate_close``: the owner's ``close`` waits, shielded, until this file exists.
 * ``gate_status``: ``collect_status_report`` (``mem_status``) waits until this
   file exists.
@@ -106,21 +106,17 @@ def _install() -> None:
         factory.create_components = create_components  # type: ignore[assignment]
 
     if rebuild_gate := OPTIONS.get("gate_rebuild"):
-        import time
-
         import memtomem.server.context as context
 
-        original_build = context.build_fresh_config
+        original_load = context._load_migrated_config
 
-        def build_fresh_config(*args: object, **kwargs: object) -> object:
-            # Only first initialization's rebuild migrates; the handshake's does not.
-            if kwargs.get("migrate"):
-                Path(rebuild_gate + ".entered").touch()
-                while not Path(rebuild_gate).exists():
-                    time.sleep(0.02)
-            return original_build(*args, **kwargs)
+        async def load_migrated_config() -> object:
+            Path(rebuild_gate + ".entered").touch()
+            while not Path(rebuild_gate).exists():
+                await asyncio.sleep(0.02)
+            return await original_load()
 
-        context.build_fresh_config = build_fresh_config  # type: ignore[assignment]
+        context._load_migrated_config = load_migrated_config  # type: ignore[assignment]
 
     if status_gate := OPTIONS.get("gate_status"):
         import memtomem.server.tools.status_config as status_config
