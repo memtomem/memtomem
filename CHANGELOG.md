@@ -5,6 +5,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.8.1] — 2027-01-01
+
 ### Upgrading
 
 - **A store that uses `kiwipiepy` needs one rebuild of its keyword index (#4602).** kiwipiepy

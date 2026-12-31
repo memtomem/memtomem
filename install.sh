@@ -20,7 +20,7 @@
 main() {
     set -eu
 
-    version="${MEMTOMEM_VERSION:-0.8.0}"
+    version="${MEMTOMEM_VERSION:-0.8.1}"
     extras="${MEMTOMEM_EXTRAS:-all}"
     wheel="${MEMTOMEM_WHEEL:-}"
     uv_version="0.12.17"

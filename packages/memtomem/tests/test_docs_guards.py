@@ -1912,6 +1912,51 @@ _PRIOR_RELEASE_MENTIONS: tuple[tuple[str, str | None, str], ...] = (
             ("packages/langchain-memtomem/docs/protocol.md", "(memtomem 0.7.18 or later)"),
         )
     ),
+    # The keyword-index sections say what 0.8.0 was the last release to do.
+    *(
+        ("docs/guides/configuration.md", fragment, reason)
+        for fragment, reason in (
+            (
+                "memtomem 0.8.0 and earlier do not update the record",
+                "last release without the tokenizer record",
+            ),
+            (
+                "later than 0.8.0: 0.8.0 gives the same reply",
+                "last release whose rebuild adds no prefix index",
+            ),
+            (
+                "than 0.8.0, its reply passes step 5",
+                "last release whose rebuild adds no prefix index",
+            ),
+            (
+                "memtomem 0.8.0 or earlier keep their old form",
+                "last release that indexed Japanese and Chinese text unsplit",
+            ),
+        )
+    ),
+    (
+        "docs/adr/0045-shared-daemon-and-stdio-bridge.md",
+        "`memtomem[onnx]` 0.8.0 was resolved",
+        "dated measurement in a decision record",
+    ),
+    (
+        "tools/shared-daemon-memory/README.md",
+        "plugin pin `memtomem[onnx]==0.8.0`",
+        "release the measurement ran on",
+    ),
+    # fastembed's version, which happens to equal a memtomem release.
+    ("tools/cpu-embedding/README.md", "FastEmbed 0.8.0", "fastembed's version"),
+    ("tools/cpu-embedding/REPORT.ko.md", "FastEmbed 0.8.0", "fastembed's version"),
+    (
+        "tools/retrieval-eval/DIMENSION_SWEEP_REPORT.md",
+        "| fastembed | 0.8.0 |",
+        "fastembed's version",
+    ),
+    (
+        "tools/retrieval-eval/MODEL_COMPARISON_REPORT.md",
+        "| fastembed | 0.8.0 |",
+        "fastembed's version",
+    ),
 )
 _VERSION_IN_FRAGMENT = re.compile(r"\d+\.\d+\.\d+")
 
