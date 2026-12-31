@@ -128,6 +128,17 @@ _UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
 # and older readers cannot hide held/pending source chunks (#2498).
 SCHEMA_VERSION = 3
 
+# Columns of ``chunks`` that ``create_tables`` adds without a bump, so a store
+# stamped with the current version can still lack them, and the indexes that
+# search names with ``INDEXED BY``. A read-only open cannot add either, so it
+# looks for them instead.
+CHUNK_COLUMNS_WITHOUT_BUMP: tuple[str, ...] = ("open_code_fence", "source_stem_cf")
+CHUNK_INDEXES_SEARCH_NAMES: tuple[str, ...] = (
+    "idx_chunks_source",
+    "idx_chunks_source_start",
+    "idx_chunks_source_stem_cf",
+)
+
 _SCHEMA_VERSION_KEY = "schema_version"
 SCHEMA_MIGRATED_AT_KEY = "schema_migrated_at"
 SCHEMA_MIGRATED_FROM_KEY = "schema_migrated_from"
@@ -1847,8 +1858,10 @@ def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
     its morphological tokens even when first opened by a process without the
     ``korean`` extra or configured with ``unicode61``. Subtokens are computed by
     pure regex from ``chunks.(content, heading_hierarchy, retrieval_context)``,
-    producing byte-identical output to ``rebuild_fts`` under the store's
-    indexing tokenizer.
+    so the tail is the one ``tokenize_for_fts`` appends when the row is next
+    written or rebuilt. The prefix stays as its writer left it, which is why
+    this pass does not touch the record of the tokenizers that wrote the index
+    (``fts_tokenizer_record``).
 
     Runs in resumable ``_FTS_SUBTOKEN_BATCH``-row ``BEGIN IMMEDIATE`` batches
     recording ``cursor:<rowid>`` until ``done`` when called outside an existing

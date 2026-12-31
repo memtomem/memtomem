@@ -19,6 +19,7 @@ from memtomem.chunking.code_ast import (
     is_js_namespace_statement,
     mark_partial_comment_spans_read_only,
     mark_shared_physical_lines_read_only,
+    shared_prefix_lines,
     node_line_span,
     unwrap_js_declaration,
 )
@@ -274,9 +275,22 @@ class JavaScriptChunker:
         local_shared: set[int] = set()
         last_m_end = 0
         prev_body_end = 0
+        pending_shared_prefix = False
         body_children = list(body_node.named_children)
         for idx, child in enumerate(body_children):
-            if child.type in _COMMENT_NODE_TYPES | {"decorator", "empty_statement"}:
+            if child.type in _COMMENT_NODE_TYPES | {"empty_statement"}:
+                continue
+            if child.type == "decorator":
+                # The opening line belongs to the container's own chunk.
+                open_line = body_open_line if eff_outer_start <= body_open_line else 0
+                shared = shared_prefix_lines(
+                    child,
+                    floor_end=max(last_m_end, prev_body_end, open_line),
+                    total_lines=total_lines,
+                )
+                if shared:
+                    local_shared.update(shared)
+                    pending_shared_prefix = True
                 continue
             raw_start, m_end = node_line_span(child, total_lines)
             if m_end < eff_outer_start or raw_start > m_end:
@@ -300,6 +314,8 @@ class JavaScriptChunker:
                     m_name = cand_name
                     m_type = cand_type
 
+            had_shared_prefix = pending_shared_prefix
+            pending_shared_prefix = False
             if not is_member:
                 if raw_start <= last_m_end:
                     local_shared.add(raw_start)
@@ -334,6 +350,8 @@ class JavaScriptChunker:
                     total_lines=total_lines,
                     source=source,
                 )
+                if had_shared_prefix:
+                    local_shared.add(m_start)
             _, body_close_line = node_line_span(body_node, total_lines)
             if m_end >= body_close_line:
                 local_shared.add(m_end)

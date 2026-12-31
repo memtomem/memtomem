@@ -110,6 +110,31 @@ async def test_a_japanese_or_chinese_question(storage, query, whole, part):
     assert await _found(storage, query, any_word=True) == {whole, part}
 
 
+async def test_a_question_that_names_a_file_the_store_does_not_hold(storage):
+    """``missing.py`` reads as a cited path. With no such file it is a question like any other."""
+    chance, part = "Does missing.py retry? Nobody knew.", "The retry settings live in config."
+    await storage.upsert_chunks(
+        [make_chunk(chance, source="a.md"), make_chunk(part, source="b.md")]
+    )
+    query = "Does missing.py retry?"
+    assert is_question(query)
+    assert await _found(storage, query) == {chance}
+    assert await _found(storage, query, any_word=True) == {chance, part}
+
+
+async def test_a_question_that_names_a_file_the_store_holds_keeps_the_all_words_pass(storage):
+    """The file's own chunks come back beside the note, so the note is not returned alone."""
+    note, code, other = "Does present.py retry? It does.", "def retry(): ...", "retry settings"
+    await storage.upsert_chunks(
+        [
+            make_chunk(note, source="a.md"),
+            make_chunk(code, source="src/present.py"),
+            make_chunk(other, source="b.md"),
+        ]
+    )
+    assert await _found(storage, "Does present.py retry?", any_word=True) == {note, code}
+
+
 async def test_a_file_name_still_needs_every_word(storage):
     chunks = [make_chunk("unrelated", source="my-plan.md"), make_chunk("x", source="my-other.md")]
     await storage.upsert_chunks(chunks)

@@ -211,6 +211,21 @@ def _is_attachable_prefix_node(node: Any, source: bytes) -> bool:
     return True
 
 
+def shared_prefix_lines(node: Any, *, floor_end: int, total_lines: int) -> set[int]:
+    """Lines a decorator or attribute shares with the declaration ending on its first line.
+
+    ``} #[inline]`` puts the next method's attribute on the closing line of the
+    previous one, which the previous method's chunk owns: deleting that chunk
+    would take the attribute with it. Returns the lines to mark read-only, none
+    when *node* starts below *floor_end*. The caller also marks the first line
+    of the declaration that *node* belongs to.
+    """
+    start, end = node_line_span(node, total_lines)
+    if start > floor_end:
+        return set()
+    return {start, floor_end + 1} if end > floor_end else {start}
+
+
 def attach_leading_prefix_start_line(
     siblings: Sequence[Any],
     index: int,

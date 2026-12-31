@@ -1474,6 +1474,63 @@ async def test_read_only_store_refuses_writes(configured):
             store._get_db().execute("DELETE FROM chunks")
 
 
+@pytest.mark.parametrize("lacks", ["index", "column"])
+async def test_read_only_open_refuses_a_store_without_what_search_names(configured, lacks):
+    """A store from the release before has the current stamp and no ``source_stem_cf``.
+
+    Opened read-only it cannot be migrated, and a keyword search that cites a
+    path would fail on the missing column or on the index it names, so the open
+    says to upgrade the store.
+    """
+    from memtomem.errors import StorageError
+    from memtomem.storage.read_only import open_store_read_only
+    from memtomem.storage.sqlite_schema import (
+        CHUNK_COLUMNS_WITHOUT_BUMP,
+        CHUNK_INDEXES_SEARCH_NAMES,
+    )
+
+    db = sqlite3.connect(configured.config.storage.sqlite_path)
+    try:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(chunks)")}
+        indexes = {row[1] for row in db.execute("PRAGMA index_list(chunks)")}
+        assert columns >= set(CHUNK_COLUMNS_WITHOUT_BUMP)
+        assert indexes >= set(CHUNK_INDEXES_SEARCH_NAMES)
+        db.execute("DROP INDEX idx_chunks_source_stem_cf")
+        if lacks == "column":
+            db.execute("DROP TRIGGER clear_source_stem_cf_on_source_update")
+            db.execute("ALTER TABLE chunks DROP COLUMN source_stem_cf")
+        db.commit()
+    finally:
+        db.close()
+
+    with pytest.raises(StorageError, match="has not been upgraded yet"):
+        async with open_store_read_only(configured.config.storage):
+            pass
+
+
+async def test_read_only_open_leaves_a_newer_store_to_the_downgrade_fence(configured):
+    """A newer release may have dropped a column. That is not an older store to upgrade."""
+    from memtomem.errors import StorageError
+    from memtomem.storage.read_only import open_store_read_only
+    from memtomem.storage.sqlite_schema import SCHEMA_VERSION
+
+    db = sqlite3.connect(configured.config.storage.sqlite_path)
+    try:
+        db.execute(
+            "UPDATE _memtomem_meta SET value = ? WHERE key = 'schema_version'",
+            (str(SCHEMA_VERSION + 1),),
+        )
+        db.execute("DROP INDEX idx_chunks_source_stem_cf")
+        db.commit()
+    finally:
+        db.close()
+
+    with pytest.raises(StorageError) as refused:
+        async with open_store_read_only(configured.config.storage) as store:
+            await store.recall_chunks(limit=1, project_context_root=Path.cwd())
+    assert "has not been upgraded yet" not in str(refused.value)
+
+
 def test_command_in_a_linked_worktree_reads_its_project(configured, repo, tmp_path, monkeypatch):
     from memtomem.cli import cli
 

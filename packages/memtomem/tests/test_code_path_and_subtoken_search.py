@@ -3868,38 +3868,6 @@ class TestTokenizerIndependentResumableSubtokenMigration:
                 r.chunk.id for r in await backend.bm25_search("Washington D.C. budget", top_k=5)
             ] == [budget.id]
 
-            # Importing sqlite_helpers under a non-15.1.0 Unicode version defers the
-            # codepoint scan and regex compilation until citation parsing actually runs.
-            import importlib
-            import unicodedata as _unicodedata
-            from memtomem.storage import sqlite_helpers as _sh_mod
-
-            scan_calls = 0
-            orig_gen = _sh_mod._generate_unicode_combining_mark_ranges
-
-            def _counting_gen() -> str:
-                nonlocal scan_calls
-                scan_calls += 1
-                return orig_gen()
-
-            saved_version = _unicodedata.unidata_version
-            try:
-                _sh_mod._resolve_unicode_combining_marks.cache_clear()
-                _unicodedata.unidata_version = "99.0.0-synthetic"  # type: ignore[misc]
-                reloaded = importlib.reload(_sh_mod)
-                assert reloaded._citation_regexes_ready is False
-                reloaded._generate_unicode_combining_mark_ranges = _counting_gen  # type: ignore[assignment]
-                reloaded._resolve_unicode_combining_marks.cache_clear()
-                assert reloaded.norm_path(tmp_path / "x.py").endswith("x.py")
-                assert scan_calls == 0
-                assert reloaded.parse_query_citations("check src/a.py:10").paths == ("src/a.py",)
-                assert scan_calls == 1
-                assert reloaded._citation_regexes_ready is True
-            finally:
-                _unicodedata.unidata_version = saved_version  # type: ignore[misc]
-                _sh_mod._resolve_unicode_combining_marks.cache_clear()
-                importlib.reload(_sh_mod)
-
             # Pinned citations (:line, #L, ::Symbol) still run whole-word stem fallback
             # for unmatched remaining terms so onboarding.md is preserved alongside x/node.js.
             assert [
@@ -6999,3 +6967,106 @@ class TestTokenizerIndependentResumableSubtokenMigration:
             assert node_hits[0].chunk.id == node_decl.id
         finally:
             await backend.close()
+
+
+def test_citation_regexes_compile_on_first_use_under_another_unicode_version():
+    """Importing ``sqlite_helpers`` under a non-15.1.0 Unicode version defers the
+    codepoint scan and regex compilation until citation parsing actually runs.
+
+    In a child process: reloading the module here would replace every object
+    other modules imported from it, for every test that runs afterwards.
+    """
+    import subprocess
+    import sys
+    import textwrap
+
+    script = textwrap.dedent(
+        """
+        import unicodedata
+        from pathlib import Path
+
+        unicodedata.unidata_version = "99.0.0-synthetic"
+        from memtomem.storage import sqlite_helpers as sh
+
+        scan_calls = 0
+        orig_gen = sh._generate_unicode_combining_mark_ranges
+
+        def counting_gen():
+            global scan_calls
+            scan_calls += 1
+            return orig_gen()
+
+        sh._generate_unicode_combining_mark_ranges = counting_gen
+        assert sh._citation_regexes_ready is False
+        assert sh.norm_path(Path("x.py").absolute()).endswith("x.py")
+        assert scan_calls == 0, scan_calls
+        assert sh.parse_query_citations("check src/a.py:10").paths == ("src/a.py",)
+        assert scan_calls == 1, scan_calls
+        assert sh._citation_regexes_ready is True
+        print("lazy-ok")
+        """
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=120
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "lazy-ok"
+
+
+@pytest.mark.asyncio
+async def test_cited_path_lookups_never_read_the_whole_scope(tmp_path: Path) -> None:
+    """A cited path's lookups are driven from the stem and source indexes.
+
+    Every filter carries ``scope = ?``. Left to itself the planner drove the
+    ``source_stem_cf IS NULL`` half, and any lookup naming several files, from
+    the scope index, and read every row of the scope: 64 ms of a 66 ms lookup
+    on a store of 57,806 chunks with no ``NULL`` stem.
+    """
+    backend = SqliteBackend(
+        StorageConfig(sqlite_path=tmp_path / "plan.db"), dimension=0, fts_tokenizer="unicode61"
+    )
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks(
+            [
+                _make_chunk(
+                    tmp_path / f"copy{n}" / "src" / "policy.py",
+                    f"def retry_policy_{n}_{part}():\n    return {n}",
+                    start_line=part * 10 + 1,
+                    end_line=part * 10 + 5,
+                    chunk_type=ChunkType.CODE_FUNCTION,
+                    language="python",
+                )
+                for n in range(6)
+                for part in range(3)
+            ]
+        )
+        conns = [backend._get_db(), *backend._read_pool]
+        seen_sql: list[str] = []
+        for conn in conns:
+            conn.set_trace_callback(seen_sql.append)
+        try:
+            for query in ("src/policy.py", "src/policy.py:12", "src/policy.py retry"):
+                assert await backend.bm25_search(query, top_k=5), query
+        finally:
+            for conn in conns:
+                conn.set_trace_callback(None)
+
+        lookups = [
+            stmt
+            for stmt in seen_sql
+            if "chunks_fts" not in stmt
+            and ("c.source_stem_cf" in stmt or "c.source_file IN (" in stmt)
+        ]
+        shapes = {
+            "stem": any("c.source_stem_cf IS NULL" in stmt for stmt in lookups),
+            "lines": any("json_each" in stmt and "_rng_ord" in stmt for stmt in lookups),
+            "path": any("c.*, 0.0" in stmt for stmt in lookups),
+        }
+        assert all(shapes.values()), shapes
+        db = backend._get_db()
+        for stmt in lookups:
+            plan = " | ".join(row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {stmt}"))
+            assert "idx_chunks_scope" not in plan and "SCAN c" not in plan, (plan, stmt)
+    finally:
+        await backend.close()

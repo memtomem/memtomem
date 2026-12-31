@@ -774,6 +774,23 @@ class TestMcpCliValidationAndFormatters:
             assert expired_chunk.id not in returned_ids
             assert excluded_chunk.id not in returned_ids
 
+            # A question with keyword search alone asks for ``any_word``, which
+            # the earlier signature does not take either.
+            bm25_only = SearchPipeline(
+                _LegacySignatureAdapter(),  # type: ignore[arg-type]
+                _FakeFixedEmbedder(),  # type: ignore[arg-type]
+                SearchConfig(enable_bm25=True, enable_dense=False),
+                session_summary_config=SessionSummaryConfig(expansion_lookup_top_k=3),
+            )
+            try:
+                question_results, question_stats = await bm25_only.search(
+                    "What is alpha?", top_k=5, as_of_unix=1_000_000, record=False
+                )
+            finally:
+                await bm25_only.close()
+            assert question_stats.bm25_error is None
+            assert active_chunk.id in [r.chunk.id for r in question_results]
+
             # Cache key reflects exempt_code_chunks, symbol_boost_enabled, and symbol_max_boost
             k_base = pipe._cache_key("alpha", 5, None, None, None)
             decay_cfg.exempt_code_chunks = True

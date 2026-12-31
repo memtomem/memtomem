@@ -159,22 +159,30 @@ class _Bm25PushdownKwargs(TypedDict, total=False):
     exclude_source_roots: tuple[Path, ...]
 
 
+_BM25_EXTRA_KWARGS = frozenset({"as_of_unix", "exclude_source_roots", "any_word"})
+
+
 @lru_cache(maxsize=64)
 def _bm25_accepted_extra_kwargs(target: object) -> frozenset[str]:
-    """Return which of ``{'as_of_unix', 'exclude_source_roots'}`` *target* accepts."""
+    """Return which of ``_BM25_EXTRA_KWARGS`` *target* accepts."""
     try:
         sig = inspect.signature(target)  # type: ignore[arg-type]
     except (TypeError, ValueError):
-        return frozenset({"as_of_unix", "exclude_source_roots"})
+        return _BM25_EXTRA_KWARGS
     params = sig.parameters.values()
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-        return frozenset({"as_of_unix", "exclude_source_roots"})
+        return _BM25_EXTRA_KWARGS
     named = {
         p.name
         for p in params
         if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
-    return frozenset(named & {"as_of_unix", "exclude_source_roots"})
+    return frozenset(named & _BM25_EXTRA_KWARGS)
+
+
+def _bm25_accepts_any_word(bm25_fn: object) -> bool:
+    """Whether *bm25_fn* takes ``any_word``; a backend with the earlier signature does not."""
+    return "any_word" in _bm25_accepted_extra_kwargs(getattr(bm25_fn, "__func__", bm25_fn))
 
 
 def _build_bm25_pushdown_kwargs(
@@ -2186,7 +2194,11 @@ class SearchPipeline:
             # it would take a second full BM25 query on an error path.
             dense_runs = use_dense and getattr(self._storage, "dense_enabled", True) is not False
             any_word_kwargs: _AnyWordKwargs = (
-                {"any_word": True} if not dense_runs and is_question(original_query) else {}
+                {"any_word": True}
+                if not dense_runs
+                and is_question(original_query)
+                and _bm25_accepts_any_word(self._storage.bm25_search)
+                else {}
             )
             try:
                 if use_bm25:

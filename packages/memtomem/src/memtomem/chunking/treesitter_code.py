@@ -16,6 +16,7 @@ from memtomem.chunking.code_ast import (
     extract_treesitter_node_name,
     mark_partial_comment_spans_read_only,
     mark_shared_physical_lines_read_only,
+    shared_prefix_lines,
     node_line_span,
     parse_with_spec,
 )
@@ -127,11 +128,11 @@ class TreeSitterCodeChunker:
             if raw_start > end_line:
                 continue
             if _is_attachable_prefix_node(node, source):
-                floor_end = max(last_end, prev_non_symbol_end)
-                if raw_start <= floor_end:
-                    shared_physical_lines.add(raw_start)
-                    if end_line > floor_end:
-                        shared_physical_lines.add(floor_end + 1)
+                shared = shared_prefix_lines(
+                    node, floor_end=max(last_end, prev_non_symbol_end), total_lines=total_lines
+                )
+                if shared:
+                    shared_physical_lines.update(shared)
                     pending_shared_prefix = True
                 continue
             if node.type not in active_spec.top_level_types:
@@ -288,13 +289,22 @@ class TreeSitterCodeChunker:
         local_shared: set[int] = set()
         last_m_end = 0
         prev_body_end = 0
+        pending_shared_prefix = False
         body_children = list(body.named_children)
         for idx, child in enumerate(body_children):
-            if "comment" in child.type or child.type in {
-                "attribute_item",
-                "decorator",
-                "modifiers",
-            }:
+            if "comment" in child.type or child.type == "modifiers":
+                continue
+            if child.type in {"attribute_item", "decorator"}:
+                # The opening line belongs to the container's own chunk.
+                open_line = body_open_line if eff_outer_start <= body_open_line else 0
+                shared = shared_prefix_lines(
+                    child,
+                    floor_end=max(last_m_end, prev_body_end, open_line),
+                    total_lines=total_lines,
+                )
+                if shared:
+                    local_shared.update(shared)
+                    pending_shared_prefix = True
                 continue
             raw_start, m_end = node_line_span(child, total_lines)
             if m_end < eff_outer_start or raw_start > m_end:
@@ -306,6 +316,8 @@ class TreeSitterCodeChunker:
                 if child.type in spec.symbol_types
                 else ""
             )
+            had_shared_prefix = pending_shared_prefix
+            pending_shared_prefix = False
             if not m_name:
                 if raw_start <= last_m_end:
                     local_shared.add(raw_start)
@@ -340,6 +352,8 @@ class TreeSitterCodeChunker:
                     total_lines=total_lines,
                     source=source,
                 )
+                if had_shared_prefix:
+                    local_shared.add(m_start)
             _, body_close_line = node_line_span(body, total_lines)
             if m_end >= body_close_line:
                 local_shared.add(m_end)

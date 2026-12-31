@@ -21,7 +21,17 @@ from memtomem.storage.sqlite_helpers import (
     source_namespaces_admit_sql,
     sqlite_file_uri,
 )
-from memtomem.storage.sqlite_schema import SCHEMA_VERSION, read_schema_version
+from memtomem.storage.sqlite_schema import (
+    CHUNK_COLUMNS_WITHOUT_BUMP,
+    CHUNK_INDEXES_SEARCH_NAMES,
+    SCHEMA_VERSION,
+    read_schema_version,
+)
+
+_NOT_UPGRADED = (
+    "The memory store was written by an older memtomem and has not been "
+    "upgraded yet. Run 'mm status' once to upgrade it."
+)
 
 
 class _ReadOnlyBackend(SqliteBackend):
@@ -39,14 +49,27 @@ class _ReadOnlyBackend(SqliteBackend):
                 "memtomem_list_admit", 3, source_namespaces_admit_sql, deterministic=True
             )
             # A newer stamp is refused by ``_get_db`` on the first read.
-            if (read_schema_version(db) or 0) < SCHEMA_VERSION:
-                raise StorageError(
-                    "The memory store was written by an older memtomem and has not been "
-                    "upgraded yet. Run 'mm status' once to upgrade it."
-                )
+            stamp = read_schema_version(db) or 0
+            if stamp < SCHEMA_VERSION:
+                raise StorageError(_NOT_UPGRADED)
             self._chunk_column_positions = {
                 column[1]: column[0] for column in db.execute("PRAGMA table_info(chunks)")
             }
+            # The stamp does not move for these, so it cannot answer for them.
+            # Only at this release's own stamp: what a newer one keeps is its
+            # business, and ``_get_db`` refuses it.
+            if stamp == SCHEMA_VERSION:
+                indexes = {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='chunks'"
+                    )
+                }
+                if not (
+                    self._chunk_column_positions.keys() >= set(CHUNK_COLUMNS_WITHOUT_BUMP)
+                    and indexes >= set(CHUNK_INDEXES_SEARCH_NAMES)
+                ):
+                    raise StorageError(_NOT_UPGRADED)
         except BaseException:
             db.close()
             raise

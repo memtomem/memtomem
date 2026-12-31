@@ -2239,6 +2239,10 @@ def _query_cited_candidate_sources(
     rows) so non-ASCII parent directories (e.g. Korean workspace paths) never
     widen candidate selection while ``Straße.py`` <-> ``STRASSE.py`` and NFC/NFD
     stems resolve in $O(\\log N)$.
+
+    ``INDEXED BY``: without it the planner drives the ``IS NULL`` half from the
+    scope index and reads every row of the scope, even when no stem is
+    ``NULL``.
     """
     from memtomem.storage.sqlite_helpers import cited_source_stem_key
 
@@ -2246,11 +2250,11 @@ def _query_cited_candidate_sources(
     if stem_keys:
         ph = placeholders(len(stem_keys))
         stem_sql = f"""SELECT DISTINCT c.source_file
-               FROM chunks c
+               FROM chunks c INDEXED BY idx_chunks_source_stem_cf
                WHERE c.source_stem_cf IN ({ph}) {filter_clauses}
                UNION
                SELECT DISTINCT c.source_file
-               FROM chunks c
+               FROM chunks c INDEXED BY idx_chunks_source_stem_cf
                WHERE c.source_stem_cf IS NULL {filter_clauses}"""
         return [
             r[0]
@@ -2595,7 +2599,7 @@ def _query_cited_file_queues(
                                       ORDER BY {tie_break}, c.start_line, c.id
                                   ) AS _rng_ord
                            FROM json_each(?) AS rng
-                           JOIN chunks c
+                           JOIN chunks c INDEXED BY idx_chunks_source_start
                              ON c.source_file IN ({src_ph})
                             AND c.start_line <= json_extract(rng.value, '$[1]')
                             AND json_extract(rng.value, '$[0]') <= c.end_line
@@ -2807,8 +2811,12 @@ def _query_cited_file_queues(
                 if len(p_batches) == 1 and len(p_queue) >= top_k:
                     break
                 src_ph = placeholders(len(sbatch))
+                # ``INDEXED BY``: with more than one source the planner
+                # otherwise drives from the scope index and reads every row of
+                # the scope (39 ms instead of 0.1 for six files on a
+                # 57,806-chunk store).
                 cited_in_path_sql = f"""SELECT c.*, 0.0
-                       FROM chunks c
+                       FROM chunks c INDEXED BY idx_chunks_source
                        WHERE c.source_file IN ({src_ph}) {filter_clauses}
                        ORDER BY {tie_break}, c.start_line, c.id
                        LIMIT ?"""
@@ -2982,16 +2990,19 @@ class SearchOpsMixin:
             tokenizer = self._fts_tokenizer
             bodies = _fts_bodies(query, tokenizer=tokenizer)
             # The ordinary ladder: what each column is asked, in order. The
-            # cited-path legs below keep the whole ``bodies`` ladder, since a
-            # cited file's chunks are returned beside whatever the content
-            # matches, so an all-words hit is never returned alone.
+            # cited-path legs below keep the whole ``bodies`` ladder while a
+            # cited file is found, since its chunks are returned beside
+            # whatever the content matches, so an all-words hit is never
+            # returned alone. A citation that names no visible file leaves a
+            # query like any other, and its content leg follows this ladder.
             ordinary_bodies = path_bodies = bodies
+            any_word_only = any_word and tokenizer == "unicode61"
             if tokenizer == "unicode61":
                 # File names are stored as written, so the path column gets the
                 # query as typed: a pair of ``設定方法`` would return ``方法.md``.
                 if self._bm25_path_fallback and _fts.holds_han_kana(query):
                     path_bodies = _fts_bodies(query, tokenizer=tokenizer, split_han_kana=False)
-                if any_word:
+                if any_word_only:
                     ordinary_bodies = bodies[-1:]
             # A backend built with ``bm25_path_fallback=False`` never reaches
             # the path column or cited-path matching. Its rows' file names are
@@ -3199,10 +3210,15 @@ class SearchOpsMixin:
                         for src in srcs
                     )
                 )
+                leg_bodies: Sequence[str] = bodies
+                leg_fallback_bodies: Sequence[str] = content_fallback_bodies
+                if any_word_only and not any(sources_by_cited.values()):
+                    leg_bodies = ordinary_bodies
+                    leg_fallback_bodies = content_fallback_bodies[-1:]
                 content_rows, content_queries_with_hits = _query_cited_content_leg(
                     conn,
-                    bodies=bodies,
-                    content_fallback_bodies=content_fallback_bodies,
+                    bodies=leg_bodies,
+                    content_fallback_bodies=leg_fallback_bodies,
                     or_override_bodies=content_or_override_bodies,
                     excluded_sources=excluded_content_sources,
                     is_source_excluded=is_source_excluded_fn,
