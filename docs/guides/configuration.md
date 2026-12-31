@@ -143,9 +143,16 @@ This means:
   becomes visible on the next UI interaction (or when the tab regains
   focus), without a restart.
 - The `search`, `decay`, `mmr` and `rerank` values read this way apply to the next search, with two
-  exceptions. A new `search.tokenizer` applies once the keyword index is rebuilt for it. When a new
-  reranker cannot be loaded, the server logs the error and searches keep using the previous one,
-  also when that one sends text to a remote provider.
+  exceptions. A new `search.tokenizer` applies once the keyword index is rebuilt for it. A new
+  reranker applies once it is loaded:
+  - A reranker that sends text to a remote provider is turned off before its replacement is built.
+    Searches run without reranking until the replacement is loaded, and stay without it when the
+    load fails or is interrupted; the server logs a failed load.
+  - A local reranker stays in use until its replacement is loaded, and after a failed load.
+  - A search that has already taken its reranker at that moment still uses it, so it can still
+    send its text to the previous provider.
+  - When the reload fails before it reaches the reranker, for example in the file watcher update,
+    the previous reranker stays in use until a later reload succeeds.
 - The server keeps the embedding model and the LLM client it started with, and also the `access`,
   `importance`, `entity_boost`, `query_expansion`, `context_window` and `session_summary` values.
   Restart `mm web` after you change any of these. When you move `embedding` or `llm` to another

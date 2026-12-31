@@ -5,6 +5,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+
+- **After a reload of `mm web` that failed once, the next reload turns off or replaces a reranker
+  that `config.json` no longer asks for (#4624).** When the file watcher update failed during a
+  reload, the next reload compared the new config with itself and left the old reranker running
+  until a restart; with Cohere, queries and candidate text kept going there.
+  `embedding.onnx_batch_size` had the same problem. The next reload that succeeds now applies
+  both. A reranker that sends text to a remote provider is also turned off before its replacement
+  is built and loaded, so searches run without reranking during that load and when it fails;
+  before, they kept the remote one. A local reranker stays in use until its replacement is
+  loaded, and after a failed load, as before.
+
 ## [0.8.1] — 2027-01-01
 
 ### Upgrading

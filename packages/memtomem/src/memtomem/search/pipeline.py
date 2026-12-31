@@ -990,6 +990,17 @@ class SearchPipeline:
         return self._reranker is not None and self._rerank_config is not None
 
     @property
+    def live_rerank_config(self) -> RerankConfig | None:
+        """The config the reranker in use was installed with, ``None`` when none is in use.
+
+        A record of what is live only for a pair installed together: the
+        constructor and :meth:`swap_reranker`, which is how startup, the PATCH
+        route and the config reload install one. The ``_reranker`` and
+        ``_rerank_config`` setters replace one half and leave the other.
+        """
+        return self._rerank_config if self.rerank_active else None
+
+    @property
     def llm_provider(self) -> LLMProvider | None:
         """The wired LLM provider (read-only).
 

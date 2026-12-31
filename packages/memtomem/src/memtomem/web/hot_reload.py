@@ -58,6 +58,7 @@ from memtomem.config_signature import (
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
 from memtomem.errors import TransactionOwnedError
+from memtomem.inference_endpoints import rerank_provider_is_local
 from memtomem._settlement import settle_shielded_result
 from memtomem.search.reranker.base import close_reranker_safely
 
@@ -529,10 +530,12 @@ async def apply_runtime_config_changes(
     * ``search.tokenizer`` changed, or differs from *storage*'s live one → run
       ``storage.rebuild_fts()`` (backgrounded when there is an ``app``), which
       switches the tokenizer only once it is admitted (#3193).
-    * ``rerank`` changed → rebuild the live reranker attached to the search
-      pipeline.
-    * ``embedding.onnx_batch_size`` changed → publish it to the live ONNX
-      embedder for the next inference call.
+    * ``rerank`` differs from the reranker in use → replace that one. The
+      comparison is with the live pipeline, not with *old_cfg*: a reload whose
+      earlier step failed is retried with the new config already installed,
+      and the two configs are then equal (#4624).
+    * ``embedding.onnx_batch_size`` → publish the installed value to the live
+      ONNX embedder, on every call for the same reason.
     * Any change → invalidate search cache.
 
     Some callers of this helper (e.g. focused tests) may not provide
@@ -566,17 +569,16 @@ async def apply_runtime_config_changes(
     except AttributeError:
         tokenizer_changed = False
 
-    try:
-        onnx_batch_changed = old_cfg.embedding.onnx_batch_size != new_cfg.embedding.onnx_batch_size
-    except AttributeError:
-        onnx_batch_changed = False
-
     if storage is not None and hasattr(new_cfg, "indexing"):
         await storage.configure_chunk_budget(new_cfg.indexing)
 
-    if onnx_batch_changed and app is not None:
-        embedder = getattr(app.state, "embedder", None)
-        publish_onnx_batch_size(embedder, new_cfg.embedding.onnx_batch_size)
+    if app is not None:
+        # The installed config, not ``new_cfg``: a call that waited behind a
+        # newer reload must not publish the value that reload replaced.
+        installed = getattr(getattr(app.state, "config", None), "embedding", None)
+        batch = getattr(installed, "onnx_batch_size", None)
+        if isinstance(batch, int) and not isinstance(batch, bool):
+            publish_onnx_batch_size(getattr(app.state, "embedder", None), batch)
 
     if storage is not None and (
         tokenizer_changed or _tokenizer_needs_heal(storage, new_cfg, app=app)
@@ -587,7 +589,7 @@ async def apply_runtime_config_changes(
         await _schedule_fts_rebuild(storage, new_cfg.search.tokenizer, app=app)
 
     if search_pipeline is not None:
-        await _sync_reranker(old_cfg, new_cfg, search_pipeline, app=app)
+        await _sync_reranker(new_cfg, search_pipeline, app=app)
         search_pipeline.invalidate_cache()
 
 
@@ -618,60 +620,116 @@ def configured_fts_tokenizer(state: Any, storage: Any) -> str:
     return tokenizer if isinstance(tokenizer, str) else storage.fts_tokenizer
 
 
+_RERANK_OFF: tuple[object, ...] = ("off",)
+
+
 async def _sync_reranker(
-    old_cfg: Any,
     new_cfg: Any,
     search_pipeline: SearchPipeline,
     *,
     app: FastAPI | None = None,
 ) -> None:
-    old_snapshot = _rerank_snapshot(old_cfg)
-    new_snapshot = _rerank_snapshot(new_cfg)
-    if new_snapshot is None or old_snapshot == new_snapshot:
+    """Bring the reranker in use in line with ``new_cfg.rerank``.
+
+    A remote reranker that the config no longer asks for is turned off before
+    its replacement is built and loaded, so a replacement that fails, never
+    finishes loading or loses its caller cannot leave text going to it. A
+    local one stays in use until the replacement is installed.
+    """
+    # Read once. The PATCH route replaces ``config.rerank`` on the same config
+    # object, so a second read after an await can return another section.
+    section = getattr(new_cfg, "rerank", None)
+    wanted = _rerank_section_snapshot(section)
+    if wanted is None:
         return
+
+    def current() -> bool:
+        # Whether the installed config still asks for what this call builds.
+        return app is None or _rerank_snapshot(getattr(app.state, "config", None)) == wanted
+
+    if not current():
+        return
+    live = search_pipeline.live_rerank_config
+    live_state = _RERANK_OFF if live is None else _rerank_section_snapshot(live)
+    wanted_state = wanted if wanted[0] else _RERANK_OFF
+    if live_state == wanted_state:
+        return
+
+    # No await since ``current()``, and ``swap_reranker`` publishes before its
+    # first await: both swaps below act on one instant's config and reranker.
+    if wanted_state is _RERANK_OFF:
+        await search_pipeline.swap_reranker(None, None)
+        return
+    if live is not None and not rerank_provider_is_local(live.provider):
+        logger.warning(
+            "The config no longer asks for the %s reranker in use; reranking is off until "
+            "the configured reranker is loaded",
+            live.provider,
+        )
+        await search_pipeline.swap_reranker(None, None)
+        if not current():
+            return
 
     from memtomem.search.reranker.factory import create_reranker
 
     try:
-        new_reranker = create_reranker(new_cfg.rerank)
+        new_reranker = create_reranker(section)
     except Exception:
-        # Disk-edit path is best-effort: a broken factory call leaves the
-        # previous reranker in place so the live pipeline keeps working.
         # The PATCH path surfaces the same failure as a 200/rejected reply
-        # before mutating any state.
-        logger.exception("Failed to build reranker from hot-reloaded config; keeping previous")
+        # before mutating any state; a disk edit can only log it.
+        logger.exception(
+            "The reranker of the hot-reloaded config could not be built and was not installed; %s",
+            _reranker_in_use(search_pipeline),
+        )
+        return
+    if new_reranker is None:
+        logger.error(
+            "The reranker factory returned nothing for an enabled rerank config, so none "
+            "was installed; %s",
+            _reranker_in_use(search_pipeline),
+        )
         return
 
     # Mirror the PATCH path's eager lazy-load check so a disk edit that
     # enables rerank against a missing dep (e.g. fastembed) fails here
     # instead of at first search.
-    if new_reranker is not None:
-        load_model = getattr(new_reranker, "_get_model", None)
-        if callable(load_model):
-            try:
-                await asyncio.to_thread(load_model)
-            except Exception:
-                logger.exception("Hot-reloaded reranker failed to load; keeping previous instance")
-                await _close_reranker_safely(new_reranker)
-                return
-
-    if app is not None and _rerank_snapshot(getattr(app.state, "config", None)) != new_snapshot:
-        logger.info("Skipping stale hot-reloaded reranker install; config changed while loading")
-        if new_reranker is not None:
+    load_model = getattr(new_reranker, "_get_model", None)
+    if callable(load_model):
+        try:
+            await asyncio.to_thread(load_model)
+        except Exception:
+            logger.exception(
+                "The reranker of the hot-reloaded config failed to load and was not installed; %s",
+                _reranker_in_use(search_pipeline),
+            )
             await _close_reranker_safely(new_reranker)
+            return
+
+    if not current():
+        logger.info("Skipping stale hot-reloaded reranker install; config changed while loading")
+        await _close_reranker_safely(new_reranker)
         return
 
     # swap_reranker owns the publish-first + deferred-close contract (#1777):
     # the new generation is installed before any await, and the old instance
     # is closed only once no in-flight search leases it. The PATCH handler in
     # web/routes/system.py delegates to the same method.
-    await search_pipeline.swap_reranker(
-        new_reranker, new_cfg.rerank if new_cfg.rerank.enabled else None
-    )
+    await search_pipeline.swap_reranker(new_reranker, section)
+
+
+def _reranker_in_use(search_pipeline: SearchPipeline) -> str:
+    """What searches rerank with right now, for a log line."""
+    live = search_pipeline.live_rerank_config
+    if live is None:
+        return "reranking is off"
+    return f"the {live.provider} reranker ({live.model}) stays in use"
 
 
 def _rerank_snapshot(cfg: Any) -> tuple[object, ...] | None:
-    rerank = getattr(cfg, "rerank", None)
+    return _rerank_section_snapshot(getattr(cfg, "rerank", None))
+
+
+def _rerank_section_snapshot(rerank: Any) -> tuple[object, ...] | None:
     enabled = getattr(rerank, "enabled", None)
     if not isinstance(enabled, bool):
         return None
