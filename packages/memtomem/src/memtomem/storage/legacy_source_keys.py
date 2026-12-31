@@ -622,7 +622,13 @@ class SourceKeyLookup:
         # SQLite snapshot. A commit-time check borrows the write transaction.
         committed = not db.in_transaction
         with sqlite_helpers.read_snapshot(db):
-            return _snapshot(db, source, self.legacy_keys(db, source, committed=committed))
+            aliases = self.legacy_keys(db, source, committed=committed)
+            # A missing legacy path alone does not prove that the live file
+            # can be identified at commit. Leave those rows alone on mounts
+            # without inodes. Scope checks still consult key_spellings.
+            if aliases and _lstat_identity(source)[1] is None:
+                return {}
+            return _snapshot(db, source, aliases)
 
     def reject_twins(self, db: sqlite3.Connection, sources: set[str]) -> None:
         """Check a whole import against the same view, including its own inserts."""

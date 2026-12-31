@@ -3710,9 +3710,9 @@ class IndexEngine:
                 try:
                     unchanged = await self._source_unchanged(file_path, content)
                 except OSError:
-                    _require_same_source(file_path, source_key)
+                    check_read_source()
                     raise
-                _require_same_source(file_path, source_key)
+                check_read_source()
                 if not unchanged:
                     raise RetryableError(
                         "Source changed during receipt validation; retry latest generation"

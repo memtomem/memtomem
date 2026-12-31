@@ -1154,12 +1154,10 @@ async def namespace_mix_refusal(
 ) -> str | None:
     """Surface-neutral wrapper around :func:`namespace_mix_error` (issue #2005).
 
-    Asks the engine what it will actually stamp
-    (``effective_namespace_for``) rather than re-deriving it, with the
-    ``None`` carve-out mapped to the namespace it is stored as. Re-deriving is how
-    the guard and the indexer drift: resolving through the rules alone
-    would refuse a write to a file whose stored namespace the indexer
-    would have *preserved*, which is a refusal with no hazard behind it.
+    Preview the stored namespaces without pinning the requested namespace.
+    An explicit namespace answers where the write will land, but it bypasses
+    the stored lookup. The unpinned decision also sees any legacy keys the
+    indexer will rebuild when it appends.
 
     From there it decides from the file's name, the file, and the stored rows:
 
@@ -1238,8 +1236,17 @@ async def namespace_mix_refusal(
         # A brand-new day file is the common case, and it needs neither a
         # namespace resolution nor a query.
         return None
+    from memtomem.indexing.engine import IndexEngine
+
     try:
-        resolved = await index_engine.effective_namespace_for(target, effective_ns)
+        if isinstance(index_engine, IndexEngine):
+            decision = await index_engine.namespace_decision_for(target)
+            resolved = effective_ns if effective_ns is not None else decision.target
+            existing = decision.stored
+        else:
+            # Adapters exposing only the effective namespace need a separate lookup.
+            resolved = await index_engine.effective_namespace_for(target, effective_ns)
+            existing = await storage.namespaces_for_source(target)
     except Exception:
         logger.warning("namespace mix guard could not resolve %s", target, exc_info=True)
         return (
@@ -1249,16 +1256,6 @@ async def namespace_mix_refusal(
             f"Retry, or pass {override_hint} to append anyway."
         )
     stored = stored_namespace(resolved)
-    try:
-        existing = await storage.namespaces_for_source(target)
-    except Exception:
-        logger.warning("namespace mix guard could not read %s", target, exc_info=True)
-        return (
-            f"could not determine which namespace {target} already holds "
-            "(the chunk store did not answer). Appending could silently move "
-            f"its existing entries into '{stored}' (issue #2005). Retry, or "
-            f"pass {override_hint} to append anyway."
-        )
     return namespace_mix_error(target, existing, stored, override_hint=override_hint)
 
 

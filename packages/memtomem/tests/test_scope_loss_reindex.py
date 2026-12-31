@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import unicodedata
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -279,7 +279,7 @@ async def test_a_legacy_nfd_key_is_judged_and_held(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("folds_unicode_forms")
-@pytest.mark.parametrize("mount", ["nfd_only", "zero_inode"])
+@pytest.mark.parametrize("mount", ["nfd_only", "zero_inode", "missing_legacy_zero_inode"])
 async def test_unverified_legacy_key_still_protects_project_scope(
     bm25_only_components, tmp_path: Path, monkeypatch, mount
 ) -> None:
@@ -304,14 +304,22 @@ async def test_unverified_legacy_key_still_protects_project_scope(
         target = Path(legacy)
         temporary.rename(target)
     target.write_text(_NOTE + "\n## Added\n\nprivate falcon addition\n", encoding="utf-8")
-    # Simulate the two mounts even on APFS, where both spellings resolve.
+    # Simulate each mount even on APFS, where both spellings resolve.
     info = target.stat()
+    fields = list(info)
+    fields[stat.ST_INO] = 0
+    no_inode = os.stat_result(fields)
     lstat = os.lstat
 
     def mount_lstat(path, *args, **kwargs):
+        if mount == "missing_legacy_zero_inode":
+            if path == key:
+                return no_inode
+            if path == legacy:
+                raise FileNotFoundError(legacy)
         if path == legacy:
             if mount == "zero_inode":
-                return SimpleNamespace(st_dev=info.st_dev, st_ino=0)
+                return no_inode
             return info
         if path == key and mount == "nfd_only":
             raise FileNotFoundError(key)

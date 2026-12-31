@@ -674,3 +674,53 @@ async def test_refused_mutation_holds_rows_only_under_an_alias(bm25_only_compone
     assert preflight.rejection is not None
     await comp.index_engine.refuse_mutation(target, preflight)
     assert not await comp.storage.bm25_search("heron")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize("surface", ["mcp", "web"])
+@pytest.mark.parametrize(
+    ("split", "requested"), [(False, "personal"), (True, "work"), (True, None)]
+)
+async def test_append_checks_legacy_namespaces_before_writing(
+    bm25_only_components, surface, split, requested
+):
+    from memtomem.server.tools.memory_crud import mem_add
+
+    comp, root = bm25_only_components
+    comp.config.namespace.default_namespace = "work"
+    path = root / "café.md"
+    path.write_text(_NOTE, encoding="utf-8")
+    assert (await comp.index_engine.index_file(path, namespace="work")).indexed_chunks == 2
+    key = sqlite_helpers.norm_path(path)
+    legacy = unicodedata.normalize("NFD", key)
+    db = comp.storage._get_db()
+    if split:
+        db.execute(
+            "UPDATE chunks SET source_file=?, namespace='personal' WHERE content LIKE '%second%'",
+            (legacy,),
+        )
+    else:
+        db.execute("UPDATE chunks SET source_file=?", (legacy,))
+    db.commit()
+    sql = "SELECT id,source_file,namespace FROM chunks ORDER BY id"
+    before = [tuple(row) for row in db.execute(sql)]
+    assert {(k, ns) for _, k, ns in before} == (
+        {(key, "work"), (legacy, "personal")} if split else {(legacy, "work")}
+    )
+    original = path.read_bytes()
+    if surface == "mcp":
+        ctx = StubCtx(AppContext.from_components(comp))
+        error = await mem_add(content="another entry", file=path.name, namespace=requested, ctx=ctx)
+        assert error.startswith("Error:"), error
+    else:
+        data = {"content": "another entry", "file": path.name}
+        if requested is not None:
+            data["namespace"] = requested
+        async with _web_client(comp) as client:
+            response = await client.post("/api/add", json=data)
+        assert response.status_code == 409, response.text
+        error = response.json()["detail"]
+    assert "allow_namespace_mix" in error and "'personal'" in error and "'work'" in error
+    assert path.read_bytes() == original
+    assert [tuple(row) for row in db.execute(sql)] == before

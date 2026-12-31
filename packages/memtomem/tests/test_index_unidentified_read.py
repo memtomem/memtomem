@@ -1109,3 +1109,59 @@ async def test_written_source_reindex_keeps_a_source_whose_parent_is_now_a_file(
     assert _reason_under(storage, key) == (None if retained else _SOURCE_MISSING)
     hits, _ = await components.search_pipeline.search("falcon")
     assert bool(hits) is retained
+
+
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize("split", [False, True])
+async def test_missing_legacy_spelling_without_inode_does_not_block_index(
+    components, engine, memory_dir, monkeypatch, split
+):
+    path = memory_dir / "café.md"
+    await _indexed(engine, path, _A)
+    db = components.storage._get_db()
+    key = norm_path(path)
+    legacy = unicodedata.normalize("NFD", key)
+    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (legacy, key))
+    db.commit()
+    if split:
+        staged = memory_dir / "staged.md"
+        await _indexed(engine, staged, _B)
+        db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (key, norm_path(staged)))
+        db.commit()
+    old = _contents_under(components.storage, legacy)
+    assert old
+    path.write_text(_A.replace("falcon", "kestrel"), encoding="utf-8")
+    original = os.lstat
+
+    def mounted_lstat(name, *args, **kwargs):
+        if name == legacy:
+            raise FileNotFoundError(legacy)
+        info = original(name, *args, **kwargs)
+        return _NoInode(info) if name == key else info
+
+    monkeypatch.setattr(os, "lstat", mounted_lstat)
+    _inodeless(monkeypatch, path)
+    for force in (False, True):
+        stats = await engine.index_file(path, force=force)
+        assert not stats.errors, stats
+        assert _contents_under(components.storage, legacy) == old
+        assert any("kestrel" in text for text in _contents_under(components.storage, key))
+
+
+@pytest.mark.usefixtures("folds_unicode_forms")
+async def test_receipt_hit_rechecks_fold_collision(engine, memory_dir, monkeypatch):
+    nfc = memory_dir / "café.md"
+    nfd = memory_dir / unicodedata.normalize("NFD", nfc.name)
+    await _indexed(engine, nfd, _A)
+    if nfc.exists():
+        pytest.skip("volume folds Unicode forms")
+    unchanged = engine._source_unchanged
+
+    async def create_folded_entry(*args, **kwargs):
+        nfc.write_text(_A, encoding="utf-8")
+        return await unchanged(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_source_unchanged", create_folded_entry)
+    with pytest.raises(SourceRelinkedError):
+        await engine.index_file(nfd)
+    assert nfc.exists()
