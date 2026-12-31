@@ -2414,7 +2414,11 @@ class SqliteBackend(
                     "UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?",
                     [
                         (
-                            _fts.tokenize_for_fts(c.retrieval_content, tokenizer=tokenizer),
+                            _fts.tokenize_for_fts(
+                                c.retrieval_content,
+                                tokenizer=tokenizer,
+                                camel_subtokens=_fts.indexes_name_parts(c.metadata.chunk_type),
+                            ),
                             fts_source_text(norm_sources[c.metadata.source_file]),
                             rowid,
                         )
@@ -2559,7 +2563,11 @@ class SqliteBackend(
                         [
                             (
                                 new_rowid_map[str(c.id)],
-                                _fts.tokenize_for_fts(c.retrieval_content, tokenizer=tokenizer),
+                                _fts.tokenize_for_fts(
+                                    c.retrieval_content,
+                                    tokenizer=tokenizer,
+                                    camel_subtokens=_fts.indexes_name_parts(c.metadata.chunk_type),
+                                ),
                                 fts_source_text(norm_sources[c.metadata.source_file]),
                             )
                             for c in to_insert
@@ -3617,7 +3625,8 @@ class SqliteBackend(
                     conn.execute(CREATE_CHUNKS_FTS_SQL)
                     tokenizer = self._fts_tokenizer
                     cursor = conn.execute(
-                        "SELECT rowid, content, source_file, heading_hierarchy, retrieval_context FROM chunks"
+                        "SELECT rowid, content, source_file, heading_hierarchy,"
+                        " retrieval_context, chunk_type FROM chunks"
                     )
                     total = 0
                     try:
@@ -3637,6 +3646,7 @@ class SqliteBackend(
                                                 else _rebuild_fts_retrieval(r[1], r[3])
                                             ),
                                             tokenizer=tokenizer,
+                                            camel_subtokens=_fts.indexes_name_parts(r[5]),
                                         ),
                                         fts_source_text(r[2]),
                                     )

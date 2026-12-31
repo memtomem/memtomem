@@ -18,6 +18,8 @@ import logging
 import re
 from importlib.metadata import PackageNotFoundError, version as distribution_version
 
+from memtomem.models import CODE_CHUNK_TYPES
+
 _log = logging.getLogger(__name__)
 
 # FTS5 barewords are intentionally narrow. Quote any query token containing
@@ -54,6 +56,9 @@ _QUESTION_MARKERS = frozenset(
 _WITHOUT_EDGES_RE = re.compile(r"\w(?:.*\w)?")
 
 TOKENIZERS = ("unicode61", "kiwipiepy")
+
+# The stored ``chunk_type`` values whose rows carry the subtoken tail.
+_NAME_PART_CHUNK_TYPES = frozenset(chunk_type.value for chunk_type in CODE_CHUNK_TYPES)
 
 # 2-PUA sentinel separating the primary tokenized FTS body from extracted
 # camelCase/PascalCase/ACRONYMCase subtokens. ``unicode61`` indexes U+E000 and
@@ -240,7 +245,7 @@ def tokenize_for_fts(
     use_or: bool = False,
     tokenizer: str = "unicode61",
     split_han_kana: bool = True,
-    camel_subtokens: bool = True,
+    camel_subtokens: bool = False,
 ) -> str:
     """Tokenize *text* for FTS5 insertion or query.
 
@@ -263,10 +268,13 @@ def tokenize_for_fts(
     *split_han_kana* is False for a table whose rows are not written by this
     function (``hybrid_store``).
 
-    *camel_subtokens* is False for an index other than ``chunks_fts``
-    (``history/why``): the appended parts of ``camelCase`` names are terms of
-    their own, so they count wherever an index counts or weighs its terms, and
-    only ``chunks_fts`` has the migration that gives every row the same tail.
+    *camel_subtokens* appends the parts of ``camelCase`` names for insertion.
+    The writers of ``chunks_fts`` pass it for code chunks only
+    (:func:`indexes_name_parts`). The parts are terms of their own, and in
+    prose they are the halves of ordinary words such as ``PostgreSQL`` and
+    ``ConfigMap``: with a tail on every chunk, 132 of the 240 queries of the
+    hybrid retrieval benchmark returned other results, and the Korean track
+    fell below a floor (``genre_hit@1`` 0.70 to 0.60).
     """
     if not text:
         return text
@@ -295,6 +303,16 @@ def tokenize_for_fts(
     if not subtokens:
         return base
     return f"{base}{_SUBTOKEN_SENTINEL}{_SUBTOKEN_SEP.join(subtokens)}"
+
+
+def indexes_name_parts(chunk_type: object) -> bool:
+    """Whether a chunk of *chunk_type* gets the parts of its ``camelCase`` names indexed.
+
+    *chunk_type* is a ``ChunkType`` or its stored value. One rule for every
+    writer of ``chunks_fts.content``, so a row reads the same whether it was
+    upserted, rebuilt or rewritten by the one-time pass.
+    """
+    return getattr(chunk_type, "value", chunk_type) in _NAME_PART_CHUNK_TYPES
 
 
 def holds_han_kana(text: str) -> bool:

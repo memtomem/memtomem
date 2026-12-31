@@ -2090,12 +2090,12 @@ class TestTokenizerIndependentResumableSubtokenMigration:
                         tmp_path / "note_ko.md",
                         "검색엔진에서 ChunkerRegistry와 HTMLHeaderParser를 점검한다",
                         heading_hierarchy=("아키텍처", "서브토큰"),
-                        chunk_type=ChunkType.MARKDOWN_SECTION,
+                        chunk_type=ChunkType.CODE_BLOCK,
                     ),
                     _make_chunk(
                         tmp_path / "prose_only.md",
                         "회의록에서 일정만 정리한다",
-                        chunk_type=ChunkType.MARKDOWN_SECTION,
+                        chunk_type=ChunkType.CODE_BLOCK,
                     ),
                 ]
             )
@@ -7186,3 +7186,70 @@ def test_every_statement_that_moves_a_chunk_also_writes_its_stem_key() -> None:
                 missing.append(where)
     assert len(found) >= 4, found
     assert missing == []
+
+
+@pytest.mark.asyncio
+async def test_only_code_chunks_get_name_parts_from_every_writer(tmp_path: Path) -> None:
+    """Upsert, rebuild and the one-time pass write the same row for the same chunk.
+
+    A note keeps its words as written: ``PostgreSQL`` in prose is one word, and
+    its halves would match as terms of their own. A code chunk gets the parts
+    of its names, so ``pipeline`` finds ``SearchPipeline``.
+    """
+    import sqlite3
+
+    config = StorageConfig(sqlite_path=tmp_path / "parts.db")
+    code = _make_chunk(
+        tmp_path / "src" / "search.py",
+        "class SearchPipeline:\n    pass",
+        chunk_type=ChunkType.PYTHON_CLASS,
+        language="python",
+    )
+    note = _make_chunk(
+        tmp_path / "notes" / "db.md",
+        "We moved the ledger to PostgreSQL and kept the ConfigMap.",
+        chunk_type=ChunkType.MARKDOWN_SECTION,
+    )
+
+    def fts_rows(db: sqlite3.Connection) -> dict[str, str]:
+        return dict(
+            db.execute(
+                "SELECT c.chunk_type, f.content FROM chunks_fts f JOIN chunks c ON c.rowid = f.rowid"
+            )
+        )
+
+    backend = SqliteBackend(config, dimension=0, fts_tokenizer="unicode61")
+    await backend.initialize()
+    try:
+        await backend.upsert_chunks([code, note])
+        upserted = fts_rows(backend._get_db())
+        assert "\ue000" in upserted["python_class"]
+        assert "\ue000" not in upserted["markdown_section"]
+        assert [r.chunk.id for r in await backend.bm25_search("pipeline", top_k=5)] == [code.id]
+        assert await backend.bm25_search("sql", top_k=5) == []
+        assert [r.chunk.id for r in await backend.bm25_search("PostgreSQL", top_k=5)] == [note.id]
+
+        await backend.rebuild_fts()
+        assert fts_rows(backend._get_db()) == upserted
+    finally:
+        await backend.close()
+
+    # As a store from before the tail: plain rows and no marker.
+    db = sqlite3.connect(config.sqlite_path)
+    db.execute(
+        "UPDATE chunks_fts SET content = (SELECT c.content FROM chunks c WHERE c.rowid = chunks_fts.rowid)"
+    )
+    db.execute("DELETE FROM _memtomem_meta WHERE key = 'fts_subtokens_v1'")
+    db.commit()
+    assert all("\ue000" not in text for text in fts_rows(db).values())
+    db.close()
+
+    backend = SqliteBackend(config, dimension=0, fts_tokenizer="unicode61")
+    await backend.initialize()
+    try:
+        migrated = fts_rows(backend._get_db())
+        assert migrated["markdown_section"] == note.content
+        assert migrated["python_class"].endswith(upserted["python_class"].split("\ue000", 1)[1])
+        assert [r.chunk.id for r in await backend.bm25_search("pipeline", top_k=5)] == [code.id]
+    finally:
+        await backend.close()

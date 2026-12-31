@@ -20,6 +20,7 @@ from memtomem.storage.fts_tokenizer import (
     _SUBTOKEN_SENTINEL,
     _SUBTOKEN_SEP,
     extract_camel_subtokens,
+    indexes_name_parts,
 )
 from memtomem.storage.sqlite_helpers import fts_source_text, utc_stamp
 from memtomem.storage.sqlite_meta import MetaManager
@@ -127,8 +128,8 @@ _UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
 # Older writers cannot maintain source_span_hash alongside line ranges (#2371),
 # and older readers cannot hide held/pending source chunks (#2498). Older
 # writers also leave out what code search reads (#4604): the ``camelCase``
-# parts in ``chunks_fts.content``, ``chunks.source_stem_cf``, and
-# ``source_read_only`` on chunks that share a physical line.
+# parts in the ``chunks_fts.content`` of code chunks, ``chunks.source_stem_cf``,
+# and ``source_read_only`` on chunks that share a physical line.
 SCHEMA_VERSION = 4
 
 _SCHEMA_VERSION_KEY = "schema_version"
@@ -1791,6 +1792,7 @@ def _desired_fts_with_subtokens(
     content: str | None,
     heading_json: str | None,
     retrieval_context: str | None,
+    chunk_type: str | None,
 ) -> str:
     base_fts = current_fts or ""
     raw_body = content or ""
@@ -1815,7 +1817,9 @@ def _desired_fts_with_subtokens(
         if ("\ue000" in raw_source or "\ue001" in raw_source)
         else raw_source
     )
-    subtokens = extract_camel_subtokens(clean_raw_retrieval)
+    subtokens = (
+        extract_camel_subtokens(clean_raw_retrieval) if indexes_name_parts(chunk_type) else []
+    )
     expected_tail = _SUBTOKEN_SEP.join(subtokens)
     if expected_tail and _SUBTOKEN_SENTINEL in base_fts:
         candidate_head, candidate_tail = base_fts.rsplit(_SUBTOKEN_SENTINEL, 1)
@@ -1839,7 +1843,10 @@ def _desired_fts_with_subtokens(
 
 
 def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
-    """Append camelCase/PascalCase/ACRONYMCase subtoken tails to ``chunks_fts.content``.
+    """Append camelCase/PascalCase/ACRONYMCase subtoken tails to the rows of code chunks.
+
+    Which rows those are is ``fts_tokenizer.indexes_name_parts``, the rule the
+    other writers of ``chunks_fts.content`` use.
 
     Tokenizer-independent: preserves each row's existing ``chunks_fts.content``
     prefix (``head``) verbatim — never calling ``tokenize_for_fts`` or
@@ -1884,7 +1891,8 @@ def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
                 return rewritten
             after = max(after, _parse_fts_subtoken_cursor(live_val))
             rows = db.execute(
-                "SELECT f.rowid, f.content, c.content, c.heading_hierarchy, c.retrieval_context "
+                "SELECT f.rowid, f.content, c.content, c.heading_hierarchy, c.retrieval_context, "
+                "c.chunk_type "
                 "FROM chunks_fts f JOIN chunks c ON c.rowid = f.rowid "
                 "WHERE f.rowid > ? ORDER BY f.rowid LIMIT ?",
                 (after, _FTS_SUBTOKEN_BATCH),
@@ -1893,10 +1901,10 @@ def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
                 after = rows[-1][0]
                 changes = [
                     (desired, rowid)
-                    for rowid, current_fts, c_content, c_heading, c_ctx in rows
+                    for rowid, current_fts, c_content, c_heading, c_ctx, c_type in rows
                     if (
                         desired := _desired_fts_with_subtokens(
-                            current_fts, c_content, c_heading, c_ctx
+                            current_fts, c_content, c_heading, c_ctx, c_type
                         )
                     )
                     != current_fts
