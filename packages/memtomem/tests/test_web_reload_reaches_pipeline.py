@@ -1,7 +1,8 @@
 """Search settings of a reloaded config reach the live search pipeline (#4622).
 
-The real lifespan, index, pipeline, hot reload and routes run over HTTP on a
-keyword-only store. Only the file watcher is stubbed.
+The real lifespan, index, pipeline and hot reload run on a keyword-only store.
+Settings are read and changed over HTTP; searches call the live pipeline
+directly. Only the file watcher is stubbed.
 """
 
 from __future__ import annotations

@@ -289,8 +289,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **`mm web` searches with the settings of a `config.json` edited outside it (#4622).** The server
   read a new `search`, `decay` or `mmr` value and showed it in Settings, but searches kept the old
   one. After such an edit, a change made in Settings did not reach searches either, although it was
-  reported as applied. Both now apply to the next search. A value changed in Settings without
-  saving it is dropped from searches by an outside edit, as it already was from the Settings page.
+  reported as applied. Both now apply to the next search; a new `search.tokenizer` still waits for
+  its index rebuild. A value changed only for the running server (`PATCH /api/config` without
+  `persist=true`) is dropped from searches by an outside edit, as it already was from the config.
 
 - **An edit of `config.json` or a `config.d` file saved while `mm web` starts is no longer lost
   (#4617).** The server took the edit as already loaded, kept the old values, and a later save from
