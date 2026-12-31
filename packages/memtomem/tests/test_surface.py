@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -72,8 +74,7 @@ ASKED = "why does retryBudget wait for the Retry-After header of an overloaded g
 
 
 def test_a_question_about_the_code_gets_the_commit_that_explains_it(project: Path) -> None:
-    note = surface(project).for_prompt(ASKED)
-    assert note is not None
+    [note] = surface(project).for_prompt(ASKED)
     assert "Honor Retry-After in retryBudget" in note.text and "overloaded" in note.text
     assert len(note.text) <= NOTE_CHARS + 10
 
@@ -90,16 +91,57 @@ def test_a_question_about_the_code_gets_the_commit_that_explains_it(project: Pat
     ],
 )
 def test_most_prompts_get_nothing(project: Path, prompt: str) -> None:
-    assert surface(project).for_prompt(prompt) is None
+    assert surface(project).for_prompt(prompt) == []
 
 
 def test_a_memory_goes_before_a_commit_and_has_to_fit_like_one(project: Path) -> None:
     fits = ("1", "Gateway", "retryBudget waits for Retry-After, or the overloaded gateway dies.")
     other = ("2", "Colours", "The button of the window is blue because the brand is.")
-    found = surface(project).for_prompt(ASKED, [other, fits])
-    assert found is not None and found.key == "memory:1" and found.source == "memory"
-    found = surface(project).for_prompt(ASKED, [other])
-    assert found is not None and found.key.startswith("commit:")
+    memory, commit = surface(project).for_prompt(ASKED, [other, fits])
+    assert memory.key == "memory:1" and memory.source == "memory"
+    assert surface(project).for_prompt(ASKED, [other]) == [commit]
+    assert commit.key.startswith("commit:")
+
+
+def test_a_memory_is_enough_without_a_commit(project: Path) -> None:
+    # The history has nothing about a kiosk, and the memory has it all.
+    text = "The kiosk prints blurry receipts when thermalHead is cold."
+    [note] = surface(project).for_prompt(
+        "why are the receipts of the kiosk blurry when thermalHead is cold?", [("1", "Kiosk", text)]
+    )
+    assert note.key == "memory:1" and text in note.text
+
+
+LONG_QUESTION = (
+    "the overloaded gateway ignored the header, stayed in a burst of clients and answers retryBudget; "
+    "compare zebra, walrus, lantern, violin, cactus and pretzel"
+)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "paragraphs", "limit"),
+    [
+        # Two words of seven are a fair share of the prompt, and too little in all.
+        (ASKED, ("retryBudget wait", "overloaded gateway"), "_SHOWN_MASS"),
+        # Three words are enough in all, and a small share of so long a prompt.
+        (LONG_QUESTION, ("retryBudget overloaded gateway", "ignored header burst"), "_SHOWN_SHARE"),
+    ],
+)
+def test_a_memory_that_does_not_fit_as_shown_leaves_room_for_the_commit(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+    paragraphs: tuple[str, ...],
+    limit: str,
+) -> None:
+    # Each paragraph fills a note, so what is shown never holds the words of two.
+    filler = "plain filler sentence about colours and shapes " * 7
+    scattered = ("1", "Notes", "\n\n".join(f"{words} {filler}" for words in paragraphs))
+    [note] = surface(project).for_prompt(prompt, [scattered])
+    assert note.key.startswith("commit:")
+    # The memory fits as a whole, and nothing but this limit keeps it out.
+    monkeypatch.setattr(f"memtomem.history.surface.{limit}", 0.0)
+    assert surface(project).for_prompt(prompt, [scattered])[0].key == "memory:1"
 
 
 def test_a_young_history_says_nothing_about_prompts(tmp_path: Path) -> None:
@@ -107,7 +149,7 @@ def test_a_young_history_says_nothing_about_prompts(tmp_path: Path) -> None:
     root.mkdir()
     _git(root, "init", "-q")
     _git(root, "commit", "-q", "--allow-empty", "-m", f"Honor Retry-After\n\n{REASON}")
-    assert surface(root).for_prompt(ASKED) is None
+    assert surface(root).for_prompt(ASKED) == []
 
 
 def test_an_edit_gets_the_reason_for_the_lines_it_replaces(project: Path) -> None:
@@ -187,7 +229,7 @@ def action(project: Path, components: Any, monkeypatch: pytest.MonkeyPatch) -> A
     async def initialized(_ctx: Any) -> Any:
         return app
 
-    monkeypatch.setattr(tool, "_get_app_initialized", initialized)
+    monkeypatch.setattr(tool, "_get_app_initialized_apart", initialized)
     monkeypatch.setattr(tool, "_SECONDS", 60)
     tool._seen.clear()
 
@@ -219,6 +261,91 @@ async def test_a_session_sees_a_note_once(action: Any, project: Path) -> None:
     assert await action.call(**edit, session="b")
 
 
+async def test_a_memory_seen_before_makes_way_for_the_commit(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def memories(*_: Any) -> list[tuple[str, str, str]]:
+        return [
+            ("1", "Gateway", "retryBudget waits for Retry-After, or the gateway is overloaded.")
+        ]
+
+    monkeypatch.setattr(action.tool, "_memories", memories)
+    ask = {"event": "UserPromptSubmit", "prompt": ASKED, "session": "a"}
+    assert (await action.call(**ask))["systemMessage"].startswith("memtomem: memory: ")
+    assert (await action.call(**ask))["systemMessage"].startswith("memtomem: commit:")
+    assert await action.call(**ask) == {}
+
+
+async def test_two_prompts_at_once_do_not_cost_the_second_its_note(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = 0
+    both = asyncio.Event()
+
+    async def memories(*_: Any) -> list[tuple[str, str, str]]:
+        nonlocal asked
+        asked += 1
+        if asked == 2:
+            both.set()
+        await both.wait()
+        return [
+            ("1", "Gateway", "retryBudget waits for Retry-After, or the gateway is overloaded.")
+        ]
+
+    monkeypatch.setattr(action.tool, "_memories", memories)
+    ask = {"event": "UserPromptSubmit", "prompt": ASKED, "session": "a"}
+    said = await asyncio.gather(action.call(**ask), action.call(**ask))
+    shown = sorted(one.get("systemMessage", "")[:17] for one in said)
+    assert shown == ["memtomem: commit:", "memtomem: memory:"]
+
+
+async def test_a_note_is_remembered_when_its_session_is_dropped_meanwhile(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    others = iter([action.tool._SESSIONS, 0])
+
+    async def memories(*_: Any) -> list[tuple[str, str, str]]:
+        for n in range(next(others)):
+            action.tool._seen_in(f"other {n}")
+        return [
+            ("1", "Gateway", "retryBudget waits for Retry-After, or the gateway is overloaded.")
+        ]
+
+    monkeypatch.setattr(action.tool, "_memories", memories)
+    record = action.tool._seen_in("a")
+    ask = {"event": "UserPromptSubmit", "prompt": ASKED, "session": "a"}
+    assert (await action.call(**ask))["systemMessage"].startswith("memtomem: memory: ")
+    assert action.tool._seen["a"] is not record  # It was dropped, and there is a new one.
+    assert (await action.call(**ask))["systemMessage"].startswith("memtomem: commit:")
+
+
+async def test_a_refused_event_takes_no_place_among_the_sessions(action: Any) -> None:
+    assert (await ACTIONS["surface"].fn(event="Stop", session="a")).startswith("Error: ")
+    assert not action.tool._seen
+
+
+async def test_a_failed_memory_search_leaves_the_commits(
+    action: Any, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    searched = []
+
+    async def fails(*_: Any, **__: Any) -> Any:
+        searched.append(1)
+        raise RuntimeError("no")
+
+    monkeypatch.setattr("memtomem.services.search_service.run_search", fails)
+    said = await action.call(event="UserPromptSubmit", prompt=ASKED)
+    assert said["systemMessage"].startswith("memtomem: commit:")
+    said = await action.call(
+        event="PreToolUse",
+        path=str(project / "client.py"),
+        old_text="    waitForHeader(retryBudget)",
+        new_text="    pass",
+    )
+    assert said["systemMessage"].startswith("memtomem: commit:")
+    assert len(searched) == 2
+
+
 async def test_a_file_of_another_repository_is_not_read(action: Any, tmp_path: Path) -> None:
     other = tmp_path / "other"
     other.mkdir()
@@ -231,6 +358,61 @@ async def test_a_file_of_another_repository_is_not_read(action: Any, tmp_path: P
             event="PreToolUse", path=path, old_text="    waitForHeader(retryBudget)", new_text=""
         )
         assert said == {}
+
+
+async def test_a_server_that_starts_slowly_does_not_hold_a_hook_up(
+    action: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def starting(_ctx: Any) -> Any:
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(action.tool, "_get_app_initialized_apart", starting)
+    monkeypatch.setattr(action.tool, "_SECONDS", 0.01)
+    async with asyncio.timeout(5):
+        assert await action.call(event="UserPromptSubmit", prompt=ASKED) == {}
+
+
+async def test_the_start_goes_on_after_a_hook_gave_up_and_serves_the_next_one(
+    project: Path, components: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real action over a real context, whose store takes its time to open."""
+    from memtomem.server.context import AppContext
+    from memtomem.server.tools import surface as tool
+
+    opened = asyncio.Event()
+    starts = 0
+
+    async def create(*_: Any, **__: Any) -> Any:
+        nonlocal starts
+        starts += 1
+        await opened.wait()
+        return components
+
+    watcher = MagicMock(start=AsyncMock(), stop=AsyncMock())
+    monkeypatch.setattr("memtomem.indexing.watcher.FileWatcher", lambda *_, **__: watcher)
+    monkeypatch.setattr("memtomem.server.component_factory.create_components", create)
+    app = AppContext(config=components.config)
+    app.client_cwd = project
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
+
+    async def ask() -> dict[str, Any]:
+        async with asyncio.timeout(30):  # Of its own, or a missing limit would stall this.
+            said = await ACTIONS["surface"].fn(event="UserPromptSubmit", prompt=ASKED, ctx=ctx)
+        return json.loads(said)
+
+    monkeypatch.setattr(tool, "_SECONDS", 0.05)
+    try:
+        for _ in range(2):
+            assert await ask() == {}
+            assert starts == 1 and app._init_task is not None and not app._init_task.done()
+        opened.set()
+        monkeypatch.setattr(tool, "_SECONDS", 60)
+        assert (await ask())["systemMessage"].startswith("memtomem: commit:")
+        assert starts == 1
+    finally:
+        opened.set()
+        app._owns_components = False  # The fixture closes them.
+        await app.close()
 
 
 async def test_a_failure_or_a_slow_answer_shows_nothing(
