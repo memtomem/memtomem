@@ -53,7 +53,14 @@ from memtomem.indexing.differ import DiffResult, compute_diff
 from memtomem.indexing.append_attribution import AppendRegion, Attribution, attribute_append
 from memtomem.indexing.redaction_exemption import declared_exemption, indexer_text
 from memtomem.indexing.source_receipt import chunker_versions, code_fingerprint, digest
-from memtomem.memory_scope import project_tier_dir, project_tier_is_relinked
+from memtomem.memory_scope import (
+    holds_retired_line,
+    keeps_entry_file,
+    project_tier_dir,
+    project_tier_is_relinked,
+    retired_entry_text,
+)
+from memtomem.shared_entry import stamp_entry_metadata
 from memtomem.models import (
     CODE_CHUNK_TYPES,
     Chunk,
@@ -70,7 +77,7 @@ from memtomem.source_provenance import UPLOAD_DIR
 from memtomem.storage.sqlite_helpers import is_under_any_root as _is_under_any_root
 from memtomem.storage.sqlite_helpers import leaf_names_own_key, norm_path, own_leaf_key
 from memtomem.storage.sqlite_helpers import resolves_under_any_root as _resolves_under_any_root
-from memtomem.storage.sqlite_helpers import resolve_path
+from memtomem.storage.sqlite_helpers import resolve_path, root_relative_path
 from memtomem.storage.sqlite_helpers import same_resolution as _same_resolution
 from memtomem.storage.orphan_detect import RetainRule
 from memtomem.tools.entity_sync import sync_entities_for_chunks
@@ -104,6 +111,7 @@ from memtomem.indexing.dir_stats import (  # noqa: F401
     norm_dir_prefix,
     remove_sweeps_nothing,
     resolve_owning_memory_dir,
+    stat_kind,
     swept_on_remove,
 )
 from memtomem.indexing.namespace_resolver import (  # noqa: F401
@@ -236,6 +244,7 @@ def _exclude_match_keys(
     With an :class:`IndexRoots`, each root's resolution comes from the walk's
     memo, still inside the ``try`` so a ``ValueError`` skips that root as before.
     """
+    target = str(resolved)
     keys: list[str] = [resolved.as_posix().lower()]
     roots: IndexRoots | None = None
     dirs: Iterable[str | Path]
@@ -250,10 +259,11 @@ def _exclude_match_keys(
                 if roots is not None
                 else resolve_path(Path(mem_dir).expanduser())
             )
-            rel = resolved.relative_to(root)
+            rel = root_relative_path(target, str(root))
         except ValueError:
             continue
-        keys.append(rel.as_posix().lower())
+        if rel is not None:
+            keys.append(Path(rel).as_posix().lower())
     return keys
 
 
@@ -689,6 +699,7 @@ class IndexFileResult(_IndexFileBase, total=False):
     # True when the source was held instead of re-indexed because its project
     # rows would have changed scope or project root (#2923).
     scope_held: bool
+    retired_with_text: bool
     # True on the three returns after which the file's stored chunks describe
     # the content this call read: the committed write, the receipt hit, and the
     # emptied file whose rows were removed. Aggregated into
@@ -1196,6 +1207,7 @@ class IndexEngine:
             chunks_missing_vectors=missing_vectors,
             mutated=unreported_mutations or any(r.get("mutated", False) for r in file_results),
             scope_held=any(r.get("scope_held", False) for r in file_results),
+            retired_files_with_text=sum(bool(r.get("retired_with_text")) for r in file_results),
             unreported_mutations=unreported_mutations,
         )
 
@@ -1274,6 +1286,7 @@ class IndexEngine:
         *,
         path_scope: PathScope = "configured",
         index_roots: IndexRoots | None = None,
+        unchecked: list[tuple[Path, str]] | None = None,
     ) -> list[Path]:
         """Enumerate files ``index_path`` would visit for ``path``.
 
@@ -1282,9 +1295,33 @@ class IndexEngine:
         future surface that needs to introspect the file set go through
         here. Mirrors the file-vs-dir branching at the top of
         ``_index_path_inner`` so the preview cannot drift from reality.
+
+        ``unchecked`` is for a caller that has to tell "not a file" from "could
+        not be checked". Given a list, an entry whose ``stat`` fails for a
+        reason other than absence is appended to it as ``(path, error class
+        name)`` and left out of the result, whatever the interpreter: without
+        the list such an entry raises on Python 3.12 and 3.13 and is skipped on
+        3.14 (#4438, #4472).
         """
+        supplied = path
         path = resolve_path(path)
         if path_scope == "configured" and not self._is_within_memory_dirs(path):
+            return []
+        if unchecked is not None:
+            # The spelling the caller gave is asked first: resolving drops a
+            # component it cannot read, and what is left may be another path.
+            seen = len(unchecked)
+            if supplied != path:
+                _stat_kind(supplied, unchecked)
+            if len(unchecked) > seen:
+                return []
+            kind = _stat_kind(path, unchecked)
+            if kind == "file":
+                return [] if self.is_excluded(path) else [path]
+            if kind == "dir":
+                return self._discover_files(
+                    path, recursive, index_roots=index_roots, unchecked=unchecked
+                )
             return []
         if path.is_file():
             # The indexer refuses an excluded file whatever the scope, so a
@@ -1302,6 +1339,7 @@ class IndexEngine:
         exempt: bool = False,
         projection: IndexProjection | None = None,
         decision_path: Path | None = None,
+        entry_file: bool | None = None,
     ) -> list[Chunk]:
         """Chunk ``content`` exactly as indexing would, post-processing included.
 
@@ -1351,6 +1389,10 @@ class IndexEngine:
         points out of it. Left out, ``decision_path`` is taken here from
         ``file_path``, so a caller that hands over the same spelling the indexer
         was handed, with the filesystem as it was then, gets the same answer.
+
+        ``entry_file`` is what ``_index_file`` read of the repository's marker
+        (:func:`keeps_entry_file`). The receipt records that answer, so a marker
+        that changes during the pass must not give the chunks another one.
         """
         from memtomem.indexing.privacy_projection import IndexProjection
 
@@ -1362,7 +1404,17 @@ class IndexEngine:
         elif projection is None:
             _, _, _, projection = self._gate_inputs(decision_path, content)
         content = projection.content
+        if entry_file is None:
+            entry_file = keeps_entry_file(
+                decision_path, self._resolve_scope(decision_path, resolved=True)[0]
+            )
+        if entry_file and holds_retired_line(content):
+            # ADR-0051: a replaced or deleted shared memory, whatever else a merge
+            # left in the file. The caller drops its rows as for an empty file.
+            return []
         chunks = self._chunk_projected_content(file_path, content)
+        if entry_file:
+            stamp_entry_metadata(chunks, content)
         if projection.redaction_count:
             for chunk in chunks:
                 # Keep whatever retrieval text the chunker produced. On the
@@ -2290,6 +2342,7 @@ class IndexEngine:
             chunks_missing_vectors=await self._count_missing_vectors(self._unchanged_ids([result])),
             mutated=result.get("mutated", False),
             scope_held=result.get("scope_held", False),
+            retired_files_with_text=int(result.get("retired_with_text", False)),
             excluded_files=1 if result.get("excluded") else 0,
             relinked_files=1 if result.get("relinked") else 0,
             current_files=1 if result.get("current") else 0,
@@ -2707,7 +2760,10 @@ class IndexEngine:
                 resolved_roots = frozenset(
                     resolve_path(Path(d).expanduser()) for d in self._config.all_index_roots()
                 )
-            if parent not in resolved_roots:
+            # A walk may reach a root under another case spelling (#2499).
+            if parent not in resolved_roots and not any(
+                root_relative_path(str(parent), str(root)) == "" for root in resolved_roots
+            ):
                 name = parent.name
                 if name and name not in (".", "") and self._addressable(name, "enable_auto_ns"):
                     return name, True
@@ -2802,17 +2858,12 @@ class IndexEngine:
         root.
         """
         best: Path | None = None
+        target = str(path)
         for d in self._config.all_index_roots():
             root = resolve_path(Path(d).expanduser())
-            try:
-                within = path.is_relative_to(root)
-            except TypeError:
-                try:
-                    path.relative_to(root)
-                    within = True
-                except ValueError:
-                    within = False
-            if within and (best is None or len(root.parts) > len(best.parts)):
+            if (best is None or len(root.parts) > len(best.parts)) and root_relative_path(
+                target, str(root)
+            ) is not None:
                 best = root
         return best
 
@@ -3450,6 +3501,8 @@ class IndexEngine:
         stored_scopes = self._stored_scope_rows(key_spellings(source_key), db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
+        # ADR-0051, read once for the receipt, the chunks and the result.
+        entry_file = keeps_entry_file(decision_path, scope_val)
         receipt_policy = ""
         # Hash the text directly. ``digest()`` exists for structured policy
         # payloads and pushes its argument through ``json.dumps`` first, which
@@ -3473,6 +3526,11 @@ class IndexEngine:
         ):
             receipt_policy = digest(
                 {
+                    # Only for a file named like an entry file in a tier that
+                    # keeps them (ADR-0051): whether the retired line counts
+                    # there depends on the repository's marker, which is not in
+                    # the file. Every other receipt is what it was.
+                    **({"entry_files": True} if entry_file else {}),
                     "version": 2,  # Stored state pins content_hash in place of the chunk body.
                     # Code identity. Without it a receipt hit returns before
                     # ``chunk_content`` ever runs, so a chunker fix shipped in
@@ -3587,6 +3645,7 @@ class IndexEngine:
             exempt=masking_exempt,
             projection=projection,
             decision_path=decision_path,
+            entry_file=entry_file,
         )
         chunk_ms = (time.monotonic() - index_started) * 1000
 
@@ -3627,6 +3686,9 @@ class IndexEngine:
                 "errors": [],
                 "mutated": deleted > 0,
                 "current": True,
+                "retired_with_text": entry_file
+                and holds_retired_line(content)
+                and bool(retired_entry_text(content)),
             }
 
         if ns_decision.reason == "mixed_force_refused":
@@ -4293,6 +4355,7 @@ class IndexEngine:
             }
             any_mutated = False
             any_scope_held = False
+            retired_with_text = 0
             all_errors: list[str] = []
             retryable_errors: list[str] = []
             blocked_paths: list[str] = []
@@ -4421,6 +4484,7 @@ class IndexEngine:
                 agg["blocked_project_shared"] += result.get("blocked_project_shared", 0)
                 any_mutated = any_mutated or result.get("mutated", False)
                 any_scope_held = any_scope_held or result.get("scope_held", False)
+                retired_with_text += bool(result.get("retired_with_text"))
                 if result.get("exempted"):
                     agg["exempted"] += 1
                     exempted_paths.append(str(fp))
@@ -4473,6 +4537,7 @@ class IndexEngine:
                 "blocked_project_shared_files": agg["blocked_project_shared"],
                 "mutated": any_mutated,
                 "scope_held": any_scope_held,
+                "retired_files_with_text": retired_with_text,
                 "namespaces_preserved_against_rules": tally.preserved_against_rules,
                 "namespaces_reassigned": tally.reassigned,
                 "namespace_moves": list(tally.summary()),
@@ -4950,7 +5015,12 @@ class IndexEngine:
         return any(part.endswith(suffix) for suffix in cls._EXCLUDED_SUFFIXES)
 
     def _discover_files(
-        self, directory: Path, recursive: bool, *, index_roots: IndexRoots | None = None
+        self,
+        directory: Path,
+        recursive: bool,
+        *,
+        index_roots: IndexRoots | None = None,
+        unchecked: list[tuple[Path, str]] | None = None,
     ) -> list[Path]:
         supported = self.active_extensions()
         user_spec = self._get_user_exclude_spec()
@@ -4979,19 +5049,44 @@ class IndexEngine:
                 fp, memory_dirs, user_spec, worktree_cache=worktree_cache, walk_root=directory
             )
 
+        def wanted(fp: Path) -> bool:
+            if fp.suffix.lower() not in supported:
+                return False
+            rel = fp.relative_to(directory)
+            if any(self._is_excluded_part(part) for part in rel.parts):
+                return False
+            return not is_excluded(fp, rel)
+
         files: list[Path] = []
-        if recursive:
+        if recursive and unchecked is not None:
+            # The ``stat`` comes first, as ``is_file()`` does below: the filters
+            # resolve the entry, and only a file has been resolved here before.
+            # An entry that could not be checked is named only if the walk
+            # would otherwise take it.
+            walk = directory.rglob("*")
+            while True:
+                try:
+                    fp = next(walk)
+                except StopIteration:
+                    break
+                except OSError as exc:
+                    # The walk itself can raise part way. What it had not
+                    # reached yet is unknown, and the caller is told so.
+                    unchecked.append((directory, type(exc).__name__))
+                    break
+                refused: list[tuple[Path, str]] = []
+                kind = _stat_kind(fp, refused)
+                if refused:
+                    if wanted(fp):
+                        unchecked.extend(refused)
+                elif kind == "file" and wanted(fp):
+                    files.append(fp)
+        elif recursive:
             for fp in directory.rglob("*"):
                 if not fp.is_file():
                     continue
-                if fp.suffix.lower() not in supported:
-                    continue
-                rel = fp.relative_to(directory)
-                if any(self._is_excluded_part(part) for part in rel.parts):
-                    continue
-                if is_excluded(fp, rel):
-                    continue
-                files.append(fp)
+                if wanted(fp):
+                    files.append(fp)
         else:
             # Non-recursive walk intentionally lists every entry matching a
             # supported extension without filtering via ``is_file()``, matching
@@ -5004,6 +5099,14 @@ class IndexEngine:
                     continue
                 files.append(fp)
         return sorted(files)
+
+
+def _stat_kind(path: Path, unchecked: list[tuple[Path, str]]) -> Literal["file", "dir", "other"]:
+    """``file``, ``dir`` or neither; an entry that cannot be checked goes to *unchecked*."""
+    kind, error = stat_kind(path)
+    if error is not None:
+        unchecked.append((path, error))
+    return kind if kind in ("file", "dir") else "other"  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------

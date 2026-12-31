@@ -31,15 +31,16 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
 
 # Locale-pinned EN strings — module-level constants instead of asserting on
 # i18n keys avoids the ``feedback_data_i18n_nested_children.md`` failure
-# mode (matching the markup rather than what the user sees). Default locale
-# is EN, so no explicit ``I18N.setLang`` call is needed.
+# mode (matching the markup rather than what the user sees). Each spec
+# navigates with ``goto_after_i18n_init(..., lang="en")``, so the EN strings
+# are loaded before it acts.
 SYNC_ALL_TITLE = "Push All"  # settings.ctx.sync_all
 SYNC_SUCCESS_TOAST = "Push completed"  # settings.ctx.sync_success
 MTIME_CONFLICT_TOAST = "File was modified externally. Reloading..."  # settings.ctx.mtime_conflict
@@ -153,7 +154,7 @@ def test_sync_all_cancel_fires_no_post(page, mm_web_url: str) -> None:
     page.route("**/api/context/agents/sync", _record_sync)
     page.route("**/api/context/settings/sync", _record_sync)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     page.locator("#ctx-sync-all-btn").click()
@@ -229,7 +230,7 @@ def test_sync_all_happy_path_emits_success_toast(page, mm_web_url: str) -> None:
 
     page.route("**/api/context/settings/sync", _settings_sync)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     initial_overview_calls = overview_state["n"]
@@ -352,7 +353,7 @@ def test_sync_all_artifact_422_surfaces_backend_error(
     page.route("**/api/context/agents/sync", _record_sync)
     page.route("**/api/context/settings/sync", _record_sync)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     page.locator("#ctx-sync-all-btn").click()
@@ -443,7 +444,7 @@ def test_sync_all_mid_run_failure_refreshes_overview_with_partial_toast(
     page.route("**/api/context/mcp-servers/sync", _record_ok)
     page.route("**/api/context/settings/sync", _unexpected_settings)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     initial_overview_calls = overview_state["n"]
@@ -561,7 +562,7 @@ def test_sync_all_settings_aborted_emits_mtime_conflict_warning(page, mm_web_url
 
     page.route("**/api/context/settings/sync", _settings_aborted)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     page.locator("#ctx-sync-all-btn").click()
@@ -643,7 +644,7 @@ def test_sync_all_settings_error_emits_failure_toast(page, mm_web_url: str) -> N
 
     page.route("**/api/context/settings/sync", _settings_error)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     page.locator("#ctx-sync-all-btn").click()
@@ -730,7 +731,7 @@ def test_sync_all_settings_needs_confirmation_opens_hooks_sync(page, mm_web_url:
 
     page.route("**/api/context/settings/sync", _settings_needs_confirmation)
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     page.locator("#ctx-sync-all-btn").click()
@@ -848,7 +849,7 @@ def test_sync_all_mid_run_tier_flip_pins_all_phases_to_start_tier(page, mm_web_u
         """
     )
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     # Default tier is project_shared → Sync All enabled.
@@ -1001,7 +1002,7 @@ def test_sync_all_mid_run_cache_refresh_pins_scope_to_start_project(page, mm_web
         """
     )
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     # Sanity: the active scope resolved to the registered project.
@@ -1075,7 +1076,7 @@ def test_sync_all_all_empty_pre_click_gate(page, mm_web_url: str) -> None:
         route.fulfill(status=200, content_type="application/json", body="{}")
 
     page.route("**/api/context/*/sync**", _record)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     btn = page.locator("#ctx-sync-all-btn")
@@ -1134,7 +1135,7 @@ def test_sync_all_noop_run_shows_nothing_synced_toast(page, mm_web_url: str) -> 
             ),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     page.locator("#ctx-sync-all-btn").click()
@@ -1213,7 +1214,7 @@ def test_sync_all_confirm_shows_per_type_runtime_breakdown(page, mm_web_url: str
     _ctx_list_route(page, "agents", [])
     _ctx_list_route(page, "mcp-servers", [])
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     page.locator("#ctx-sync-all-btn").click()
@@ -1277,7 +1278,7 @@ def _run_sync_all(page, mm_web_url: str, overview_state: dict | None = None) -> 
     """Boot → open the gateway → confirm Sync All. Returns the overview GET
     count captured between open and click (0 when no counter is threaded), so
     callers can pin the post-sync reload without counting cold-mount GETs."""
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
     pre_click_calls = overview_state["n"] if overview_state is not None else 0
     page.locator("#ctx-sync-all-btn").click()

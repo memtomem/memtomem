@@ -1190,7 +1190,9 @@ class TestReceipt:
             bundle, dst_project_root=dst, to_scope="project_shared", apply_=False
         )
         assert shared.needs_sync is True
-        assert "mm context sync --scope project_shared" in (shared.sync_command or "")
+        assert "mm context sync --include=skills --scope project_shared" in (
+            shared.sync_command or ""
+        )
 
     def test_adopt_hint_only_for_a_same_name_shared_landing(self, bundle, dst) -> None:
         """A renamed import would point adopt at a different wiki asset entirely."""

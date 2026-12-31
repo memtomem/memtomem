@@ -113,6 +113,7 @@ from memtomem.search.visibility import chunk_valid_at, neighbor_visible
 from memtomem.search.reranker.base import close_reranker_safely
 from memtomem.search.reranker.language import reranker_reads_query
 from memtomem.storage.base import ContextWindowRows, SearchMetadataFilter, parse_tag_filter
+from memtomem.storage.fts_tokenizer import is_question
 from memtomem.storage.sqlite_helpers import (
     comparison_path as _comparison_path,  # noqa: F401
     match_source_filter_value,
@@ -135,6 +136,12 @@ class _DeadlineKwargs(TypedDict, total=False):
     """``deadline`` for storage reads, present only when the search has a budget."""
 
     deadline: float
+
+
+class _AnyWordKwargs(TypedDict, total=False):
+    """``any_word`` for every BM25 call of a search, present only when it holds."""
+
+    any_word: bool
 
 
 class _MetadataKwargs(TypedDict, total=False):
@@ -1140,6 +1147,7 @@ class SearchPipeline:
         namespace_filter: NamespaceFilter | None = None,
         as_of_unix: int | None = None,
         exclude_source_roots: tuple[Path, ...] = (),
+        any_word_kwargs: _AnyWordKwargs | None = None,
     ) -> set[str]:
         """Stage-1 enrichment lookup against ``archive:session:*``.
 
@@ -1196,6 +1204,7 @@ class SearchPipeline:
                 probe_namespace=True,
                 scope_filter=scope_filter,
                 project_context_root=project_context_root,
+                **(any_word_kwargs or {}),
                 **summary_pushdown_kwargs,
             )
         except SearchDeadlineExceeded:
@@ -1287,6 +1296,7 @@ class SearchPipeline:
         namespace_filter: NamespaceFilter | None = None,
         as_of_unix: int | None = None,
         exclude_source_roots: tuple[Path, ...] = (),
+        any_word_kwargs: _AnyWordKwargs | None = None,
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """Parallel BM25+dense retrieval restricted to boost_sources.
@@ -1371,6 +1381,7 @@ class SearchPipeline:
                     project_context_root=project_context_root,
                     metadata_filter=bm25_filter,
                     source_filter=source_filter,
+                    **(any_word_kwargs or {}),
                     **rescue_pushdown_kwargs,
                     **rescue_deadline,
                 )
@@ -1921,16 +1932,27 @@ class SearchPipeline:
                 # runtime, when a vector write finds the stored policy moved
                 # (#2620), and nothing invalidates this cache then. An entry
                 # is served only while dense suppression is what it was when
-                # the entry was stored (same expression as Stage 1).
+                # the entry was stored (same expression as Stage 1), and while
+                # the mismatch is still of the kind its notice was written for:
+                # one that appeared under this process gets a restart notice,
+                # and an entry from before that carries the reset one (#4444).
+                mismatch_now = getattr(self._storage, "embedding_mismatch", None)
                 suppressed_now = (
                     self._config.enable_dense
                     and dense_weight > 0
-                    and isinstance(getattr(self._storage, "embedding_mismatch", None), dict)
+                    and isinstance(mismatch_now, dict)
                 )
+                changed_now = (
+                    suppressed_now
+                    and isinstance(mismatch_now, dict)
+                    and bool(mismatch_now.get("changed_while_open"))
+                )
+                changed_then = bool((cached_stats.mismatch_detail or {}).get("changed_while_open"))
                 if (
                     ver == self._cache_version
                     and search_instant - ts < ttl_snapshot
                     and cached_stats.dense_suppressed_mismatch == suppressed_now
+                    and changed_then == changed_now
                 ):
                     # Cache entries are internal snapshots. SearchResult embeds
                     # mutable Chunk/metadata objects, so handing the stored list
@@ -2157,6 +2179,15 @@ class SearchPipeline:
                 if use_bm25
                 else ({}, True)
             )
+            # ``use_dense`` is also True for a store without vectors, whose
+            # dense search returns nothing. Decided once, from the query as the
+            # caller wrote it: expansion can move its question mark. A dense
+            # search that fails below keeps the all-words order, since changing
+            # it would take a second full BM25 query on an error path.
+            dense_runs = use_dense and getattr(self._storage, "dense_enabled", True) is not False
+            any_word_kwargs: _AnyWordKwargs = (
+                {"any_word": True} if not dense_runs and is_question(original_query) else {}
+            )
             try:
                 if use_bm25:
                     bm25_task = asyncio.create_task(
@@ -2167,6 +2198,7 @@ class SearchPipeline:
                             scope_filter=scope_filter,
                             project_context_root=project_context_root,
                             source_filter=source_filter,
+                            **any_word_kwargs,
                             **metadata_kwargs,
                             **bm25_pushdown_kwargs,
                             **deadline_kwargs,
@@ -2289,6 +2321,7 @@ class SearchPipeline:
                         namespace_filter=ns_filter,
                         as_of_unix=effective_as_of,
                         exclude_source_roots=normalized_exclusion_roots,
+                        any_word_kwargs=any_word_kwargs,
                     )
                     if boost_sources:
                         rescue_results = await self._rescue_retrieval(
@@ -2307,6 +2340,7 @@ class SearchPipeline:
                             namespace_filter=ns_filter,
                             as_of_unix=effective_as_of,
                             exclude_source_roots=normalized_exclusion_roots,
+                            any_word_kwargs=any_word_kwargs,
                             **deadline_kwargs,
                         )
                         rescue_chunk_ids = {r.chunk.id for r in rescue_results}

@@ -234,12 +234,15 @@ def nested():
 _KNOWN_MENTIONS = Counter(
     {
         ("indexing/source_receipt.py", "state_as_stored"): 1,
+        ("storage/fts_tokenizer_record.py", "fts_index_is_empty"): 1,
+        ("storage/fts_tokenizer_record.py", "read_fts_tokenizers"): 1,
         ("storage/legacy_source_keys.py", "_move"): 1,
         ("storage/mixins/eval_cases.py", "read_fts_fingerprint_rows"): 1,
         ("storage/orphan_gc.py", "sweep_orphan_project_root"): 1,
         ("storage/sqlite_backend.py", "_carry_policy_summary"): 1,
         ("storage/sqlite_backend.py", "_delete_policy_summaries_for_source"): 1,
         ("storage/sqlite_backend.py", "_run"): 2,
+        ("storage/sqlite_backend.py", "_stored_statement"): 1,
         ("storage/sqlite_backend.py", "delete_by_source"): 1,
         ("storage/sqlite_backend.py", "delete_chunks"): 1,
         ("storage/sqlite_backend.py", "reset_all"): 6,
@@ -247,7 +250,7 @@ _KNOWN_MENTIONS = Counter(
         ("storage/sqlite_backend.py", "upsert_chunks"): 3,
         ("storage/sqlite_namespace.py", "_delete_chunk_rows"): 1,
         ("storage/sqlite_schema.py", "_migrate_chunks_uniqueness"): 1,
-        ("storage/sqlite_schema.py", "<module>"): 1,
+        ("storage/sqlite_schema.py", "<module>"): 2,
         ("storage/sqlite_schema.py", "_rewrite_fts_source_text"): 2,
         ("storage/sqlite_schema.py", "_rewrite_fts_subtokens"): 2,
         ("storage/sqlite_search_ops.py", "_fetch_fts_rows_with_exclusion_refill"): 4,
@@ -261,7 +264,9 @@ def test_every_statement_touching_chunks_fts_is_accounted_for():
     """A new statement on the table fails this until it is looked at.
 
     If it writes ``source_file``, route the value through ``fts_source_text``
-    and add a test to ``TestEveryWriterStoresTheName``. Either way, update
+    and add a test to ``TestEveryWriterStoresTheName``. If it writes
+    ``content``, it must also keep the tokenizer record in the same
+    transaction (``storage/fts_tokenizer_record.py``). Either way, update
     ``_KNOWN_MENTIONS``.
     """
     assert _mentions_of_the_table(_PACKAGE_SRC) == _KNOWN_MENTIONS

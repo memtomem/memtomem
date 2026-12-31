@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -75,7 +77,7 @@ class InferenceEndpoint:
 
     component: Component
     provider: str
-    host: str  # hostname[:port]; "" when the base URL has no host
+    host: str  # hostname[:port], or UNREADABLE; "" when the base URL has no host
     remote: bool
     sends: str
 
@@ -199,8 +201,38 @@ def rerank_base_url(provider: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Shown for a URL that cannot be read, or in which a credential may be where the host is read.
+UNREADABLE = "an unreadable URL"
+
+_BEFORE_AUTHORITY = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?//", re.IGNORECASE)
+# As ``raw_host`` gives it: a name or IPv4 address, or an IPv6 address with an optional zone.
+_HOST = re.compile(r"[a-z0-9_.-]+|[0-9a-f.]*:[0-9a-f:.]*(?:%(?:25)?[a-z0-9_.-]+)?", re.IGNORECASE)
+
+
+def is_plainly_written(url: str) -> bool:
+    """False when what httpx takes for the host of *url* may be part of a credential.
+
+    An unencoded ``/``, ``?`` or ``#`` in a password ends the host part early: the host of
+    ``https://alice:12/34@host`` is ``alice``. The ``@`` left behind tells, and is looked
+    for in the text as given, since httpx resolves ``..`` in a path. httpx also accepts
+    ``https://host\\token`` and calls ``host\\token`` the host.
+
+    For a URL httpx accepts and finds a host in.
+    """
+    import httpx
+
+    after_scheme = _BEFORE_AUTHORITY.sub("", url, count=1)
+    _authority, *rest = re.split(r"[/?#]", after_scheme, maxsplit=1)
+    if any("@" in part for part in rest):
+        return False
+    return _HOST.fullmatch(httpx.URL(url).raw_host.decode("ascii", errors="replace")) is not None
+
+
 def _host_of(url: str) -> tuple[str, str | None]:
     """Return (display host, bare hostname) for *url*; hostname None if absent.
+
+    The display host is :data:`UNREADABLE` for a URL that is not plainly written. The bare
+    hostname is what httpx dials all the same, for classification only.
 
     Parsed with httpx, the parser the clients' ``base_url`` goes through, so a
     URL another parser rejects but httpx dials (``https://api.openai.com:+443``)
@@ -221,16 +253,20 @@ def _host_of(url: str) -> tuple[str, str | None]:
     port = parsed.port
     if not hostname:
         return "", None
+    if not is_plainly_written(url):
+        return UNREADABLE, hostname
     shown = f"[{hostname}]" if ":" in hostname else hostname
     return (f"{shown}:{port}" if port else shown), hostname
 
 
 def origin_of(url: str) -> str:
-    """``scheme://host[:port]`` of *url*: the part that cannot hold a credential."""
+    """``scheme://host[:port]`` of *url*, or :data:`UNREADABLE` when that may hold a credential."""
     import httpx
 
     shown, _hostname = _host_of(url)
-    return f"{httpx.URL(url).scheme}://{shown}" if shown else "an unreadable URL"
+    if shown in ("", UNREADABLE):
+        return UNREADABLE
+    return f"{httpx.URL(url).scheme}://{shown}"
 
 
 def is_loopback_host(hostname: str) -> bool:
@@ -248,14 +284,22 @@ def is_loopback_host(hostname: str) -> bool:
     return ip.is_loopback
 
 
-def classify_url(component: Component, provider: str, url: str) -> InferenceEndpoint:
+def classify_url(
+    component: Component, provider: str, url: str, *, configured: str = ""
+) -> InferenceEndpoint:
     """Classify the endpoint *component* reaches at *url*.
+
+    *configured* is the base URL as it was written, when *url* was resolved from it. The
+    resolvers rebuild the URL, and the result can look plain when the setting does not:
+    ``https:////token/v1`` becomes ``https://token``.
 
     A base URL with no host cannot be dialled (the client fails before
     sending anything), so it is not remote. A provider id this module does
     not know is remote whatever its URL.
     """
     shown, hostname = _host_of(url)
+    if shown and configured and _host_of(configured)[0] in ("", UNREADABLE):
+        shown = UNREADABLE
     if provider not in _KNOWN_NETWORK_PROVIDERS[component]:
         remote = True
     else:
@@ -267,6 +311,27 @@ def classify_url(component: Component, provider: str, url: str) -> InferenceEndp
         remote=remote,
         sends=SENDS[component],
     )
+
+
+def _classify_configured(
+    component: Component, provider: str, base_url: str, resolve: Callable[[str, str], str]
+) -> InferenceEndpoint:
+    """Classify a configured *base_url*, also one that cannot be read.
+
+    Such a URL is listed as :data:`UNREADABLE` and remote: nothing shows it is local.
+    """
+    try:
+        return classify_url(component, provider, resolve(provider, base_url), configured=base_url)
+    except Exception:
+        # Not only ``httpx.InvalidURL``: httpx also lets ``UnicodeEncodeError`` and
+        # ``OverflowError`` out. One bad setting must not take the status report down.
+        return InferenceEndpoint(
+            component=component,
+            provider=provider,
+            host=UNREADABLE,
+            remote=True,
+            sends=SENDS[component],
+        )
 
 
 def describe_inference_endpoints(
@@ -284,18 +349,12 @@ def describe_inference_endpoints(
     emb_provider = embedding.provider.lower()
     if emb_provider not in _LOCAL_EMBEDDING_PROVIDERS:
         endpoints.append(
-            classify_url(
-                "embedding",
-                emb_provider,
-                embedding_base_url(emb_provider, embedding.base_url),
-            )
+            _classify_configured("embedding", emb_provider, embedding.base_url, embedding_base_url)
         )
 
     if llm.enabled:
         llm_provider = llm.provider.lower()
-        endpoints.append(
-            classify_url("llm", llm_provider, llm_base_url(llm_provider, llm.base_url))
-        )
+        endpoints.append(_classify_configured("llm", llm_provider, llm.base_url, llm_base_url))
 
     if rerank.enabled:
         rr_provider = rerank.provider.lower()

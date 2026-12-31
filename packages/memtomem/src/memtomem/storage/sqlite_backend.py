@@ -25,6 +25,7 @@ import sqlite_vec
 
 from memtomem._store_identity import is_file_uri_target
 from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
     EmbeddingIdentity,
     embedding_identity_complete,
     model_mismatch_for_stamp,
@@ -59,6 +60,12 @@ from memtomem.models import (
     ScopeFilter,
 )
 from memtomem.storage import fts_tokenizer as _fts
+from memtomem.storage.fts_tokenizer_record import (
+    fts_index_is_empty,
+    note_fts_rows_written,
+    read_fts_tokenizers,
+    replace_fts_tokenizers,
+)
 from memtomem.storage.sqlite_helpers import (
     decode_tags_column,
     deserialize_f32,
@@ -133,6 +140,7 @@ from memtomem.storage.mixins import (
 from memtomem.storage.schema_peers import refuse_migration_under_live_peers
 from memtomem.storage.sqlite_schema import (
     CREATE_CHUNKS_FTS_SQL,
+    LEGACY_CHUNKS_FTS_STORED_SQL,
     check_schema_downgrade,
     create_tables,
 )
@@ -356,8 +364,12 @@ class SqliteBackend(
         chunk_budget_config: "IndexingConfig | None" = None,
         fts_tokenizer: str = "unicode61",
         bm25_path_fallback: bool = True,
+        rejected_embedding_config: Sequence[str] = (),
     ) -> None:
         self._config = config
+        # Files whose embedding settings were left out of the ones given here.
+        # Advice about a mismatch names them, because a reset is refused (#4458).
+        self.set_rejected_embedding_config(rejected_embedding_config)
         # This backend's FTS tokenizer, from ``search.tokenizer``. Index-time
         # and query-time tokenization have to agree per database, and the
         # backend that indexes a database is the one that queries it, so the
@@ -404,6 +416,11 @@ class SqliteBackend(
         # report a row that was written as unknown, never a missing row as
         # recorded.
         self._stored_policy_recorded = True
+        # The stamp rows this backend last read at open or wrote itself, and
+        # whether a refused write then found others (#4444). See
+        # ``_stamp_left_baseline``.
+        self._stamp_baseline: dict[str, str] = {}
+        self._mismatch_changed_while_open = False
         self._meta: MetaManager | None = None
         self._holds: SourceHoldOps | None = None
         self._ns: NamespaceOps | None = None
@@ -564,6 +581,8 @@ class SqliteBackend(
                 get_db_after_wait=lambda: self._get_db_after_wait(wait=WRITER_WAIT_S),
             )
 
+            # A second ``initialize()`` on one instance reports this open only.
+            self.clear_embedding_mismatch()
             if self._adopt_unpopulated_embedding_stamp:
                 self._adopt_unpopulated_embedding_stamp_if_eligible()
             self._dimension, self._dim_mismatch, self._model_mismatch = create_tables(
@@ -576,6 +595,8 @@ class SqliteBackend(
                 embedding_max_sequence_tokens=self._embedding_max_sequence_tokens,
                 strict_dim_check=self._strict_dim_check,
             )
+            # After the open's own stamping, and before anything yields.
+            self._stamp_baseline = self._identity_rows(self._read_stamp_rows(self._db))
             stored_provider = self._meta.get_meta("embedding_provider")
             stored_model = self._meta.get_meta("embedding_model")
             if stored_provider is not None or stored_model is not None:
@@ -647,6 +668,26 @@ class SqliteBackend(
             ).fetchall()
         )
 
+    @staticmethod
+    def _identity_rows(rows: Mapping[str, str]) -> dict[str, str]:
+        """The rows that say which vectors a store holds; the token cap is only reported."""
+        return {key: value for key, value in rows.items() if key != "embedding_max_sequence_tokens"}
+
+    def _stamp_left_baseline(self, rows: Mapping[str, str]) -> bool:
+        """Whether *rows* are not the stamp this backend last read at open or wrote itself.
+
+        What separates a mismatch that was there when this process opened the
+        store from one that appeared under it. The first is the operator's to
+        resolve from here, by a reset if they choose. After the second this
+        process holds settings the store has moved away from, and a reset from
+        it would drop the vectors built since (#4444). Sticky once a refused
+        write has seen it, until the record is cleared: a stamp that returns to
+        the baseline has still been somewhere else.
+        """
+        return self._mismatch_changed_while_open or (
+            self._identity_rows(rows) != self._stamp_baseline
+        )
+
     def _stale_probe_error(
         self, db: sqlite3.Connection, probe: EmbeddingIdentity
     ) -> StaleQueryEmbeddingError | None:
@@ -694,7 +735,11 @@ class SqliteBackend(
                 "model": probe.model,
                 "policy_fingerprint": probe.policy_fingerprint,
             },
-            "changed_while_open": self.embedding_mismatch is None,
+            # With nothing recorded this backend believed the store was its
+            # own until this read (#4439); with a record, the rows decide.
+            "changed_while_open": (
+                self.embedding_mismatch is None or self._stamp_left_baseline(rows)
+            ),
         }
         return error
 
@@ -785,6 +830,7 @@ class SqliteBackend(
         if dim_mismatch is None and model_mismatch is None and policy_mismatch is None:
             return
 
+        self._mismatch_changed_while_open = self._stamp_left_baseline(rows)
         if dim_mismatch is not None:
             self._dim_mismatch = dim_mismatch
         if model_mismatch is not None:
@@ -792,9 +838,16 @@ class SqliteBackend(
         if policy_mismatch is not None:
             self._policy_mismatch = policy_mismatch
 
-        raise EmbeddingPolicyChangedError.vetted(
+        not_written = (
             "The stored embedding identity or policy differs from the one this process "
-            "embeds with, so its vectors were not written. Run 'mm embedding-reset' (CLI) "
+            "embeds with, so its vectors were not written."
+        )
+        if self._mismatch_changed_while_open:
+            raise EmbeddingPolicyChangedError.vetted(
+                f"{not_written} To fix it, {STALE_PROCESS_FIX}."
+            )
+        raise EmbeddingPolicyChangedError.vetted(
+            f"{not_written} Run 'mm embedding-reset' (CLI) "
             "or mem_embedding_reset (MCP) to see the stored and configured settings "
             "and the recovery options."
         )
@@ -1644,6 +1697,10 @@ class SqliteBackend(
             "dimension_mismatch": self._dim_mismatch is not None,
             "model_mismatch": self._model_mismatch is not None,
             "policy_mismatch": self._policy_mismatch is not None,
+            # The stamp is not the one this backend opened or wrote: advice
+            # built from this record names a restart, never a reset (#4444).
+            "changed_while_open": self._mismatch_changed_while_open,
+            "rejected_config": list(self._rejected_embedding_config),
             "stored": {
                 "dimension": stored_dim,
                 "provider": stored_prov,
@@ -1660,6 +1717,13 @@ class SqliteBackend(
             },
         }
 
+    def set_rejected_embedding_config(self, files: Sequence[str]) -> None:
+        """Record which config files a mismatch's advice has to name.
+
+        ``mm web`` calls it again when it reloads the config under this backend.
+        """
+        self._rejected_embedding_config = tuple(files)
+
     def clear_embedding_mismatch(self) -> None:
         """Clear cached embedding mismatch flags.
 
@@ -1671,6 +1735,7 @@ class SqliteBackend(
         self._model_mismatch = None
         self._policy_mismatch = None
         self._stored_identity = None
+        self._mismatch_changed_while_open = False
 
     def _adopt_unpopulated_embedding_stamp_if_eligible(self) -> bool:
         """Stamp the configured embedding identity over an empty dim=0 store.
@@ -1829,6 +1894,14 @@ class SqliteBackend(
             ) from exc
         self._transaction_owner = task
         try:
+            # Check under the write lock before dropping chunks_vec: if another
+            # process restamped the store after this backend opened (or after a
+            # prior reset/revert), applying this process's older config would
+            # delete the newer vectors (#4465).
+            if self._stamp_left_baseline(self._read_stamp_rows(db)):
+                raise EmbeddingPolicyChangedError.vetted(
+                    f"Embedding reset refused; nothing was changed. To fix it, {STALE_PROCESS_FIX}."
+                )
             db.execute("DROP TABLE IF EXISTS chunks_vec")
             db.execute("DROP TABLE IF EXISTS chunks_vec_info")
             self._dimension = dimension
@@ -1855,7 +1928,12 @@ class SqliteBackend(
                 self._has_vec_table = True
             else:
                 self._has_vec_table = False
+            # Read under the write lock, as this transaction leaves the rows: a
+            # read after the commit could be another process's stamp, which a
+            # later refusal would then take for this backend's own (#4444).
+            baseline = self._identity_rows(self._read_stamp_rows(db))
             db.commit()
+            self._stamp_baseline = baseline
         except BaseException:
             (
                 self._dimension,
@@ -2340,7 +2418,7 @@ class SqliteBackend(
                     "UPDATE chunks SET source_stem_cf=? WHERE id=? AND source_stem_cf IS NULL",
                     [(norm_stems[c.metadata.source_file], str(c.id)) for c, _ in to_update],
                 )
-                db.executemany(
+                fts_updates = db.executemany(
                     "UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?",
                     [
                         (
@@ -2351,6 +2429,15 @@ class SqliteBackend(
                         for c, rowid in to_update
                     ],
                 )
+                # Recorded before anything else can fail: inside a borrowed
+                # transaction the caller may catch a later error and commit
+                # these rows. A chunk without its sidecar row matched nothing.
+                if fts_updates.rowcount > 0:
+                    note_fts_rows_written(
+                        db,
+                        _fts.tokenizer_identity(_fts.usable_tokenizer(tokenizer)),
+                        index_was_empty=False,
+                    )
                 vec_updates = [(c, rowid) for c, rowid in to_update if c.embedding]
                 if vec_updates and self._has_vec_table:
                     self._fence_vector_write(db)
@@ -2473,6 +2560,8 @@ class SqliteBackend(
                                 rowid_batch,
                             )
 
+                    # After the scrub above, which can remove the last row.
+                    fts_was_empty = fts_index_is_empty(db)
                     db.executemany(
                         "INSERT INTO chunks_fts(rowid, content, source_file) VALUES (?,?,?)",
                         [
@@ -2484,6 +2573,12 @@ class SqliteBackend(
                             for c in to_insert
                             if str(c.id) in new_rowid_map
                         ],
+                    )
+                    # Before the vectors, for the reason given at the update.
+                    note_fts_rows_written(
+                        db,
+                        _fts.tokenizer_identity(_fts.usable_tokenizer(tokenizer)),
+                        index_was_empty=fts_was_empty,
                     )
                     if vec_inserts and self._has_vec_table:
                         db.executemany(
@@ -3560,6 +3655,12 @@ class SqliteBackend(
                     finally:
                         cursor.close()
                     if tokenizer == self._fts_tokenizer:
+                        replace_fts_tokenizers(
+                            conn,
+                            _fts.tokenizer_identity(_fts.usable_tokenizer(tokenizer))
+                            if total
+                            else None,
+                        )
                         conn.commit()
                         return total
                     conn.rollback()
@@ -3700,6 +3801,34 @@ class SqliteBackend(
         async with self._lease_read_db() as db:
             total, sources = await self._run_read_in_thread(db, _query)
         return {"total_chunks": total, "total_sources": sources}
+
+    async def keyword_index_is_legacy(self) -> bool:
+        """Whether ``chunks_fts`` is the table stores had before the prefix index (#4428).
+
+        True only when the statement SQLite stored for the table is that
+        earlier one. A table with the prefix index, one with any other
+        definition and a missing one are all ``False``: the caller reports
+        a state it can name, and ``rebuild_fts`` is what changes it.
+        """
+
+        def _stored_statement(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'"
+            ).fetchone()
+            return row[0] if row is not None else None
+
+        async with self._lease_read_db() as db:
+            stored = await self._run_read_in_thread(db, _stored_statement)
+        return stored is not None and " ".join(stored.split()) == LEGACY_CHUNKS_FTS_STORED_SQL
+
+    async def keyword_index_tokenizers(self) -> frozenset[str] | None:
+        """The tokenizers known to have written the keyword index (#3404).
+
+        See :func:`read_fts_tokenizers`. Read from the store on every call:
+        another process can change it.
+        """
+        async with self._lease_read_db() as db:
+            return await self._run_read_in_thread(db, read_fts_tokenizers)
 
     async def get_dense_coverage(self, project_context_root: Path | None = None) -> dict[str, int]:
         """Return dense-vector coverage: ``{"total": N, "with_dense": M}``.
@@ -3886,7 +4015,10 @@ class SqliteBackend(
                 self._embedding_policy_fingerprint = adopt_policy
                 if max_sequence_tokens is not None:
                     self._embedding_max_sequence_tokens = max_sequence_tokens
+            # Under the write lock, for the reason given in reset_embedding_meta.
+            baseline = self._identity_rows(self._read_stamp_rows(db))
             db.commit()
+            self._stamp_baseline = baseline
             return True
         except BaseException:
             self._embedding_policy_fingerprint, self._embedding_max_sequence_tokens = prior_state

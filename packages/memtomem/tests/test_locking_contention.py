@@ -1377,6 +1377,15 @@ class TestCheckServerLivenessStoreScope:
 #: ``utils.py`` changes are docstring prose plus ``path = path.absolute()``
 #: inside ``open_atomic``, which memtomem never calls. Installing 4.3.1 to
 #: confirm this pin still rejects it is not a reading of its backend.
+#:
+#: 4.5.0 was checked against 4.4.2 the same way: ``__init__.py``,
+#: ``portalocker.py`` (all the lockers), ``exceptions.py``, ``constants.py``
+#: and ``types.py`` are byte-identical, so the module-level ``lock`` and
+#: ``unlock`` that memtomem's production code calls did not change.
+#: ``utils.py`` and ``redis.py`` did, inside and outside their classes: the
+#: semaphores no longer ask for the temporary directory at import, and the
+#: fork hook, registered as before, now also calls a method of each live lock
+#: object. Only a test constructs one (``portalocker.Lock``).
 VERIFIED_PORTALOCKER_RELEASES = (
     "3.0.0",
     "3.1.0",
@@ -1390,6 +1399,7 @@ VERIFIED_PORTALOCKER_RELEASES = (
     "4.4.0",
     "4.4.1",
     "4.4.2",
+    "4.5.0",
 )
 
 #: A run of releases as the prose spells them: slash-joined within a major

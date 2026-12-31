@@ -88,7 +88,7 @@ class TestExportCli:
         landed = projects["b"] / ".memtomem" / "skills" / "foo" / "SKILL.md"
         assert landed.read_text() == "---\nname: foo\n---\nbody\n"
         assert "landed untracked" in imported.output
-        assert "mm context sync --scope project_shared" in imported.output
+        assert "mm context sync --include=skills --scope project_shared" in imported.output
 
     def test_secret_exits_one_without_echoing_it(self, projects) -> None:
         _seed(projects["a"], body=f"---\nname: foo\n---\n{SECRET}\n")

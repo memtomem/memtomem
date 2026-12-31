@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import platform
+import stat
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from memtomem._file_access import expand_setting_path
 from memtomem.embedding.aliases import resolve_embedder_id
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
+from memtomem.embedding.memtomem_small import (
+    MEMTOMEM_SMALL_MODEL,
+    MEMTOMEM_SMALL_TOKENIZER,
+    is_memtomem_small,
+    memtomem_small_snapshot,
+)
 
 if TYPE_CHECKING:
     from memtomem.config import Mem2MemConfig
@@ -57,6 +67,14 @@ def is_e5(model: str) -> bool:
     return resolve_embedder_id(model) == E5_MODEL
 
 
+def has_chunk_profile(model: str) -> bool:
+    """Whether this ONNX model generates its own chunk budget (E5 and memtomem's own).
+
+    Both take 512 tokens, the same role prefixes and refuse an oversized passage.
+    """
+    return is_e5(model) or is_memtomem_small(model)
+
+
 def is_bge_m3(model: str) -> bool:
     # Same fold as ``is_e5``: every spelling the loader resolves to BGE-M3 may
     # use its quantized CPU profiles (#2608).
@@ -101,23 +119,98 @@ def is_minilm(model: str) -> bool:
     return model.lower() in ("all-minilm-l6-v2", MINILM_MODEL.lower())
 
 
+class ChecksumMismatchError(ValueError):
+    """A pinned file has other contents. The message holds no path."""
+
+
 # Sized for every pinned snapshot in one process: E5, MiniLM and EmbeddingGemma 2
-# check five files each.
-@lru_cache(maxsize=16)
+# check five files each, memtomem's own model two.
+@lru_cache(maxsize=32)
 def _verify_file(path: Path, mtime: int, size: int, expected: str) -> None:
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-            raise ValueError("Pinned model artifact checksum mismatch")
+            raise ChecksumMismatchError("Pinned model artifact checksum mismatch")
+
+
+def verify_pinned_files(root: Path, pins: Mapping[str, str]) -> None:
+    """Raise ``ValueError`` unless every file named in *pins* has its SHA-256."""
+    for name, expected in pins.items():
+        path = root / name
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            # Opening a pipe would wait for a writer. Not ``FileNotFoundError``, which
+            # makes ``pinned_snapshot`` download again.
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        _verify_file(path, info.st_mtime_ns, info.st_size, expected)
+
+
+def pinned_snapshot(
+    repo: str, revision: str, pins: Mapping[str, str], cache_dir: Path | None
+) -> Path:
+    """The pinned files of a Hub revision, from a complete cache, else downloaded.
+
+    ``None`` is the default cache directory. It is created only once ``huggingface_hub``
+    is known to be installed, so a directory error never hides the install guidance.
+    """
+    try:
+        import huggingface_hub  # noqa: F401
+    except ModuleNotFoundError as exc:
+        if exc.name != "huggingface_hub":
+            raise
+        from memtomem.embedding._dependencies import missing_onnx_dependency
+
+        raise missing_onnx_dependency(exc.name) from exc
+
+    from memtomem.embedding.fastembed_cache import fastembed_offline, resolve_fastembed_cache_dir
+    from memtomem.embedding.hub_locks import prepare_hub_locks
+
+    if cache_dir is None:
+        cache_dir = resolve_fastembed_cache_dir()
+
+    def snapshot(*, local_files_only: bool) -> Path:
+        from huggingface_hub import snapshot_download
+
+        files = list(pins)
+        if not local_files_only:
+            # Keep the model card and any licensing material with the weights.
+            files.extend(("README.md", "LICENSE*", "NOTICE*"))
+        root = Path(
+            snapshot_download(
+                repo,
+                revision=revision,
+                cache_dir=str(cache_dir),
+                allow_patterns=files,
+                local_files_only=local_files_only,
+            )
+        )
+        verify_pinned_files(root, pins)
+        return root
+
+    prepare_hub_locks(cache_dir)
+    with hub_telemetry_off():
+        try:
+            return snapshot(local_files_only=True)
+        except FileNotFoundError as exc:
+            # A Hub cache miss, or a file missing from a partial snapshot, whose error
+            # names the cache directory.
+            if fastembed_offline():
+                raise FileNotFoundError(
+                    f"the files of {repo} are not complete in the model cache, and "
+                    "HF_HUB_OFFLINE is set; unset it and load the model once"
+                ) from exc
+        return snapshot(local_files_only=False)
 
 
 def is_tokenizer_identifier(value: str) -> bool:
     """Whether :func:`resolve_tokenizer` reads ``value`` as a model id, not a path."""
-    return value == E5_TOKENIZER
+    return value in (E5_TOKENIZER, MEMTOMEM_SMALL_TOKENIZER)
 
 
 def resolve_tokenizer(path: str) -> Path:
     if not is_tokenizer_identifier(path):
-        return Path(path).expanduser().resolve()
+        return expand_setting_path("indexing.chunk_tokenizer_path", path).resolve()
+    if path == MEMTOMEM_SMALL_TOKENIZER:
+        return memtomem_small_snapshot("") / "tokenizer.json"
     try:
         from huggingface_hub import hf_hub_download
     except ModuleNotFoundError as exc:
@@ -223,12 +316,16 @@ def minilm_snapshot() -> Path:
     return snapshot
 
 
-def _e5_tokenizer_path(config: Mem2MemConfig) -> str:
-    if config.embedding.onnx_variant == "fp32":
+def _profile_tokenizer_path(config: Mem2MemConfig) -> str:
+    if is_memtomem_small(config.embedding.model):
+        if not config.embedding.onnx_artifact_path:
+            return MEMTOMEM_SMALL_TOKENIZER
+    elif config.embedding.onnx_variant == "fp32":
         return E5_TOKENIZER
-    return str(
-        (Path(config.embedding.onnx_artifact_path).expanduser() / "tokenizer.json").resolve()
+    artifact = expand_setting_path(
+        "embedding.onnx_artifact_path", config.embedding.onnx_artifact_path
     )
+    return str((artifact / "tokenizer.json").resolve())
 
 
 # The indexing fields a model profile derives. ``fill_e5_defaults`` sets them
@@ -250,18 +347,19 @@ PROFILE_INDEXING_FIELDS = (
 def e5_indexing_defaults(config: Mem2MemConfig) -> dict[str, object]:
     """The indexing values the E5 profile generates for *config*'s identity.
 
-    Empty when the identity is not E5. Loaders validate a section's explicit
+    memtomem's own small model has the same limits and prefixes, so it uses the
+    same values with its own tokenizer. Empty for any other identity. Loaders validate a section's explicit
     values on top of these, so a budget that is valid under E5 (e.g.
     ``max_chunk_tokens=320`` against the generated ``target_chunk_tokens=320``)
     is not judged against the generic defaults.
     """
-    if config.embedding.provider.lower() != "onnx" or not is_e5(config.embedding.model):
+    if config.embedding.provider.lower() != "onnx" or not has_chunk_profile(config.embedding.model):
         return {}
     return {
         "hard_max_chunk_tokens": 384,
         "chunk_context_tokens": 96,
         "chunk_model_tokens": 512,
-        "chunk_tokenizer_path": _e5_tokenizer_path(config),
+        "chunk_tokenizer_path": _profile_tokenizer_path(config),
         "max_chunk_tokens": 384,
         "target_chunk_tokens": 320,
         "min_chunk_tokens": 96,
@@ -282,7 +380,7 @@ def fill_e5_defaults(config: Mem2MemConfig) -> None:
         # A later precedence layer may replace an automatically selected E5.
         # Remove only generated values; explicit budgets remain untouched.
         #
-        # The condition is "this config is not E5" — already established by the
+        # The condition is "this config has no profile" — already established by the
         # branch above — never "the prefix still looks generated". Keying on the
         # prefix let an operator who exports
         # ``MEMTOMEM_INDEXING__CHUNK_INPUT_PREFIX="passage: "`` (marking that one
@@ -307,28 +405,43 @@ def fill_e5_defaults(config: Mem2MemConfig) -> None:
 def apply_e5_defaults(config: Mem2MemConfig) -> None:
     """Fill unspecified profile values and validate the complete configuration."""
     fill_e5_defaults(config)
-    if config.embedding.provider.lower() != "onnx" or not is_e5(config.embedding.model):
+    if config.embedding.provider.lower() != "onnx" or not has_chunk_profile(config.embedding.model):
         # A loader validates an indexing section against the identity selected
         # when it applies; a later layer may switch away from E5 and restore
         # generic values around those explicit budgets. Check the result.
         type(config.indexing).model_validate(config.indexing.model_dump())
         return
-    tokenizer_path = _e5_tokenizer_path(config)
+    tokenizer_path = _profile_tokenizer_path(config)
+    name = "E5" if is_e5(config.embedding.model) else MEMTOMEM_SMALL_MODEL
     if config.indexing.chunk_input_prefix != "passage: ":
-        raise ValueError("E5 chunk_input_prefix must be 'passage: '")
+        raise ValueError(f"{name} chunk_input_prefix must be 'passage: '")
     if config.indexing.chunk_model_tokens > 512 or not config.indexing.hard_max_chunk_tokens:
-        raise ValueError("E5 requires exact chunk budgets with chunk_model_tokens <= 512")
+        raise ValueError(f"{name} requires exact chunk budgets with chunk_model_tokens <= 512")
     if config.indexing.chunk_tokenizer_path != tokenizer_path:
-        raise ValueError("E5 requires its pinned model tokenizer; migrate the chunk configuration")
+        raise ValueError(
+            f"{name} requires its pinned model tokenizer; migrate the chunk configuration"
+        )
     # Attribute assignment intentionally avoids recursive Pydantic validation;
     # validate the completed profile once, including explicit soft overrides.
     type(config.indexing).model_validate(config.indexing.model_dump())
 
 
-def artifact_manifest(directory: str, model: str, variant: str) -> dict[str, object]:
-    """Validate a locally exported artifact before trusting its identity."""
-    root = Path(directory).expanduser().resolve()
-    data = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+class ArtifactChangedError(ValueError):
+    """The artifact's manifest is not the one the caller took its identity from."""
+
+
+def artifact_manifest(
+    directory: str, model: str, variant: str, *, expected_digest: str | None = None
+) -> dict[str, object]:
+    """Validate a locally exported artifact before trusting its identity.
+
+    *expected_digest* is a :func:`variant_identity` result the manifest must still have.
+    """
+    root = expand_setting_path("embedding.onnx_artifact_path", directory).resolve()
+    raw = (root / "manifest.json").read_bytes()
+    if expected_digest is not None and hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ArtifactChangedError("ONNX artifact manifest changed")
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("ONNX artifact manifest must be a JSON object")
     if data.get("model") != model or data.get("variant") != variant:
@@ -369,7 +482,9 @@ def variant_identity(directory: str) -> str:
     ``.resolve()`` matches ``artifact_manifest``, so the two agree on which file
     a given configured path names.
     """
-    manifest = (Path(directory).expanduser().resolve()) / "manifest.json"
+    manifest = (
+        expand_setting_path("embedding.onnx_artifact_path", directory).resolve() / "manifest.json"
+    )
     try:
         return hashlib.sha256(manifest.read_bytes()).hexdigest()
     except OSError as exc:

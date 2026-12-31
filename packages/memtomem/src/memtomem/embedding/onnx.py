@@ -26,6 +26,15 @@ from memtomem.embedding.embeddinggemma import (
 from memtomem.embedding.fastembed_cache import resolve_fastembed_cache_dir
 from memtomem.embedding.hub_locks import prepare_hub_locks
 from memtomem.embedding.hub_telemetry import hub_telemetry_off
+from memtomem.embedding.memtomem_small import (
+    DOCUMENT_PREFIX as SMALL_DOCUMENT_PREFIX,
+    QUERY_PREFIX as SMALL_QUERY_PREFIX,
+    MemtomemSmall,
+    is_memtomem_small,
+    memtomem_small_contract_error,
+    memtomem_small_snapshot,
+    onnxruntime_error,
+)
 from memtomem.embedding.ort_telemetry import disable_ort_telemetry
 from memtomem.errors import EmbeddingError, Mem2MemError, SearchDeadlineExceeded
 from memtomem.embedding.profiles import E5_MODEL, e5_contract_error, is_e5, is_minilm
@@ -312,6 +321,8 @@ def _role_prefix(model: str, *, query: bool) -> str:
         return "query: " if query else "passage: "
     if is_embeddinggemma2(model):
         return QUERY_PREFIX if query else DOCUMENT_PREFIX
+    if is_memtomem_small(model):
+        return SMALL_QUERY_PREFIX if query else SMALL_DOCUMENT_PREFIX
     return ""
 
 
@@ -337,8 +348,12 @@ class OnnxEmbedder:
     # context for truncation events.
     supports_input_context = True
 
-    def __init__(self, config: EmbeddingConfig) -> None:
+    def __init__(self, config: EmbeddingConfig, *, expected_artifact: str | None = None) -> None:
         self._config = config
+        # The manifest hash in the identity this embedder was built under. The
+        # model loads on first use, so the files can be replaced before that
+        # (#4445). Never rebound: ``apply_current`` compares with it.
+        self.expected_artifact = expected_artifact
         # Runtime-mutable and deliberately detached from ``_config``. Config
         # writers mutate/replace their candidate object before persistence;
         # inference must not observe a rejected candidate through a shared
@@ -436,10 +451,19 @@ class OnnxEmbedder:
                 # The validator enforces this at construction; a field
                 # assigned afterwards skips it and must not load E5 under
                 # another model's dimension or budget (#2602).
-                contract_error = e5_contract_error(
-                    self._config.model, self._config.dimension, self._config.max_sequence_tokens
-                ) or embeddinggemma2_contract_error(
-                    self._config.model, self._config.dimension, self._config.onnx_variant
+                contract_error = (
+                    e5_contract_error(
+                        self._config.model, self._config.dimension, self._config.max_sequence_tokens
+                    )
+                    or embeddinggemma2_contract_error(
+                        self._config.model, self._config.dimension, self._config.onnx_variant
+                    )
+                    or memtomem_small_contract_error(
+                        self._config.model,
+                        self._config.dimension,
+                        self._config.max_sequence_tokens,
+                        self._config.onnx_variant,
+                    )
                 )
                 if contract_error:
                     raise EmbeddingError.vetted(contract_error)
@@ -459,11 +483,23 @@ class OnnxEmbedder:
                 model_options: dict[str, Any] = {}
                 if self._config.onnx_variant != "fp32":
                     from fastembed.common.model_description import ModelSource, PoolingType
-                    from memtomem.embedding.profiles import artifact_manifest
-
-                    artifact_manifest(
-                        self._config.onnx_artifact_path, model_id, self._config.onnx_variant
+                    from memtomem.embedding.profiles import (
+                        ArtifactChangedError,
+                        artifact_manifest,
                     )
+
+                    try:
+                        artifact_manifest(
+                            self._config.onnx_artifact_path,
+                            model_id,
+                            self._config.onnx_variant,
+                            expected_digest=self.expected_artifact,
+                        )
+                    except ArtifactChangedError as exc:
+                        raise EmbeddingError.vetted(
+                            "The ONNX artifact files changed after this process started, so the "
+                            "model was not loaded. Restart this process to use the new files."
+                        ) from exc
                     custom_id = model_id + ":" + self._config.onnx_variant
                     if custom_id not in {m["model"] for m in TextEmbedding.list_supported_models()}:
                         TextEmbedding.add_custom_model(
@@ -519,6 +555,19 @@ class OnnxEmbedder:
                 if is_embeddinggemma2(self._config.model):
                     model = EmbeddingGemma2(
                         embeddinggemma2_snapshot(cache_dir),
+                        cache_dir,
+                        threads=threads,
+                        enable_cpu_mem_arena=self._config.onnx_cpu_mem_arena,
+                    )
+                elif is_memtomem_small(self._config.model):
+                    if runtime_error := onnxruntime_error():
+                        raise EmbeddingError.vetted(runtime_error)
+                    try:
+                        snapshot = memtomem_small_snapshot(self._config.onnx_artifact_path)
+                    except ValueError as exc:
+                        raise EmbeddingError.vetted(str(exc)) from exc
+                    model = MemtomemSmall(
+                        snapshot,
                         cache_dir,
                         threads=threads,
                         enable_cpu_mem_arena=self._config.onnx_cpu_mem_arena,
@@ -631,7 +680,8 @@ class OnnxEmbedder:
         # vector for the prefix.
         if truncated and refuse_truncation:
             raise EmbeddingError.vetted(
-                f"E5 input exceeds 512 tokens including its role prefix ({len(truncated)} inputs); "
+                f"{'E5' if is_e5(self._config.model) else self._config.model} input exceeds "
+                f"512 tokens including its role prefix ({len(truncated)} inputs); "
                 "split/reindex the source using the model chunk profile"
             )
         if truncated:
@@ -693,10 +743,15 @@ class OnnxEmbedder:
         # identical to a single submission (numerical parity — fastembed pads
         # per batch, so moved boundaries could shift float results) and a
         # concurrent ``set_onnx_batch_size`` applies to the next call only.
-        batch_size = self._onnx_batch_size
+        # memtomem's own model always runs one text at a time, so its slices must not
+        # grow with the setting: a queued query would wait for all of them.
+        small = is_memtomem_small(self._config.model)
+        batch_size = 1 if small else self._onnx_batch_size
+        # Both models' chunkers keep passages inside 512 tokens.
+        chunk_profile = is_e5(self._config.model) or small
         sub = (
             max(batch_size, (8 // batch_size) * batch_size)
-            if is_e5(self._config.model)
+            if chunk_profile
             else self._subbatch_for(batch_size)
         )
 
@@ -787,7 +842,7 @@ class OnnxEmbedder:
                             source_path,
                             slice_indices,
                             batch_size=batch_size,
-                            refuse_truncation=is_e5(self._config.model) and not (_query or _probe),
+                            refuse_truncation=chunk_profile and not (_query or _probe),
                             **({"deadline": _deadline} if _deadline is not None else {}),
                         ),
                     )

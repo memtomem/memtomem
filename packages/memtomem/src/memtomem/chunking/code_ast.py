@@ -42,9 +42,13 @@ def mark_shared_physical_lines_read_only(
     return chunks
 
 
-# C/C++ preprocessor wrappers (e.g. ``#ifndef FOO_H ... #endif`` include guards)
-# whose direct children should be inspected as top-level declarations.
-_TRANSPARENT_TOP_LEVEL_WRAPPERS: frozenset[str] = frozenset({"preproc_ifdef", "preproc_if"})
+# Wrappers whose direct children should be inspected as top-level declarations:
+# C/C++ preprocessor blocks (e.g. ``#ifndef FOO_H ... #endif`` include guards), and
+# ``namespace Demo;`` in C#, which holds the types after it since tree-sitter-c-sharp
+# 0.25 and stands beside them before that.
+_TRANSPARENT_TOP_LEVEL_WRAPPERS: frozenset[str] = frozenset(
+    {"preproc_ifdef", "preproc_if", "file_scoped_namespace_declaration"}
+)
 
 # Non-code C AST nodes skipped when checking whether a ``.h`` file uses C++
 # keywords (so comments like ``/* this class of bugs */`` stay labelled ``c``).

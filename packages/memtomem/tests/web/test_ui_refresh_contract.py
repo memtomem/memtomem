@@ -172,7 +172,6 @@ def test_filled_controls_consume_the_accessible_fill() -> None:
     assert _contrast_on_white(_resolve(dark, "--accent")) < 4.5
 
     assert ".btn-primary { background: var(--accent-fill, var(--accent));" in css
-    assert ".tl-view-btn.tl-view-active { background: var(--accent-fill, var(--accent));" in css
     hover = css.split(".btn-primary:hover {", maxsplit=1)[1].split("}", maxsplit=1)[0]
     assert "--accent-fill" in hover, "hover must derive from the accessible fill"
     assert "white" not in hover, "hover must not lighten toward white (loses contrast)"

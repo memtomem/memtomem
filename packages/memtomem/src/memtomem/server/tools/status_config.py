@@ -23,6 +23,7 @@ from memtomem._instance_registry import (
     store_digest_for as _store_digest_for,
 )
 from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
     bind_embedding_identity,
     embedder_identity,
     embedding_mismatch_config_fix,
@@ -31,9 +32,20 @@ from memtomem.embedding.identity import (
     store_has_nothing_to_reset,
 )
 from memtomem.embedding.runtime import publish_onnx_batch_size
-from memtomem.errors import TransactionOwnedError
+from memtomem.decision_record import project_slug
+from memtomem.errors import (
+    ProjectContextUnresolved,
+    ProjectDirUnavailable,
+    ProjectWorktreesUnreadable,
+    TransactionOwnedError,
+)
 from memtomem.generation import ComponentGeneration
 from memtomem.runtime.components import prune_settled_generations
+from memtomem.runtime.project_context import (
+    one_line_path,
+    project_of_directory,
+    resolve_directory_argument,
+)
 from memtomem.server import mcp
 from memtomem.server.client_paths import client_cwd_of
 from memtomem.server.context import CtxType, _get_app_initialized
@@ -44,7 +56,9 @@ from memtomem.server.helpers import (
     _set_config_key,
     mcp_saved_fields,
 )
-from memtomem.secret_masking import is_secret_key, mask_secrets
+from memtomem.secret_masking import mask_secrets
+from memtomem.storage.fts_tokenizer import tokenizer_identity
+from memtomem.storage.fts_tokenizer_record import compare_fts_tokenizers
 from memtomem.storage.orphan_detect import RetainRule, orphan_candidate_sources, source_state
 
 if TYPE_CHECKING:
@@ -330,10 +344,10 @@ def _tokenizer_warning(configured: str, storage: SqliteBackend) -> dict | None:
 def _tokenizer_switch_pending_warning(configured: str, live: str, storage: SqliteBackend) -> dict:
     """``search.tokenizer`` names *configured* but the backend still runs *live* (#3936).
 
-    It states the runtime drift only: status cannot tell which tokenizer built
-    the keyword index (#3404), and another process may have rebuilt it. The
-    ``fix`` names the target and what it needs, not a rebuild command — the
-    retry belongs to the switch path (#3193).
+    It states the runtime drift only. What wrote the keyword index is a separate
+    question, answered by ``keyword_index_tokenizer_mismatch`` beside this one
+    (#3404). The ``fix`` names the target and what it needs, not a rebuild
+    command — the retry belongs to the switch path (#3193).
     """
     active = storage.fts_tokenizer_effective
     backend = live if active == live else f"{live} (it tokenizes with {active})"
@@ -408,8 +422,8 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
         # without the extra, or configured with another tokenizer, writes
         # unicode61 rows into the rebuilt index, so the restart is stated as a
         # rule; the writers named are examples, not a list. Only MCP servers can
-        # be checked from here: the store does not record which tokenizer built
-        # its keyword index.
+        # be checked from here: the store records which tokenizers wrote to its
+        # keyword index, not which processes did.
         # The status check comes before the rebuild: the rebuild's reply names
         # the tokenizer it used, but only after it has rewritten the whole index
         # with it. The check asks for the tokenizer as well as a clean warning:
@@ -422,15 +436,113 @@ def _tokenizer_fallback_warning(configured: str, storage: SqliteBackend) -> dict
         "`search.tokenizer` set to kiwipiepy — MCP servers, `mm web`, `mm shell` and "
         "applications embedding memtomem, for example. Check `mem_status()` on each "
         "MCP server and continue only once it shows `search.tokenizer` as kiwipiepy "
-        "and neither this warning nor `tokenizer_switch_pending` is shown there (a "
+        "and the same version after `Keyword search:` as every other server (`mm web` and "
+        "applications need that version too), and "
+        "neither this warning nor `tokenizer_switch_pending` is shown there (a "
         "kiwipiepy setting that was never saved is "
         "lost on restart, and the warning with it). Then rebuild the keyword index "
         "once, from one of those servers through an MCP client connected to it: "
         '`mem_do(action="config", params={"key": "search.tokenizer", "value": '
         '"kiwipiepy"})`; its reply should say `FTS index rebuilt with kiwipiepy`. '
         "`mm config set search.tokenizer kiwipiepy` does the same only where that "
-        "`mm` has the korean extra and opens the same store (same config, environment "
-        "and working directory)",
+        "`mm` has the korean extra, shows the same version in `mm status` and opens the "
+        "same store (same config, environment and working directory), and where no "
+        "environment variable sets the tokenizer",
+    }
+
+
+def _keyword_tokenizer_identity(storage: SqliteBackend) -> str:
+    """What this process's keyword search tokenizes with, as the store records it.
+
+    A kiwipiepy backend whose module cannot be found counts as ``unicode61``,
+    which its first keyword call will make it.
+    """
+    active = storage.fts_tokenizer_effective
+    if active == "kiwipiepy" and not _dependency_state("kiwipiepy")["available"]:
+        return "unicode61"
+    return tokenizer_identity(active)
+
+
+def _keyword_index_tokenizer_warning(
+    configured: str,
+    storage: SqliteBackend,
+    recorded: frozenset[str] | None,
+    identity: str | None = None,
+) -> dict | None:
+    """What the store's record of its keyword index's writers calls for (#3404, #4602).
+
+    Compared with what the backend tokenizes with, not with *configured*: while
+    a switch is pending those differ, and keyword search follows the backend.
+    A kiwipiepy store without a record is asked for one rebuild, since it can
+    hold the words of another version. Not when this process cannot tell its own
+    version. The ``fix`` names the guide and no command, because every process
+    that uses the store has to agree before one of them rebuilds. *identity* is
+    :func:`_keyword_tokenizer_identity` where the caller has already asked.
+    """
+    identity = identity or _keyword_tokenizer_identity(storage)
+    state = compare_fts_tokenizers(recorded, identity)
+    fix = (
+        "give every process that uses this store the same tokenizer, and for kiwipiepy the same "
+        "minor version, then rebuild the keyword index once, following the steps in the guide"
+    )
+    doc = "docs/guides/configuration.md#rebuild-the-keyword-index"
+    if state == "unrecorded" and identity.startswith("kiwipiepy "):
+        return {
+            "kind": "keyword_index_tokenizer_unknown",
+            "configured": configured,
+            "active": storage.fts_tokenizer_effective,
+            "detail": f"This process's keyword search tokenizes with {identity}, but the store "
+            "does not say which version wrote its keyword index. Another minor version splits "
+            "some Korean words differently, so keyword search can miss notes.",
+            "fix": fix,
+            "doc": doc,
+        }
+    if state != "mismatch" or recorded is None:
+        return None
+    names = sorted(recorded)
+    return {
+        "kind": "keyword_index_tokenizer_mismatch",
+        "configured": configured,
+        "active": storage.fts_tokenizer_effective,
+        "recorded": names,
+        "detail": f"This process's keyword search tokenizes with {identity}, but the "
+        f"store's keyword index has been written with {' and '.join(names)} since it was last "
+        "empty or rebuilt. Keyword search can miss notes written with another tokenizer.",
+        "fix": fix,
+        "doc": doc,
+    }
+
+
+# A store this large or larger is told when its keyword index has no prefix
+# index. The saving grew with the store and showed no crossover in six
+# sub-samples of one 48,519-chunk store: with 100 questions (median 14 words)
+# the keyword statements of 10,000 chunks went from 119 to 51 ms at the median,
+# and those of 1,000 chunks from 15 to 7 ms (#4428).
+_PREFIX_INDEX_NOTICE_MIN_CHUNKS = 10_000
+
+
+async def _prefix_index_warning(storage: object, total_chunks: int) -> dict | None:
+    """The notice for a large store whose keyword index has no prefix index (#4428).
+
+    *total_chunks* is every chunk row of the store. The ``fix`` names the
+    guide and no command: its steps check the store and the tokenizer before
+    the rebuild, which this report cannot do for another process.
+    """
+    if total_chunks < _PREFIX_INDEX_NOTICE_MIN_CHUNKS:
+        return None
+    probe = getattr(storage, "keyword_index_is_legacy", None)
+    if probe is None or not await probe():
+        return None
+    return {
+        "kind": "keyword_index_no_prefix_index",
+        "chunks": total_chunks,
+        "detail": "This store's keyword index has no prefix index. Search still works, "
+        "but keyword matching can be slower, especially for long queries.",
+        "fix": "rebuild the keyword index once, following the steps in the guide: "
+        "before rebuilding, check the store and the intended tokenizer, and afterwards "
+        "the tokenizer the rebuild reports. The rebuild holds the store's write lock "
+        "while it runs",
+        "doc": "docs/guides/configuration.md#prefix-index-of-the-keyword-table",
     }
 
 
@@ -693,12 +805,48 @@ async def collect_status_report(app: AppContext) -> dict:
                 "doc": "docs/guides/configuration.md#reset-flow",
             }
         )
+    # Awaited before the backend's tokenizer is looked at, so no switch on this
+    # event loop lands between the two warnings below. An advisory: a failed read reports nothing.
+    recorded_tokenizers = None
+    try:
+        recorded_tokenizers = await app.storage.keyword_index_tokenizers()
+    except Exception:
+        logger.debug("keyword index tokenizer read failed", exc_info=True)
     # Read once: the report shows this value below, after awaits a config
     # edit could land in, and the warning must describe the same setting.
     configured_tokenizer = config.search.tokenizer
     tokenizer_warning = _tokenizer_warning(configured_tokenizer, app.storage)
+    keyword_tokenizer = _keyword_tokenizer_identity(app.storage)
     if tokenizer_warning is not None:
         warnings.append(tokenizer_warning)
+    # Not beside a fallback, whose fix already covers every process and ends in
+    # a rebuild. Beside a pending switch it is shown: that fix is about this
+    # server only.
+    index_warning = None
+    if tokenizer_warning is None or tokenizer_warning["kind"] == "tokenizer_switch_pending":
+        index_warning = _keyword_index_tokenizer_warning(
+            configured_tokenizer, app.storage, recorded_tokenizers, keyword_tokenizer
+        )
+    if (
+        tokenizer_warning is not None
+        and index_warning is not None
+        and index_warning["kind"] == "keyword_index_tokenizer_unknown"
+    ):
+        # The switch decides first which tokenizer the store should have.
+        index_warning = None
+    if index_warning is not None:
+        warnings.append(index_warning)
+    if tokenizer_warning is None and index_warning is None:
+        # Not beside a tokenizer warning: all of those remedies end in a
+        # rebuild of the keyword index, and every rebuild creates the table
+        # with the prefix index. A store still without it shows this in the
+        # next report. An advisory, so a failed read reports nothing.
+        try:
+            prefix_warning = await _prefix_index_warning(app.storage, stats["total_chunks"])
+            if prefix_warning is not None:
+                warnings.append(prefix_warning)
+        except Exception:
+            logger.debug("keyword index probe failed", exc_info=True)
     # #1619: an explicitly enabled MMR silently does nothing without dense
     # retrieval (no vectors to diversify over) — surface the mismatch where
     # BM25-only operators will see it. MMR defaults to disabled, so this
@@ -802,6 +950,7 @@ async def collect_status_report(app: AppContext) -> dict:
                 if through_worktree
                 else "cwd"
             ),
+            "keyword_tokenizer": keyword_tokenizer,
             **_shared_daemon_runtime(app),
         },
         "index": {
@@ -1202,6 +1351,12 @@ def iter_status_lines(data: dict) -> list[StatusLine]:
             ),
         ),
     ]
+    if "keyword_tokenizer" in runtime:
+        lines.append(
+            StatusLine(
+                "kv", key="Keyword search:".ljust(17), value=str(runtime["keyword_tokenizer"])
+            )
+        )
     # Its own line: workflows read ``Project root:`` as a path with at most a
     # trailing `` (bound)``.
     if runtime.get("project_context_source") == "linked_worktree":
@@ -1387,22 +1542,69 @@ async def format_status_report(app: AppContext) -> str:
 @tool_handler
 async def mem_status(
     ctx: CtxType = None,
+    project_dir: str | None = None,
 ) -> str:
     """Show indexing statistics and current configuration summary.
 
-    Reports storage backend, embedding info, chunk/source counts, and warns
-    about orphaned source files (indexed but gone from disk — run
-    mem_cleanup_orphans).
+    Reports storage, embedding and index counts, and warns about orphaned
+    source files (gone from disk — run mem_cleanup_orphans).
 
     Configuration drift adds a ``Warnings`` block. Each entry has ``kind``
-    (an open enum — tolerate unrecognised values rather than erroring),
-    ``fix`` and an optional ``doc`` link. Some kinds add their own keys:
-    embedding mismatches carry ``stored``/``configured``;
-    ``concurrent_server_writers`` may carry ``same_parent``. These keys are
-    stable across versions, so probes can pattern-match on them.
+    (an open enum — tolerate unrecognised values), ``fix`` and an optional
+    ``doc`` link. Some kinds add keys: embedding mismatches carry
+    ``stored``/``configured``; ``concurrent_server_writers`` may carry
+    ``same_parent``. Keys are stable across versions.
+
+    Args:
+        project_dir: Absolute path; adds its project and whether this server uses it.
     """
     app = await _get_app_initialized(ctx)
-    return await format_status_report(app)
+    if project_dir is None:
+        return await format_status_report(app)
+    try:
+        directory = resolve_directory_argument(project_dir, "project_dir")
+    except ValueError as invalid:
+        return f"Error: {invalid}"
+    return f"{await format_status_report(app)}\n\n{_directory_project_block(app, directory)}"
+
+
+def _directory_project_block(app: AppContext, directory: Path) -> str:
+    """Which project ``directory`` belongs to, for the workflows that name one by it.
+
+    Paths are absolute here, not shortened as in the report: the workflows
+    compare them. ``server_project`` compares with the project this server's
+    project-scoped calls use, which a binding or another working directory can
+    make a different one. It is judged as strictly as a project-scoped read
+    judges it, so ``same`` is never said where that read would be refused.
+
+    Every value stays on its line. ``directory`` has no line break
+    (:func:`resolve_directory_argument`); a registered root that has one is
+    printed escaped (:func:`one_line_path`).
+    """
+    from memtomem.runtime.project_context import _resolve_project_context_root
+
+    lines = ["Project for directory", "---------------------", f"project_dir: {directory}"]
+    try:
+        found = project_of_directory(app.config.indexing.project_memory_dirs, directory)
+    except (ProjectDirUnavailable, ProjectWorktreesUnreadable) as unknown:
+        return "\n".join([*lines, "project_root: unknown", f"reason: {unknown}"])
+    if found.root is None:
+        return "\n".join([*lines, "project_root: none", "relation: none"])
+    lines += [f"project_root: {one_line_path(found.root)}", f"relation: {found.relation}"]
+    slug = project_slug(found.root.name)
+    if slug is not None:
+        lines.append(f"project_slug: {slug}")
+    try:
+        server_root = _resolve_project_context_root(app, scope="project_local")
+    except (ProjectContextUnresolved, ProjectDirUnavailable) as unresolved:
+        return "\n".join([*lines, "server_project: unknown", f"reason: {unresolved}"])
+    if server_root is None:
+        lines.append("server_project: none")
+    elif server_root == found.root:
+        lines.append("server_project: same")
+    else:
+        lines.append(f"server_project: different ({one_line_path(server_root)})")
+    return "\n".join(lines)
 
 
 class _ConfigSectionSnapshot:
@@ -1617,8 +1819,6 @@ async def mem_config(
 
             suffix = _persistence_suffix(key, receipt)
             result += suffix
-            if is_secret_key(key.rsplit(".", 1)[-1]):
-                return f"Set {key} = '***'{suffix}"
         return result
 
     config_dict = mask_secrets(app.config.model_dump())
@@ -1705,7 +1905,11 @@ def _save_or_restore(
     Timeouts and validation failures become :class:`_PersistRefused` with the
     message ``mem_config`` returns; anything else propagates after the restore.
     """
-    from memtomem.config import UnusableConfigFileError, save_config_overrides
+    from memtomem.config import (
+        UnsavedDependencyError,
+        UnusableConfigFileError,
+        save_config_overrides,
+    )
 
     try:
         return save_config_overrides(config, mcp_saved_fields(), changed={key})
@@ -1717,7 +1921,7 @@ def _save_or_restore(
                 "Could not persist config: another process is writing "
                 "config.json. Runtime change rolled back; retry in a moment."
             ) from e
-        if isinstance(e, UnusableConfigFileError):
+        if isinstance(e, UnusableConfigFileError) and not isinstance(e, UnsavedDependencyError):
             # This process keeps the config it loaded, so after the file is
             # fixed a save would write its older values over the new ones.
             raise _PersistRefused(
@@ -2226,6 +2430,11 @@ async def mem_embedding_reset(
                 lines.append("\nNo mismatch — DB and config are in sync.")
         else:
             lines.append("\nWarning: Mismatch detected!")
+            if mismatch.get("changed_while_open"):
+                # Neither option below: both act from the settings this server
+                # started with, which the store has moved away from (#4444).
+                lines.append(f"  To fix it, {STALE_PROCESS_FIX}.")
+                return "\n".join(lines)
             if not blocked:
                 chunks, vectors = await embedding_reset_counts(app.storage)
                 if store_has_nothing_to_reset(chunks, vectors):
@@ -2266,6 +2475,16 @@ async def mem_embedding_reset(
 
         was_empty = store_has_nothing_to_reset(*await embedding_reset_counts(app.storage))
         applied = EmbeddingIdentity.from_config(config.embedding)
+        # The live embedder keeps the artifact it was built on, so a stamp taken
+        # from replaced files would describe vectors it does not make (#4445).
+        built_on = getattr(app.embedder, "expected_artifact", None)
+        if isinstance(built_on, str) and applied.artifact_digest != built_on:
+            raise ConfigError(
+                "Embedding reset refused; nothing was changed. The ONNX artifact files changed "
+                "after this server started, and its embedder was built for the earlier ones. "
+                "Restart the MCP server; if it then reports an embedding mismatch, run the reset "
+                "there."
+            )
         await app.storage.reset_embedding_meta(
             dimension=applied.dimension,
             provider=applied.provider,

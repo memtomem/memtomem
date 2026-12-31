@@ -1412,6 +1412,34 @@ class TestPublicReadmeAndExamples:
             assert brief in section, brief
             assert tier < section.index(brief), brief
 
+    def test_korean_readme_plugin_commands_match_the_english_readme(self) -> None:
+        # The Korean README carries its own install commands instead of a link.
+        korean = _read(_REPO_ROOT / "README.ko.md")
+        for pattern in (self._PLUGIN_INSTALL, r"^uv tool install ", r"^mm mem init "):
+            english = self._bash_lines(self._install_section(_read(_README)), pattern)
+            assert english, pattern
+            assert self._bash_lines(korean, pattern) == english, pattern
+
+    @pytest.mark.parametrize(
+        ("readme", "heading"),
+        [
+            (_README, "## Install"),
+            (_PYPI_README, "## Install"),
+            (_REPO_ROOT / "README.ko.md", "## 시작하기"),
+        ],
+    )
+    def test_first_handoff_saves_before_it_resumes(self, readme: Path, heading: str) -> None:
+        # A new project has no checkpoint, so a first step of `brief` or `resume` finds nothing.
+        section = _heading_section(_read(readme), heading)
+        for command in ("/memtomem:", "$memtomem:memtomem-"):
+            steps = [
+                f"`{command}{step}" for step in ("handoff save`", "handoff resume <", "brief`")
+            ]
+            assert all(step in section for step in steps), steps
+            positions = [section.index(step) for step in steps]
+            assert positions == sorted(positions), steps
+        assert section.index("mm mem init --scope project_local") < section.index("handoff save`")
+
     def test_normal_mcp_examples_do_not_override_saved_memory_dirs(self) -> None:
         mcp_clients = _read(_GUIDES / "mcp-clients.md")
         ordinary, marker, overrides = mcp_clients.partition("## 11. Environment Variable Overrides")
@@ -1971,7 +1999,7 @@ class TestRegistryAndInstallDocs:
             f"MCP table drifted; missing={sorted(current - documented)}, "
             f"extra={sorted(documented - current)}"
         )
-        assert len(current) == 97
+        assert len(current) == 98
         assert len(_CORE_TOOLS) == 9
         standard = set(_CORE_TOOLS) | {
             f"mem_{name}" for name, info in ACTIONS.items() if info.category in _STANDARD_PACKS
@@ -4688,3 +4716,115 @@ class TestCodexQuickstartCoexistenceAndServerIdentity:
             f"`{expected_launch}`",
         ):
             assert marker in flat, f"{path.name} step 4 lost {marker!r}"
+
+
+class TestPrefixIndexNoticeDocs:
+    """What the guides say about ``keyword_index_no_prefix_index`` (#4428)."""
+
+    def test_the_notice_points_at_a_heading_that_exists(self) -> None:
+        import asyncio
+
+        from memtomem.server.tools import status_config
+
+        storage = types.SimpleNamespace(keyword_index_is_legacy=lambda: _async_true())
+        warning = asyncio.run(
+            status_config._prefix_index_warning(
+                storage, status_config._PREFIX_INDEX_NOTICE_MIN_CHUNKS
+            )
+        )
+        assert warning is not None
+        path, anchor = warning["doc"].split("#")
+        assert path == "docs/guides/configuration.md"
+        heading = "### Prefix index of the keyword table"
+        assert anchor == heading.removeprefix("### ").lower().replace(" ", "-")
+        assert f"\n{heading}\n" in _read(_CONFIGURATION_GUIDE)
+
+    def test_the_guides_give_the_threshold_the_code_uses(self) -> None:
+        from memtomem.server.tools.status_config import _PREFIX_INDEX_NOTICE_MIN_CHUNKS
+
+        written = f"{_PREFIX_INDEX_NOTICE_MIN_CHUNKS:,} chunks or more"
+        section = _read(_CONFIGURATION_GUIDE).split("### Prefix index of the keyword table\n", 1)[1]
+        section = " ".join(section.split("\n## ", 1)[0].split())
+        assert (
+            f"reports `keyword_index_no_prefix_index` for such a store once it holds {written}"
+            in section
+        )
+        reference = _read(_GUIDES / "reference" / "data-config-cli.md")
+        assert f"`keyword_index_no_prefix_index` (a store of {written}" in reference
+        assert f"`keyword_index_no_prefix_index` for a store of {written}" in " ".join(
+            _read(_REPO_ROOT / "CHANGELOG.md").split()
+        )
+
+
+def test_the_tokenizer_mismatch_points_at_a_heading_that_exists() -> None:
+    from memtomem.server.tools import status_config
+
+    storage = types.SimpleNamespace(fts_tokenizer_effective="unicode61")
+    warning = status_config._keyword_index_tokenizer_warning(
+        "unicode61", storage, frozenset({"kiwipiepy"})
+    )
+    assert warning is not None
+    assert warning["doc"] == "docs/guides/configuration.md#rebuild-the-keyword-index"
+    section = _read(_CONFIGURATION_GUIDE).split("\n### Rebuild the keyword index\n", 1)[1]
+    assert f"`{warning['kind']}`" in section.split("\n## ", 1)[0]
+
+
+async def _async_true() -> bool:
+    return True
+
+
+# ── ``mm context sync`` examples name the kinds they push (#4499) ─────────────
+
+# These options qualify an artifact push, and only ``--include`` selects one.
+_SYNC_ARTIFACT_OPTIONS = {"--scope", "--label", "--runtime", "--force-unsafe"}
+
+
+def _sync_examples_missing_include(text: str) -> list[str]:
+    """Code units in Markdown *text* that run such a sync without ``--include``."""
+    missing = []
+    for _, unit in _markdown_code_units(text):
+        for line in unit.splitlines():
+            _, found, arguments = line.partition("context sync")
+            options = {word.partition("=")[0] for word in arguments.split()}
+            if found and options & _SYNC_ARTIFACT_OPTIONS and "--include" not in options:
+                missing.append(line.strip())
+    return missing
+
+
+@pytest.mark.parametrize(
+    ("text", "missing"),
+    [
+        ("run `mm context sync --scope user`", ["mm context sync --scope user"]),
+        ("run `mm context\nsync --label v1`", ["mm context sync --label v1"]),
+        (
+            "```bash\nmm context sync --scope user\nmm context sync --include=agents\n```",
+            ["mm context sync --scope user"],
+        ),
+        (
+            "```bash\nmm context sync \\\n  --runtime claude\n```",
+            ["mm context sync --runtime claude"],
+        ),
+        ("```bash\nmm context sync \\\n  --include=agents --scope user\n```", []),
+        ("`mm context sync --scope user --include agents`", []),
+        ("`mm context sync` without `--label`", []),
+        ("```bash\nmm context sync --all-projects --yes\n```", []),
+    ],
+)
+def test_sync_example_scan(text: str, missing: list[str]) -> None:
+    assert [" ".join(line.split()) for line in _sync_examples_missing_include(text)] == missing
+
+
+def test_sync_examples_with_artifact_options_name_the_kinds() -> None:
+    """Without ``--include`` a sync pushes no artifact and regenerates CLAUDE.md etc."""
+    found = {
+        (path.relative_to(_REPO_ROOT).as_posix(), example)
+        for path in _tracked_markdown()
+        if path != _REPO_ROOT / "CHANGELOG.md"
+        for example in _sync_examples_missing_include(_read(path))
+    }
+    # A table cell that names the option, not a command to run. Subtracted, not expected:
+    # without Git metadata ``_tracked_markdown()`` leaves the ADRs out.
+    found.discard(
+        ("docs/adr/0011-canonical-artifact-scope-hierarchy.md", "mm context sync --scope=...")
+    )
+    assert not found

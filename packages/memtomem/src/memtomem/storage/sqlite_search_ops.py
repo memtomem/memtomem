@@ -2182,14 +2182,20 @@ def _combine_cited_legs(
     return []
 
 
-def _fts_bodies(text: str, *, tokenizer: str) -> list[str]:
-    """Return ``[and_body]`` or ``[and_body, or_body]`` for *text* (``[]`` when empty)."""
+def _fts_bodies(text: str, *, tokenizer: str, **kwargs: bool) -> list[str]:
+    """Return ``[and_body]`` or ``[and_body, or_body]`` for *text* (``[]`` when empty).
+
+    *kwargs* go to ``tokenize_for_fts``: ``split_han_kana=False`` for the path
+    column, whose file names are stored as written.
+    """
     if not text:
         return []
-    and_body = _fts.tokenize_for_fts(text, for_query=True, tokenizer=tokenizer)
+    and_body = _fts.tokenize_for_fts(text, for_query=True, tokenizer=tokenizer, **kwargs)
     if not and_body:
         return []
-    or_body = _fts.tokenize_for_fts(text, for_query=True, use_or=True, tokenizer=tokenizer)
+    or_body = _fts.tokenize_for_fts(
+        text, for_query=True, use_or=True, tokenizer=tokenizer, **kwargs
+    )
     return [and_body] if not or_body or or_body == and_body else [and_body, or_body]
 
 
@@ -2853,9 +2859,17 @@ class SearchOpsMixin:
         probe_namespace: bool = False,
         as_of_unix: int | None = None,
         exclude_source_roots: tuple[Path, ...] | None = None,
+        any_word: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]:
         """``deadline`` bounds only the wait for a read connection (``_lease_read_db``).
+
+        ``any_word`` skips the all-words pass over content in a ``unicode61``
+        store. The pipeline asks for it when the query is a question
+        (``fts_tokenizer.is_question``) and no dense search runs: one chunk that
+        holds all of its words by chance would be returned alone, without the
+        others that each hold part of the answer. With a dense leg the extra
+        rows cost more than they add.
 
         ``probe_namespace`` first asks whether the namespace *namespace_filter*
         names holds any row this caller can see, and returns ``[]`` without
@@ -2967,16 +2981,26 @@ class SearchOpsMixin:
             # is the expensive half of the call.
             tokenizer = self._fts_tokenizer
             bodies = _fts_bodies(query, tokenizer=tokenizer)
+            # The ordinary ladder: what each column is asked, in order. The
+            # cited-path legs below keep the whole ``bodies`` ladder, since a
+            # cited file's chunks are returned beside whatever the content
+            # matches, so an all-words hit is never returned alone.
+            ordinary_bodies = path_bodies = bodies
+            if tokenizer == "unicode61":
+                # File names are stored as written, so the path column gets the
+                # query as typed: a pair of ``設定方法`` would return ``方法.md``.
+                if self._bm25_path_fallback and _fts.holds_han_kana(query):
+                    path_bodies = _fts_bodies(query, tokenizer=tokenizer, split_han_kana=False)
+                if any_word:
+                    ordinary_bodies = bodies[-1:]
             # A backend built with ``bm25_path_fallback=False`` never reaches
             # the path column or cited-path matching. Its rows' file names are
             # the owner's bookkeeping, not names a user types, but one can
             # still spell a word (langchain-memtomem's key ``V`` encodes to
             # ``sky``), and path matching would return that row for it (#3205).
-            columns = (
-                (_FTS_CONTENT_COLUMN, _FTS_SOURCE_COLUMN)
-                if self._bm25_path_fallback
-                else (_FTS_CONTENT_COLUMN,)
-            )
+            phases = [(_FTS_CONTENT_COLUMN, ordinary_bodies)]
+            if self._bm25_path_fallback:
+                phases.append((_FTS_SOURCE_COLUMN, path_bodies))
             cited_paths: tuple[str, ...] = ()
             cited_occurrences: tuple[CitedOccurrence, ...] = ()
             cited_remaining_query = ""
@@ -3079,8 +3103,8 @@ class SearchOpsMixin:
                     )
                     ord_filter_params = filter_params + ord_val_params
                     rows: list = []
-                    for column in columns:
-                        for body in bodies:
+                    for column, column_bodies in phases:
+                        for body in column_bodies:
                             rows = _fetch_fts_rows_with_exclusion_refill(
                                 conn,
                                 column=column,
@@ -3248,7 +3272,7 @@ class SearchOpsMixin:
                     not content_rows
                     and not resolved.clear_remaining_query
                     and effective_rem_bodies
-                    and _FTS_SOURCE_COLUMN in columns
+                    and self._bm25_path_fallback
                     and not any_rem_fts_matched
                 ):
                     all_cited_sources = list(

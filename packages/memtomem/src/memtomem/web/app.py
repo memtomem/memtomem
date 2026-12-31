@@ -583,6 +583,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             raise
 
+        # Before the load: an edit saved while startup runs must read as a
+        # change afterwards, or a later save writes the old values over it.
+        signature_at_load = hot_reload.current_signature()
         comp = await create_components()
         # Which embedder class was built. The sync below can change the
         # config's provider, but not the class of an embedder that exists.
@@ -709,7 +712,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Set once a failed resume could not be cleaned up, which bars further
         # in-process attempts — see ``WatcherResumer.can_retry``.
         app.state.file_watcher_resume_blocked = False
-        hot_reload.initialize_reload_state(app)
+        hot_reload.initialize_reload_state(app, signature_at_load)
         published = True
         app.state.startup_state = "ready"
         yield
@@ -821,6 +824,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "file_watcher_started",
                 "file_watcher_resume_blocked",
                 "config_signature",
+                "config_reload_generation",
                 "last_reload_error",
             ):
                 if hasattr(app.state, name):

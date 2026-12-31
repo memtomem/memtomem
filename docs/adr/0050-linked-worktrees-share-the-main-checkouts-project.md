@@ -20,13 +20,21 @@ own (which keeps its own project and its own review-coverage set, ADR-0040),
 and a registered directory that happens to contain another repository's
 worktree.
 
+Containment compares spellings, so it misses a root registered under another
+letter case or Unicode form than the path (#4490). D2 does not answer for such
+a directory either: it belongs to the project containment missed, not to a main
+checkout elsewhere. The answer stays "no project", as before this decision.
+When the disk cannot tell whether it is that root, D5 applies.
+
 ### D2. A path no registered root contains may be a listed worktree
 
 Only when containment finds nothing: for each registered project root `R`
 whose `R/.git` is a directory, git's own list of that repository's linked
 worktrees is read — `R/.git/worktrees/<name>/gitdir`, one file per worktree,
 naming the worktree's `.git` file. The path belongs to `R` when it is at or
-below such a worktree's top **and** the worktree's `.git` file names that same
+below such a worktree's top (matched by literal prefix, or by filesystem
+identity of the prefix at the worktree's depth when letter case or Unicode
+form differs on the volume) **and** the worktree's `.git` file names that same
 administration directory. The deepest matching worktree top wins.
 
 The first half is the authority. It is a file inside the registered project's
@@ -77,6 +85,8 @@ could not be read might change the answer:
 
 - the list, a record, or the directory a record names — the worktree cannot
   be placed, so it may be the one the caller is in;
+- whether a registered root or a worktree's top that differs from the path in
+  letter case or Unicode form only is the same directory;
 - the `.git` file of a worktree that holds the caller's directory and is
   deeper than the deepest worktree confirmed.
 
@@ -93,13 +103,15 @@ be read, a project-tier read from any directory outside the registered roots
 is refused, since which directories that list names is exactly what is
 unknown.
 
-### D6. `mem_project_bind` still names its target by containment
+### D6. `mem_project_bind` resolves its target the same way
 
-A bind from a path in a worktree beside the main checkout is answered
-"no registered project tier covers", as before. The workflows that bind
-compare the bound root with their live Git root and stop on a difference, so
-binding the main checkout from a worktree would replace the user-scope
-fallback those workflows have there with a stop. The server's own directory
+A bind from a worktree beside the main checkout binds the main checkout's
+project, and the result names the worktree on a `Linked worktree:` line. The
+workflows that bind accept a root other than their live Git root only with
+that line. A target whose project cannot be told (D5) is refused.
+(Amended 2026-12-25 with D7. As first written, in #4453, the target was named by
+containment alone, because the workflows of the time stopped on any
+difference.) The server's own directory
 is judged the way a project-tier read judges it, linked worktrees included, so
 a bind still cannot move a server from one project to another. That includes
 D5: while a worktree list, or a worktree it names, cannot be read, a bind on a
@@ -112,6 +124,28 @@ refusal names (#4050), and the lookup then refuses what it cannot place from
 the spelling, while a directory that is simply gone names no worktree and
 binds.
 
+### D7. A workflow asks the server which project its directory is in
+
+`brief`, `handoff` and `harvest` call `mem_status` with `project_dir` set to
+their live Git root. The server resolves that directory, not its own, and
+answers with the project root, the relation (`root`, `linked_worktree`,
+`inside`, `none`) and whether its project-scoped calls use the same project.
+The workflows go on only with `root` or `linked_worktree` and the same
+project, and take the namespace from that root. `HEAD`, the status and the
+commits still come from the worktree.
+
+`linked_worktree` means the directory is the top of a listed worktree. D2
+answers for every path below one, which is right for a working directory and
+wrong for a repository: a separate repository kept inside a worktree is
+`inside`, and the workflows stop there, as they do under a registered parent.
+
+A check in the workflow alone was rejected. `<root>/.git` equal to
+`git rev-parse --git-common-dir` accepts the main checkout for a worktree that
+has its own registered tier, when the server runs in the main checkout.
+
+The worktrees that share a project share one list of handoffs. A record names the
+checkout it was saved in, and resume asks before acting on another one's.
+
 ## Consequences
 
 - From a worktree beside a registered main checkout, `project_local` memory is
@@ -122,21 +156,26 @@ binds.
 - A confirmed `project_shared` write from a worktree lands in the main
   checkout's working tree, on whatever branch is checked out there. That is
   what a worktree inside the main checkout already did.
-- The lookup runs only when containment finds nothing: one directory listing
+- Choosing the project reads worktree lists only when containment finds nothing: one directory listing
   per registered main checkout and one bounded read per listed worktree, with
-  one more read for a worktree that contains the path. Nothing is cached.
+  one more read for a worktree that contains the path. D6 and D7 also read
+  the chosen project's own list, to tell a worktree's top from another
+  directory inside the project. Nothing is cached.
 
 ## Not decided here
 
-1. **The project workflows.** `brief`, `harvest` and `handoff` derive the
-   project's name from the worktree's directory and compare the server's root
-   with the worktree's. They change separately (#3948 stays open), together
-   with whether `mem_project_bind` follows worktrees.
-2. **Refusing `project_shared` writes from a linked worktree.** It needs a
+1. **Refusing `project_shared` writes from a linked worktree.** It needs a
    decision at every place the `confirm_project_shared` gate lives, with the
    binding carrying where it came from.
-3. **`mm mem init` inside a linked worktree.** It registers a tier there,
+2. **`mm mem init` inside a linked worktree.** It registers a tier there,
    which D1 then prefers, splitting the memory per worktree.
+
+## Known limits
+
+- **Hand-edited `commondir` files.** The lookup checks `R/.git/worktrees/<name>/gitdir`
+  and the worktree's `.git` file without reading `<admin>/commondir`. A worktree
+  of `A` whose `commondir` was edited by hand to name `B/.git` is still
+  attributed to `A` rather than to `B` (#4490).
 
 ## Alternatives considered
 

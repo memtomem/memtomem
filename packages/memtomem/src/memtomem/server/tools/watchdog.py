@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 
-from memtomem.embedding.identity import embedding_mismatch_config_fix
+from memtomem.embedding.identity import (
+    STALE_PROCESS_FIX,
+    embedding_identity_complete,
+    embedding_mismatch_config_fix,
+)
 from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
 from memtomem.server.error_handler import tool_handler
@@ -38,21 +42,34 @@ async def mem_watchdog(
         if not app.config.health_watchdog.enabled:
             return "Health watchdog is not enabled. Set MEMTOMEM_HEALTH_WATCHDOG__ENABLED=true"
         mismatch = getattr(app.storage, "embedding_mismatch", None)
+        if mismatch is not None and mismatch.get("changed_while_open"):
+            # Not "started in degraded mode", and not the revert: the mismatch
+            # appeared after startup, in a server whose settings the store has
+            # moved away from (#4444).
+            return f"Health watchdog is enabled but not running. To recover, {STALE_PROCESS_FIX}."
         if mismatch is not None:
             suppressed = (
                 "Health watchdog is enabled but suppressed: the server started in "
                 "degraded embedding mode. "
             )
             config_fix = embedding_mismatch_config_fix(mismatch)
+            stored = mismatch["stored"]
+            can_revert = embedding_identity_complete(stored.get("provider"), stored.get("model"))
             if config_fix:
+                revert = ', or run mem_embedding_reset(mode="revert_to_stored")'
+                return f"{suppressed}To recover, {config_fix}{revert if can_revert else ''}."
+            if not can_revert:
                 return (
-                    f"{suppressed}To recover, {config_fix}, or run "
-                    'mem_embedding_reset(mode="revert_to_stored").'
+                    f"{suppressed}The store does not record which model its vectors were built "
+                    "with, so they cannot be kept by reverting. Restore that record from a "
+                    'known-good backup, or run mem_embedding_reset(mode="apply_current"), which '
+                    "deletes all vectors, then re-index with mem_index(force=true) — the "
+                    "watchdog starts as part of that recovery."
                 )
             return (
-                f'{suppressed}Run mem_embedding_reset(mode="apply_current") '
-                'or mem_embedding_reset(mode="revert_to_stored") to recover — the '
-                "watchdog starts as part of that recovery."
+                f'{suppressed}Run mem_embedding_reset(mode="revert_to_stored"), which keeps the '
+                'vectors, or mem_embedding_reset(mode="apply_current"), which deletes all '
+                "vectors, to recover — the watchdog starts as part of that recovery."
             )
         # Name the mode: ``mem_embedding_reset`` defaults to ``mode="status"``,
         # which only prints a report and would never retry the start. The

@@ -15,9 +15,18 @@ from typing import TYPE_CHECKING, Any
 from mcp.server.mcpserver import Context
 
 from memtomem._store_identity import resolve_store_path as resolve_store_path
-from memtomem.config import Mem2MemConfig, RelativeConfigPathError
+from memtomem.config import (
+    Mem2MemConfig,
+    RelativeConfigPathError,
+    _apply_auto_discover_migration,
+    _override_path,
+    _persist_auto_discover_migration,
+    _plan_auto_discover_migration,
+    _read_config_file,
+)
 from memtomem.config_signature import Signature, build_fresh_config, current_signature
 from memtomem.constants import validate_namespace
+from memtomem.server.background import bg_task_error_cb
 
 if TYPE_CHECKING:
     from memtomem._instance_registry import HeldBarrier, RegisteredInstance
@@ -176,6 +185,9 @@ class AppContext:
     # used in place of the cwd by ``_resolve_project_context_root`` (#2920).
     # Set at most once and never cleared, so no operation can see two roots.
     bound_project_root: Path | None = field(default=None, init=False)
+    # The directory that ``mem_project_bind`` was last given for that root. It can be in a
+    # linked worktree, where Git's HEAD is another than in the root. Memory never reads it.
+    bound_directory: Path | None = field(default=None, init=False)
     # The working directory of the client on this connection, for a server
     # whose own working directory is not that client's. An absolute directory
     # with symlinks already resolved: whoever sets it resolves it, and no
@@ -249,6 +261,11 @@ class AppContext:
     # so ``close()`` can cancel an in-flight warmup *before* components
     # shut down under it. ``from_components`` contexts leave it ``None``.
     _warmup_task: asyncio.Task | None = field(default=None, init=False, repr=False)
+    # The initialization that ``wait_initialized`` runs apart from its caller.
+    # On the owner only. ``close()`` cancels it, as it does the warmup.
+    _init_task: asyncio.Task[Components] | None = field(default=None, init=False, repr=False)
+    # Set when ``close()`` begins, so that no such task starts behind its back.
+    _closing: bool = field(default=False, init=False, repr=False)
     # Held instance-registry sentinel (#1935); populated only when
     # ``register_server_instance`` is set and storage init succeeded.
     _instance_registration: RegisteredInstance | None = field(default=None, init=False, repr=False)
@@ -699,11 +716,7 @@ class AppContext:
                 # failure past that point still leaves the old manager closed.
                 self.config = self._runtime_owner.config
                 self.webhook_manager = self._runtime_owner.webhook_manager
-            # Keep the private compatibility handle in sync for the one
-            # embedding-reset implementation that intentionally mutates the
-            # shared Components container directly.
-            self._components = comp
-            self._watcher = self._runtime_owner._watcher
+            self._copy_from_owner(self._runtime_owner, comp)
             return comp
         if self._components is not None and not self._init_in_flight:
             # Already initialized: this call is a handler entering, which is
@@ -735,7 +748,7 @@ class AppContext:
                 # its handshake-era values. Keep startup's tolerant override
                 # behavior so malformed config remains repairable.
                 try:
-                    self.config = build_fresh_config(migrate=True, strict_overrides=False)
+                    self.config = await _load_migrated_config()
                 except RelativeConfigPathError as exc:
                     # Only a shared daemon refuses relative paths; to it this is
                     # terminal, like a changed store below.
@@ -893,6 +906,44 @@ class AppContext:
                 return comp
             finally:
                 self._init_in_flight = False
+
+    async def wait_initialized(self) -> None:
+        """``ensure_initialized`` for a caller that may stop waiting (#4611).
+
+        Cancelling ``ensure_initialized`` rolls back what it has built, so a
+        caller with a time limit shorter than the initialization would start it
+        again on each call and never see it finish. Here it runs in a task of
+        its own: a caller that gives up leaves it running, and the next one
+        joins it. Its failure is logged, reaches whoever still waits, and does
+        not keep a later call from trying again.
+        """
+        owner = self._runtime_owner or self
+        if owner._closing:
+            raise RuntimeError("the server is closing")
+        task = owner._init_task
+        if task is None or task.done():
+            task = asyncio.create_task(owner.ensure_initialized(), name="memtomem-init")
+            task.add_done_callback(bg_task_error_cb)
+            owner._init_task = task
+        # ``wait`` leaves the task alone when this caller is cancelled.
+        await asyncio.wait({task})
+        if self._closing or owner._closing or task.cancelled():
+            # Not this caller's cancellation, so it must not look like one.
+            raise RuntimeError("the server is closing")
+        components = task.result()
+        # No ``await`` from the check above to here, or a close could come between.
+        if owner is not self:
+            self._copy_from_owner(owner, components)
+
+    def _copy_from_owner(self, owner: AppContext, components: Components) -> None:
+        """Take over what an initialized *owner* has, as this connection's own."""
+        self.config = owner.config
+        self.webhook_manager = owner.webhook_manager
+        # Keep the private compatibility handle in sync for the one
+        # embedding-reset implementation that intentionally mutates the
+        # shared Components container directly.
+        self._components = components
+        self._watcher = owner._watcher
 
     async def recover_from_degraded(self) -> None:
         """Start the background loops a degraded startup skipped (#2181).
@@ -1454,6 +1505,7 @@ class AppContext:
         the watcher stop would skip the component close and leave the
         sentinel advertising an open store.
         """
+        self._closing = True
         if self._runtime_owner is not None:
             # The lifespan refcount closes the owner after the final
             # connection exits.  This context owns only request/session state.
@@ -1467,22 +1519,24 @@ class AppContext:
         first_cancel: asyncio.CancelledError | None = None
 
         # Cancel an in-flight warmup first so it can't race the component
-        # teardown below (loading a model into a closing embedder). The
+        # teardown below (loading a model into a closing embedder), and an
+        # initialization nobody waits for, which rolls itself back. The
         # shielded wait blocks until the loader *thread* settles —
         # ``_warm_one`` waits for its executor future on cancellation,
         # since a thread can't be interrupted — and survives external
         # cancellation of ``close()`` itself (deferred, not swallowed).
-        # The task body swallows its own errors, so no result is read.
-        if self._warmup_task is not None:
-            task = self._warmup_task
+        # Both log their own errors, so no result is read.
+        started = {task for task in (self._warmup_task, self._init_task) if task is not None}
+        for task in started:
             task.cancel()
-            while not task.done():
-                try:
-                    await asyncio.shield(asyncio.wait({task}))
-                except asyncio.CancelledError as exc:
-                    if first_cancel is None:
-                        first_cancel = exc
-            self._warmup_task = None
+        while any(not task.done() for task in started):
+            try:
+                await asyncio.shield(asyncio.wait(started))
+            except asyncio.CancelledError as exc:
+                if first_cancel is None:
+                    first_cancel = exc
+        self._warmup_task = None
+        self._init_task = None
 
         # Recovery starts whose own cleanup failed (#2181) are stopped first:
         # they are the ones nothing else references, and a retry may have
@@ -1541,6 +1595,33 @@ class AppContext:
 CtxType = Context[AppContext, Any] | None
 
 
+async def _load_migrated_config() -> Mem2MemConfig:
+    """``build_fresh_config(migrate=True, strict_overrides=False)`` for the event loop.
+
+    The migration can wait seconds for the lock on ``config.json``, so that part
+    runs in a thread (#4614). Loading stays here: the loaders swap the
+    process-wide warning filters, which two threads must not do at once.
+
+    A cancellation waits for a write that has begun and is then raised.
+    """
+    from memtomem._settlement import settle_thread_write
+
+    snapshot = _read_config_file(_override_path(), optional=True)
+    config = build_fresh_config(migrate=False, strict_overrides=False, _override_snapshot=snapshot)
+    migration = _plan_auto_discover_migration(config, snapshot)
+    if migration is None:
+        return config
+    outcome, cancelled = await settle_thread_write(
+        "auto_discover migration", _persist_auto_discover_migration, migration, config
+    )
+    if cancelled is not None:
+        raise cancelled
+    if not _apply_auto_discover_migration(migration, config, outcome):
+        # config.json may have changed since it was read above.
+        return build_fresh_config(migrate=False, strict_overrides=False)
+    return config
+
+
 def _get_app(ctx: CtxType) -> AppContext:
     # The SDK always injects the context at call time; the None default on
     # tool signatures exists only so the param isn't positional-required.
@@ -1563,6 +1644,17 @@ async def _get_app_initialized(ctx: CtxType) -> AppContext:
     """
     app = _get_app(ctx)
     await app.ensure_initialized()
+    return app
+
+
+async def _get_app_initialized_apart(ctx: CtxType) -> AppContext:
+    """``_get_app_initialized`` for a handler with a time limit of its own.
+
+    A handler that stops waiting leaves the initialization running, see
+    :meth:`AppContext.wait_initialized`.
+    """
+    app = _get_app(ctx)
+    await app.wait_initialized()
     return app
 
 

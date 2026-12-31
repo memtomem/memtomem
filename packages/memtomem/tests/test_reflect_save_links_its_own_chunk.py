@@ -337,12 +337,12 @@ class TestUnsureLinksNothing:
 
         real = _append_target.resolve_chunk
 
-        async def boom(app, chunk_id):
+        async def boom(app, chunk_id, **kwargs):
             # Only the attribution's read of the new chunk fails; the related
             # ids still resolve.
             if chunk_id != related.id:
                 raise RuntimeError("store read failed")
-            return await real(app, chunk_id)
+            return await real(app, chunk_id, **kwargs)
 
         monkeypatch.setattr(_append_target, "resolve_chunk", boom)
         result = await _save(ctx, "zqboom insight body.", related)

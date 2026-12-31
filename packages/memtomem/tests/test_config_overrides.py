@@ -14,12 +14,15 @@ import logging
 import re
 import sys
 import warnings
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from memtomem import config as _cfg
+from memtomem import config_signature
 from memtomem.cli import cli
 from memtomem.config import (
     Mem2MemConfig,
@@ -28,9 +31,11 @@ from memtomem.config import (
     env_bindings_for,
     load_config_d,
     load_config_overrides,
+    save_config_overrides,
 )
+from memtomem.config_signature import build_fresh_config
 
-from .helpers import set_home
+from .helpers import set_home, write_new_revision
 
 
 @pytest.fixture
@@ -1021,6 +1026,286 @@ def test_migration_runs_when_env_section_does_not_set_memory_dirs(
     persisted = json.loads(override_path.read_text(encoding="utf-8"))["indexing"]
     assert [Path(d).expanduser() for d in persisted["memory_dirs"]] == [vault, provider]
     assert persisted["auto_discover"] is False
+
+
+# -- the migration and read_only_memory_dirs (#4524) --------------------------
+
+_PROTECTED_VAR = "MEMTOMEM_INDEXING__READ_ONLY_MEMORY_DIRS"
+_HIDING_VARIABLES = {
+    "field": {_PROTECTED_VAR: "[]"},
+    "section": {"MEMTOMEM_INDEXING": '{"Read_Only_Memory_Dirs": []}'},
+    "both": {_PROTECTED_VAR: "[]", "MEMTOMEM_INDEXING": '{"read_only_memory_dirs": []}'},
+}
+
+
+class _Migration:
+    """A legacy install: ``config.json`` without the flag, and two provider directories."""
+
+    def __init__(self, root: Path, path: Path, fragments: Path) -> None:
+        self.root, self.path, self.fragments = root, path, fragments
+        self.plans = root / "area" / "plans"
+        self.codex = root / "codex"
+        self.plans.mkdir(parents=True)
+        self.codex.mkdir()
+
+    def write(self, **indexing: list[Path]) -> bytes:
+        write_new_revision(self.path, self._section(indexing))
+        return self.path.read_bytes()
+
+    def fragment(self, name: str, **indexing: list[Path]) -> None:
+        (self.fragments / name).write_text(self._section(indexing), encoding="utf-8")
+
+    @staticmethod
+    def _section(indexing: dict[str, list[Path]]) -> str:
+        return json.dumps({"indexing": {k: [str(d) for d in v] for k, v in indexing.items()}})
+
+    def protect(self, layer: str, *protected: Path) -> None:
+        if layer == "config.json":
+            self.write(read_only_memory_dirs=list(protected))
+        else:
+            self.write()
+            self.fragment("10.json", read_only_memory_dirs=list(protected))
+
+    def saved(self) -> dict:
+        return json.loads(self.path.read_text(encoding="utf-8"))["indexing"]
+
+    def assert_saved(self, *added: Path) -> None:
+        saved = self.saved()
+        default = Mem2MemConfig.model_fields["indexing"].get_default(call_default_factory=True)
+        assert [Path(d).expanduser() for d in saved["memory_dirs"]] == [
+            *(Path(d).expanduser() for d in default.memory_dirs),
+            *added,
+        ]
+        assert saved["auto_discover"] is False
+
+
+@pytest.fixture
+def migration(
+    tmp_path: Path, override_path: Path, config_d_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> _Migration:
+    _clear_all_memtomem_env(monkeypatch)
+    # A save writes a path under the home as ``~/...``, and the temporary directory
+    # can be under the real one (Windows).
+    set_home(monkeypatch, tmp_path / "home")
+    legacy = _Migration(tmp_path, override_path, config_d_dir)
+    monkeypatch.setattr(_cfg, "_canonical_provider_dirs", lambda: [legacy.plans, legacy.codex])
+    return legacy
+
+
+def _set_env(monkeypatch: pytest.MonkeyPatch, variables: dict[str, str]) -> None:
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("protected", ["area/plans", "area", "area/plans/inner"])
+@pytest.mark.parametrize("layer", ["config.json", "config.d"])
+def test_migration_leaves_out_a_protected_directory(
+    migration: _Migration, layer: str, protected: str
+) -> None:
+    migration.protect(layer, migration.root / protected)
+
+    build_fresh_config()
+
+    migration.assert_saved(migration.codex)
+    build_fresh_config()
+
+
+@pytest.mark.parametrize("protected", ["area/plans", "area", "area/plans/inner"])
+@pytest.mark.parametrize("layer", ["config.json", "config.d"])
+@pytest.mark.parametrize("variables", _HIDING_VARIABLES.values(), ids=_HIDING_VARIABLES)
+def test_migration_leaves_out_a_directory_whose_protection_a_variable_hides(
+    migration: _Migration,
+    monkeypatch: pytest.MonkeyPatch,
+    variables: dict[str, str],
+    layer: str,
+    protected: str,
+) -> None:
+    migration.protect(layer, migration.root / protected)
+    _set_env(monkeypatch, variables)
+
+    assert build_fresh_config().indexing.read_only_memory_dirs == []
+
+    migration.assert_saved(migration.codex)
+    for name in variables:
+        monkeypatch.delenv(name)
+    indexing = build_fresh_config().indexing
+    assert indexing.read_only_memory_dirs == [migration.root / protected]
+    assert migration.codex in [Path(d).expanduser() for d in indexing.memory_dirs]
+
+
+def test_migration_leaves_out_a_directory_that_only_a_variable_protects(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migration.write()
+    monkeypatch.setenv(_PROTECTED_VAR, json.dumps([str(migration.plans)]))
+
+    build_fresh_config()
+
+    migration.assert_saved(migration.codex)
+    build_fresh_config()
+
+
+def test_migration_respects_different_lists_in_use_and_hidden(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    free = migration.root / "free"
+    monkeypatch.setattr(
+        _cfg, "_canonical_provider_dirs", lambda: [migration.plans, migration.codex, free]
+    )
+    migration.write(read_only_memory_dirs=[migration.plans])
+    monkeypatch.setenv(_PROTECTED_VAR, json.dumps([str(migration.codex)]))
+
+    build_fresh_config()
+
+    migration.assert_saved(free)
+    assert build_fresh_config().indexing.read_only_memory_dirs == [migration.codex]
+    monkeypatch.delenv(_PROTECTED_VAR)
+    assert build_fresh_config().indexing.read_only_memory_dirs == [migration.plans]
+
+
+def _list_in_use_overlaps_hidden_protection(migration: _Migration) -> bytes:
+    """``vault`` is a memory directory only while the variable is set: without it the
+    loader ignores the second fragment."""
+    vault = migration.root / "vault"
+    migration.fragment("10.json", read_only_memory_dirs=[vault])
+    migration.fragment("20.json", memory_dirs=[vault])
+    return migration.write()
+
+
+def _saved_lists_overlap(migration: _Migration) -> bytes:
+    """Without the variable this file does not load at all."""
+    vault = migration.root / "vault"
+    return migration.write(memory_dirs=[vault], read_only_memory_dirs=[vault])
+
+
+def test_migration_waits_while_the_list_in_use_overlaps_hidden_protection(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = _list_in_use_overlaps_hidden_protection(migration)
+    monkeypatch.setenv(_PROTECTED_VAR, "[]")
+
+    indexing = build_fresh_config().indexing
+
+    assert migration.path.read_bytes() == content
+    assert indexing.auto_discover is True
+    assert migration.root / "vault" in indexing.memory_dirs
+    assert migration.codex not in indexing.memory_dirs
+
+    monkeypatch.delenv(_PROTECTED_VAR)
+    indexing = build_fresh_config().indexing
+
+    # The fragment with the overlap is ignored now, and the migration waits for it (#4436).
+    assert migration.path.read_bytes() == content
+    assert indexing.auto_discover is True
+    assert migration.root / "vault" not in indexing.memory_dirs
+    assert {migration.plans, migration.codex} <= set(indexing.memory_dirs)
+
+    (migration.path.parent / "config.d" / "20.json").unlink()
+    build_fresh_config()
+    migration.assert_saved(migration.plans, migration.codex)
+
+
+def test_migration_waits_while_the_hidden_protection_cannot_be_read(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    content = _saved_lists_overlap(migration)
+    monkeypatch.setenv(_PROTECTED_VAR, "[]")
+
+    with caplog.at_level(logging.WARNING, logger="memtomem.config"):
+        indexing = build_fresh_config().indexing
+
+    assert migration.path.read_bytes() == content
+    assert indexing.auto_discover is True
+    assert indexing.memory_dirs == [migration.root / "vault"]
+    (record,) = [r for r in caplog.records if "auto_discover" in r.getMessage()]
+    assert _PROTECTED_VAR in record.getMessage()
+
+
+@pytest.mark.parametrize(
+    "variables", [{}, *_HIDING_VARIABLES.values()], ids=["none", *_HIDING_VARIABLES]
+)
+def test_migration_adds_every_directory_beside_a_disjoint_protected_one(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch, variables: dict[str, str]
+) -> None:
+    migration.write(read_only_memory_dirs=[migration.root / "vault"])
+    _set_env(monkeypatch, variables)
+
+    build_fresh_config()
+
+    migration.assert_saved(migration.plans, migration.codex)
+
+
+def test_migration_loads_once_when_no_variable_sets_the_protected_list(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    migration.write(read_only_memory_dirs=[migration.plans])
+    loads = []
+    real = config_signature._build_config
+
+    def counted(**kwargs: object) -> Mem2MemConfig:
+        loads.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(config_signature, "_build_config", counted)
+
+    build_fresh_config()
+
+    assert len(loads) == 1
+
+
+def test_config_set_leaves_out_a_protected_directory(migration: _Migration) -> None:
+    migration.write(read_only_memory_dirs=[migration.plans])
+
+    result = CliRunner().invoke(cli, ["config", "set", "search.default_top_k", "7"])
+
+    assert result.exit_code == 0, result.output
+    migration.assert_saved(migration.codex)
+    assert build_fresh_config(migrate=False).search.default_top_k == 7
+
+
+@pytest.mark.parametrize(
+    "conflict", [_list_in_use_overlaps_hidden_protection, _saved_lists_overlap]
+)
+def test_config_set_saves_only_the_edit_while_the_migration_waits(
+    migration: _Migration,
+    monkeypatch: pytest.MonkeyPatch,
+    conflict: Callable[[_Migration], bytes],
+) -> None:
+    before = json.loads(conflict(migration))
+    monkeypatch.setenv(_PROTECTED_VAR, "[]")
+
+    result = CliRunner().invoke(cli, ["config", "set", "search.default_top_k", "7"])
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads(migration.path.read_text(encoding="utf-8"))
+    assert saved.pop("search") == {"default_top_k": 7}
+    assert saved.get("indexing", {}) == before["indexing"]
+
+
+@pytest.mark.parametrize("flipped", [False, True], ids=["protected-inside", "protected-around"])
+def test_roots_overlap_reports_what_the_validator_refuses_for_an_unresolvable_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flipped: bool
+) -> None:
+    """``norm_path`` falls back to the spelling there, so the load refuses the pair."""
+    from memtomem.storage import sqlite_helpers
+
+    root = tmp_path.resolve()
+    outer, inner = root / "area", root / "area" / "inner"
+    real = sqlite_helpers.resolve_path
+
+    def resolve(path: Path) -> Path:
+        if path == inner:
+            raise OSError("cannot resolve")
+        return real(path)
+
+    monkeypatch.setattr(sqlite_helpers, "resolve_path", resolve)
+    writable, protected = (inner, outer) if flipped else (outer, inner)
+
+    with pytest.raises(ValueError, match="overlaps the writable index root"):
+        _cfg.IndexingConfig(memory_dirs=[writable], read_only_memory_dirs=[protected])
+    assert sqlite_helpers.roots_overlap(writable, protected)
+    assert sqlite_helpers.roots_overlap(protected, writable)
+    assert not sqlite_helpers.roots_overlap(inner, root / "area2")
 
 
 # ---------------------------------------------------------------------------
@@ -2158,3 +2443,206 @@ class TestAssignSectionFields:
             warnings.simplefilter("error")
             assign_section_fields(cfg.rerank, {"oversample": 3.0})
         assert cfg.rerank.oversample == 3.0
+
+
+# -- the migration and an edit saved while it waits for the lock (#4570) -------
+
+
+def _while_waiting(
+    monkeypatch: pytest.MonkeyPatch, edit: Callable[[], object], *, still_held: bool = False
+) -> None:
+    """Run *edit* when the migration asks for the lock, as a holder does before it lets go.
+
+    With *still_held* the holder keeps the lock for longer than the migration waits.
+    """
+    real_lock = _cfg._config_write_lock
+    pending = [edit]
+
+    @contextmanager
+    def lock(path: Path, *, timeout: float | None = None) -> Iterator[None]:
+        if pending:
+            pending.pop()()
+            if still_held:
+                raise TimeoutError
+        with real_lock(path, timeout=timeout):
+            yield
+
+    monkeypatch.setattr(_cfg, "_config_write_lock", lock)
+
+
+def _dirs(config: Mem2MemConfig) -> list[Path]:
+    return [Path(d).expanduser() for d in config.indexing.memory_dirs]
+
+
+@pytest.mark.parametrize("still_held", [False, True], ids=["released", "timeout"])
+def test_migration_keeps_an_edit_saved_while_it_waits(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch, still_held: bool
+) -> None:
+    first, second = migration.root / "A", migration.root / "B"
+    migration.write(memory_dirs=[first])
+    edited = json.dumps(
+        {"indexing": {"memory_dirs": [str(first), str(second)]}, "search": {"rrf_k": 7}}
+    )
+    _while_waiting(
+        monkeypatch, lambda: write_new_revision(migration.path, edited), still_held=still_held
+    )
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert migration.path.read_text(encoding="utf-8") == edited
+    assert _dirs(config) == [first, second]
+    assert config.search.rrf_k == 7
+    # A save of the whole config writes what is in memory.
+    save_config_overrides(config)
+    assert [Path(d).expanduser() for d in migration.saved()["memory_dirs"]] == [first, second]
+
+    # The next load migrates the edited file.
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+    expected = [first, second, migration.plans, migration.codex]
+    assert _dirs(config) == expected
+    assert [Path(d).expanduser() for d in migration.saved()["memory_dirs"]] == expected
+    assert migration.saved()["auto_discover"] is False
+
+
+@pytest.mark.parametrize("other", [{}, {"search": None}], ids=["usable", "unsavable"])
+def test_migration_respects_a_protection_saved_while_it_waits(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch, other: dict[str, None]
+) -> None:
+    migration.write()
+    edited = json.dumps({"indexing": {"read_only_memory_dirs": [str(migration.plans)]}, **other})
+    _while_waiting(monkeypatch, lambda: write_new_revision(migration.path, edited))
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert migration.path.read_text(encoding="utf-8") == edited
+    assert migration.plans not in _dirs(config)
+    assert config.indexing.read_only_memory_dirs == [migration.plans]
+
+
+@pytest.mark.parametrize("loaded", ["{}", '{"indexing": {"max_chunk_tokens": 900}}'])
+def test_migration_does_not_recreate_a_deleted_config(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch, loaded: str
+) -> None:
+    migration.path.write_text(loaded, encoding="utf-8")
+    _while_waiting(monkeypatch, migration.path.unlink)
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert not migration.path.exists()
+    assert config == build_fresh_config(migrate=False)
+
+
+def test_migration_follows_a_model_change_that_rejects_a_fragment(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model decides whether the fragment's section, and so its list, is accepted."""
+    custom = migration.root / "custom"
+    (migration.fragments / "10.json").write_text(
+        json.dumps({"indexing": {"memory_dirs": [str(custom)], "max_chunk_tokens": 320}}),
+        encoding="utf-8",
+    )
+    e5 = {"provider": "onnx", "model": "multilingual-e5-small", "dimension": 384}
+    migration.path.write_text(json.dumps({"embedding": e5}), encoding="utf-8")
+    assert custom in _dirs(build_fresh_config(migrate=False))
+    edited = json.dumps({"embedding": {"provider": "none"}})
+    _while_waiting(monkeypatch, lambda: write_new_revision(migration.path, edited))
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert migration.path.read_text(encoding="utf-8") == edited
+    assert custom not in _dirs(config)
+
+
+def test_migration_leaves_a_layered_config_as_loaded_when_the_file_changed(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``load_config_overrides`` cannot load the caller's own layers again."""
+    first = migration.root / "A"
+    loaded = json.loads(migration.write(memory_dirs=[first]))
+    expected = Mem2MemConfig()
+    load_config_overrides(expected, migrate=False)
+    edited = json.dumps({**loaded, "search": {"rrf_k": 7}})
+    _while_waiting(monkeypatch, lambda: write_new_revision(migration.path, edited))
+
+    config = Mem2MemConfig()
+    load_config_overrides(config)
+
+    assert migration.path.read_text(encoding="utf-8") == edited
+    assert config == expected
+    assert config.indexing.model_fields_set == expected.indexing.model_fields_set
+
+
+def test_config_set_keeps_an_edit_saved_while_its_migration_waits(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = migration.root / "A", migration.root / "B"
+    migration.write(memory_dirs=[first])
+    _while_waiting(monkeypatch, lambda: migration.write(memory_dirs=[first, second]))
+
+    result = CliRunner().invoke(cli, ["config", "set", "search.rrf_k", "7"])
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads(migration.path.read_text(encoding="utf-8"))
+    assert [Path(d).expanduser() for d in saved["indexing"]["memory_dirs"]] == [first, second]
+    assert saved["search"]["rrf_k"] == 7
+
+
+def test_config_set_migrates_the_file_content_it_loaded(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit that is there only while the config is built must not be saved."""
+    first, passing = migration.root / "A", migration.root / "passing"
+    before = migration.write(memory_dirs=[first]).decode()
+    real_build = config_signature.build_fresh_config
+    pending = [None]
+
+    def build(**kwargs: object) -> Mem2MemConfig:
+        if not pending:
+            return real_build(**kwargs)
+        pending.pop()
+        migration.write(memory_dirs=[passing])
+        config = real_build(**kwargs)
+        write_new_revision(migration.path, before)
+        return config
+
+    monkeypatch.setattr(config_signature, "build_fresh_config", build)
+
+    result = CliRunner().invoke(cli, ["config", "set", "search.rrf_k", "7"])
+
+    assert result.exit_code == 0, result.output
+    saved = [Path(d).expanduser() for d in migration.saved()["memory_dirs"]]
+    assert saved == [first, migration.plans, migration.codex]
+
+
+def test_migration_reads_a_hidden_protection_from_the_file_it_loaded(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second read could see the protection gone, and the read under the lock see it back."""
+    protected = migration.write(read_only_memory_dirs=[migration.plans])
+    monkeypatch.setenv(_PROTECTED_VAR, "[]")
+    snapshot = _cfg._read_config_file(migration.path)
+    config = build_fresh_config(migrate=False)
+    write_new_revision(migration.path, "{}")
+    _while_waiting(monkeypatch, lambda: write_new_revision(migration.path, protected.decode()))
+
+    assert _cfg._migrate_auto_discover_once(config, snapshot) is True
+
+    assert _dirs(config)[-1] == migration.codex
+    assert migration.plans not in _dirs(config)
+
+
+def test_migration_applies_in_memory_when_only_the_write_fails(
+    migration: _Migration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = migration.write()
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(_cfg, "_atomic_write_json", refuse)
+
+    config = build_fresh_config(migrate=True, strict_overrides=False)
+
+    assert migration.path.read_bytes() == before
+    assert _dirs(config)[-2:] == [migration.plans, migration.codex]
+    assert config.indexing.auto_discover is False

@@ -3,22 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
+import re
 import stat
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
 from uuid import UUID
 
 import anyio
 
+from memtomem._display import chunk_preview
 from memtomem._settlement import drain_thread_write, settle_thread_write
 from memtomem.config import TargetScope
 from memtomem.constants import writable_namespace_arg
 from memtomem.errors import IndexingError, RetryableError, StorageError
 from memtomem.indexing.scope_guard import path_changed_detail, scope_held_notice
-from memtomem.memory_scope import NS_RETARGET_ATTEMPTS, MemoryScopeError, entry_is_link
+from memtomem.memory_scope import (
+    NS_RETARGET_ATTEMPTS,
+    MemoryScopeError,
+    entry_file_exists_refusal,
+    entry_is_link,
+)
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
 from memtomem.server.context import AppContext, CtxType, _get_app_initialized
@@ -100,6 +110,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from memtomem.models import Chunk, ChunkMetadata, IndexingStats
+    from memtomem.shared_entry import WriteLayout
+    from memtomem.tools.entry_replacement import EntryReplacement
+    from memtomem.storage.base import StorageBackend
     from memtomem.tools.memory_writer import Appended, JudgedSource, PreImage, Rewrite
 
     _Postcheck = Callable[[], Awaitable[None]]
@@ -114,13 +127,60 @@ _CHUNK_LOCK_MOVE_RETRIES = 3
 
 # ``mem_add``'s duplicate warning. The threshold is on the storage dense score,
 # ``1/(1+L2)``, not a cosine: for unit vectors 0.85 is a cosine of about 0.984.
-# Stored vectors embed the title heading with the body (and an untagged entry's
-# ``created`` line), so on one bge-m3 store the same body under another title
-# scored 0.894; an unrelated note, 0.50. Provisional until calibrated (#2944).
+# Target near copies. Lowering this to catch retitled entries also admits
+# changed claims (tools/retrieval-eval/measure_mem_add.py, #2944).
+_DUPLICATE_DENSE_MIN = 0.85
 # At most this many of the write's own chunks probe for neighbours; all of
 # them are excluded as "self".
-_DUPLICATE_DENSE_MIN = 0.85
 _DUPLICATE_PROBES = 8
+
+
+# Bounded chunking can move the heading into retrieval_context.
+_UNTAGGED_ENTRY_HEADER = re.compile(
+    r"(?:## [^\n]+\n\n)?> created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00(?:\n\n|\Z)"
+)
+
+
+def _matches_entry_body(stored: str, body: str) -> bool:
+    """Match one stored chunk after the generated untagged entry header."""
+    header = _UNTAGGED_ENTRY_HEADER.match(stored)
+    return header is not None and stored[header.end() :] == body
+
+
+async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
+    """Check the entry boundary only for a matching opening chunk."""
+    if not body or not _matches_entry_body(chunk.content, body):
+        return False
+
+    # Only inspect the physical successor for an entry boundary. An anchor
+    # lost to reindexing is inconclusive.
+    windows = await storage.get_context_windows(
+        chunk.metadata.source_file,
+        [chunk.id],
+        1,
+        ns_filter=None,
+        system_prefixes=(),
+        scope_filter=None,
+        project_context_root=None,
+        as_of_unix=None,
+        hide_unavailable=True,
+    )
+    window = windows.get(chunk.id)
+    if window is None:
+        return False
+    if not window.after:
+        return True
+    # A heading alone can be part of the same submission, even when it
+    # repeats the title. A heading-only entry can end at the timestamp.
+    following = window.after[0]
+    headings = following.metadata.heading_hierarchy
+    if not headings or not headings[-1].startswith("## "):
+        return False
+    if _UNTAGGED_ENTRY_HEADER.match(following.content):
+        return True
+    # The chunker strips a tagged entry's entire header. Look for a tag
+    # introduced at this H2, ignoring tags shared through file frontmatter.
+    return bool(set(following.metadata.tags).difference(chunk.metadata.tags))
 
 
 def _degraded_source_error(chunk_id: str) -> str:
@@ -328,11 +388,10 @@ def _day_file_retarget(
     *,
     target: Path,
     day_base: Path | None,
-    date_str: str,
+    layout: WriteLayout,
     effective_ns: str | None,
-    scope: str,
 ) -> Path | None:
-    """Day file this write belongs in, if it is not ``target`` (issue #2005).
+    """Default file this write belongs in, if it is not ``target`` (issue #2005).
 
     Returns ``None`` when ``target`` is already right — including for every
     explicit ``file=`` target, which the caller chose and this never
@@ -344,19 +403,12 @@ def _day_file_retarget(
     and this reports the disagreement so it can re-acquire on the right
     one instead of appending to a file named for someone else's namespace.
 
-    The new day file is judged where it resolves, like the first one (#2807):
-    raises ``MemoryScopeError`` when it leaves ``day_base`` or ``scope``.
+    The new file is judged where it resolves, like the first one (#2807):
+    raises ``MemoryScopeError`` when it leaves ``day_base`` or its scope.
     """
     if day_base is None:
         return None
-    from memtomem.memory_scope import day_file_name, resolve_scope_target
-
-    desired = resolve_scope_target(
-        day_base,
-        day_file_name(effective_ns, app.config.namespace.default_namespace, date_str=date_str),
-        scope=scope,
-        project_memory_dirs=app.config.indexing.project_memory_dirs,
-    )
+    desired = layout.target(day_base, effective_ns, app.config, scope=layout.scope)
     return desired if desired != target else None
 
 
@@ -389,6 +441,37 @@ async def _namespace_mix_refusal(
         override_hint=override_hint,
     )
     return f"Error: {err}" if err else None
+
+
+async def _write_layout(
+    app: AppContext, *, scope: str, project_root: Path | None, named: Path | None
+) -> WriteLayout:
+    """:func:`~memtomem.shared_entry.write_layout` for an add, before its guard.
+
+    ``named`` is the explicit ``file=`` target, if there is one. Otherwise the
+    project is ``project_root``, else the caller's, looked up as the default
+    target's own resolution looks it up later. A lookup that fails here is left
+    to that resolution, whose answer is the one the caller gets today.
+    """
+    from memtomem.memory_scope import project_tier_dir
+    from memtomem.server.tools.search import _resolve_project_context_root
+    from memtomem.shared_entry import write_layout
+
+    path = named
+    if path is None and scope == "project_shared":
+        root = project_root
+        if root is None:
+            try:
+                root = _resolve_project_context_root(app)
+            except (OSError, RuntimeError, ValueError):
+                root = None
+        path = None if root is None else project_tier_dir("project_shared", root)
+    return await write_layout(
+        path,
+        scope=scope,
+        config=app.config,
+        named_file=None if named is None else "file=",
+    )
 
 
 @asynccontextmanager
@@ -691,6 +774,37 @@ def _rewrite_notices(op: str, stats: IndexingStats, source_file: Path) -> str:
     return "".join(f"\n- {notice}" for notice in notices)
 
 
+def _unwritten_refusal(exc: Exception, op: str) -> str | None:
+    """The answer for a rewrite refused before it wrote a byte, or ``None`` for another failure.
+
+    Nothing is restored or re-indexed after one of these. Restoring the pre-image
+    would overwrite what another writer put there, and a re-index could erase the
+    stale row and bless an unrelated replacement.
+    """
+    from memtomem.indexing.engine import PrivacyRejection
+
+    if isinstance(exc, EditBaseMismatchError):
+        # Hand back what the span holds, so one retry against the source text
+        # can succeed.
+        return edit_base_mismatch_message(exc)
+    if isinstance(exc, OpenFenceEditError):
+        # (#3633, #3669)
+        refusal = open_fence_delete_refusal if op == "delete" else open_fence_edit_refusal
+        return f"Error: {refusal(exc.run)}"
+    if isinstance(exc, NonLfLineBreakError):
+        # Ahead of its base class: a reindex alone cannot clear it (#3713).
+        return f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
+    if isinstance(exc, StaleSourceProvenanceError):
+        return f"Error: {STALE_SOURCE_PROVENANCE_DETAIL}"
+    if isinstance(exc, RewriteRefusedError):
+        # At the rewrite's own read or before its write (#3843, #3985).
+        return f"Error: {exc}"
+    if isinstance(exc, PrivacyRejection) and exc.mutation_outcome == "not_written":
+        # An entry's replacement is judged before anything is written.
+        return exc.mutation_detail(f"mem_{op}", outcome="not_written", surface="mcp")
+    return None
+
+
 async def _mutate_file_and_reindex(
     app: AppContext,
     source_file: Path,
@@ -700,6 +814,7 @@ async def _mutate_file_and_reindex(
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
     postcheck: _Postcheck | None = None,
+    replacement: EntryReplacement | None = None,
 ) -> tuple[IndexingStats | None, str | None]:
     """Backup-read → ``mutate`` → incremental re-index, rolling back on failure.
 
@@ -752,6 +867,11 @@ async def _mutate_file_and_reindex(
 
     ``stored`` is the metadata of the chunk ``source_file`` came from, for
     :meth:`~memtomem.indexing.engine.IndexEngine.is_managed_source`.
+
+    ``replacement`` does the change of an entry file instead of ``mutate``
+    (ADR-0051), after every gate and on the same pre-image. It has its own
+    answers and nothing is rolled back for it. ``postcheck`` is not for it:
+    ``mem_dedup_remove`` refuses such a file.
 
     Returns ``(stats, None)`` on success or ``(None, error_message)`` after
     a refusal or a rollback; ``op`` ("edit"/"delete") only shapes the messages.
@@ -829,6 +949,21 @@ async def _mutate_file_and_reindex(
             raise AssertionError("explain_read_only_span returned")
         mutation_completed = False
         cancelled = None
+        if replacement is not None:
+            try:
+                return await replacement.run(pre_image, source_path), None
+            except SourceChangedError as exc:
+                return None, f"Error: {exc}"
+            except Exception as exc:
+                refusal = _unwritten_refusal(exc, op)
+                if refusal is None:
+                    raise
+                return None, refusal
+            finally:
+                if replacement.changed:
+                    app.search_pipeline.invalidate_cache()
+                    with anyio.CancelScope(shield=True):
+                        await flag_untracked_write(app, provenance_session_id)
         try:
             written, cancelled = await settle_thread_write("memory rewrite", mutate, pre_image)
             mutation_completed = True
@@ -876,26 +1011,8 @@ async def _mutate_file_and_reindex(
             await flag_untracked_write(app, provenance_session_id)
             return stats, None
         except Exception as exc:
-            if isinstance(exc, EditBaseMismatchError) and not mutation_completed:
-                # Refused inside the rewrite, before a byte was written and after
-                # every gate in front of it: hand back what the span holds, so one
-                # retry against the source text can succeed.
-                return None, edit_base_mismatch_message(exc)
-            if isinstance(exc, OpenFenceEditError) and not mutation_completed:
-                # Refused inside the rewrite before a byte was written (#3633, #3669).
-                refusal = open_fence_delete_refusal if op == "delete" else open_fence_edit_refusal
-                return None, f"Error: {refusal(exc.run)}"
-            if isinstance(exc, NonLfLineBreakError) and not mutation_completed:
-                # Ahead of its base class: a reindex alone cannot clear it (#3713).
-                return None, f"Error: {non_lf_line_break_refusal(exc.separators, exc.line)}"
-            if isinstance(exc, StaleSourceProvenanceError) and not mutation_completed:
-                # No byte was written. In particular, do not reindex here: doing
-                # so could erase the stale row and bless an unrelated replacement.
-                return None, f"Error: {STALE_SOURCE_PROVENANCE_DETAIL}"
-            if isinstance(exc, RewriteRefusedError) and not mutation_completed:
-                # Refused at the rewrite's own read or before its write (#3843, #3985).
-                # Restoring the pre-image would overwrite what another writer put there.
-                return None, f"Error: {exc}"
+            if not mutation_completed and (refusal := _unwritten_refusal(exc, op)) is not None:
+                return None, refusal
             if isinstance(exc, SourceChangedError) and not mutation_completed:
                 # The write refused before putting a byte on disk (#2367), so there
                 # is nothing of ours to undo — and restoring anyway would be the
@@ -1255,6 +1372,25 @@ def _judge_explicit_file(
     return target, cast(TargetScope, inferred_scope), inferred_root
 
 
+#: Why the rest of a batch is not saved when its repository's setup changed.
+_BATCH_STOPPED = (
+    ".memtomem/shared-memory.json changed while the batch was saved, so the repository keeps "
+    "shared memory another way now. Send these items again."
+)
+
+
+@dataclass(slots=True)
+class _BatchItem:
+    """One entry of a batch in a tier of entry files, and what became of it (ADR-0051)."""
+
+    #: The entry's file, from the moment the entry may be in it.
+    file: Path | None = None
+    #: The file holds the entry and the index has it.
+    confirmed: bool = False
+    #: The tier stopped keeping entry files: the rest of the batch has no place to go.
+    stop: bool = False
+
+
 async def _mem_add_core(
     content: str,
     title: str | None,
@@ -1277,6 +1413,7 @@ async def _mem_add_core(
     before_append: Callable[[], Awaitable[None]] | None = None,
     on_appended: Callable[[str], None] | None = None,
     ledger_tool: str = "mem_add",
+    batch_item: _BatchItem | None = None,
 ) -> tuple[str, "IndexingStats | None"]:
     """Core logic for ``mem_add`` — also usable from internal callers that
     need the ``IndexingStats`` (e.g. ``mem_consolidate_apply`` linking new
@@ -1345,6 +1482,13 @@ async def _mem_add_core(
     The ledger is keyed by ``(tool, key)``, so a caller whose keys must not
     replay, or be replayed by, an ordinary ``mem_add`` key names its own.
 
+    ``batch_item`` says this is one entry of a ``mem_batch_add`` (ADR-0051): the
+    caller recorded the consent for all of them, the answer has no advice after it,
+    and a tier that keeps no entry files any more refuses it.
+
+    In a tier of entry files a key is completed only when the entry was confirmed
+    (``shared_entry.entry_confirmed``), and freed only when its file is certainly not there.
+
     Returns:
         Tuple of ``(user_facing_message, stats)``. ``stats`` is ``None``
         for early error returns (empty content, oversized content,
@@ -1361,10 +1505,8 @@ async def _mem_add_core(
     if len(content) > MAX_CONTENT_LENGTH:
         return ("Error: content too large (max 100,000 characters).", None)
 
-    from datetime import datetime, timezone
-
     from memtomem import privacy
-    from memtomem.tools.memory_writer import append_entry
+    from memtomem.tools.memory_writer import _split_leading_h2, append_entry
 
     app = await _get_app_initialized(ctx)
 
@@ -1408,7 +1550,6 @@ async def _mem_add_core(
     # disagrees with the pre-lock guess (issue #2005). An explicit ``file=``
     # leaves it ``None`` — that target is the caller's choice, not ours.
     day_base: Path | None = None
-    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if file:
         judged_file = _judge_explicit_file(app, file, scope, project_root_override)
         if isinstance(judged_file, str):
@@ -1439,7 +1580,7 @@ async def _mem_add_core(
     # reached us through — this helper also backs ``mem_consolidate_apply``,
     # whose consent belongs to that tool, not to ``mem_add``. Gate A runs
     # next and can still refuse: the line records the consent, not the write.
-    if effective_scope == "project_shared":
+    if effective_scope == "project_shared" and batch_item is None:
         privacy.emit_project_shared_confirmation(
             surface=confirmation_surface,
             mechanism="param",
@@ -1448,6 +1589,24 @@ async def _mem_add_core(
                 "scope_inferred_from_path": effective_scope != scope,
             },
         )
+
+    # ADR-0051: a repository that keeps one file per write also names each
+    # entry's author, in a tag the guard below has to read.
+    try:
+        layout = await _write_layout(
+            app,
+            scope=effective_scope,
+            project_root=project_root_override,
+            named=target,
+        )
+        if batch_item is not None and not layout.entry_files:
+            raise MemoryScopeError(_BATCH_STOPPED)
+    except MemoryScopeError as exc:
+        if batch_item is not None:
+            batch_item.stop = True
+        return await refused(f"Error: {exc}")
+    author_notice = layout.notice(tags)
+    tags = layout.tagged(tags)
 
     # Gate A (chokepoint). enforce_write_guard hard-refuses
     # ``force_unsafe=True`` when scope=='project_shared'.
@@ -1481,10 +1640,13 @@ async def _mem_add_core(
     fence = entry_open_fence(content, title, tags)
     if fence is not None:
         return await refused(f"Error: {open_fence_refusal(fence)}")
+    retired = layout.refusal(content, title, tags)
+    if retired is not None:
+        return await refused(f"Error: {retired}")
 
     guard = privacy.enforce_write_guard(
         entry_guard_text(content, title, tags),
-        surface="mem_add",
+        surface="mem_add" if batch_item is None else "mem_batch_add",
         force_unsafe=force_unsafe,
         scope=effective_scope,
         audit_context={
@@ -1517,7 +1679,6 @@ async def _mem_add_core(
         # CLI/MCP divergence flagged in PR-D review.
         from memtomem.errors import ConfigError
         from memtomem.memory_scope import (
-            day_file_name,
             is_project_tier_registered,
             project_tier_registration_error,
             require_user_base,
@@ -1553,9 +1714,8 @@ async def _mem_add_core(
                 return await refused(
                     f"Error: {project_tier_registration_error(base, effective_scope)}"
                 )
-        if file_name is not None:
-            name = file_name
-        else:
+        name = file_name
+        if name is None:
             # Issue #2005: a day file is shared by every write of the day, and
             # ``index_file`` stamps one namespace across the whole file — so two
             # namespaces in one day file lose one of them as soon as chunk
@@ -1563,18 +1723,19 @@ async def _mem_add_core(
             # The namespace here is only a *guess* (the authoritative one is
             # resolved inside the lock, #1991); the lock block re-targets if the
             # guess turns out wrong.
+            # A repository on entry files (ADR-0051) shares no file at all.
             day_base = base
             _, candidate_ns = await capture_session_and_namespace(app, namespace)
-            name = day_file_name(
-                candidate_ns, app.config.namespace.default_namespace, date_str=date_str
-            )
         # Judged where it resolves (#2807): a link at the target, or at a
         # component of ``file_name``, would carry the write out of ``base``,
         # past the scope the gates above were run for.
         try:
-            target = resolve_scope_target(
-                base, name, scope=effective_scope, project_memory_dirs=pmdirs
-            )
+            if name is None:
+                target = layout.target(base, candidate_ns, app.config, scope=effective_scope)
+            else:
+                target = resolve_scope_target(
+                    base, name, scope=effective_scope, project_memory_dirs=pmdirs
+                )
         except MemoryScopeError as exc:
             return await refused(f"Error: {exc}")
 
@@ -1649,11 +1810,13 @@ async def _mem_add_core(
                                 app,
                                 target=target,
                                 day_base=day_base,
-                                date_str=date_str,
+                                layout=layout,
                                 effective_ns=effective_ns,
-                                scope=effective_scope,
                             )
+                            layout.recheck(target)
                         except MemoryScopeError as exc:
+                            if batch_item is not None:
+                                batch_item.stop = True
                             return await refused(f"Error: {exc}")
                         if retarget is not None:
                             target = retarget
@@ -1690,11 +1853,10 @@ async def _mem_add_core(
                         )
                         if refusal is not None:
                             return await refused(refusal, effect_reported=True)
-                        if new_file_only and judged.existed:
-                            return await refused(
-                                f"Error: {target} already exists; nothing was written. "
-                                "Retry to write to a new file."
-                            )
+                        if judged.existed and (
+                            new_file_only or (day_base is not None and layout.entry_files)
+                        ):
+                            return await refused(f"Error: {entry_file_exists_refusal(target)}")
                         # A file the preflight read already past the size the indexer
                         # reads would take an entry it never indexes (#3916). Ahead of
                         # the claim, like the refusals above; the append's own open
@@ -1744,11 +1906,29 @@ async def _mem_add_core(
                             if idempotency_key is not None:
                                 await _release_idempotency_claim(app, ledger_tool, idempotency_key)
                             return (f"Error: {exc}", None)
-                        except Exception:
+                        except Exception as exc:
+                            from memtomem.shared_entry import certainly_absent
+
+                            if layout.entry_files and not await asyncio.to_thread(
+                                certainly_absent, target
+                            ):
+                                # Written in part, or whole and failed at the close. The
+                                # claim stays: a retry could save the entry twice.
+                                appended_durable = True
+                                if batch_item is not None:
+                                    batch_item.file = target
+                                raise IndexingError(
+                                    f"writing {target} failed ({exc}), and it may hold the entry "
+                                    "or a part of it. Look at the file. If the entry is whole, "
+                                    "run `mm index` on it; if not, delete the file and save the "
+                                    "entry again, with another idempotency_key if you used one."
+                                ) from exc
                             if idempotency_key is not None:
                                 await _release_idempotency_claim(app, ledger_tool, idempotency_key)
                             raise
                         appended_durable = True
+                        if batch_item is not None:
+                            batch_item.file = target
                         if on_appended is not None:
                             on_appended(appended.text)
                         if cancelled is not None:
@@ -1793,6 +1973,17 @@ async def _mem_add_core(
                             exc.mutation_outcome = "appended"
                             raise
                         await _flag_imprecise_write(app, provenance_session_id, stats)
+                        if layout.entry_files:
+                            from memtomem.shared_entry import entry_confirmed, unconfirmed_entry
+
+                            if not await entry_confirmed(
+                                app.storage, appended.source, appended.text, stats
+                            ):
+                                # Raised, not returned beside its stats: every caller takes
+                                # those for a save. The claim stays pending, as above.
+                                raise IndexingError(unconfirmed_entry(target, stats))
+                            if batch_item is not None:
+                                batch_item.confirmed = True
                         display_ns = await _written_namespace_label(
                             app, target, effective_ns, stats
                         )
@@ -1816,6 +2007,8 @@ async def _mem_add_core(
                             fence_note := preexisting_open_fence_notice(judged, appended)
                         ):
                             result += f"\n- {fence_note}"
+                        if author_notice is not None:
+                            result += f"\n- {author_notice}"
                         # Fill in the won claim with the base result, under the lock. Only
                         # the deterministic base message is stored — the advisory tails
                         # below are non-deterministic and original-only. A complete failure
@@ -1862,6 +2055,9 @@ async def _mem_add_core(
                 app.search_pipeline.invalidate_cache()
             raise
 
+    if batch_item is not None:
+        return (result, stats)
+
     # Semantic duplicate check: warn if very similar content already exists
     try:
         if len(content) > 20:
@@ -1894,11 +2090,20 @@ async def _mem_add_core(
                 project_context_root=effective_project_root or _resolve_project_context_root(app),
                 as_of_unix=int(time.time()),
             )
-            dupes = [n for n in similar if n.score >= _DUPLICATE_DENSE_MIN]
+            # Compare only neighbours that passed the same visibility and self filters.
+            body = content.strip()
+            if body.startswith("## "):
+                _, body = _split_leading_h2(body)
+            dupes = []
+            for n in similar:
+                if n.score >= _DUPLICATE_DENSE_MIN or await _is_repost(app.storage, n.chunk, body):
+                    dupes.append(n)
+                    if len(dupes) == 3:
+                        break
             if dupes:
                 result += "\n\n⚠ Similar memories found:"
-                for d in dupes[:3]:
-                    preview = d.chunk.content[:80].replace("\n", " ")
+                for d in dupes:
+                    preview = chunk_preview(d.chunk.content, 80)
                     result += f"\n  - (dense {d.score:.2f}) {preview}..."
     except Exception:
         logger.warning("Duplicate check after mem_add failed", exc_info=True)
@@ -1998,8 +2203,8 @@ async def mem_add(
         idempotency_key: Optional key (max 256 chars) making this write
                          idempotent for 24h — a retry with the same key
                          returns the original result and writes nothing.
-                         Only successful writes are recorded, so a failed
-                         call may be retried with the same key. Without a
+                         A failed call may be retried with it, unless the
+                         answer says the entry may be on disk. Without a
                          key, semantics are at-least-once.
         allow_namespace_mix: Append even if ``file`` holds another
                              namespace (refused by default).
@@ -2061,6 +2266,10 @@ async def mem_edit(
     hash. Edit that text and send it back with ``base_hash``: it then
     replaces the source text verbatim.
 
+    Where a repository keeps one file per shared memory, the edited memory
+    goes to a new file with its creation time and author kept, and the old
+    file keeps one line.
+
     Editing an agent consolidation summary keeps its originals covered: the
     re-index moves their ``consolidated_into`` edges to the summary's new
     chunk, when the summary is the only chunk of its own file.
@@ -2103,7 +2312,13 @@ async def mem_edit(
         return "Error: base_hash must be the 64-character hex hash an edit_base_mismatch returned."
 
     from memtomem import privacy
-    from memtomem.tools.memory_writer import IndexedBase, SourceBase, replace_chunk_body
+    from memtomem.tools.entry_replacement import entry_replacement
+    from memtomem.tools.memory_writer import (
+        IndexedBase,
+        SourceBase,
+        chunk_body_edit,
+        replace_chunk_body,
+    )
 
     app = await _get_app_initialized(ctx)
     mismatch_msg = _check_embedding_mismatch(app)
@@ -2204,6 +2419,27 @@ async def mem_edit(
         # ``replace_chunk_body`` accepts only where that content is the span's
         # body (heading + blockquote header kept; ``## `` overrides them). A
         # projection is refused with the source text and hash to edit instead.
+        edit_base = SourceBase(base_hash) if base_hash is not None else IndexedBase(chunk.content)
+        # An entry file in a repository that opted in is replaced, not rewritten
+        # (ADR-0051), so that two branches that change it still merge.
+        try:
+            replacement = await asyncio.to_thread(
+                entry_replacement,
+                app.index_engine,
+                chunk,
+                chunk_body_edit(
+                    meta.source_file,
+                    meta.start_line,
+                    meta.end_line,
+                    new_content,
+                    base=edit_base,
+                    expected_source_span_hash=meta.source_span_hash,
+                ),
+                storage=app.storage,
+                project_memory_dirs=app.config.indexing.project_memory_dirs,
+            )
+        except MemoryScopeError as exc:
+            return f"Error: {exc}"
         stats, mutate_err = await _mutate_file_and_reindex(
             app,
             meta.source_file,
@@ -2217,17 +2453,25 @@ async def mem_edit(
                 meta.start_line,
                 meta.end_line,
                 new_content,
-                base=SourceBase(base_hash) if base_hash is not None else IndexedBase(chunk.content),
+                base=edit_base,
                 expected_source_span_hash=meta.source_span_hash,
                 expected_identity=pre.identity,
             ),
             force_unsafe=guard.decision == "bypassed",
             op="edit",
             stored=meta,
+            replacement=replacement,
         )
         if mutate_err:
             return mutate_err
         assert stats is not None
+        if replacement is not None and replacement.stats is not None:
+            return (
+                f"Memory updated in {replacement.created}\n"
+                f"- Replaces {meta.source_file}, which stays in the repository as one line "
+                "so that other changes to it merge\n"
+                f"- Re-indexed: {replacement.stats.indexed_chunks} chunks"
+            ) + _rewrite_notices("edit", stats, meta.source_file)
 
         return (
             f"Memory updated in {meta.source_file}\n"
@@ -2385,7 +2629,8 @@ async def _delete_chunk(
     combine with ``precheck``, whose checks are about the file the rewrite
     would change.
     """
-    from memtomem.tools.memory_writer import remove_lines
+    from memtomem.tools.entry_replacement import entry_replacement
+    from memtomem.tools.memory_writer import line_removal_edit, remove_lines
 
     assert precheck is None or not index_only_if_missing
     # Serialize the read → rewrite → re-index → rollback span on the
@@ -2424,6 +2669,25 @@ async def _delete_chunk(
         refusal = _gate_b_refusal(meta, chunk_id, confirm_project_shared, surface=surface)
         if refusal is not None:
             return refusal
+        try:
+            # An entry file in a repository that opted in is retired, and a part
+            # of one is not deleted (ADR-0051).
+            replacement = await asyncio.to_thread(
+                entry_replacement,
+                app.index_engine,
+                chunk,
+                line_removal_edit(
+                    meta.source_file,
+                    meta.start_line,
+                    meta.end_line,
+                    expected_source_span_hash=meta.source_span_hash,
+                ),
+                storage=app.storage,
+                project_memory_dirs=app.config.indexing.project_memory_dirs,
+                deletes=True,
+            )
+        except MemoryScopeError as exc:
+            return f"Error: {exc}"
         postcheck = await precheck(chunk) if precheck is not None else None
         if isinstance(postcheck, str):
             return postcheck
@@ -2444,10 +2708,16 @@ async def _delete_chunk(
             op="delete",
             stored=meta,
             postcheck=postcheck,
+            replacement=replacement,
         )
         if mutate_err:
             return mutate_err
         assert stats is not None
+        if replacement is not None:
+            return (
+                f"Memory deleted from {meta.source_file}\n"
+                "- The file stays in the repository as one line so that other changes to it merge"
+            ) + _rewrite_notices("delete", stats, meta.source_file)
         return (
             f"Memory deleted from {meta.source_file}\n"
             f"- Lines {meta.start_line}-{meta.end_line} removed\n"
@@ -2471,6 +2741,8 @@ async def mem_delete(
     the markdown file and the file is re-indexed. If that file is missing
     from disk, the chunk is removed from the index instead, as the Web UI's
     chunk delete does; the source is not written.
+    Where a repository keeps one file per shared memory, a memory is deleted
+    only whole: one part of a longer one is refused, and the answer says how.
     When source_file is given, all chunks from that file are removed from the
     index (the file itself is NOT deleted).
     When namespace is given, all chunks in that namespace are removed from the index.
@@ -2678,6 +2950,193 @@ async def mem_delete(
     return "Provide chunk_id, source_file, or namespace."
 
 
+#: Apart from the whole-batch records of ``mem_batch_add``, whose keys callers choose.
+_BATCH_ITEM_LEDGER = "mem_batch_add:item"
+
+
+async def _batch_destination(
+    app: AppContext, scope: TargetScope, file: str | None
+) -> tuple[tuple[Path, TargetScope, Path | None] | str | None, WriteLayout | None, str]:
+    """Where a batch goes and how the tier there keeps memory, decided once for the call.
+
+    ``(what file= names, or its refusal; the layout; why it has none)``. Asked
+    before the ledger: only a tier of day files answers a whole batch from it.
+    """
+    judged = _judge_explicit_file(app, file, scope) if file else None
+    if isinstance(judged, str):
+        return judged, None, judged
+    target, effective_scope = (judged[0], judged[1]) if judged else (None, scope)
+    try:
+        layout = await _write_layout(app, scope=effective_scope, project_root=None, named=target)
+    except MemoryScopeError as exc:
+        return judged, None, f"Error: {exc}"
+    return judged, layout, ""
+
+
+def _entry_parts(entry: dict) -> tuple[str | None, str, list[str] | None]:
+    """``(title, value, tags)`` of one ``mem_batch_add`` entry, as the caller gave them."""
+    title = entry.get("key") or entry.get("title", "")
+    return title or None, entry.get("value") or entry.get("content", ""), entry.get("tags")
+
+
+def _batch_item_key(
+    project_root: Path | None, key: str, namespace: str | None, at: int, item: tuple
+) -> str:
+    """The ledger key of one entry of a keyed batch: the caller's key, its place and content.
+
+    Another batch under the same key shares no entry's key, unless it has the same
+    entry at the same place. The project is part of it as well, as for a decision
+    record. A digest, because the caller's key may be as long as a key can be.
+    """
+    parts = [key, str(project_root), namespace, at, item]
+    text = json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+_INTERRUPTED_ITEM = (
+    "an earlier call with this key began to save this item and did not report the end. It is still "
+    "running, or it stopped, so the item may be on disk without being indexed. It is not written "
+    "again while the key is held (24h). Run `mm index` on the shared memories and search for it "
+    "before you send it with a new key"
+)
+
+
+def _batch_saved_line(at: int, message: str, namespaces: dict[str, None], *, replay: bool) -> str:
+    """The ``Saved:`` line of an item from ``_mem_add_core``'s answer; notes its namespace."""
+    head, label = message.splitlines()[:2]
+    namespaces[label] = None
+    path = head.removeprefix("Memory added to ")
+    return f"[{at}] {path}" + (" (by an earlier call with this key)" * replay)
+
+
+async def _batch_add_entry_files(
+    app: AppContext,
+    entries: list[dict],
+    *,
+    project_root: Path | None,
+    namespace: str | None,
+    idempotency_key: str | None,
+    author_notice: str | None,
+    ctx: CtxType,
+) -> str:
+    """``mem_batch_add`` where each entry has a file of its own (ADR-0051).
+
+    Every entry is one :func:`_mem_add_core`, with that function's checks under
+    its own lock and its own ledger key. Nothing is undone: the answer says what
+    happened to each entry, and one that is not confirmed is not among the saved.
+    The project and the layout are the batch's: when the marker goes or changes
+    meanwhile, the rest is not saved.
+    """
+    saved: list[str] = []
+    uncertain: list[str] = []
+    # By cause: a repository that takes no write refuses every entry for the same one.
+    unsaved: dict[str, list[int]] = {}
+    namespaces: dict[str, None] = {}
+    replays = chunks = skipped = 0
+    item = _BatchItem()
+    # Items not tried once the setup changed, and why. The item that met the change
+    # can itself be saved or uncertain, by another call with its key.
+    stopped: list[int] = []
+    stop_cause = _BATCH_STOPPED
+
+    for at, entry in enumerate(entries):
+        title, value, tags = _entry_parts(entry)
+        if not value:
+            skipped += 1
+            continue
+        key = None
+        if idempotency_key is not None:
+            key = _batch_item_key(
+                project_root, idempotency_key, namespace, at, (title, value, tags)
+            )
+        if item.stop:
+            # Nothing more is written. An earlier call can have saved this one.
+            state, stored = "absent", None
+            if key is not None:
+                state, stored = await app.storage.idempotency_peek(_BATCH_ITEM_LEDGER, key)
+            if stored is not None:
+                replays += 1
+                saved.append(_batch_saved_line(at, stored, namespaces, replay=True))
+            elif state == "absent":
+                stopped.append(at)
+            else:
+                uncertain.append(f"[{at}] {_INTERRUPTED_ITEM}")
+            continue
+        item = _BatchItem()
+        try:
+            message, stats = await _mem_add_core(
+                content=value,
+                title=title,
+                tags=tags,
+                file=None,
+                namespace=namespace,
+                template=None,
+                ctx=ctx,
+                scope="project_shared",
+                confirm_project_shared=True,
+                project_root_override=project_root,
+                idempotency_key=key,
+                ledger_tool=_BATCH_ITEM_LEDGER,
+                event_type="batch_add",
+                batch_item=item,
+            )
+        except Exception as exc:
+            logger.error("mem_batch_add item %d failed", at, exc_info=True)
+            message, stats = public_error_reply(exc), None
+        if item.file is not None and not item.confirmed:
+            uncertain.append(f"[{at}] {item.file} ({message.removeprefix('Error: ')})")
+        elif stats is not None or message.endswith(_REPLAY_MARKER):
+            replay = stats is None
+            replays += replay
+            chunks += stats.indexed_chunks if stats else 0
+            saved.append(_batch_saved_line(at, message, namespaces, replay=replay))
+        elif key is not None and _idempotency_in_progress_error(key) in message:
+            uncertain.append(f"[{at}] {_INTERRUPTED_ITEM}")
+        else:
+            cause = message.removeprefix("Error: ")
+            unsaved.setdefault(cause, []).append(at)
+            if item.stop:
+                stop_cause = cause
+    if stopped:
+        unsaved.setdefault(stop_cause, []).extend(stopped)
+
+    total = len(entries) - skipped
+    if unsaved or uncertain:
+        result = (
+            f"Error: {total - len(saved)} of {total} items were not confirmed as saved; "
+            f"{len(saved)} were. Nothing was undone."
+        )
+    else:
+        result = f"Batch add complete ({len(entries)} entries)"
+    result += "".join(f"\n{label}" for label in namespaces)
+    result += f"\n- Chunks indexed: {chunks}"
+    if skipped:
+        result += f"\n- Skipped: {skipped} entries (empty content)"
+    result += "".join(f"\n- Saved: {line}" for line in saved)
+    result += "".join(f"\n- Not confirmed: {line}" for line in uncertain)
+    if uncertain:
+        result += (
+            "\n- Look at a file that is not confirmed before you send its item again. If the entry "
+            "is whole, run `mm index` on the file."
+        )
+    result += "".join(f"\n- Not saved: {at}: {cause}" for cause, at in unsaved.items())
+    if unsaved:
+        result += (
+            "\n- Send only the items that were not saved, not the whole batch."
+            if idempotency_key is None
+            else "\n- The repository's setup for shared memory changed meanwhile, and this key belongs "
+            "to the earlier one. Send only the items that were not saved, with a new idempotency_key."
+            if item.stop
+            else "\n- With the same idempotency_key the whole batch can be sent again: no item is "
+            "written twice."
+        )
+    if author_notice is not None and (saved or uncertain):
+        result += f"\n- {author_notice}"
+    if replays and replays == total:
+        result += _REPLAY_MARKER
+    return result
+
+
 @mcp.tool()
 @tool_handler
 @register("crud")
@@ -2696,7 +3155,9 @@ async def mem_batch_add(
 
     Each entry dict should have "key" (title) and "value" (content), and
     optionally "tags" (list[str]).  All entries are appended to the same file
-    and indexed once.
+    and indexed once, all or none. In a repository that keeps one file per
+    shared memory, ``project_shared`` entries are saved one by one, each in its
+    own file: a failure undoes nothing, and the result lists which were saved.
 
     Like ``mem_add``, the default target is per namespace per day, and
     appending into a ``file`` that already holds a different namespace is
@@ -2738,7 +3199,10 @@ async def mem_batch_add(
                          this write idempotent for 24h: a retried call with
                          the same key returns the original result and performs
                          no new write. Only successful writes are recorded — a
-                         failed call may be retried with the same key. Without
+                         failed call may be retried with the same key. Where a
+                         shared memory is a file of its own, this holds for each
+                         item instead: a saved one is not written again, and one
+                         that is not confirmed keeps the key for 24h. Without
                          a key, semantics stay at-least-once (a transport retry
                          may duplicate the entries).
         allow_namespace_mix: When True, append even though ``file`` already
@@ -2755,8 +3219,6 @@ async def mem_batch_add(
         if key_err:
             return key_err
 
-    from datetime import datetime, timezone
-
     from memtomem import privacy
     from memtomem.tools.memory_writer import append_blocks, format_entry_block
 
@@ -2768,7 +3230,12 @@ async def mem_batch_add(
     # Fast-path idempotent replay before the redaction loop so a retry doesn't
     # re-record per-entry privacy outcomes. Authoritative re-check is under the
     # file lock below.
-    if idempotency_key is not None:
+    # Where the tier keeps entry files, or cannot say, the key belongs to the items,
+    # one record each (ADR-0051), and a batch recorded under it from somewhere else
+    # says nothing about them.
+    judged_file, layout, layout_error = await _batch_destination(app, scope, file)
+    entry_files = not isinstance(judged_file, str) and (layout is None or layout.entry_files)
+    if idempotency_key is not None and not entry_files:
         stored = await app.storage.idempotency_get("mem_batch_add", idempotency_key)
         if stored is not None:
             return stored + _REPLAY_MARKER
@@ -2776,7 +3243,11 @@ async def mem_batch_add(
     async def refused(message: str, *, effect_reported: bool = False) -> str:
         # Every refusal from here to the claim answers through this (#3984).
         return await _refusal_unless_key_held(
-            app, "mem_batch_add", idempotency_key, message, effect_reported=effect_reported
+            app,
+            "mem_batch_add",
+            None if entry_files else idempotency_key,
+            message,
+            effect_reported=effect_reported,
         )
 
     mdirs = app.config.indexing.memory_dirs
@@ -2794,11 +3265,9 @@ async def mem_batch_add(
     target: Path | None = None
     # Day-file base for the issue #2005 re-target, like ``_mem_add_core``.
     day_base: Path | None = None
-    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if file:
-        judged_file = _judge_explicit_file(app, file, scope)
-        if isinstance(judged_file, str):
-            return await refused(judged_file)
+    if isinstance(judged_file, str):
+        return await refused(judged_file)
+    if judged_file is not None:
         target, effective_scope, _ = judged_file
     else:
         effective_scope = scope
@@ -2842,10 +3311,15 @@ async def mem_batch_add(
     # rejected batch).
     from memtomem.tools.memory_writer import entry_guard_text, entry_open_fence
 
+    # As in ``_mem_add_core`` (ADR-0051): one author for the batch, in each entry.
+    if layout is None:
+        return await refused(layout_error)
+    author_notice = layout.notice(*[entry.get("tags") for entry in entries])
+
     def _entry_fields(entry: dict) -> tuple[str | None, str, list[str] | None]:
         """``(title, value, tags)`` as the block is written; the guard reads the same."""
-        key = entry.get("key") or entry.get("title", "")
-        return key or None, entry.get("value") or entry.get("content", ""), entry.get("tags")
+        title, value, tags = _entry_parts(entry)
+        return title, value, layout.tagged(tags)
 
     # A block that leaves a fence open would make every block after it, and every
     # later entry in the file, code inside it (#3618). The whole batch is refused,
@@ -2861,6 +3335,15 @@ async def mem_batch_add(
             "entry written to the file after them would be indexed inside that fence. "
             "Whole batch rejected; close the fences and retry."
         )
+
+    unusable: dict[str, list[int]] = {}
+    for idx, entry in enumerate(entries):
+        entry_title, value, entry_tags = _entry_fields(entry)
+        if value and (reason := layout.refusal(value, entry_title, entry_tags)) is not None:
+            unusable.setdefault(reason, []).append(idx)
+    if unusable:
+        why = " ".join(f"items at indices {at}: {reason}" for reason, at in unusable.items())
+        return await refused(f"Error: {why}")
 
     decisions: list[tuple[int, str, int]] = []  # (idx, decision, hit_count)
     for idx, entry in enumerate(entries):
@@ -2907,6 +3390,18 @@ async def mem_batch_add(
             "force_unsafe=True to bypass (audit-logged)."
         )
 
+    if layout.entry_files:
+        # One entry per file (ADR-0051), each with its own guard outcome.
+        return await _batch_add_entry_files(
+            app,
+            entries,
+            project_root=layout.project_root,
+            namespace=namespace,
+            idempotency_key=idempotency_key,
+            author_notice=author_notice,
+            ctx=ctx,
+        )
+
     # Batch will commit — record per-entry outcomes and emit bypass
     # audits for any force-unsafe hits.
     for idx, decision, hit_count in decisions:
@@ -2934,12 +3429,10 @@ async def mem_batch_add(
         # the user-tier path.
         from memtomem.errors import ConfigError
         from memtomem.memory_scope import (
-            day_file_name,
             is_project_tier_registered,
             project_tier_registration_error,
             require_user_base,
             resolve_project_tier_write_dir,
-            resolve_scope_target,
         )
         from memtomem.server.tools.search import _resolve_project_context_root
 
@@ -2971,14 +3464,7 @@ async def mem_batch_add(
         _, candidate_ns = await capture_session_and_namespace(app, namespace)
         # Judged where it resolves, as in ``_mem_add_core`` (#2807).
         try:
-            target = resolve_scope_target(
-                base,
-                day_file_name(
-                    candidate_ns, app.config.namespace.default_namespace, date_str=date_str
-                ),
-                scope=effective_scope,
-                project_memory_dirs=pmdirs,
-            )
+            target = layout.target(base, candidate_ns, app.config, scope=effective_scope)
         except MemoryScopeError as exc:
             return await refused(f"Error: {exc}")
 
@@ -3063,10 +3549,10 @@ async def mem_batch_add(
                                 app,
                                 target=target,
                                 day_base=day_base,
-                                date_str=date_str,
+                                layout=layout,
                                 effective_ns=effective_ns,
-                                scope=effective_scope,
                             )
+                            layout.recheck(target)
                         except MemoryScopeError as exc:
                             return await refused(f"Error: {exc}")
                         if retarget is not None:
@@ -3280,8 +3766,6 @@ async def mem_add_redaction_stats(
     or attempted writes that reached the guard, not the total number
     of entries inspected.
     """
-    import json
-
     from memtomem import privacy
 
     return json.dumps(privacy.snapshot(), indent=2)

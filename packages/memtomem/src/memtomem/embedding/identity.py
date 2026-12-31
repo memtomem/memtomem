@@ -77,8 +77,35 @@ def identity_config_fix(provider: str | None, model: str | None) -> str | None:
     return f"set {key} in your configuration, then restart any running MCP server and `mm web`"
 
 
+#: What to do when the store's embedding stamp is no longer the one this process
+#: read (``changed_while_open``). A clause, so each caller keeps its own frame
+#: ("To fix it, …."). It names no reset command: this process still holds the
+#: settings it started with, and applying them would drop every vector built
+#: under the stamp the store has now (#4444). It does not say who changed the
+#: stamp either; the check only establishes that it differs.
+STALE_PROCESS_FIX = (
+    "restart this process after checking its configuration against the stored embedding "
+    "settings, which changed while it was running; a reset from this process could delete "
+    "existing vectors"
+)
+
+
 def embedding_mismatch_config_fix(mismatch: Mapping[str, Any]) -> str | None:
-    """:func:`identity_config_fix` for a storage backend's ``embedding_mismatch``."""
+    """What to do instead of a reset, or ``None`` when a reset is the remedy.
+
+    For a storage backend's ``embedding_mismatch``: :data:`STALE_PROCESS_FIX`
+    when the stamp changed while this process was running, else the config files
+    that could not be used, because a reset is refused until they are fixed
+    (#4458), else :func:`identity_config_fix` for the configured identity.
+    """
+    if mismatch.get("changed_while_open"):
+        return STALE_PROCESS_FIX
+    rejected = mismatch.get("rejected_config")
+    if rejected:
+        return (
+            f"fix each config file that could not be used ({', '.join(rejected)}; "
+            "`mm config show` gives the reason), then restart any running MCP server and `mm web`"
+        )
     configured = mismatch["configured"]
     return identity_config_fix(configured.get("provider"), configured.get("model"))
 
@@ -162,6 +189,19 @@ class EmbeddingIdentity:
     model: str
     dimension: int
     policy_fingerprint: str
+
+    @property
+    def artifact_digest(self) -> str | None:
+        """The quantized artifact's manifest hash, or None when the policy names none.
+
+        ``embedding_policy_fingerprint`` ends a quantized policy with
+        ``:{variant}:{manifest sha256}``.
+        """
+        from memtomem.embedding.profiles import CPU_VARIANTS
+
+        parts = self.policy_fingerprint.split(":")
+        quantized = parts[0] == "onnx" and len(parts) >= 2 and parts[-2] in CPU_VARIANTS[1:]
+        return parts[-1] if quantized else None
 
     @classmethod
     def from_config(cls, config: EmbeddingConfig) -> EmbeddingIdentity:

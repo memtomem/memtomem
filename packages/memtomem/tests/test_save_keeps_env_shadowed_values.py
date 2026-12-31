@@ -160,10 +160,11 @@ def test_a_named_edit_to_the_variables_value_still_removes_the_entry(
     assert _disk(path) == {"indexing": MIGRATED}
 
 
-def test_a_redundant_value_no_variable_sets_is_still_removed(
-    path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("named", [False, True])
+def test_only_an_unnamed_save_removes_a_redundant_neighbour(
+    path: Path, monkeypatch: pytest.MonkeyPatch, named: bool
 ) -> None:
-    """The variable protects only the field it sets, not its neighbours."""
+    """The variable protects only the field it sets; a named save changes only its field."""
     default = Mem2MemConfig().search.bm25_candidates
     path.write_text(
         json.dumps({"search": {"rrf_k": 77, "bm25_candidates": default}, "indexing": MIGRATED}),
@@ -172,9 +173,10 @@ def test_a_redundant_value_no_variable_sets_is_still_removed(
     monkeypatch.setenv("MEMTOMEM_SEARCH__RRF_K", "99")
     config = _load()
     config.search.default_top_k = 44
-    save_config_overrides(config, changed={"search.default_top_k"})
+    save_config_overrides(config, changed={"search.default_top_k"} if named else None)
 
-    assert _disk(path)["search"] == {"rrf_k": 77, "default_top_k": 44}
+    kept = {"bm25_candidates": default} if named else {}
+    assert _disk(path)["search"] == {"rrf_k": 77, "default_top_k": 44, **kept}
 
 
 def test_a_hidden_value_can_conflict_with_a_later_edit(

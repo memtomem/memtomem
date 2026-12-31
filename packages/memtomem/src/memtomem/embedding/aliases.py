@@ -36,6 +36,9 @@ ONNX_EMBEDDER_MODELS: dict[str, tuple[str, int, int]] = {
     "bge-m3": ("BAAI/bge-m3", 1024, 2300),
     # Loaded by ``embedding/embeddinggemma.py``, not from the FastEmbed catalog.
     "embeddinggemma-2": ("onnx-community/embeddinggemma-2-ONNX", 768, 1120),
+    # memtomem's own model, loaded by ``embedding/memtomem_small.py``, which knows its
+    # repository. Its name is its id.
+    "memtomem-embed-small": ("memtomem-embed-small", 384, 48),
 }
 
 

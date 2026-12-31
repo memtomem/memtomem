@@ -8,7 +8,7 @@ import os
 import pathlib
 import re
 import stat
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,9 +24,13 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
-from memtomem._file_access import inaccessible_path_message, stat_if_present
+from memtomem._file_access import (
+    expand_setting_path,
+    inaccessible_path_message,
+    stat_if_present,
+)
 from memtomem.chunking.code_languages import (
     DEFAULT_SUPPORTED_EXTENSIONS,
     NEVER_INDEX_EXTENSIONS,
@@ -39,6 +43,7 @@ from memtomem.constants import (
     validate_writable_namespace,
 )
 from memtomem._runtime_paths import scrub_text
+from memtomem.secret_masking import refuse_masked
 
 # Process-wide dedupe set for drop+warn messages on reserved internal extensions.
 _WARNED_DROPPED_EXTENSIONS: set[frozenset[str]] = set()
@@ -163,6 +168,12 @@ class EmbeddingConfig(ConfigModel):
             embeddinggemma2_contract_error,
             is_embeddinggemma2,
         )
+        from memtomem.embedding.memtomem_small import (
+            MEMTOMEM_SMALL_DIMENSION,
+            MEMTOMEM_SMALL_MAX_TOKENS,
+            is_memtomem_small,
+            memtomem_small_contract_error,
+        )
         from memtomem.embedding.profiles import e5_contract_error, is_bge_m3, is_e5
 
         auto_selected = self.provider.lower() == "onnx" and not self.model
@@ -191,8 +202,24 @@ class EmbeddingConfig(ConfigModel):
             error = embeddinggemma2_contract_error(self.model, self.dimension, self.onnx_variant)
             if error:
                 raise ValueError(error)
-        if self.onnx_variant == "fp32" and self.onnx_artifact_path:
-            raise ValueError("onnx_artifact_path is only used for explicit quantized variants")
+        small = self.provider.lower() == "onnx" and is_memtomem_small(self.model)
+        if small:
+            for key, value in {
+                "dimension": MEMTOMEM_SMALL_DIMENSION,
+                "max_sequence_tokens": MEMTOMEM_SMALL_MAX_TOKENS,
+            }.items():
+                if key not in self.model_fields_set:
+                    object.__setattr__(self, key, value)
+            error = memtomem_small_contract_error(
+                self.model, self.dimension, self.max_sequence_tokens, self.onnx_variant
+            )
+            if error:
+                raise ValueError(error)
+        if self.onnx_variant == "fp32" and self.onnx_artifact_path and not small:
+            raise ValueError(
+                "onnx_artifact_path is only used for explicit quantized variants "
+                "and memtomem-embed-small"
+            )
         if self.onnx_variant != "fp32":
             if self.provider.lower() != "onnx" or not (is_e5(self.model) or is_bge_m3(self.model)):
                 raise ValueError("quantized CPU profiles support ONNX E5-small and BGE-M3 only")
@@ -243,6 +270,7 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
     provider = config.provider.strip().lower() or "none"
     if provider == "onnx":
         from memtomem.embedding.embeddinggemma import embeddinggemma2_policy, is_embeddinggemma2
+        from memtomem.embedding.memtomem_small import is_memtomem_small, memtomem_small_policy
         from memtomem.embedding.profiles import (
             E5_REVISION,
             E5_TOKENIZER_SHA256,
@@ -255,6 +283,8 @@ def embedding_policy_fingerprint(config: EmbeddingConfig) -> str:
             extra = f":e5={E5_REVISION}:tokenizer={E5_TOKENIZER_SHA256}:mean:l2:query-passage:v1"
         elif is_embeddinggemma2(config.model):
             extra = embeddinggemma2_policy()
+        elif is_memtomem_small(config.model):
+            extra = memtomem_small_policy()
         variant = getattr(config, "onnx_variant", "fp32")
         if variant != "fp32":
             extra += f":{variant}:{variant_identity(config.onnx_artifact_path)}"
@@ -277,21 +307,23 @@ def stored_policy_variant_conflict(
     vectors, and a backfill never writes one. Callers check only stores that
     hold vectors; an empty store has nothing to protect.
 
-    EmbeddingGemma 2 is compared whole instead. Every policy written for its
-    vectors names the pinned revision and prompts, so any other policy means
-    the vectors came from somewhere else.
+    EmbeddingGemma 2 and memtomem's own small model are compared whole instead.
+    Every policy written for their vectors names the pinned files and prompts, so
+    any other policy means the vectors came from somewhere else.
     """
     from memtomem.embedding.embeddinggemma import is_embeddinggemma2
+    from memtomem.embedding.memtomem_small import MEMTOMEM_SMALL_MODEL, is_memtomem_small
     from memtomem.embedding.profiles import CPU_VARIANTS, variant_identity
 
     quantized = frozenset(CPU_VARIANTS[1:])
     policy = stored_policy or ""
-    if rebuilt.provider.strip().lower() == "onnx" and is_embeddinggemma2(rebuilt.model):
+    small = is_memtomem_small(rebuilt.model)
+    if rebuilt.provider.strip().lower() == "onnx" and (small or is_embeddinggemma2(rebuilt.model)):
         if policy == embedding_policy_fingerprint(rebuilt):
             return None
         return (
             f"the stored vectors (policy {policy!r}) were not built with this version's "
-            "embeddinggemma-2 files and prompts, so they cannot be reused; configure the model you "
+            f"{MEMTOMEM_SMALL_MODEL if small else 'embeddinggemma-2'} files and prompts, so they cannot be reused; configure the model you "
             "want, run apply_current, which deletes the stored vectors, then "
             "'mm index --force <path>' to re-embed"
         )
@@ -696,22 +728,24 @@ class IndexingConfig(ConfigModel):
         Nesting is rejected in *both* directions: a read-only root inside a
         writable one would be written through the parent, and a writable root
         inside a read-only one would punch a hole in the protected subtree.
-        Comparison goes through :func:`norm_dir_prefix` so ``~`` expansion,
-        symlink aliases, the Unicode-form fold (macOS only) and the
-        trailing-separator rule (so
-        ``/vault`` does not claim ``/vault2``) are the same ones the engine's
-        own predicate uses — a second spelling of this rule would be free to
-        drift from the one that enforces it.
+        Use the indexer's root comparison, including alternate case spellings
+        that the filesystem identifies as the same directory.
         """
-        from memtomem.storage.sqlite_helpers import norm_dir_prefix
+        from memtomem.storage.sqlite_helpers import norm_dir_prefix, root_relative_path
 
         if not self.read_only_memory_dirs:
             return self
+        for field in ("memory_dirs", "project_memory_dirs", "read_only_memory_dirs"):
+            for d in getattr(self, field):
+                expand_setting_path(f"indexing.{field} entry", d)
         writable = [(d, norm_dir_prefix(d)) for d in (*self.memory_dirs, *self.project_memory_dirs)]
         for ro in self.read_only_memory_dirs:
             ro_prefix = norm_dir_prefix(ro)
             for w, w_prefix in writable:
-                if ro_prefix.startswith(w_prefix) or w_prefix.startswith(ro_prefix):
+                if (
+                    root_relative_path(ro_prefix, w_prefix) is not None
+                    or root_relative_path(w_prefix, ro_prefix) is not None
+                ):
                     raise ValueError(
                         f"read_only_memory_dirs entry {ro} overlaps the writable index root "
                         f"{w}. A read-only root must be disjoint from every entry in "
@@ -1358,6 +1392,17 @@ class MaintenanceConfig(ConfigModel):
     experimental_duplicate_brief: bool = False
 
 
+class MemoryConfig(ConfigModel):
+    """Settings for the entries memtomem writes."""
+
+    # Who a write to a repository that keeps one file per entry is tagged as
+    # (``author:<value>``, ADR-0051). Empty, the default, takes ``git config
+    # user.name`` in that repository. Outside ``MUTABLE_FIELDS``: it names the
+    # person whose machine this is, so it is set in ``config.json`` or the
+    # environment, not by a tool call.
+    author: str = ""
+
+
 class SessionTraceConfig(ConfigModel):
     """Configuration for session command execution tracing."""
 
@@ -1448,6 +1493,7 @@ class Mem2MemConfig(BaseSettings):
     context_gateway: ContextGatewayConfig = Field(default_factory=ContextGatewayConfig)
     hooks: HooksConfig = Field(default_factory=HooksConfig)
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     session_trace: SessionTraceConfig = Field(default_factory=SessionTraceConfig)
 
     # Sections the loaders read, rejected and therefore ignored (#2385 item 3).
@@ -1466,6 +1512,11 @@ class Mem2MemConfig(BaseSettings):
     # that loses it rebuilds a config from a dump (``quality/profiles.py``);
     # nothing reads diagnostics off that transient stack.
     _load_diagnostics: list[ConfigLoadDiagnostic] = PrivateAttr(default_factory=list)
+    _override_sets_memory_dirs: bool = PrivateAttr(default=False)
+    # ``memory_dirs`` as a deferred ``auto_discover`` migration left it in memory.
+    _deferred_memory_dirs: tuple[Path, ...] | None = PrivateAttr(default=None)
+    # mtime of the ``config.json`` that this load's ``auto_discover`` migration wrote.
+    _migration_mtime_ns: int | None = PrivateAttr(default=None)
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
@@ -1500,6 +1551,30 @@ class Mem2MemConfig(BaseSettings):
         ``ExplicitMem2MemConfig``.
         """
         return ExplicitMem2MemConfig(**data)
+
+    @classmethod
+    def from_environment(cls, environ: Mapping[str, str]) -> "Mem2MemConfig":
+        """``Mem2MemConfig()`` as it would be built with *environ* as the environment.
+
+        For a caller that asks how a config would load under other variables
+        than the process has. ``os.environ`` is not changed. As with
+        :meth:`without_environment`, this covers the ``MEMTOMEM_*`` settings
+        only, and the instance is an ``ExplicitMem2MemConfig``.
+        """
+        return ExplicitMem2MemConfig(**_MappingEnvSource(cls, environ)())
+
+
+class _MappingEnvSource(EnvSettingsSource):
+    """The environment settings source, reading a given mapping."""
+
+    def __init__(self, settings_cls: type[BaseSettings], environ: Mapping[str, str]) -> None:
+        self._environ = environ
+        super().__init__(settings_cls)
+
+    def _load_env_vars(self) -> Mapping[str, str | None]:
+        # Names are matched in lower case, and a later spelling replaces an
+        # earlier one, as for the process environment.
+        return {name.lower(): value for name, value in self._environ.items()}
 
 
 class ExplicitMem2MemConfig(Mem2MemConfig):
@@ -1568,6 +1643,12 @@ def _validate_supported_extensions_write(value: object) -> None:
     if not normalized:
         raise ValueError("at least one extension is required")
     value[:] = sorted(normalized)
+
+
+def _validate_finite_write(value: object) -> None:
+    """Refuse infinity and NaN, which ``config.json`` cannot hold (#4462)."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("must be a finite number")
 
 
 def _validate_exclude_patterns(value: object) -> None:
@@ -1759,7 +1840,11 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "embedding.onnx_batch_size": {"type": int, "min": 1, "max": 256},
     "embedding.progress_threshold": {"type": int, "min": 0, "max": 100000},
     "decay.enabled": {"type": bool},
-    "decay.half_life_days": {"type": float, "min": 0.1},
+    "decay.half_life_days": {
+        "type": float,
+        "min": 0.1,
+        "write_validator": _validate_finite_write,
+    },
     "mmr.enabled": {"type": bool},
     "mmr.lambda_param": {"type": float, "min": 0.0, "max": 1.0},
     "search.rrf_weights": {
@@ -1787,9 +1872,9 @@ FIELD_CONSTRAINTS: dict[str, dict] = {
     "session_trace.jsonl_enabled": {"type": bool},
     "session_trace.jsonl_path": {"type": str},
     "session_trace.langfuse_enabled": {"type": bool},
-    "session_trace.langfuse_public_key": {"type": str},
-    "session_trace.langfuse_secret_key": {"type": str},
-    "session_trace.langfuse_host": {"type": str},
+    "session_trace.langfuse_public_key": {"type": str, "write_validator": refuse_masked},
+    "session_trace.langfuse_secret_key": {"type": str, "write_validator": refuse_masked},
+    "session_trace.langfuse_host": {"type": str, "write_validator": refuse_masked},
     "session_trace.sampling_rate": {"type": float, "min": 0.0, "max": 1.0},
     "session_trace.payload_mode": {"type": str, "allowed": {"metadata", "redacted", "full"}},
     "session_trace.max_payload_chars": {"type": int, "min": 1},
@@ -2087,7 +2172,7 @@ class EnvBinding:
     whole_section: bool
 
 
-def _decode_section_payload(name: str) -> dict | None:
+def _decode_section_payload(name: str, environ: Mapping[str, str] | None = None) -> dict | None:
     """The JSON object a whole-section env var carries, or ``None``.
 
     ``None`` covers every reading under which the variable supplies no field:
@@ -2102,7 +2187,7 @@ def _decode_section_payload(name: str) -> dict | None:
     """
     import json as _json
 
-    raw = os.environ.get(name)
+    raw = (os.environ if environ is None else environ).get(name)
     if raw is None:
         return None
     try:
@@ -2137,7 +2222,9 @@ def _payload_outranks_delimiter(payload: dict, field_name: str) -> bool:
     return spellings[-1] != field_name
 
 
-def env_binding_owning(section_name: str, field_name: str) -> EnvBinding | None:
+def env_binding_owning(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> EnvBinding | None:
     """The env binding that actually *wins* this key, or ``None``.
 
     This is the single source of truth for "does the environment own this
@@ -2191,12 +2278,17 @@ def env_binding_owning(section_name: str, field_name: str) -> EnvBinding | None:
     entirely, so picking the last name that happens to carry the field would
     name a variable pydantic never read and hold ``config.json`` back for
     nothing.
+
+    *environ* stands in for ``os.environ``, for a load that is given its
+    environment (:meth:`Mem2MemConfig.from_environment`).
     """
-    bindings = env_bindings_for(section_name, field_name)
+    bindings = env_bindings_for(section_name, field_name, environ=environ)
     return bindings[0] if bindings else None
 
 
-def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ...]:
+def env_bindings_for(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> tuple[EnvBinding, ...]:
     """Every *shape* the environment binds this field through, the winner first.
 
     At most two entries, one per shape. A second entry means removing the
@@ -2215,14 +2307,14 @@ def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ..
     section_wanted = f"memtomem_{section_name}".lower()
     field_var: str | None = None
     section_var: str | None = None
-    for name in os.environ:
+    for name in os.environ if environ is None else environ:
         lowered = name.lower()
         if lowered == field_wanted:
             field_var = name
         elif lowered == section_wanted:
             section_var = name
 
-    payload = _decode_section_payload(section_var) if section_var is not None else None
+    payload = _decode_section_payload(section_var, environ) if section_var is not None else None
     section_carries = payload is not None and any(
         isinstance(key, str) and key.lower() == field_name.lower() for key in payload
     )
@@ -2241,7 +2333,45 @@ def env_bindings_for(section_name: str, field_name: str) -> tuple[EnvBinding, ..
     return (delimiter, section)
 
 
-def env_var_owning(section_name: str, field_name: str) -> str | None:
+def environment_without_indexing_fields(
+    environ: Mapping[str, str], fields: Collection[str]
+) -> tuple[dict[str, str], list[str]]:
+    """*environ* with no variable setting one of these ``indexing`` *fields*, and the names of
+    those that did.
+
+    For a load that asks what applies once the variables are unset
+    (:meth:`Mem2MemConfig.from_environment`). A ``MEMTOMEM_INDEXING`` value loses
+    only these fields: its other ones can decide whether a file's ``indexing``
+    section is usable at all. Of several case spellings of that name the last is
+    the one read, so only it can be named.
+    """
+    import json as _json
+
+    section = "memtomem_indexing"
+    field_names = {f"{section}__{field}" for field in fields}
+    bare: dict[str, str] = {}
+    names: list[str] = []
+    section_name: str | None = None
+    for name, value in environ.items():
+        lowered = name.lower()
+        if lowered in field_names:
+            names.append(name)
+            continue
+        if lowered == section:
+            section_name = None
+            payload = _decode_section_payload(name, environ)
+            if payload is not None:
+                kept = {key: item for key, item in payload.items() if key.lower() not in fields}
+                if len(kept) != len(payload):
+                    section_name = name
+                    value = _json.dumps(kept)
+        bare[name] = value
+    return bare, names + ([section_name] if section_name else [])
+
+
+def env_var_owning(
+    section_name: str, field_name: str, *, environ: Mapping[str, str] | None = None
+) -> str | None:
     """The name of the env var that wins this key, or ``None``.
 
     Thin reading of :func:`env_binding_owning` for the callers that only need
@@ -2249,7 +2379,7 @@ def env_var_owning(section_name: str, field_name: str) -> str | None:
     all". Surfaces that *advise* the user go through ``env_binding_owning``
     instead, because the advice depends on which shape supplies the value.
     """
-    binding = env_binding_owning(section_name, field_name)
+    binding = env_binding_owning(section_name, field_name, environ=environ)
     return binding.name if binding is not None else None
 
 
@@ -2382,16 +2512,35 @@ def _rejected_sections(config: object, section: str) -> list[str]:
     lines = []
     for entry in getattr(config, "load_diagnostics", ()):
         if entry.section in (None, section):
-            name = Path(entry.path).name
-            label = f"config.d/{name}" if entry.layer == "config.d" else name
             prefix = "" if entry.section is None else f"[{section}] in "
-            lines.append(scrub_text(f"{prefix}{label}: {entry.error}"))
+            lines.append(scrub_text(f"{prefix}{_config_file_label(entry)}: {entry.error}"))
     return lines
+
+
+def _config_file_label(entry: ConfigLoadDiagnostic) -> str:
+    """The file's name without its directory."""
+    name = Path(entry.path).name
+    return f"config.d/{name}" if entry.layer == "config.d" else name
 
 
 def rejected_embedding_sections(config: object) -> list[str]:
     """One line per file whose embedding settings could not be used."""
     return _rejected_sections(config, "embedding")
+
+
+def rejected_embedding_files(config: object) -> list[str]:
+    """The files :func:`rejected_embedding_sections` lists, by name only.
+
+    For advice that travels further than the diagnostics do: a reason can quote
+    the rejected value, and ``mm config show`` gives it (#4458).
+    """
+    return list(
+        dict.fromkeys(
+            scrub_text(_config_file_label(entry))
+            for entry in getattr(config, "load_diagnostics", ())
+            if entry.section in (None, "embedding")
+        )
+    )
 
 
 def incomplete_embedding_identity_reason(config: object) -> str | None:
@@ -2489,7 +2638,8 @@ def embedding_reset_refusal(config: object, *, after_fix: str) -> str | None:
         return (
             "Embedding reset refused; no vectors were deleted. Part of the config could not be "
             f"used, so the embedding settings in effect may not be yours: {'; '.join(rejected)}. "
-            f"Fix each file named here, then {after_fix}."
+            "Fix each file named here. If that restores the stored settings, restart any "
+            f"running server and do not reset. Otherwise {after_fix}."
         )
     incomplete = incomplete_embedding_identity_reason(config)
     if incomplete is not None:
@@ -2532,6 +2682,9 @@ def _reset_load_diagnostics(config: object, layer: Literal["config.json", "confi
     ``load_config_overrides`` on any given object (verified across all call
     sites), so neither ordering loses a live entry.
     """
+    if layer == "config.json" and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
+        config._deferred_memory_dirs = None
     diagnostics = getattr(config, "_load_diagnostics", None)
     if diagnostics is None:
         return
@@ -2586,6 +2739,8 @@ class _ConfigFileSnapshot:
     data: Any = None
     error: OSError | ValueError | None = None
     exists: bool = True
+    # Content a save is about to write. A warning would say that the file holds it.
+    proposed: bool = False
 
     def unusable_reason(self) -> str | None:
         """Why no section can be read from this file, or ``None`` when one can.
@@ -2640,8 +2795,24 @@ class UnusableConfigFileError(ValueError):
     """config.json exists but a save cannot keep what it holds (#4339)."""
 
 
-def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
+class UnsavedDependencyError(UnusableConfigFileError):
+    """A load would not accept an edited section of the merged file (#4431)."""
+
+
+def _read_config_under_lock(path: Path) -> _ConfigFileSnapshot:
+    """config.json as a writer finds it, with every way of failing to read it captured."""
+    try:
+        return _read_config_file(path, optional=True, require_access=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        return _ConfigFileSnapshot(path, error=exc)
+
+
+def _read_config_for_save(
+    path: Path, config: object, *, snapshot: _ConfigFileSnapshot | None = None
+) -> dict[str, Any]:
     """config.json as the base for saving *config*; ``{}`` when it is missing.
+
+    *snapshot* is the file as the caller already read it under the lock.
 
     Refuses a file whose content the write would lose: one that cannot be read
     as a JSON object, or that holds a known section which is not an object.
@@ -2654,10 +2825,8 @@ def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
 
     The message names no directory, because the Web UI shows it.
     """
-    try:
-        snapshot = _read_config_file(path, optional=True, require_access=True)
-    except (OSError, UnicodeDecodeError) as exc:
-        snapshot = _ConfigFileSnapshot(path, error=exc)
+    if snapshot is None:
+        snapshot = _read_config_under_lock(path)
     reason = snapshot.unusable_reason() if snapshot.exists else None
     if reason is None and snapshot.exists:
         broken = [
@@ -2971,6 +3140,7 @@ def load_config_overrides(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     _snapshot: _ConfigFileSnapshot | None = None,
+    _environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply persisted overrides from ~/.memtomem/config.json (if exists).
 
@@ -3005,7 +3175,13 @@ def load_config_overrides(
     ``indexing_profile_context`` optionally supplies a later selected profile
     as an additional indexing-validation fallback. ``_snapshot`` is the
     canonical builder's captured input; omitted, this loader reads its file.
+    ``_environ`` is the environment *config* was built from when that is not
+    the process's. It cannot be combined with ``migrate``: the migration
+    writes ``config.json``, and a list that only a stand-in environment leaves
+    to the file is not one to save.
     """
+    if _environ is not None and migrate:
+        raise ValueError("a load with a given environment cannot migrate config.json")
     _reset_load_diagnostics(config, "config.json")
     snapshot = (
         _snapshot
@@ -3015,10 +3191,16 @@ def load_config_overrides(
     if require_access:
         snapshot.require_access()
     applied = _apply_override_snapshot(
-        config, snapshot, strict=strict, indexing_profile_context=indexing_profile_context
+        config,
+        snapshot,
+        strict=strict,
+        indexing_profile_context=indexing_profile_context,
+        environ=_environ,
     )
     if applied and migrate:
-        _migrate_auto_discover_once(config)
+        # The layers below *config* are the caller's, so a file that changed
+        # meanwhile cannot be loaded again here. *config* stays as loaded.
+        _migrate_auto_discover_once(config, snapshot)
 
 
 def _apply_override_snapshot(
@@ -3028,6 +3210,7 @@ def _apply_override_snapshot(
     strict: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     report: bool = True,
+    environ: Mapping[str, str] | None = None,
 ) -> bool:
     """Apply captured sections; projection uses the same rules without reporting."""
     import logging
@@ -3039,12 +3222,14 @@ def _apply_override_snapshot(
     _debug = _log.debug if report else _ignore_config_message
 
     def _warn(msg: str, *args: object) -> None:
-        if report:
+        if report and not snapshot.proposed:
             # Keys, values and validator messages come from the file, so the
             # record is display text. Format first so %r keeps its existing
             # representation semantics, as the config.d loader does.
             _log.warning("%s", scrub_text(msg % args))
 
+    if report and isinstance(config, Mem2MemConfig):
+        config._override_sets_memory_dirs = False
     path = snapshot.path
     if not snapshot.exists:
         return False
@@ -3095,7 +3280,7 @@ def _apply_override_snapshot(
             # such as ``model_fields_set``, and assigning one can raise or
             # break the section's field tracking (#3842).
             if key in type(section_obj).model_fields:
-                env_var = env_var_owning(section_name, key)
+                env_var = env_var_owning(section_name, key, environ=environ)
                 if env_var is not None:
                     _debug(
                         "Skipping %s.%s from %s: %s is set in environment (env wins)",
@@ -3202,6 +3387,12 @@ def _apply_override_snapshot(
                 )
             else:
                 setattr(config, section_name, validated_section)
+                if (
+                    section_name == "indexing"
+                    and "memory_dirs" in applied_keys
+                    and isinstance(config, Mem2MemConfig)
+                ):
+                    config._override_sets_memory_dirs = True
                 for w in caught:
                     # The captured message may describe an auto-migration (e.g.
                     # "migrating rerank.top_k to min_pool"), but this validation
@@ -3288,6 +3479,7 @@ def load_config_d(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     _snapshots: Iterable[_ConfigFileSnapshot] | None = None,
+    _environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply fragments from ``~/.memtomem/config.d/*.json`` (if dir exists).
 
@@ -3327,7 +3519,8 @@ def load_config_d(
     ``indexing_profile_context`` supplies the canonical builder's final
     profile as an additional indexing-validation fallback. ``_snapshots``
     shares that build's reads. Without either, direct callers retain their
-    current-profile validation and read only config.d.
+    current-profile validation and read only config.d. ``_environ`` is the
+    environment *config* was built from when that is not the process's.
     """
     _reset_load_diagnostics(config, "config.d")
     snapshots = (
@@ -3342,6 +3535,7 @@ def load_config_d(
         strict=strict,
         require_access=require_access,
         indexing_profile_context=indexing_profile_context,
+        environ=_environ,
     )
 
 
@@ -3354,6 +3548,7 @@ def _apply_config_fragments(
     require_access: bool = False,
     indexing_profile_context: EmbeddingConfig | None = None,
     report: bool = True,
+    environ: Mapping[str, str] | None = None,
 ) -> None:
     """Apply captured fragments, preserving section transactions and diagnostics."""
     import logging
@@ -3437,7 +3632,7 @@ def _apply_config_fragments(
                         fragment_path=path,
                     )
                     continue
-                env_var = env_var_owning(section_name, key)
+                env_var = env_var_owning(section_name, key, environ=environ)
                 if env_var is not None:
                     _debug(
                         "Skipping %s.%s from %s: %s is set (env wins)",
@@ -4049,7 +4244,26 @@ def _canonical_provider_dirs() -> list[Path]:
     return [d for cat in PROVIDER_DIR_CATEGORIES for d in grouped[cat]]
 
 
-def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
+def _has_ignored_fragment_for_indexing(config: object) -> bool:
+    """Whether a ``config.d`` fragment's ``indexing`` values (or whole file) were ignored."""
+    return any(
+        entry.layer == "config.d" and entry.section in (None, "indexing")
+        for entry in getattr(config, "load_diagnostics", ())
+    )
+
+
+@dataclass
+class _AutoDiscoverMigration:
+    """What the migration adds to a config loaded from *snapshot*, not yet applied."""
+
+    snapshot: _ConfigFileSnapshot
+    new_dirs: list[Path]
+    protected_count: int
+    #: Set by the save: the mtime of the file it wrote.
+    saved_mtime_ns: int | None = None
+
+
+def _migrate_auto_discover_once(config: Mem2MemConfig, snapshot: _ConfigFileSnapshot) -> bool:
     """One-shot migration from legacy ``indexing.auto_discover`` to explicit
     ``memory_dirs`` entries.
 
@@ -4063,62 +4277,160 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     For existing installs with the legacy flag still True, this helper:
 
     1. Enumerates :func:`_canonical_provider_dirs` (narrowed scope).
-    2. Appends each one not already in ``memory_dirs``.
-    3. Flips ``auto_discover`` to False in-memory.
-    4. Persists the result to ``~/.memtomem/config.json`` (atomic write)
+    2. Appends each one not already in ``memory_dirs``, except those that
+       overlap a ``read_only_memory_dirs`` entry. With both saved, the next
+       load can fail or ignore this file's ``indexing`` section (#4524).
+    3. Persists the result to ``~/.memtomem/config.json`` (atomic write)
        so subsequent startups see the explicit entries and skip migration.
+    4. Applies it to *config*, with ``auto_discover`` False.
+
+    *snapshot* is the ``config.json`` that *config* was loaded from. Returns
+    False when the file may have changed since: the result was computed from
+    the old content, so neither the file nor *config* gets it, and a caller that
+    can should load again. A later load migrates a file that is still there (#4570).
 
     Brand-new installs (no ``config.json`` yet) skip migration: the wizard
     is the only path that adds provider dirs there. The flag's deprecated
     True default still applies in-memory but never triggers without a
     config.json on disk to update — startup runtime no longer reads it.
+
+    Entries that an environment variable hides count as protected too: they
+    apply again once it is unset. The migration waits, flag and file unchanged,
+    while they cannot be read or overlap the list in use, which it would save.
+    """
+    migration = _plan_auto_discover_migration(config, snapshot)
+    if migration is None:
+        return True
+    outcome = _persist_auto_discover_migration(migration, config)
+    return _apply_auto_discover_migration(migration, config, outcome)
+
+
+def _plan_auto_discover_migration(
+    config: Mem2MemConfig, snapshot: _ConfigFileSnapshot
+) -> _AutoDiscoverMigration | None:
+    """Steps 1 and 2 of :func:`_migrate_auto_discover_once`; ``None`` when nothing is to be saved.
+
+    Runs on the thread that loads the config: it can build a second one, and the
+    loaders swap the process-wide warning filters.
     """
     if not config.indexing.auto_discover:
-        return  # already migrated, or explicitly opted out
+        return None  # already migrated, or explicitly opted out
     if "indexing" in rejected_sections(config):
         # The flag and the list are what was left without the rejected section,
         # so migrating would write them over the user's own (#4363).
-        return
+        return None
     if env_var_owning("indexing", "memory_dirs") is not None:
         # The list is the variable's, not the file's. Leave the flag set, so a
         # load without the variable migrates the saved list (#4388).
-        return
-
-    config_path = _override_path()
-    if not config_path.exists():
-        return  # fresh install — wizard handles provider dirs explicitly
-
-    existing = {Path(d).expanduser().resolve() for d in config.indexing.memory_dirs}
-    new_dirs = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
-
-    config.indexing.memory_dirs.extend(new_dirs)
-    config.indexing.auto_discover = False
-
-    # Persist the full post-migration memory_dirs list (factory default + any
-    # pre-existing entries + newly discovered dirs) so that the explicit
-    # config.json layer reflects the same effective list the migration just
-    # mutated in-memory. Without the full list we'd persist only ``new_dirs``,
-    # the REPLACE-on-set semantics of the config.json layer would drop the
-    # factory default on the next load, and users would lose
-    # ``~/.memtomem/memories`` silently.
-    if not _persist_auto_discover_migration(config_path, config):
-        return
+        return None
+    if not snapshot.exists or snapshot.unusable_reason() is not None:
+        # Fresh install (the wizard handles provider dirs explicitly), or a
+        # file that gave *config* nothing to migrate.
+        return None
 
     import logging
 
-    logging.getLogger(__name__).info(
-        "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s). "
-        "See %s (auto_discover is deprecated and will be removed).",
-        len(new_dirs),
-        config_path,
-    )
+    from memtomem.config_signature import _build_config
+    from memtomem.errors import ConfigError
+    from memtomem.storage.sqlite_helpers import roots_overlap
+
+    _log = logging.getLogger(__name__)
+    bare, variables = environment_without_indexing_fields(os.environ, {_PROTECTION_FIELD})
+    names = " and ".join(variables)
+    hidden: list[Path] = []
+    try:
+        if variables:
+            hidden = _build_config(
+                quiet=True,
+                strict_overrides=False,
+                validate_profile=False,
+                _override_snapshot=snapshot,
+                _environ=bare,
+            ).indexing.read_only_memory_dirs
+    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
+        # Paths and validator messages come from the files.
+        _log.warning(
+            "%s",
+            scrub_text(
+                "Skipped the auto_discover migration: the saved read_only_memory_dirs "
+                f"cannot be read without {names}: {exc}"
+            ),
+        )
+        return None
+    if any(roots_overlap(d, entry) for d in config.indexing.memory_dirs for entry in hidden):
+        _log.warning(
+            "Skipped the auto_discover migration: memory_dirs overlaps a saved "
+            "read_only_memory_dirs entry that %s replaces",
+            names,
+        )
+        return None
+
+    existing = {Path(d).expanduser().resolve() for d in config.indexing.memory_dirs}
+    found = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
+    protected = [*config.indexing.read_only_memory_dirs, *hidden]
+    new_dirs = [d for d in found if not any(roots_overlap(d, entry) for entry in protected)]
+
+    if not getattr(
+        config, "_override_sets_memory_dirs", False
+    ) and _has_ignored_fragment_for_indexing(config):
+        # A config.d fragment's indexing section (or whole file) was ignored and
+        # config.json did not supply memory_dirs. Keep discovered directories in
+        # memory for this load, but leave auto_discover set and skip writing
+        # config.json so the default list does not shadow the fragment once it
+        # is fixed (#4436). A later save compares with the list kept here.
+        config.indexing.memory_dirs.extend(new_dirs)
+        config._deferred_memory_dirs = tuple(config.indexing.memory_dirs)
+        return None
+
+    # Persist the full post-migration memory_dirs list (factory default + any
+    # pre-existing entries + newly discovered dirs) so that the explicit
+    # config.json layer reflects the same effective list the migration applies
+    # in-memory. Without the full list we'd persist only ``new_dirs``,
+    # the REPLACE-on-set semantics of the config.json layer would drop the
+    # factory default on the next load, and users would lose
+    # ``~/.memtomem/memories`` silently.
+    return _AutoDiscoverMigration(snapshot, new_dirs, protected_count=len(found) - len(new_dirs))
 
 
-def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -> bool:
+def _apply_auto_discover_migration(
+    migration: _AutoDiscoverMigration,
+    config: Mem2MemConfig,
+    outcome: Literal["saved", "unsaved", "stale"],
+) -> bool:
+    """Step 4 of :func:`_migrate_auto_discover_once`, with its return value."""
+    if outcome == "stale":
+        return False
+    config.indexing.memory_dirs.extend(migration.new_dirs)
+    config.indexing.auto_discover = False
+    if outcome == "saved":
+        config._migration_mtime_ns = migration.saved_mtime_ns
+        import logging
+
+        logging.getLogger(__name__).info(
+            "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s), left out "
+            "%d that read_only_memory_dirs protects. "
+            "See %s (auto_discover is deprecated and will be removed).",
+            len(migration.new_dirs),
+            migration.protected_count,
+            migration.snapshot.path,
+        )
+    return True
+
+
+def _persist_auto_discover_migration(
+    migration: _AutoDiscoverMigration, config: Mem2MemConfig
+) -> Literal["saved", "unsaved", "stale"]:
     """Write the migration result to ``config.json`` atomically.
 
-    Returns whether it was written. A file that cannot be used, a held lock or
-    a failed write is logged and left for the next load to retry.
+    Waits for the lock and writes, so an event loop runs it in a thread. *config*
+    is only read.
+
+    ``stale``: the file is no longer the snapshot the migration was
+    computed from, or a held lock or a failed read kept that from being checked.
+    The holder may have saved an edit already. The whole file is compared, because the
+    ``embedding`` section decides which ``config.d`` values are accepted.
+    ``unsaved``: the file is unchanged, but it cannot be used or the write
+    failed. Both are logged and left for the next load to retry.
 
     Persists the *complete* post-migration ``memory_dirs`` list (factory
     default included) and sets ``indexing.auto_discover`` to False so the
@@ -4128,38 +4440,60 @@ def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -
     import logging
 
     _log = logging.getLogger(__name__)
+    snapshot = migration.snapshot
+    config_path = snapshot.path
 
     # This runs on every legacy-config load at startup, so use a short lock
     # budget: a deferred migration (re-attempted next load) is far cheaper than
     # a 30s stall on every ``mm`` command when another writer holds the lock.
     try:
         with _config_write_lock(config_path, timeout=_MIGRATION_LOCK_BUDGET_S):
+            current = _read_config_under_lock(config_path)
+            if current.error is not None:
+                _log.warning(
+                    "Skipped the auto_discover migration: %s %s",
+                    config_path,
+                    current.unusable_reason(),
+                )
+                return "stale"
+            if not current.exists or current.data != snapshot.data:
+                _log.warning(
+                    "Skipped the auto_discover migration: %s changed while it was running; "
+                    "a later config load retries",
+                    config_path,
+                )
+                return "stale"
             try:
-                existing = _read_config_for_save(config_path, config)
+                existing = _read_config_for_save(config_path, config, snapshot=current)
             except UnusableConfigFileError as exc:
                 _log.warning("Skipped saving the auto_discover migration: %s", exc)
-                return False
+                return "unsaved"
 
             indexing = existing.setdefault("indexing", {})
-            indexing["memory_dirs"] = [str(d) for d in config.indexing.memory_dirs]
+            indexing["memory_dirs"] = [
+                str(d) for d in (*config.indexing.memory_dirs, *migration.new_dirs)
+            ]
             indexing["auto_discover"] = False
 
             _relativize_config_paths_in_place(existing)
             try:
-                _atomic_write_json(config_path, existing)
+                migration.saved_mtime_ns = _atomic_write_json(config_path, existing)
+            except UnusableConfigFileError as exc:
+                _log.warning("Skipped saving the auto_discover migration: %s", exc)
+                return "unsaved"
             except OSError as exc:
                 _log.warning(
                     "Failed to persist auto_discover migration to %s: %s", config_path, exc
                 )
-                return False
+                return "unsaved"
     except TimeoutError:
         _log.warning(
             "auto_discover migration could not lock %s (another writer holds it); "
             "skipping this run, will retry next config load",
             config_path,
         )
-        return False
-    return True
+        return "stale"
+    return "saved"
 
 
 # Fields that ``save_config_overrides`` persists but ``MUTABLE_FIELDS`` does
@@ -4322,33 +4656,93 @@ def _config_write_lock(config_path: Path, *, timeout: float | None = None) -> It
         yield
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _holds_nonfinite(value: object) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, (dict, list)):
+        return any(map(_holds_nonfinite, value.values() if isinstance(value, dict) else value))
+    return False
+
+
+def refuse_nonfinite_numbers(data: Mapping[str, object], path: Path) -> None:
+    """Raise if *data*, saved to *path*, would hold infinity or NaN (#4462).
+
+    Neither is JSON. A number too large for a float, such as ``1e400``, is valid
+    JSON in the file, but it is infinity once read.
+
+    The message goes to logs and the Web UI, so it holds no directory and no text
+    from the file: a key that is not a setting can be a credential.
+    """
+    import json
+
+    places: list[str] = []
+    for section, fields in json.loads(json.dumps(data, default=_json_default)).items():
+        if not _holds_nonfinite(fields):
+            continue
+        declared = Mem2MemConfig.model_fields.get(section)
+        if declared is None:
+            places.append("unknown sections")
+        elif not isinstance(fields, dict):
+            places.append(section)
+        else:
+            known = cast("type[BaseModel]", declared.annotation).model_fields
+            places += [
+                f"{section}.{field}" if field in known else f"unknown keys in {section}"
+                for field, value in fields.items()
+                if _holds_nonfinite(value)
+            ]
+    places = list(dict.fromkeys(places))
+    if not places:
+        return
+    more = " and more" if len(places) > 3 else ""
+    raise UnusableConfigFileError(
+        f"{path.name} was left unchanged because it would hold infinity or NaN, which JSON "
+        f"cannot, in {', '.join(places[:3])}{more}. Set a finite number there or remove it first"
+    )
+
+
+def _atomic_write_json(path: Path, data: dict) -> int:
     """Write JSON atomically via tempfile in the same directory + os.replace.
 
     Prevents partial writes from corrupting config.json when the process
     dies mid-write or disk fills up. The tempfile lives in ``path.parent``
     so ``os.replace`` is a same-filesystem rename (atomic on POSIX + Windows).
 
-    All four config.json writers (``save_config_overrides``, ``mm config
-    unset``, ``mm init``'s ``_write_config_and_summary``, and
-    ``_persist_auto_discover_migration``) route through this helper. Atomic
-    replace covers crash-mid-write; concurrent writers are serialized by
-    ``_config_write_lock``, which callers hold across their read-modify-write.
+    All five config.json writers (``save_config_overrides``, ``mm config
+    unset``, ``mm init``'s ``_write_config_and_summary``,
+    ``_persist_auto_discover_migration`` and ``register_project_memory_dir``)
+    route through this helper. Atomic replace covers crash-mid-write; concurrent
+    writers are serialized by ``_config_write_lock``, which callers hold across
+    their read-modify-write.
+
+    Returns the mtime in ns of the file written. It is read before the replace,
+    so it can never be that of an edit made right after it.
+
+    Raises :class:`UnusableConfigFileError`, before it creates anything, when
+    *data* holds a number that JSON cannot (#4462).
     """
     import json as _json
     import os
     import tempfile
+
+    try:
+        text = _json.dumps(data, indent=2, default=_json_default, allow_nan=False)
+    except ValueError:
+        refuse_nonfinite_numbers(data, path)
+        raise
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".config.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            _json.dump(data, f, indent=2, default=_json_default)
+            f.write(text)
+        mtime_ns = tmp_path.stat().st_mtime_ns
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+    return mtime_ns
 
 
 def build_comparand(
@@ -4457,11 +4851,35 @@ def save_config_overrides(
     that differ are written; fields that match the comparand are dropped
     from the output (and any matching existing entry is pruned).
 
-    An existing entry for a field the environment sets is pruned only when
-    *changed* names the field (#4415). A load skips such an entry, so *config*
-    matches the comparand whatever the file holds. The kept entry is not
-    checked against the values being saved, and can conflict with them once
-    the variable is unset.
+    *changed* names the ``section.field`` values the caller edited, and only
+    those are written or pruned (#4431). *config* can hold runtime values of
+    other fields that nobody asked to save. The exception is ``memory_dirs``:
+    an entry equal to the comparand is pruned by any save, because the
+    ``auto_discover`` migration writes the default there. It stays while the
+    environment sets the field, or while ``indexing`` or ``embedding`` is
+    rejected.
+
+    The edit was validated beside the values in *config*, which can differ from
+    what the file, the fragments and the environment give. The merged file is
+    therefore loaded once, and :class:`UnsavedDependencyError` is raised,
+    with nothing written, when an edited section would not be accepted, also
+    if the file was not accepted before the edit. ``embedding`` and
+    ``indexing`` are checked together, because the profile sets the chunk
+    budget. A fault in a section that is not edited does not refuse the save
+    (#4363). The limits of a single value, such as a maximum, are not checked
+    here: the caller must have applied them.
+
+    Without *changed* every field is compared, and one that differs is written.
+    An existing entry that matches is still not pruned when the environment
+    sets its field (#4415), because a load skips it and *config* matches the
+    comparand whatever the file holds. Nor is it pruned while a ``config.d``
+    file, or its section in one, is rejected as a whole and *config* holds the
+    value the file gives (#4386), because the comparand lacks what the fragment
+    would set. A single skipped field does not count, and ``memory_dirs`` is
+    not covered.
+
+    A kept entry is not checked against a value the environment hides or a
+    fragment that is ignored, and can conflict with it later.
 
     This closes three silent-persistence patterns in one mechanism:
 
@@ -4479,11 +4897,9 @@ def save_config_overrides(
     cannot be merged into (#4339).
 
     A section that failed validation is kept as the file has it, because
-    *config* holds fallback values for it (#4363). *changed* names the
-    ``section.field`` values the caller edited; a value equal to the default
-    does not show otherwise that it was set. An edit in such a section raises,
-    unless *repair* is true and the file's section is valid with the edit
-    applied. Only a caller that exits after the save may pass *repair*: the
+    *config* holds fallback values for it (#4363). An edit in such a section
+    raises, unless *repair* is true and the file's section is valid with the
+    edit applied. Only a caller that exits after the save may pass *repair*: the
     section's other values are not in *config*, so a later save from the same
     process could write the fallback values over them.
 
@@ -4542,18 +4958,32 @@ def save_config_overrides(
         rejected = rejected_sections(config, saved)
         requested = None if changed is None else set(changed)
         merged_sections: set[str] = set()
+        edited_sections: set[str] = set()
         comparand = _build_config(
             include_overrides=False,
             quiet=True,
             embedding_context=identity,
             _fragment_snapshots=fragments,
         )
+        # Sections whose config.d content was ignored, so the comparand may lack
+        # it. ``None`` stands for a file that could not be used at all.
+        unapplied = {e.section for e in comparand.load_diagnostics}
+        if "embedding" in unapplied:
+            unapplied.add("indexing")  # its generated defaults follow the profile
         # Rebase a copy of the live config onto the same saved identity and
         # regenerate only unset profile values. Preserve the caller's object
         # and explicit-field tracking even when its runtime identity diverges.
         live_view = config.model_copy(deep=True)
         live_view.embedding = rebase_embedding(identity, config.embedding)
         fill_e5_defaults(live_view)
+        # Directories that a deferred migration added are nobody's edit. Saved, the
+        # list would hide the ignored fragment's once that is fixed (#4436).
+        if (
+            requested is None
+            and config._deferred_memory_dirs == tuple(config.indexing.memory_dirs)
+            and "memory_dirs" not in existing.get("indexing", {})
+        ):
+            live_view.indexing.memory_dirs = list(comparand.indexing.memory_dirs)
 
         # Union with dedicated-endpoint fields (memory_dirs). No exemption —
         # env-dependent factory output is already part of the comparand, so
@@ -4569,6 +4999,27 @@ def save_config_overrides(
             )
 
             section_data: dict[str, object] = existing.get(section_name, {})
+            if requested is not None:
+                extra = _EXTRA_MUTATION_FIELDS.get(section_name, set())
+                named = {key for key in keys if f"{section_name}.{key}" in requested}
+                # The auto_discover migration writes the default directories. Remove
+                # them when that is what the file holds now.
+                leftover = {
+                    key
+                    for key in (keys & extra & section_data.keys()) - named
+                    if section_name not in rejected
+                    and not (section_name == "indexing" and "embedding" in rejected)
+                    and env_var_owning(section_name, key) is None
+                    and getattr(getattr(saved, section_name), key) == getattr(comp_section, key)
+                }
+                for key in leftover:
+                    del section_data[key]
+                if not named:
+                    if leftover and not section_data:
+                        del existing[section_name]
+                    continue
+                keys = named
+                edited_sections.add(section_name)
 
             # Generated indexing defaults follow the embedding profile. While
             # that is not in use they cannot show that a value is redundant.
@@ -4578,20 +5029,16 @@ def save_config_overrides(
                 unedited = (
                     comp_section if section_name in rejected else getattr(saved, section_name)
                 )
-                edited = {
-                    key
-                    for key in keys
-                    if (
-                        getattr(live_section, key, None) != getattr(unedited, key, None)
-                        if requested is None
-                        else f"{section_name}.{key}" in requested
-                    )
-                }
-                if not edited:
+                if requested is None:
+                    keys = {
+                        key
+                        for key in keys
+                        if getattr(live_section, key, None) != getattr(unedited, key, None)
+                    }
+                if not keys:
                     continue
                 if section_name in rejected and (not repair or requested is None):
                     raise rejected_section_error(section_name)
-                keys = edited
                 merged_sections.add(section_name)
 
             for key in keys:
@@ -4600,12 +5047,35 @@ def save_config_overrides(
                 if live_val is None or live_val == comp_val:
                     # A load skips the file's value for a field the environment
                     # sets, so this match does not make that value redundant.
-                    named = requested is not None and f"{section_name}.{key}" in requested
-                    if not named and env_var_owning(section_name, key) is not None:
+                    if requested is None and env_var_owning(section_name, key) is not None:
+                        continue
+                    # The same holds for a saved ``rerank.top_k`` behind a variable of
+                    # that name. It does not hide a saved ``min_pool``, so a value the
+                    # load does not give is an edit (#4452).
+                    if (
+                        requested is None
+                        and (section_name, key) == ("rerank", "min_pool")
+                        and env_var_owning("rerank", "top_k") is not None
+                        and live_val == saved.rerank.min_pool
+                    ):
+                        continue
+                    # Nor does it while config.d content for the section is ignored.
+                    # A live value the file does not give is an edit, not a kept entry.
+                    if (
+                        requested is None
+                        and not unapplied.isdisjoint({None, section_name})
+                        and key not in _EXTRA_MUTATION_FIELDS.get(section_name, set())
+                        and live_val == getattr(getattr(saved, section_name), key, None)
+                    ):
                         continue
                     section_data.pop(key, None)
                 else:
                     section_data[key] = live_val
+                # ``rerank.top_k`` migrates to ``min_pool`` when ``min_pool`` is
+                # absent on load, so pruning or saving ``min_pool`` must also
+                # retire the deprecated alias (#4452).
+                if section_name == "rerank" and key == "min_pool":
+                    section_data.pop("top_k", None)
 
             if section_data:
                 existing[section_name] = section_data
@@ -4619,28 +5089,36 @@ def save_config_overrides(
 
         # The edit was valid beside the live values; the file's can conflict with it.
         # Checked as the JSON a load will read.
-        for section_name in merged_sections:
-            invalid: str | None
+        checked = merged_sections | edited_sections
+        if checked:
+            found: dict[str | None, str]
             try:
                 merged = _build_config(
                     migrate=False,
                     quiet=True,
-                    validate_profile=section_name in {"embedding", "indexing"},
+                    validate_profile=not checked.isdisjoint({"embedding", "indexing"}),
                     _override_snapshot=_ConfigFileSnapshot(
-                        path, data=json.loads(json.dumps(existing, default=_json_default))
+                        path,
+                        data=json.loads(json.dumps(existing, default=_json_default)),
+                        proposed=True,
                     ),
                     _fragment_snapshots=fragments,
                 )
             except ValidationError as exc:
-                invalid = validation_error_message(exc)
+                found = {None: validation_error_message(exc)}
             except (ConfigError, ValueError) as exc:
-                invalid = str(exc)
+                found = {None: str(exc)}
             else:
-                invalid = rejected_sections(merged).get(section_name)
-            if invalid is not None:
-                raise rejected_section_error(
-                    section_name,
-                    "is not valid with this change" + (f": {invalid}" if repair else ""),
+                found = {k: v for k, v in rejected_sections(merged).items() if k in checked}
+            for section, invalid in found.items():
+                reason = f": {invalid}" if repair else ""
+                if merged_sections and (section is None or section in merged_sections):
+                    raise rejected_section_error(
+                        section or max(merged_sections), f"is not valid with this change{reason}"
+                    )
+                raise UnsavedDependencyError(
+                    f"The edit was not saved because a restart would not accept {path.name} "
+                    f"with it{reason}. `mm config show` lists the values that are set now"
                 )
 
         _atomic_write_json(path, existing)
@@ -4692,11 +5170,16 @@ def _registration_list(existing: dict[str, Any], path: Path) -> list[object]:
     """The list registration appends to.
 
     Mirrors load semantics: config.json REPLACES the fragment-appended value
-    when it holds a list.
+    when it holds a list. A non-null, non-list value is rejected rather than
+    treated as absent so registration never overwrites a user's mistake.
     """
     raw = existing["indexing"].get("project_memory_dirs")
     if isinstance(raw, list):
         return list(raw)
+    if raw is not None:
+        raise ValueError(
+            f"indexing.project_memory_dirs in {path} must be a list, got {type(raw).__name__}"
+        )
     # A fragment may be valid only under the target file's profile. A
     # context-free comparand would discard its entire indexing section and
     # let the registrar's REPLACE-on-load write hide existing roots. Replay
@@ -4725,8 +5208,22 @@ def _resolved_dirs(dirs: Iterable[object]) -> set[str]:
     }
 
 
-def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
-    """Whether :func:`register_project_memory_dir` would leave the config as it is.
+@dataclass(frozen=True)
+class ProjectDirRegistration:
+    """What :func:`register_project_memory_dir` would find and write."""
+
+    registered: bool
+    new_roots: tuple[Path, ...]
+    """Roots a registration would write that config.json does not hold yet, the target first."""
+
+
+def inspect_project_memory_dir(
+    target_dir: Path, config_path: Path | None = None
+) -> ProjectDirRegistration:
+    """What a registration of *target_dir* would do, from one read of config.json.
+
+    Without a saved list a registration writes the whole list in use, so every
+    entry of that list is a new root, not only the tier.
 
     Takes no lock, since writers publish config.json with an atomic replace,
     so the answer can be stale by the time a registration runs. It is not
@@ -4736,7 +5233,21 @@ def project_memory_dir_registered(target_dir: Path, config_path: Path | None = N
     resolved = canonical_project_tier_dir(target_dir)
     path = config_path if config_path is not None else _override_path()
     existing = _read_registration_config(path)
-    return str(resolved) in _resolved_dirs(_registration_list(existing, path))
+    entries = _registration_list(existing, path)
+    if str(resolved) in _resolved_dirs(entries):
+        return ProjectDirRegistration(registered=True, new_roots=())
+    if isinstance(existing["indexing"].get("project_memory_dirs"), list):
+        return ProjectDirRegistration(registered=False, new_roots=(resolved,))
+    in_use = (Path(str(entry)) for entry in entries)
+    return ProjectDirRegistration(registered=False, new_roots=(resolved, *in_use))
+
+
+def project_memory_dir_registered(target_dir: Path, config_path: Path | None = None) -> bool:
+    """Whether :func:`register_project_memory_dir` would leave the config as it is.
+
+    Reads as :func:`inspect_project_memory_dir` does.
+    """
+    return inspect_project_memory_dir(target_dir, config_path).registered
 
 
 def register_project_memory_dir(target_dir: Path, config_path: Path | None = None) -> bool:

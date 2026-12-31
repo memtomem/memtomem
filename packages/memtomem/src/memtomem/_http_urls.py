@@ -13,7 +13,7 @@ import http
 import logging
 from typing import TYPE_CHECKING, Any
 
-from memtomem.inference_endpoints import origin_of
+from memtomem.inference_endpoints import is_plainly_written, origin_of
 
 if TYPE_CHECKING:
     import httpx
@@ -66,22 +66,26 @@ def check_headers(headers: dict[str, str]) -> dict[str, str]:
 
 
 def _require_http_origin(url: str) -> None:
-    """Raise unless *url* is an http(s) URL with a host. The error quotes nothing.
+    """Raise unless *url* is a plainly written http(s) URL with a host. The error quotes nothing.
 
     httpx takes ``user:password@host`` for a URL whose scheme is the user, and the
-    error for that scheme, at the first request, names it.
+    error for that scheme, at the first request, names it. It would send
+    ``https://user:12/34@host`` to the host ``user``, the API key and the text with it.
     """
     import httpx
 
     try:
         parsed = httpx.URL(url)
-        usable = parsed.scheme in ("http", "https") and bool(parsed.raw_host)
+        usable = (
+            parsed.scheme in ("http", "https") and bool(parsed.raw_host) and is_plainly_written(url)
+        )
     except httpx.InvalidURL:
         usable = False
     if not usable:
         # A transport error, which the callers handle; ``InvalidURL`` is not one.
         raise httpx.UnsupportedProtocol(
-            "The configured base_url is not a valid URL: it needs http:// or https:// and a host"
+            "The configured base_url is not a valid URL: it needs http:// or https:// and a host. "
+            "Percent-encode @, /, ? and # in a user name or password, and @ after the host (%40)"
         )
 
 

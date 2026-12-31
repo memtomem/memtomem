@@ -295,11 +295,50 @@ async def test_a_path_that_differs_only_in_case_is_judged_as_a_link(store, tmp_p
     note.write_text(_BODY, encoding="utf-8")
     comp = await store("live", [tmp_path])
     engine = mod._build_discovery_engine(comp.config)
-    monkeypatch.setattr(engine, "discover_indexable_files", lambda _path: [])
+    monkeypatch.setattr(engine, "discover_indexable_files", lambda _path, **_kw: [])
     args = (engine, note, norm_path(note), True, frozenset())
     assert mod._rebuild_namespace(*args) == "default"
     monkeypatch.setattr(sqlite_helpers, "same_resolution", lambda _a, _b: False)
     assert mod._rebuild_namespace(*args) is None
+
+
+async def test_a_link_target_that_cannot_be_checked_gives_no_namespace_verdict(
+    store, tmp_path, monkeypatch
+):
+    """#4438: "writes no row" is an answer, and a denied ``stat`` is not one."""
+    from memtomem.storage import sqlite_helpers
+
+    note = tmp_path / "n.md"
+    note.write_text(_BODY, encoding="utf-8")
+    comp = await store("live", [tmp_path])
+    engine = mod._build_discovery_engine(comp.config)
+
+    def denied(path, *, unchecked):
+        unchecked.append((path, "PermissionError"))
+        return []
+
+    monkeypatch.setattr(engine, "discover_indexable_files", denied)
+    monkeypatch.setattr(sqlite_helpers, "same_resolution", lambda _a, _b: False)
+    with pytest.raises(mod._TargetUnchecked):
+        mod._rebuild_namespace(engine, note, norm_path(note), True, frozenset())
+
+
+async def test_a_file_with_no_namespace_verdict_is_counted_as_not_compared(
+    store, tmp_path, monkeypatch
+):
+    root = tmp_path / "memories"
+    root.mkdir()
+    (root / "n.md").write_text(_BODY, encoding="utf-8")
+    comp = await store("live", [root])
+    await comp.index_engine.index_path(root, namespace="held")
+
+    def unchecked(*_args):
+        raise mod._TargetUnchecked
+
+    monkeypatch.setattr(mod, "_rebuild_namespace", unchecked)
+    (finding,) = [f for f in _report(comp, root).findings if f.check == "rebuild_namespace"]
+    assert finding.items == []
+    assert "1 indexed file(s) could not be compared" in finding.summary
 
 
 @pytest.mark.parametrize("unreadable", ["line number", "every state"])

@@ -513,7 +513,7 @@ class TestDatetimeNormalization:
 
 class TestFormatterTruncation:
     def test_short_content_no_ellipsis(self):
-        """Content under 500 chars should not get '...' appended."""
+        """Content that fits is shown whole, with no cut marker."""
         from memtomem.server.formatters import _format_compact_result
 
         class FakeChunkMeta:
@@ -524,7 +524,7 @@ class TestFormatterTruncation:
             end_line = 0
 
         class FakeChunk:
-            content = "short content"
+            content = "x" * 2000
             metadata = FakeChunkMeta()
             id = "test-id"
 
@@ -535,11 +535,11 @@ class TestFormatterTruncation:
             context = None
 
         result = _format_compact_result(FakeResult())
-        assert not result.endswith("...")
+        assert result.endswith("\n" + "x" * 2000)
 
     def test_long_content_has_ellipsis(self):
-        """Content over 500 chars should get '...' appended."""
-        from memtomem.server.formatters import _format_compact_result
+        """A cut result says how much is left and which id mem_read needs for it."""
+        from memtomem.server.formatters import _format_compact_result, _format_verbose_result
 
         class FakeChunkMeta:
             heading_hierarchy = []
@@ -549,7 +549,7 @@ class TestFormatterTruncation:
             end_line = 0
 
         class FakeChunk:
-            content = "x" * 600
+            content = "x" * 2000 + "y" * 34
             metadata = FakeChunkMeta()
             id = "test-id"
 
@@ -559,5 +559,9 @@ class TestFormatterTruncation:
             rank = 1
             context = None
 
-        result = _format_compact_result(FakeResult())
-        assert result.endswith("...")
+        for result, fence in (
+            (_format_compact_result(FakeResult()), ""),
+            (_format_verbose_result(FakeResult()), "\n```"),
+        ):
+            assert result.endswith(f"x...{fence}\n[34 more characters: mem_read chunk_id=test-id]")
+            assert "y" not in result

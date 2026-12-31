@@ -18,12 +18,12 @@ def create_embedder(config: EmbeddingConfig) -> EmbeddingProvider:
     # Raises for an unreadable quantized artifact, as building the storage does:
     # an embedder without an identity would have its queries go unchecked.
     identity = EmbeddingIdentity.from_config(config)
-    embedder = _build_embedder(config)
+    embedder = _build_embedder(config, identity.artifact_digest)
     bind_embedding_identity(embedder, identity)
     return embedder
 
 
-def _build_embedder(config: EmbeddingConfig) -> EmbeddingProvider:
+def _build_embedder(config: EmbeddingConfig, artifact_digest: str | None) -> EmbeddingProvider:
     provider = config.provider.lower()
 
     if provider == "none":
@@ -34,7 +34,7 @@ def _build_embedder(config: EmbeddingConfig) -> EmbeddingProvider:
     if provider == "onnx":
         from memtomem.embedding.onnx import OnnxEmbedder
 
-        return OnnxEmbedder(config)
+        return OnnxEmbedder(config, expected_artifact=artifact_digest)
 
     if provider == "ollama":
         from memtomem.embedding.ollama import OllamaEmbedder

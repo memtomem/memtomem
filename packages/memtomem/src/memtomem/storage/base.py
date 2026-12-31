@@ -486,6 +486,7 @@ class StorageBackend(Protocol):
         probe_namespace: bool = False,
         as_of_unix: int | None = None,
         exclude_source_roots: tuple[Path, ...] | None = None,
+        any_word: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]: ...
     async def dense_search(

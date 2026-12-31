@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from memtomem._display import chunk_preview, escaped
 from memtomem.models import Chunk
 from memtomem.server import mcp
 from memtomem.server.context import CtxType, _get_app_initialized
@@ -51,9 +52,12 @@ async def mem_link(
     except (ValueError, TypeError) as exc:
         return f"Error: invalid UUID format: {exc}"
 
-    # Verify both chunks exist and are the caller's to link.
-    src = await resolve_chunk(app, src_uid)
-    tgt = await resolve_chunk(app, tgt_uid)
+    # Verify both chunks exist and are the caller's to link. The boundary is
+    # resolved once and shared, so a scope change between the two awaits cannot
+    # screen the two ends against different projects (#4460).
+    boundary = caller_boundary(app)
+    src = await resolve_chunk(app, src_uid, boundary=boundary)
+    tgt = await resolve_chunk(app, tgt_uid, boundary=boundary)
     if src is None:
         return not_found(source_id)
     if tgt is None:
@@ -61,10 +65,10 @@ async def mem_link(
 
     await app.storage.add_relation(src_uid, tgt_uid, relation_type)
 
-    src_preview = src.content[:60].replace("\n", " ")
-    tgt_preview = tgt.content[:60].replace("\n", " ")
+    src_preview = chunk_preview(src.content, 60, quote=True)
+    tgt_preview = chunk_preview(tgt.content, 60, quote=True)
     return (
-        f"Linked: {source_id[:8]}... ←({relation_type})→ {target_id[:8]}...\n"
+        f"Linked: {source_id[:8]}... ←({escaped(relation_type)})→ {target_id[:8]}...\n"
         f"  Source: {src_preview}...\n"
         f"  Target: {tgt_preview}..."
     )
@@ -98,10 +102,13 @@ async def mem_unlink(
     # Screened before the delete, not after: unlinking is a write, and a
     # caller who may not read a chunk may not sever its relations either.
     # ``mem_link`` verified both ends already, so requiring it here costs a
-    # legitimate unlink nothing it did not already pay.
-    if await resolve_chunk(app, src_uid) is None:
+    # legitimate unlink nothing it did not already pay. One boundary for both
+    # ends (see ``mem_link``) — the two awaits must not screen against
+    # different projects (#4460).
+    boundary = caller_boundary(app)
+    if await resolve_chunk(app, src_uid, boundary=boundary) is None:
         return not_found(source_id)
-    if await resolve_chunk(app, tgt_uid) is None:
+    if await resolve_chunk(app, tgt_uid, boundary=boundary) is None:
         return not_found(target_id)
 
     removed = await app.storage.delete_relation(src_uid, tgt_uid)
@@ -131,7 +138,8 @@ async def mem_related(
     except (ValueError, TypeError):
         return f"Error: invalid chunk ID format: {chunk_id}"
 
-    chunk = await resolve_chunk(app, uid)
+    boundary = caller_boundary(app)
+    chunk = await resolve_chunk(app, uid, boundary=boundary)
     if chunk is None:
         return not_found(chunk_id)
 
@@ -146,7 +154,6 @@ async def mem_related(
     # hold leaves both the same way (#2777): the first read only tells a
     # deleted row from a live one, and what is rendered comes from the second,
     # whose statement excludes withheld rows.
-    boundary = caller_boundary(app)
     visible: list[tuple[str, str, Chunk | None]] = []
     for related_id, rel_type in relations:
         if await app.storage.get_chunk(related_id) is None:
@@ -162,11 +169,12 @@ async def mem_related(
 
     lines = [f"Related to {chunk_id[:8]}... ({len(visible)} links):\n"]
     for related_id_text, rel_type, related in visible:
+        rel_type = escaped(rel_type)
         if related is None:
             lines.append(f"  - [{rel_type}] {related_id_text} (deleted)")
             continue
-        preview = related.content[:80].replace("\n", " ")
-        source = format_source_name(related.metadata.source_file)
+        preview = chunk_preview(related.content, 80, quote=True)
+        source = escaped(format_source_name(related.metadata.source_file))
         lines.append(f"  - [{rel_type}] {related_id_text[:8]}... ({source})")
         lines.append(f"    {preview}...")
 

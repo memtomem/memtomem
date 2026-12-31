@@ -169,10 +169,76 @@ def test_yes_executes_every_eligible_project(
     assert result.exit_code == 0, result.output
     assert _runtime_skill(a).read_text(encoding="utf-8") == _SKILL_BODY
     assert _runtime_skill(b).read_text(encoding="utf-8") == _SKILL_BODY
-    # The batch memory-leg note (a registered project without context.md
-    # is not a failure) and the update-all-style summary.
-    assert "missing — skipping project memory" in result.output.replace("context.md ", "")
+    # Neither project has a context.md, and --include was given: the run says
+    # nothing about project memory.
+    assert "project memory" not in result.output
     assert "Summary: 2 pushed, 0 failed, 0 skipped." in result.output
+
+
+def test_bare_batch_notes_a_project_without_context_md(
+    tmp_path: Path, fake_home: Path, known_projects_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registered project without ``context.md`` is a note, not a failure."""
+    a = _project(tmp_path, "proj-a")
+    _seed_known_projects(known_projects_path, [(a, True)])
+    monkeypatch.chdir(a)
+
+    result = CliRunner().invoke(context_group, ["sync", "--all-projects", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "missing — skipping project memory" in result.output.replace("context.md ", "")
+    assert "Summary: 1 pushed, 0 failed, 0 skipped." in result.output
+
+
+_CONTEXT_BODY = "# Project Context\n\n## Commands\n\n- Test: pytest\n"
+_CLAUDE_BODY = "# CLAUDE.md\n\n## Commands\n\n- Test: pytest\n"
+_AGENTS_BODY = "# AGENTS.md\n\n## Commands\n\n- Test: pytest\n- Only in AGENTS.md.\n"
+
+
+def _seed_project_memory(root: Path) -> tuple[bytes, bytes]:
+    """Seed ``context.md`` and two instruction files; return the files' bytes."""
+    (root / ".memtomem" / "context.md").write_text(_CONTEXT_BODY, encoding="utf-8")
+    (root / "CLAUDE.md").write_text(_CLAUDE_BODY, encoding="utf-8")
+    (root / "AGENTS.md").write_text(_AGENTS_BODY, encoding="utf-8")
+    return _instruction_bytes(root)
+
+
+def _instruction_bytes(root: Path) -> tuple[bytes, bytes]:
+    return (root / "CLAUDE.md").read_bytes(), (root / "AGENTS.md").read_bytes()
+
+
+def test_include_keeps_instruction_files_of_every_project(
+    tmp_path: Path, fake_home: Path, known_projects_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = _project(tmp_path, "proj-a", skill=True)
+    b = _project(tmp_path, "proj-b", skill=True)
+    before = {a: _seed_project_memory(a), b: _seed_project_memory(b)}
+    _seed_known_projects(known_projects_path, [(a, True), (b, True)])
+    monkeypatch.chdir(a)
+
+    result = CliRunner().invoke(
+        context_group, ["sync", "--all-projects", "--include", "skills", "--yes"]
+    )
+    assert result.exit_code == 0, result.output
+    for root in (a, b):
+        assert _instruction_bytes(root) == before[root]
+        assert _runtime_skill(root).read_text(encoding="utf-8") == _SKILL_BODY
+    assert result.output.count("project memory not pushed") == 2
+    assert "Summary: 2 pushed, 0 failed, 0 skipped." in result.output
+
+
+def test_include_naming_no_kind_is_refused_before_discovery(
+    tmp_path: Path, fake_home: Path, known_projects_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = _project(tmp_path, "proj-a")
+    before = _seed_project_memory(a)
+    _seed_known_projects(known_projects_path, [(a, True)])
+    monkeypatch.chdir(a)
+
+    result = CliRunner().invoke(context_group, ["sync", "--all-projects", "--include", "", "--yes"])
+    assert result.exit_code == 2, result.output
+    assert "--include names no kind" in result.output
+    assert "project scope(s) discovered" not in result.output
+    assert _instruction_bytes(a) == before
 
 
 def _seed_mcp(root: Path) -> None:

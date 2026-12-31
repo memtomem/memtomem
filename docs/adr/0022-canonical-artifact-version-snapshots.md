@@ -147,7 +147,7 @@ overwrite an existing `vN.md`).
 - `mm context sync` **without** `--label` is byte-for-byte the current
   behavior (== `--label latest` == working file). Existing CI/scripts do not
   change.
-- `mm context sync --label production` resolves `production → v2 →
+- `mm context sync --include=agents,commands --label production` resolves `production → v2 →
   versions/v2.md` and fans **that** out. `--label v2` (a bare version tag,
   matching `^v[1-9]\d*$`) resolves directly to the version, bypassing the label
   map.
@@ -160,6 +160,9 @@ overwrite an existing `vN.md`).
   as today**, with a one-line warning that `--label` does not apply to them. A
   label with **no** eligible kind in `--include` warns and is otherwise a no-op
   (does not error). (See invariant 10.)
+  *Superseded in part (2026-12-25, #4489):* a run with `--include` no longer
+  pushes project-memory, so project-memory is not among the kinds of a mixed
+  run.
 - Resolution failures (unknown label, dangling tag, or a non-`latest` label on
   a flat-layout artifact with no version store) are **isolated per-artifact**
   into the engine's `skipped` list — consistent with how Phase 1 already

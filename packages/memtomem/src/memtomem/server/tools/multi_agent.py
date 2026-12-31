@@ -19,7 +19,12 @@ from memtomem.server.error_handler import tool_handler
 from memtomem.server.formatters import OutputFormat, _VALID_OUTPUT_FORMATS
 from memtomem.server.helpers import _announce_dim_mismatch_once
 from memtomem.server.tool_registry import register
-from memtomem.server.tools._id_access import not_found, resolve_chunk
+from memtomem.server.tools._id_access import (
+    caller_boundary,
+    in_boundary,
+    not_found,
+    resolve_chunk,
+)
 from memtomem.services.search_service import run_search
 
 logger = logging.getLogger(__name__)
@@ -337,7 +342,11 @@ async def mem_agent_search(
             reranker=stats.reranker_model,
             query_run_id=stats.query_run_id,
         )
-    output = _format_results(results, verbose=output_format == "verbose")
+    output = _format_results(
+        results,
+        verbose=output_format == "verbose",
+        can_read=lambda chunk: in_boundary(chunk, project_context_root),
+    )
     for hint in hints:
         output += f"\n\n({hint})"
     return output
@@ -515,7 +524,8 @@ async def mem_agent_share(
         # *republishes* one into a shared namespace where it outlives the
         # boundary check entirely. Of every id-addressed surface it is the
         # one where a foreign-project row does lasting damage (ADR-0036).
-        chunk = await resolve_chunk(app, uid)
+        boundary = caller_boundary(app)
+        chunk = await resolve_chunk(app, uid, boundary=boundary)
         if chunk is None:
             return await _fail(not_found(chunk_id))
 
@@ -594,7 +604,9 @@ async def mem_agent_share(
         # Best effort, like the link itself: the copy is durable by now, and
         # an error here must not invite a retry that appends it again.
         try:
-            copy_id = await own_appended_chunk_id(app, stats, appended, allow_merged=False)
+            copy_id = await own_appended_chunk_id(
+                app, stats, appended, allow_merged=False, boundary=boundary
+            )
         except Exception:
             logger.warning("mem_agent_share: could not attribute the share copy", exc_info=True)
             copy_id = None

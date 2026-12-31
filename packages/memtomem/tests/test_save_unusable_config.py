@@ -159,10 +159,12 @@ def test_an_io_error_refuses_the_save_and_not_the_load(
     with pytest.raises(UnusableConfigFileError, match="could not be read: Input/output error"):
         save_config_overrides(_edited())
     with caplog.at_level(logging.WARNING, logger="memtomem.config"):
-        build_fresh_config(strict_overrides=False)
+        config = build_fresh_config(strict_overrides=False)
 
-    assert "Skipped saving the auto_discover migration" in caplog.text
+    assert "config.json could not be read: Input/output error" in caplog.text
     assert path.read_text(encoding="utf-8") == "{}"
+    # Whether the file still is the one it read is unknown, so nothing is applied.
+    assert config.indexing.auto_discover is True
 
 
 # ── The auto_discover migration writes the same file ────────────────────────
