@@ -208,6 +208,10 @@ async def mem_index(
             "into the rules' or session's namespace. Put one back with "
             "`mm index --force --namespace <namespace> <file>`."
         )
+    if stats.retired_files_with_text:
+        from memtomem.memory_scope import retired_text_note
+
+        result += f"\n- {retired_text_note(stats.retired_files_with_text)}"
     if stats.chunks_missing_vectors:
         # Hand-built for the same reason as the advisory above. The remedy
         # names the CLI because a re-embed of a whole tree is a long,

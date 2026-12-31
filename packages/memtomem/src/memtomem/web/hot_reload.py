@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 from memtomem.config import (
     _config_d_path,
     _override_path,
+    rejected_embedding_files,
 )
 from memtomem.config_signature import (
     Signature as _Signature,
@@ -277,11 +278,34 @@ def _refresh_load_diagnostics(app: FastAPI) -> None:
 
     listed = {_key(entry) for entry in kept}
     diagnostics[:] = kept + [entry for entry in fresh.load_diagnostics if _key(entry) not in listed]
+    _tell_storage_rejected_files(app)
 
 
-def initialize_reload_state(app: FastAPI) -> None:
-    """Seed the lifespan-loaded config as the current on-disk view."""
-    _set_last_signature(app, current_signature())
+def _tell_storage_rejected_files(app: FastAPI) -> None:
+    """Keep the store's mismatch advice on the files the live config is without (#4458)."""
+    record = getattr(getattr(app.state, "storage", None), "set_rejected_embedding_config", None)
+    if record is not None:
+        record(rejected_embedding_files(app.state.config))
+
+
+def initialize_reload_state(app: FastAPI, signature: Signature | None = None) -> None:
+    """Seed ``app.state.config`` as the current on-disk view.
+
+    *signature* is the one sampled before that config was loaded, so an edit
+    saved since then still reads as a change (#4617). Leave it out only when
+    nothing can have written the files since the load.
+
+    The load itself writes ``config.json`` when it migrates ``auto_discover``.
+    The config already holds that write, so its mtime replaces the sampled one.
+    A reload for it would be more than redundant: it is strict where startup is
+    tolerant, and could block every save over a section startup only reports.
+    """
+    if signature is None:
+        signature = current_signature()
+    elif (migrated := getattr(app.state.config, "_migration_mtime_ns", None)) is not None:
+        override = str(_override_path())
+        signature = tuple((p, migrated if p == override else m) for p, m in signature)
+    _set_last_signature(app, signature)
     _set_reload_error(app, None)
 
 
@@ -457,6 +481,7 @@ async def reload_if_stale(
 
     old_cfg = getattr(app.state, "config", None)
     app.state.config = new_cfg
+    _tell_storage_rejected_files(app)
     index_engine = getattr(app.state, "index_engine", None)
     if index_engine is not None:
         # Routes resolve the engine before calling ``reload_if_stale``. Update

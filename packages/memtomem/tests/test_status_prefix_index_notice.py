@@ -56,7 +56,12 @@ def _replace_table(path: Path, statement: str | None) -> None:
 
 
 def _make_legacy(store: SqliteBackend) -> None:
-    _replace_table(Path(store._config.sqlite_path), _HISTORICAL_STATEMENT)
+    """The earlier table, and no tokenizer record: such a store predates that too (#3404)."""
+    path = Path(store._config.sqlite_path)
+    _replace_table(path, _HISTORICAL_STATEMENT)
+    with sqlite3.connect(path, timeout=10) as db:
+        db.execute("DELETE FROM _memtomem_meta WHERE key = 'fts_tokenizers'")
+    db.close()
 
 
 @pytest.fixture
@@ -282,6 +287,8 @@ class TestBesideATokenizerWarning:
     async def test_a_working_kiwipiepy_store_is_told(
         self, monkeypatch, store, threshold, probe
     ) -> None:
+        """This process cannot tell its own version, so nothing is said about that."""
+        monkeypatch.setattr(status_config, "tokenizer_identity", lambda name: name)
         _make_legacy(store)
         self._installed(monkeypatch, True)
         store.set_fts_tokenizer("kiwipiepy")
@@ -296,6 +303,7 @@ class TestBesideATokenizerWarning:
     async def test_it_shows_once_the_tokenizer_warning_clears_without_a_rebuild(
         self, monkeypatch, store, threshold
     ) -> None:
+        monkeypatch.setattr(status_config, "tokenizer_identity", lambda name: name)
         _make_legacy(store)
         store.set_fts_tokenizer("kiwipiepy")
         self._installed(monkeypatch, False)
@@ -304,6 +312,21 @@ class TestBesideATokenizerWarning:
         self._installed(monkeypatch, True)
 
         assert len(_notices(await _report(store, "kiwipiepy"))) == 1
+
+    async def test_an_unknown_kiwipiepy_version_is_told_instead(
+        self, monkeypatch, store, threshold, probe
+    ) -> None:
+        """One rebuild settles both (#4602)."""
+        monkeypatch.setattr(status_config, "tokenizer_identity", lambda name: f"{name} 0.26")
+        _make_legacy(store)
+        self._installed(monkeypatch, True)
+        store.set_fts_tokenizer("kiwipiepy")
+
+        report = await _report(store, "kiwipiepy")
+
+        assert "keyword_index_tokenizer_unknown" in _kinds(report)
+        assert _notices(report) == []
+        probe.assert_not_awaited()
 
 
 class TestAFailedProbe:

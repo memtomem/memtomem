@@ -28,6 +28,7 @@ import shutil
 import stat
 import subprocess  # nosec B404
 from dataclasses import asdict, dataclass
+from itertools import chain, islice
 from pathlib import Path
 from collections.abc import Iterator
 from typing import cast, get_args
@@ -38,23 +39,35 @@ from memtomem.cli._errors import exit_json_failure, raise_cli_error
 
 from memtomem import config as _config
 from memtomem import privacy
+from memtomem._runtime_paths import _hint_quote
 from memtomem.cli.context_cmd import (
     GITIGNORE_IS_LINK,
     _append_gitignore_marker,
     _find_project_root,
+    _read_regular_file_nofollow,
     gitignore_marker_state,
 )
 from memtomem.config import (
     TargetScope,
     canonical_project_tier_dir,
-    project_memory_dir_registered,
+    environment_without_indexing_fields,
+    inspect_project_memory_dir,
     register_project_memory_dir,
 )
+from memtomem.errors import ConfigError
 from memtomem.memory_scope import (
+    ENTRY_FILES_LAYOUT,
+    SHARED_MEMORY_MARKER,
     MemoryScopeError,
     ProjectEntryRelinked,
+    is_entry_file,
+    is_retired_entry,
     project_tier_dir,
+    project_uses_entry_files,
+    relinked_project_entry,
     resolve_project_tier_write_dir,
+    retired_entry_text,
+    shared_memory_marker_path,
 )
 
 
@@ -139,6 +152,13 @@ def _gitignore_unreadable_message(root: Path) -> str:
     return (
         f"{root / '.gitignore'} cannot be read as UTF-8 text. Aborting before registration so "
         "the project_local tier is never registered without git protection."
+    )
+
+
+def _entry_files_need_git_message(root: Path) -> str:
+    return (
+        f"--entry-files sets up memory that is shared through git, and {root} is not a git "
+        "repository. Run `git init` first."
     )
 
 
@@ -394,6 +414,324 @@ def _require_local_tier_ignored(root: Path) -> None:
         raise click.ClickException(_tier_tracked_alias_message(root, tier, tier_parent))
 
 
+# ── ADR-0051: one file per write for a repository's shared memory ──
+
+_ENTRY_FILES_MARKER_TEXT = json.dumps({"layout": ENTRY_FILES_LAYOUT, "version": 1}) + "\n"
+_HEX_GLOB = "[0-9a-f]"
+_DATE_GLOB = "-".join("[0-9]" * n for n in (4, 2, 2))
+# (file at the project root, why, the rules). Every writer leaves a ``.<name>.lock``
+# beside the file it wrote, so without the first rule each entry would add one to
+# ``git status``. The second keeps a change that was made after a squash merge.
+_ENTRY_FILES_RULES = (
+    (
+        ".gitignore",
+        "# memtomem: lock files beside shared memory",
+        (".memtomem/memories/**/.*.lock",),
+    ),
+    (
+        ".gitattributes",
+        "# memtomem: keep both sides when one entry file changed on two branches",
+        # Entry files only, by the shape of their names. In a day file, which holds
+        # many entries, the union interleaves them without a word.
+        # The default namespace's, and any other's (``--{slug}-{digest}`` or ``--{digest}``).
+        tuple(
+            f".memtomem/memories/{_DATE_GLOB}/{_DATE_GLOB}{namespace}-{_HEX_GLOB * 12}.md merge=union"
+            for namespace in ("", f"--{_HEX_GLOB * 16}", f"--*-{_HEX_GLOB * 16}")
+        ),
+    ),
+)
+# What earlier builds of this feature wrote; it covered day files too.
+_WIDE_UNION_RULE = ".memtomem/memories/** merge=union"
+_WIDE_UNION_COMMENTS = (
+    "# memtomem: keep both sides when shared memory changed on two branches",
+    "# memtomem: keep both sides' entries when a shared day file changed on two branches",
+)
+
+
+def _rule_file_bytes(root: Path, name: str) -> bytes:
+    """``root / name`` as it is now, ``b""`` when it is missing. Refuses what cannot be appended to."""
+    if relinked_project_entry(root, Path(name), judge_leaf=True) is not None:
+        raise click.ClickException(
+            f"{ProjectEntryRelinked(name)} Aborting before anything was written."
+        )
+    try:
+        data = _read_regular_file_nofollow(root / name)
+    except FileNotFoundError:
+        return b""
+    except OSError as exc:
+        raise click.ClickException(f"could not read {root / name}: {exc}") from exc
+    if data is None:
+        raise click.ClickException(f"{root / name} is not a regular file.")
+    return data
+
+
+def _has_rule(data: bytes, rule: str) -> bool:
+    return rule.encode() in (line.strip() for line in data.splitlines())
+
+
+# What the rules are for, asked of Git about paths like the ones the writers use.
+# One of each shape a name can have: the default namespace, one with a readable part,
+# and one without.
+_SAMPLE_STEMS = tuple(f"2000-01-01{ns}" for ns in ("", f"--team-{'0' * 16}", f"--{'0' * 16}"))
+_SAMPLE_ENTRIES = tuple(
+    f".memtomem/memories/2000-01-01/{stem}-000000000000.md" for stem in _SAMPLE_STEMS
+)
+_SAMPLE_DAY_FILES = tuple(f".memtomem/memories/{stem}.md" for stem in _SAMPLE_STEMS)
+#: How many files one ``git check-attr`` is asked about.
+_GIT_CHECK_BATCH = 2000
+_SAMPLE_LOCK = ".memtomem/memories/2000-01-01/.2000-01-01-000000000000.md.lock"
+
+
+def _entry_files_state(root: Path) -> dict[str, bool]:
+    """Which parts of the entry-files setup ``root`` has. Raises for one that cannot be used."""
+    try:
+        state = {SHARED_MEMORY_MARKER: project_uses_entry_files(root)}
+    except MemoryScopeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    for name, _why, rules in _ENTRY_FILES_RULES:
+        data = _rule_file_bytes(root, name)
+        state[name] = all(_has_rule(data, rule) for rule in rules) and not _has_rule(
+            data, _WIDE_UNION_RULE
+        )
+    return state
+
+
+def _without_wide_union(data: bytes) -> bytes:
+    """``data`` without the rule, and its comment, that earlier builds wrote."""
+    old = {row.encode() for row in (_WIDE_UNION_RULE, *_WIDE_UNION_COMMENTS)}
+    return b"".join(row for row in data.splitlines(keepends=True) if row.strip() not in old)
+
+
+def _entry_files_conflict(root: Path, state: dict[str, bool]) -> str | None:
+    """What keeps the setup from working, as Git answers it, or that Git gave no answer.
+
+    A rule that is written can still be overruled, by a later line or a file in a
+    subdirectory. A rule ``state`` says is missing is not asked about: what Git
+    does without it says nothing about the setup. That Git unions day files is
+    looked for in any case: no rule of the setup would change it.
+    """
+    unasked = "could not ask Git whether the rules for shared memory take effect ({})."
+    questions = [
+        ("check-ignore", f".memtomem/{SHARED_MEMORY_MARKER}", False),
+        *(("check-ignore", entry, False) for entry in _SAMPLE_ENTRIES),
+    ]
+    if state[".gitignore"]:
+        questions.append(("check-ignore", _SAMPLE_LOCK, True))
+    # The samples stand for the names to come. A rule can also cover some files that
+    # are here already, such as those of one year.
+    tier = root / ".memtomem" / "memories"
+    entry = day = None
+    try:
+        here = (p for p in _iter_audit_files_fail_closed(tier) if p.suffix == ".md")
+        paths = chain(
+            (root / name for name in (*_SAMPLE_ENTRIES, *_SAMPLE_DAY_FILES)),
+            here if tier.is_dir() else (),
+        )
+        while names := list(islice(paths, _GIT_CHECK_BATCH)):
+            union = _merged_with_union(root, names)
+            entry = entry or next((p for p in names if is_entry_file(p) and p not in union), None)
+            day = day or next((p for p in names if not is_entry_file(p) and p in union), None)
+    except OSError as exc:
+        return unasked.format(exc)
+    if day is not None and not _has_rule(
+        _rule_file_bytes(root, ".gitattributes"), _WIDE_UNION_RULE
+    ):
+        return (
+            "Git merges shared day files with `merge=union`, which mixes the entries of two "
+            "branches without a conflict. Remove the rule that covers them; `git check-attr "
+            f"merge -- {day.relative_to(root).as_posix()}` shows what Git uses."
+        )
+    if state[".gitattributes"] and entry is not None:
+        return (
+            "Git does not merge shared memory with `merge=union`. Another rule in a "
+            ".gitattributes file, or in .git/info/attributes, overrules the one in "
+            f".gitattributes. `git check-attr merge -- {entry.relative_to(root).as_posix()}` "
+            "shows what Git uses."
+        )
+    for command, name, wanted in questions:
+        try:
+            answer = _ask_git(root, command, "--quiet", "--no-index", "--", name)
+        except OSError as exc:
+            return unasked.format(exc)
+        if answer.returncode not in (0, 1):
+            return unasked.format(_git_failure(answer))
+        if (answer.returncode == 0) != wanted:
+            what = (
+                "Git does not ignore the lock files beside shared memory"
+                if wanted
+                else "Git ignores shared memory, so it would not be committed"
+            )
+            return f"{what}. `git check-ignore -v --no-index -- {name}` names the rule, if any."
+    return None
+
+
+def _write_entry_files_setup(root: Path) -> None:
+    """Write what ``--entry-files`` adds and is missing, the marker last.
+
+    Until the marker is there nothing changes, so a run that stops halfway, or
+    that finds a rule in the way, leaves a repository that works as before.
+    """
+    from memtomem.context._atomic import atomic_write_bytes, atomic_write_text
+
+    # Read again: another process may have changed the setup since the command's first check.
+    state = _entry_files_state(root)
+    if (conflict := _entry_files_conflict(root, state)) is not None:
+        raise click.ClickException(
+            f"{conflict} Fix that and run this again; the setup was not written."
+        )
+    try:
+        for name, why, rules in _ENTRY_FILES_RULES:
+            if state[name]:
+                continue
+            existing = _rule_file_bytes(root, name)
+            if _has_rule(existing, _WIDE_UNION_RULE):
+                existing = _without_wide_union(existing)
+                atomic_write_bytes(root / name, existing)
+                click.secho(f"  Removed `{_WIDE_UNION_RULE}` from {name}", fg="green")
+            missing = [rule for rule in rules if not _has_rule(existing, rule)]
+            if not missing:
+                continue
+            lead = ("" if existing.endswith(b"\n") else "\n") + "\n" if existing else ""
+            with open(root / name, "ab") as fh:
+                fh.write("\n".join([f"{lead}{why}", *missing, ""]).encode())
+            for rule in missing:
+                click.secho(f"  Added `{rule}` to {name}", fg="green")
+        conflict = _entry_files_conflict(root, dict.fromkeys(state, True))
+        if conflict is not None:
+            raise click.ClickException(
+                f"{conflict} Fix that and run this again; until then the setup is not complete."
+            )
+        if not state[SHARED_MEMORY_MARKER]:
+            atomic_write_text(shared_memory_marker_path(root), _ENTRY_FILES_MARKER_TEXT)
+            click.secho(f"  Wrote .memtomem/{SHARED_MEMORY_MARKER}", fg="green")
+    except OSError as exc:
+        raise click.ClickException(
+            f"could not write the entry-files setup: {exc}. Aborting before registration."
+        ) from exc
+    if all(state.values()):
+        click.echo("  One file per shared memory is already set up here.")
+    else:
+        click.echo(
+            f"  Commit .memtomem/{SHARED_MEMORY_MARKER}, .gitignore and .gitattributes. After "
+            "cloning, each teammate runs `mm mem init --scope project_shared` once."
+        )
+
+
+def _merged_with_union(root: Path, paths: list[Path]) -> set[Path]:
+    """Those of ``paths`` that Git merges with ``merge=union``. ``OSError`` without an answer."""
+    names = b"".join(os.fsencode(p.relative_to(root).as_posix()) + b"\0" for p in paths)
+    answer = _ask_git(root, "check-attr", "-z", "--stdin", "merge", stdin=names)
+    if answer.returncode != 0:
+        raise OSError(_git_failure(answer))
+    # ``path NUL attribute NUL value NUL``, for each path in turn.
+    values = answer.stdout.split(b"\0")[2::3]
+    if len(values) != len(paths):
+        raise OSError("git check-attr did not answer for every file")
+    return {p for p, value in zip(paths, values, strict=True) if value == b"union"}
+
+
+def _ask_git(root: Path, *args: str, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+    """What ``git -C root`` answers. ``OSError``, with the cause, when it cannot be asked."""
+    git = shutil.which("git")
+    if git is None:
+        raise OSError("git was not found on PATH")
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_VARIABLES}
+    try:
+        return subprocess.run(  # nosec B603
+            [git, "-C", str(root), *args],
+            env=env,
+            input=stdin,
+            capture_output=True,
+            timeout=_GIT_CHECK_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise OSError(f"no answer within {_GIT_CHECK_TIMEOUT_S} s") from None
+
+
+def _keeps_entry_files(root: Path) -> bool:
+    """Whether the registered tier is one of entry files, saying so when its marker is unusable."""
+    try:
+        return project_uses_entry_files(root)
+    except MemoryScopeError as exc:
+        click.secho(f"  Warning: {exc}", fg="yellow", err=True)
+        return False
+
+
+def _shared_texts(tier_dir: Path) -> Iterator[tuple[Path, str]]:
+    """The tier's Markdown files as the index reads them: regular, up to its size limit, no link."""
+    from memtomem.indexing.engine import _MAX_INDEX_FILE_BYTES
+    from memtomem.indexing.redaction_exemption import indexer_text
+
+    for path in sorted(tier_dir.rglob("*.md")):
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_size <= _MAX_INDEX_FILE_BYTES:
+            data = _read_regular_file_nofollow(path) or b""
+            yield path, indexer_text(data, errors="replace")
+
+
+def _shared_entries_on_disk(tier_dir: Path) -> int:
+    """How many files with a memory the tier holds, for the note after a clone."""
+    return sum(
+        text.strip() != "" and not is_retired_entry(path, "project_shared", text)
+        for path, text in _shared_texts(tier_dir)
+    )
+
+
+def _retired_with_text(tier_dir: Path) -> list[str]:
+    """The replaced or deleted memories whose file still holds text, relative to the tier."""
+    return [
+        path.relative_to(tier_dir).as_posix()
+        for path, text in _shared_texts(tier_dir)
+        if is_retired_entry(path, "project_shared", text) and retired_entry_text(text)
+    ]
+
+
+_RETIRED_SHOWN = 20
+
+
+def _echo_retired_with_text(tier_dir: Path) -> None:
+    try:
+        held = _retired_with_text(tier_dir)
+    except OSError:
+        return
+    if not held:
+        return
+    click.echo(
+        "  These replaced memories still hold text. It is not searched. It is either the earlier "
+        "text, kept by a merge, or a change somebody on an older memtomem made at the same time. "
+        "If you need it, save it again as a new memory:"
+    )
+    for name in held[:_RETIRED_SHOWN]:
+        click.echo(f"    {tier_dir / name}")
+    if len(held) > _RETIRED_SHOWN:
+        click.echo(f"    and {len(held) - _RETIRED_SHOWN} more; --dry-run --json lists all")
+
+
+def _echo_entries_to_index(tier_dir: Path, *, newly_registered: bool) -> None:
+    """Name the command that brings the index in line with a tier of entry files.
+
+    Registering a cloned tier does not index what it holds. In a tier that was
+    registered before, the index can predate the marker, which came with a pull
+    and changed no memory file: what it holds of replaced memories goes with the
+    next pass.
+    """
+    try:
+        count = _shared_entries_on_disk(tier_dir)
+    except OSError:
+        return
+    if count or not newly_registered:
+        files = "file from this repository still needs"
+        if count > 1:
+            files = "files from this repository still need"
+        lead = (
+            f"  {count} shared memory {files} indexing. Run:"
+            if newly_registered
+            else "  If the setup came with a pull, index the shared memories again, once:"
+        )
+        click.echo(f"{lead}\n    mm index {_hint_quote(tier_dir)}")
+
+
 @dataclass
 class _InitRefusal:
     reason: str
@@ -417,6 +755,8 @@ class _InitReport:
     tier_dir_exists: bool | None = None
     registered: bool | None = None
     gitignore: str | None = None
+    entry_files: dict[str, bool] | None = None
+    replaced_with_text: list[str] | None = None
     ready: bool = False
     refusal: _InitRefusal | None = None
 
@@ -437,7 +777,68 @@ def _non_directory_entry(root: Path, tier: Path) -> str | None:
     return None
 
 
-def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitReport:
+def _check_registration(tier_dir: Path) -> tuple[bool, str | None]:
+    """Whether *tier_dir* is registered, and why ``mm mem init`` must refuse it, if it must.
+
+    The configuration refuses a project root that overlaps a ``read_only_memory_dirs``
+    entry, so registering one can keep memtomem from starting (#4525). Compared are the
+    tier, also when it is registered already, and every other root the registration would
+    newly save. Entries that a variable currently replaces count too: they apply again
+    once it is unset. Roots config.json already holds are not this command's to judge.
+
+    The registration read comes first. The loads after it are as tolerant as a start, and
+    would take a config.json that does not parse for one that protects nothing. Raises
+    what the reads raise.
+    """
+    from memtomem.config_signature import _build_config
+    from memtomem.storage.sqlite_helpers import roots_overlap
+
+    registration = inspect_project_memory_dir(tier_dir)
+    tier = canonical_project_tier_dir(tier_dir)
+    roots = registration.new_roots or (tier,)
+
+    def refusal(protected: list[Path], protects: str) -> str | None:
+        for root in roots:
+            for entry in protected:
+                if roots_overlap(root, entry):
+                    # As text: WindowsPath equality folds case, and the registration keeps
+                    # siblings that differ only in case apart (#4091).
+                    copied = str(root) != str(tier)
+                    named = f"{root}, which registering would save too," if copied else root
+                    return (
+                        f"{named} overlaps {entry}, which {protects}. A directory cannot "
+                        "be both a project memory directory and read-only. Nothing was changed."
+                    )
+        return None
+
+    in_use = _build_config(
+        quiet=True, strict_overrides=False, validate_profile=False
+    ).indexing.read_only_memory_dirs
+    message = refusal(in_use, "read_only_memory_dirs protects")
+    if message is not None:
+        return registration.registered, message
+
+    bare, variables = environment_without_indexing_fields(os.environ, {"read_only_memory_dirs"})
+    if not variables:
+        return registration.registered, None
+    names = " and ".join(variables)
+    try:
+        hidden = _build_config(
+            quiet=True, strict_overrides=False, validate_profile=False, _environ=bare
+        ).indexing.read_only_memory_dirs
+    except Exception as exc:
+        raise click.ClickException(
+            f"Nothing was changed. The environment sets read_only_memory_dirs through {names}, "
+            f"and the saved configuration cannot be loaded without it: {exc}"
+        ) from exc
+    return registration.registered, refusal(
+        hidden, f"the saved read_only_memory_dirs protects once {names} no longer replaces it"
+    )
+
+
+def _inspect_init(
+    scope: TargetScope, *, needs_confirmation: bool, entry_files: bool = False
+) -> _InitReport:
     """Report the state ``mm mem init`` would start from. Writes nothing.
 
     Looks in the order the command does and stops at the first refusal. Raises
@@ -478,25 +879,46 @@ def _inspect_init(scope: TargetScope, *, needs_confirmation: bool) -> _InitRepor
         return report.refuse("tier_not_directory", _tier_not_directory_message(root, blocker))
     report.tier_dir_exists = tier_dir.is_dir()
 
+    if entry_files:
+        if not (root / ".git").exists():
+            return report.refuse("no_git_repo", _entry_files_need_git_message(root))
+        try:
+            report.entry_files = _entry_files_state(root)
+        except click.ClickException as exc:
+            return report.refuse("entry_files_blocked", exc.message)
+        conflict = _entry_files_conflict(root, report.entry_files)
+        if conflict is not None:
+            return report.refuse("entry_files_overruled", conflict)
+
     try:
         canonical_project_tier_dir(tier_dir)
     except ValueError as exc:
         return report.refuse("tier_path_invalid", str(exc))
     report.config_dir_resolved = str(config_path.parent.resolve())
-    report.registered = project_memory_dir_registered(tier_dir)
+    report.registered, protected = _check_registration(tier_dir)
+    if protected is not None:
+        return report.refuse("tier_protected", protected)
 
     report.ready = (
         not needs_confirmation
         and report.tier_dir_exists
         and report.registered
         and report.gitignore in ("present", "not_applicable")
+        and all((report.entry_files or {}).values())
     )
     return report
 
 
 def _echo_init_report(report: _InitReport, *, as_json: bool) -> None:
     if as_json:
-        click.echo(json.dumps(asdict(report)))
+        payload = asdict(report)
+        if report.entry_files is None:
+            # Only a run with --entry-files looks at it.
+            del payload["entry_files"]
+        if report.replaced_with_text is None:
+            # Only a repository on entry files can have them.
+            del payload["replaced_with_text"]
+        click.echo(json.dumps(payload))
         return
 
     def show(value: object) -> str:
@@ -516,17 +938,38 @@ def _echo_init_report(report: _InitReport, *, as_json: bool) -> None:
         ("Config directory resolves to", report.config_dir_resolved),
         ("Registered (a run would not add it)", report.registered),
         (".gitignore marker", report.gitignore),
+        *(
+            (f"Entry files: {name}", present)
+            for name, present in (report.entry_files or {}).items()
+        ),
         ("Needs confirmation", report.needs_confirmation),
         ("Ready", report.ready),
     ):
         click.echo(f"  {label}: {show(value)}")
+    for name in report.replaced_with_text or ():
+        click.echo(f"  Replaced, still holds text: {name}")
     if report.refusal is not None:
         click.echo(f"  Refusal ({report.refusal.reason}): {report.refusal.message}")
 
 
-def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: bool) -> None:
+def _run_init_dry_run(
+    scope: TargetScope,
+    *,
+    needs_confirmation: bool,
+    as_json: bool,
+    entry_files: bool = False,
+) -> None:
     try:
-        report = _inspect_init(scope, needs_confirmation=needs_confirmation)
+        report = _inspect_init(
+            scope, needs_confirmation=needs_confirmation, entry_files=entry_files
+        )
+        if (
+            scope == "project_shared"
+            and report.refusal is None
+            and report.tier_dir_exists
+            and _keeps_entry_files(Path(report.project_root))
+        ):
+            report.replaced_with_text = _retired_with_text(Path(cast(str, report.tier_dir)))
     except Exception as exc:  # any configuration read failure is the answer
         failure = click.ClickException(str(exc) or type(exc).__name__)
         if as_json:
@@ -559,12 +1002,24 @@ def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: 
     ),
 )
 @click.option(
+    "--entry-files",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --scope=project_shared, set the repository up to keep one file per "
+        "shared memory, so that memories two people save merge without a conflict: "
+        "writes .memtomem/shared-memory.json and rules in .gitignore and "
+        ".gitattributes, all to be committed."
+    ),
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
     help=(
         "Report the project root, tier, configuration and .gitignore state and "
-        "write nothing. Runs neither Git check. Exits 0 when a report is printed, "
+        "write nothing. Runs neither project_local Git check; with --entry-files it asks "
+        "Git about the rules that are there. Exits 0 when a report is printed, "
         "a refusal included."
     ),
 )
@@ -575,7 +1030,13 @@ def _run_init_dry_run(scope: TargetScope, *, needs_confirmation: bool, as_json: 
     default=False,
     help="With --dry-run, print the report as one JSON object.",
 )
-def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: bool) -> None:
+def init_cmd(
+    scope: str,
+    confirm_project_shared: bool,
+    entry_files: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> None:
     """Create and register the project memory tier for the current project.
 
     ADR-0011 project-tier writes (``mm add`` / MCP ``mem_add`` with
@@ -585,7 +1046,9 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     by the indexer. This command is the explicit opt-in: it creates
     ``<project>/.memtomem/memories[.local]`` and appends it to
     ``indexing.project_memory_dirs`` in ``~/.memtomem/config.json``
-    (locked, atomic, idempotent).
+    (locked, atomic, idempotent). A tier that overlaps an
+    ``indexing.read_only_memory_dirs`` entry is refused before anything is
+    written.
 
     Registration is an explicit trust operation, so a real project root
     (``.git`` or ``pyproject.toml`` marker) is required — run ``git init``
@@ -607,21 +1070,32 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     exposing registration over MCP would let the same principal the gate
     blocks self-authorize (#1700).
 
+    ``--entry-files`` also commits the project to one file per shared memory
+    (ADR-0051). It is safe to repeat, keeps what ``.gitignore`` and
+    ``.gitattributes`` hold, and refuses a ``.memtomem/shared-memory.json`` it
+    cannot read. A teammate runs the command without it: the committed file is
+    enough, and registering a tier that came with a clone prints the command that
+    indexes the memories already in it.
+
     ``--dry-run`` reports the current state and writes nothing. A later run
     checks everything again; one that reaches registration takes the config
     lock, so it creates ``~/.memtomem/.config.json.lock`` when absent, even
     when the report says ready. The ``.gitignore`` line says whether the marker text is in the
-    file, not whether Git ignores the tier, and the dry run runs neither Git check (neither
-    ``git check-ignore`` nor the index filesystem-alias check): it can report ready for a
-    project where a run refuses for either reason.
+    file, not whether Git ignores the tier, and for ``project_local`` the dry run runs neither
+    Git check (neither ``git check-ignore`` nor the index filesystem-alias check): it can report
+    ready for a project where a run refuses for either reason. With ``--entry-files`` it does
+    ask Git, and reports a rule that overrules the setup.
     """
     if as_json and not dry_run:
         raise click.UsageError("--json requires --dry-run.")
+    if entry_files and scope != "project_shared":
+        raise click.UsageError("--entry-files requires --scope project_shared.")
     if dry_run:
         _run_init_dry_run(
             cast(TargetScope, scope),
             needs_confirmation=scope == "project_shared" and not confirm_project_shared,
             as_json=as_json,
+            entry_files=entry_files,
         )
         return
 
@@ -679,6 +1153,26 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     if blocker is not None:
         raise click.ClickException(_tier_not_directory_message(root, blocker))
 
+    if entry_files:
+        if not (root / ".git").exists():
+            raise click.ClickException(_entry_files_need_git_message(root))
+        # Before the mkdir: a part that cannot be used refuses the whole run.
+        conflict = _entry_files_conflict(root, _entry_files_state(root))
+        if conflict is not None:
+            raise click.ClickException(
+                f"{conflict} Fix that and run this again; nothing was written."
+            )
+
+    # Before the first write to the project.
+    try:
+        _, protected = _check_registration(tier_dir)
+    except click.ClickException:
+        raise
+    except Exception as exc:  # any configuration read failure, as in the dry run
+        raise click.ClickException(str(exc) or type(exc).__name__) from exc
+    if protected is not None:
+        raise click.ClickException(protected)
+
     if scope == "project_local":
         try:
             wrote, msg = _append_gitignore_marker(root)
@@ -714,6 +1208,8 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
     # registration so a tier Git would let be staged is never registered.
     if scope == "project_local":
         _require_local_tier_ignored(root)
+    if entry_files:
+        _write_entry_files_setup(root)
 
     try:
         newly_registered = register_project_memory_dir(tier_dir)
@@ -721,7 +1217,7 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
         raise click.ClickException(
             "another process holds the config lock (~/.memtomem/config.json); retry in a moment."
         ) from exc
-    except (ValueError, OSError) as exc:
+    except (ConfigError, ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     if newly_registered:
@@ -739,6 +1235,9 @@ def init_cmd(scope: str, confirm_project_shared: bool, dry_run: bool, as_json: b
         click.echo(f"Already initialized: {tier_dir} exists and is registered. Nothing to do.")
     else:
         click.echo(f"  {tier_dir} was already registered; directory recreated.")
+    if scope == "project_shared" and _keeps_entry_files(root):
+        _echo_entries_to_index(tier_dir, newly_registered=newly_registered)
+        _echo_retired_with_text(tier_dir)
 
 
 @mem.command("rescan")

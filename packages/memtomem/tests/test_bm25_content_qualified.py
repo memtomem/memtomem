@@ -98,7 +98,8 @@ class TestBm25Leg:
     async def test_a_chunk_missing_one_term_is_left_out_while_another_has_them_all(self, storage):
         """The limit ``docs/guides/embeddings.md`` states for BM25-only search (#3662).
 
-        The OR pass runs only when the AND pass finds nothing, so a chunk that
+        For keywords, the OR pass runs only when the AND pass finds nothing (a
+        question can skip it, see ``test_bm25_question_sole_leg.py``), so a chunk that
         lacks one query term is not retrieved while another chunk has them all.
         Filling a short AND result with OR rows was proposed and closed unmerged
         (PR #3671: the replay gate's precision fell). This test fails under

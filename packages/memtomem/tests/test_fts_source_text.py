@@ -234,6 +234,8 @@ def nested():
 _KNOWN_MENTIONS = Counter(
     {
         ("indexing/source_receipt.py", "state_as_stored"): 1,
+        ("storage/fts_tokenizer_record.py", "fts_index_is_empty"): 1,
+        ("storage/fts_tokenizer_record.py", "read_fts_tokenizers"): 1,
         ("storage/legacy_source_keys.py", "_move"): 1,
         ("storage/mixins/eval_cases.py", "read_fts_fingerprint_rows"): 1,
         ("storage/orphan_gc.py", "sweep_orphan_project_root"): 1,
@@ -260,7 +262,9 @@ def test_every_statement_touching_chunks_fts_is_accounted_for():
     """A new statement on the table fails this until it is looked at.
 
     If it writes ``source_file``, route the value through ``fts_source_text``
-    and add a test to ``TestEveryWriterStoresTheName``. Either way, update
+    and add a test to ``TestEveryWriterStoresTheName``. If it writes
+    ``content``, it must also keep the tokenizer record in the same
+    transaction (``storage/fts_tokenizer_record.py``). Either way, update
     ``_KNOWN_MENTIONS``.
     """
     assert _mentions_of_the_table(_PACKAGE_SRC) == _KNOWN_MENTIONS

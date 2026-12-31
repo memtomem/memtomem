@@ -10,6 +10,7 @@ from typing import get_args
 
 import click
 
+from memtomem._display import chunk_preview, escaped
 from memtomem._settlement import settle_thread_write
 from memtomem.cli._errors import exit_json_failure, raise_cli_error
 from memtomem.cli._prompts import confirm as _confirm
@@ -229,39 +230,49 @@ async def _add(
 
     from memtomem.tools.memory_writer import entry_guard_text, entry_open_fence, open_fence_refusal
 
-    # An entry that leaves a fence open makes every later entry in the file
-    # code inside it (#3618).
-    fence = entry_open_fence(content, title, tags)
-    if fence is not None:
-        raise click.ClickException(open_fence_refusal(fence))
+    def _guard_entry(entry_tags: list[str], *, record: bool = True) -> privacy.WriteGuardResult:
+        # An entry that leaves a fence open makes every later entry in the file
+        # code inside it (#3618).
+        fence = entry_open_fence(content, title, entry_tags)
+        if fence is not None:
+            raise click.ClickException(open_fence_refusal(fence))
 
-    # The entry as it is written: the title and tags go into the file too.
-    guard = privacy.enforce_write_guard(
-        entry_guard_text(content, title, tags),
-        surface="cli_mm_add",
-        force_unsafe=force_unsafe,
-        scope=scope,
-        audit_context={"file": file_name, "scope": scope},
-    )
-    if guard.decision == "blocked":
-        raise click.ClickException(
-            f"Content matches {len(guard.hits)} privacy pattern(s); write rejected. "
-            "Retry with --force-unsafe to bypass (audit-logged)."
+        # The entry as it is written: the title and tags go into the file too.
+        guard = privacy.enforce_write_guard(
+            entry_guard_text(content, title, entry_tags),
+            surface="cli_mm_add",
+            force_unsafe=force_unsafe,
+            scope=scope,
+            audit_context={"file": file_name, "scope": scope},
+            record_outcome=record,
         )
-    if guard.decision == "blocked_project_shared":
-        # ADR-0011 §5: ``force_unsafe=True`` is hard-refused on
-        # ``project_shared`` writes — git history is forever, so
-        # the bypass valve does not exist on this tier. The MCP
-        # surface enforces the same refusal; the CLI must mirror
-        # it or ``mm mem add --scope project_shared --force-unsafe``
-        # would still land flagged content in the git-tracked tier.
-        raise click.ClickException(
-            f"Content matches {len(guard.hits)} privacy pattern(s) and "
-            "--force-unsafe is not permitted on --scope project_shared "
-            "(git history is forever). Retry with --scope project_local "
-            "or --scope user to bypass; manually edit the canonical file "
-            "if a project_shared write is required."
-        )
+        if not record and guard.decision != "pass":
+            # The answer is final, so this is the outcome to record.
+            return _guard_entry(entry_tags)
+        if guard.decision == "blocked":
+            raise click.ClickException(
+                f"Content matches {len(guard.hits)} privacy pattern(s); write rejected. "
+                "Retry with --force-unsafe to bypass (audit-logged)."
+            )
+        if guard.decision == "blocked_project_shared":
+            # ADR-0011 §5: ``force_unsafe=True`` is hard-refused on
+            # ``project_shared`` writes — git history is forever, so
+            # the bypass valve does not exist on this tier. The MCP
+            # surface enforces the same refusal; the CLI must mirror
+            # it or ``mm mem add --scope project_shared --force-unsafe``
+            # would still land flagged content in the git-tracked tier.
+            raise click.ClickException(
+                f"Content matches {len(guard.hits)} privacy pattern(s) and "
+                "--force-unsafe is not permitted on --scope project_shared "
+                "(git history is forever). Retry with --scope project_local "
+                "or --scope user to bypass; manually edit the canonical file "
+                "if a project_shared write is required."
+            )
+        return guard
+
+    # A project_shared entry can get an author tag further down, once its project
+    # is known, and is judged again with it. One write is one recorded outcome.
+    guard = _guard_entry(tags, record=scope != "project_shared")
 
     async with cli_components() as comp:
         from memtomem.runtime.project_context import _resolve_project_context_root
@@ -303,22 +314,36 @@ async def _add(
             pmdirs = comp.config.indexing.project_memory_dirs
             if not is_project_tier_registered(base, pmdirs):
                 raise click.ClickException(project_tier_registration_error(base, scope))
+        from memtomem.shared_entry import entry_confirmed, unconfirmed_entry, write_layout
+
+        try:
+            layout = await write_layout(
+                base,
+                scope=scope,
+                config=comp.config,
+                named_file="--file" if file_name else None,
+            )
+        except MemoryScopeError as exc:
+            raise click.ClickException(str(exc)) from exc
+        author_notice = layout.notice(tags)
+        written = False  # Whether the entry may be on disk.
+        authored = layout.tagged(tags) or []
+        retired = layout.refusal(content, title, authored)
+        if retired is not None:
+            raise click.ClickException(retired)
+        if scope == "project_shared":
+            tags = authored
+            guard = _guard_entry(tags)
         from memtomem.memory_scope import (
-            day_file_name,
+            entry_file_exists_refusal,
             namespace_mix_refusal,
-            resolve_scope_target,
         )
 
         def _day_file(ns: str | None) -> Path:
             # Judged where it resolves (#2807): a link at the day file must not
             # carry the write past the scope the confirmation below is asked for.
             try:
-                return resolve_scope_target(
-                    base,
-                    day_file_name(ns, default_ns, date_str=date_str),
-                    scope=scope,
-                    project_memory_dirs=comp.config.indexing.project_memory_dirs,
-                )
+                return layout.target(base, ns, comp.config, scope=scope)
             except MemoryScopeError as exc:
                 raise click.ClickException(str(exc)) from exc
 
@@ -326,8 +351,6 @@ async def _add(
         # rebuilt under when the in-lock namespace disagrees with the pre-lock
         # guess its name was built from (issue #2005).
         day_base: Path | None = None
-        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        default_ns = comp.config.namespace.default_namespace
         if file_name:
             if file_name.startswith("/") or file_name.startswith("\\") or ".." in file_name:
                 raise click.ClickException("File path must be relative and must not contain '..'")
@@ -422,6 +445,10 @@ async def _add(
                     # command-parse time (#1991). ``None`` leaves the engine's
                     # namespace rules in charge, which is the pre-#1991 behavior.
                     effective_ns = namespace or await resolve_session_write_namespace(comp.storage)
+                    try:
+                        layout.recheck(target)
+                    except MemoryScopeError as exc:
+                        raise click.ClickException(str(exc)) from exc
                     if day_base is not None:
                         desired = _day_file(effective_ns)
                         if desired != target:
@@ -467,6 +494,8 @@ async def _add(
                     )
                     if refusal is not None:
                         raise click.ClickException(refusal.removeprefix("Error: "))
+                    if judged.existed and day_base is not None and layout.entry_files:
+                        raise click.ClickException(entry_file_exists_refusal(target))
                     try:
                         appended, cancelled = await settle_thread_write(
                             "memory append",
@@ -477,6 +506,7 @@ async def _add(
                             tags=tags,
                             judged=judged,
                         )
+                        written = True
                         if cancelled is not None:
                             raise cancelled
                     except SourceChangedError as exc:
@@ -508,9 +538,17 @@ async def _add(
                                 "mm add", outcome="appended", surface="cli"
                             ).removeprefix("Error: ")
                         ) from exc
+                    if layout.entry_files and not await entry_confirmed(
+                        comp.storage, appended.source, appended.text, stats
+                    ):
+                        raise click.ClickException(unconfirmed_entry(target, stats))
             except AppendLockError as exc:
                 raise click.ClickException(str(exc)) from exc
             except TimeoutError as exc:
+                if layout.entry_files and written:
+                    raise click.ClickException(
+                        unconfirmed_entry(target, None, "it timed out while it was indexed")
+                    ) from exc
                 raise click.ClickException(
                     f"{target} is locked by another process (another server or "
                     "migrate in flight); retry."
@@ -537,6 +575,8 @@ async def _add(
             }
             if warning is not None:
                 payload["warning"] = warning
+            if author_notice is not None:
+                payload["note"] = author_notice
             click.echo(json.dumps(payload))
         else:
             click.echo(f"Added to {target} ({stats.indexed_chunks} chunks indexed)")
@@ -546,6 +586,8 @@ async def _add(
                 click.echo(f"  Namespace: {effective_ns}")
             if warning is not None:
                 click.echo(f"Warning: {warning}", err=True)
+            if author_notice is not None:
+                click.echo(f"Note: {author_notice}", err=True)
 
 
 # See the note on ``SEARCH_EPILOG`` in ``cli/search.py`` for why ``\b`` is
@@ -741,10 +783,10 @@ async def _recall(
             click.echo(f"{'Source':<40}{'Created':<18}{'Validity':<26}{'Content'}")
             click.echo("-" * 100)
             for c in chunks:
-                src = str(c.metadata.source_file)
+                src = escaped(str(c.metadata.source_file))
                 if len(src) > 38:
                     src = "..." + src[-35:]
-                snippet = c.content[:40].replace("\n", " ")
+                snippet = chunk_preview(c.content, 40)
                 vw = _render_validity_window(c.metadata.valid_from_unix, c.metadata.valid_to_unix)
                 click.echo(
                     f"{src:<40}{c.created_at.strftime('%Y-%m-%d %H:%M'):<18}{vw:<26}{snippet}"
@@ -753,9 +795,9 @@ async def _recall(
             click.echo(f"{'Source':<40}{'Created':<25}{'Content'}")
             click.echo("-" * 80)
             for c in chunks:
-                src = str(c.metadata.source_file)
+                src = escaped(str(c.metadata.source_file))
                 if len(src) > 38:
                     src = "..." + src[-35:]
-                snippet = c.content[:40].replace("\n", " ")
+                snippet = chunk_preview(c.content, 40)
                 click.echo(f"{src:<40}{c.created_at.strftime('%Y-%m-%d %H:%M'):<25}{snippet}")
         click.echo(f"\n{len(chunks)} chunk(s)")

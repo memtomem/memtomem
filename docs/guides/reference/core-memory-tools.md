@@ -289,6 +289,15 @@ mem_search(query="deploy pipeline", as_of="2025-Q3")    # historical query
 > passing `rerank=false`, or sending an English-only model a query in another
 > script, skips reranking for the call and collapses that pool to `top_k`. Post-rank filters can still reduce the final count.
 
+> **Long results**: the compact and verbose formats show up to 2,000 characters
+> of each match. A longer one ends with the number of characters left and the
+> `mem_read` call that returns all of it. For a match from another project,
+> whose id `mem_read` does not resolve, it names `output_format="structured"`
+> instead, which never cuts. Ten long matches in the compact format come to about
+> 21,000 characters, more with `context_window`;
+> pass a smaller `top_k` if your client, or a proxy such as memtomem-stm,
+> compresses or cuts large responses.
+
 > **source_filter tip**: Use substrings like `"docs/adr"` or `".py"` for filtering. Glob patterns (`*`, `?`) are matched against the **full absolute path** via `fnmatch`, so `"*.py"` won't work as expected — use `".py"` instead.
 
 > **Search hints**: When you don’t specify a namespace (or pass `"!system"`), results are followed by a parenthesized hint if chunks were hidden in system namespaces (e.g. `archive:*`) or if the configured embedding dimension disagrees with what's in the database. A third hint — independent of namespace selection — appears when you pass `rerank=true` but the results are un-reranked, because the server has reranking disabled (`rerank.enabled=false`) or its model reads English only and the query is in another script. The parameter cannot override either. A fourth, `semantic search failed for this query — results may be incomplete`, appears when the primary vector search fails (for example, if the embedding service is unreachable) and the search still returns results. Check the cause in the server log and the `output_format="verbose"` pipeline line. In `output_format="structured"` those hints are emitted as a `hints` array instead.

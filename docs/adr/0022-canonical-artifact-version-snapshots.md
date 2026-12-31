@@ -147,7 +147,7 @@ overwrite an existing `vN.md`).
 - `mm context sync` **without** `--label` is byte-for-byte the current
   behavior (== `--label latest` == working file). Existing CI/scripts do not
   change.
-- `mm context sync --label production` resolves `production → v2 →
+- `mm context sync --include=agents,commands --label production` resolves `production → v2 →
   versions/v2.md` and fans **that** out. `--label v2` (a bare version tag,
   matching `^v[1-9]\d*$`) resolves directly to the version, bypassing the label
   map.

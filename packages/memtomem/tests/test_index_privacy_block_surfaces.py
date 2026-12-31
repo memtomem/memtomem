@@ -708,6 +708,8 @@ class TestIndexingStatsFieldOrder:
         names = [f.name for f in fields(IndexingStats)]
         assert names[-1] == "unread_files"
         names = names[:-1]
+        assert names[-1] == "retired_files_with_text"  # ADR-0051
+        names = names[:-1]
         assert names[-1] == "write_contexts"  # #3333
         names = names[:-1]
         assert names[-1] == "unreported_mutations"  # #3943

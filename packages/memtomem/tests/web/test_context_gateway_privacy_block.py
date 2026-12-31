@@ -20,7 +20,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -132,7 +132,7 @@ def test_editor_privacy_block_localized_en(page, mm_web_url: str) -> None:
     English detail is preserved in the toast tooltip (never the visible text)."""
     install_default_stubs(page)
     _stub_editor_save(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _mount_and_save(page)
 
@@ -151,7 +151,7 @@ def test_editor_privacy_block_localized_ko(page, mm_web_url: str) -> None:
     """KO locale renders its own hint; the English copy must not leak."""
     install_default_stubs(page)
     _stub_editor_save(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     # The hint is resolved via ``t()`` at error time, so switch locale first.
     # ``setLang`` is async (it fetches ``/locales/ko.json``); awaiting it means
@@ -171,7 +171,7 @@ def test_editor_privacy_block_localized_on_conflict_force_save(page, mm_web_url:
     localized hint, not the raw English wall (#1651 conflict-path coverage)."""
     install_default_stubs(page)
     _stub_conflict_then_privacy(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_skills(page)
     _mount_and_save(page)
     # First save → 409 → the conflict modal opens; choose Force save, which

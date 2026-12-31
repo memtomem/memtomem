@@ -27,7 +27,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -123,7 +123,7 @@ def test_zero_total_renders_empty_badge_not_green_synced(page, mm_web_url: str) 
             status=200, content_type="application/json", body=json.dumps(_ZERO_OVERVIEW)
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     skills_tile = page.locator(
@@ -159,7 +159,7 @@ def test_overview_renders_no_projects_matrix(page, mm_web_url: str) -> None:
             status=200, content_type="application/json", body=json.dumps(_HEALTHY_OVERVIEW)
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     # The aggregate stat tiles still render...
@@ -194,7 +194,7 @@ def test_langchange_rerenders_card_label_text(page, mm_web_url: str) -> None:
         )
 
     page.route("**/api/context/overview", _overview_handler)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     skills_tile = page.locator(
@@ -202,7 +202,7 @@ def test_langchange_rerenders_card_label_text(page, mm_web_url: str) -> None:
     )
     label = skills_tile.locator(".ctx-overview-label")
     pre = (label.text_content() or "").strip()
-    assert pre == "Skills", f"default locale (EN) tile label should be 'Skills', got {pre!r}"
+    assert pre == "Skills", f"EN tile label should be 'Skills', got {pre!r}"
     initial_calls = len(overview_calls)
     assert initial_calls >= 1, (
         f"dashboard mount should fire at least one overview fetch; got {overview_calls!r}"
@@ -278,7 +278,7 @@ def test_overview_header_renders_project_root_and_runtime_chips(page, mm_web_url
             body=json.dumps(_OVERVIEW_WITH_HEADER),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     root_text = (
@@ -334,7 +334,7 @@ def test_overview_header_labels_translate_on_langchange(page, mm_web_url: str) -
             body=json.dumps(_OVERVIEW_WITH_HEADER),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     root_label = page.locator("#ctx-overview-content .ctx-overview-root-label")
@@ -415,7 +415,7 @@ def test_overview_header_user_tier_shows_user_canonical_label(page, mm_web_url: 
             body=json.dumps(_OVERVIEW_USER_TIER),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     root_label = (
@@ -477,7 +477,7 @@ def test_langchange_uses_cache_no_spinner_flash(page, mm_web_url: str) -> None:
         )
 
     page.route("**/api/context/overview", _overview_handler)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
     initial_calls = len(overview_calls)
     assert initial_calls >= 1, (
@@ -573,7 +573,7 @@ def test_langchange_after_tab_switch_does_not_refetch_overview(page, mm_web_url:
         )
 
     page.route("**/api/context/overview", _overview_handler)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     # Mount the Context Gateway dashboard — adds .active to
     # #settings-ctx-overview and fires at least one
     # /api/context/overview load. The exact mount-time call count
@@ -642,7 +642,7 @@ def test_langchange_off_overview_does_not_refetch_overview(page, mm_web_url: str
         )
 
     page.route("**/api/context/overview", _overview_handler)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     # Land on the Search tab — the SPA's default landing page already
     # exercises the non-overview path, but click explicitly so a future
     # default change doesn't silently make this spec passive.
@@ -684,7 +684,7 @@ def test_q_pr3_settings_tile_renders_count_not_glyph(page, mm_web_url: str) -> N
             status=200, content_type="application/json", body=json.dumps(_HEALTHY_OVERVIEW)
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     # The settings tile in the overview grid lives at data-section="hooks-sync"
@@ -728,7 +728,7 @@ def test_q_pr3_settings_zero_total_renders_empty(page, mm_web_url: str) -> None:
             status=200, content_type="application/json", body=json.dumps(_ZERO_OVERVIEW)
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     settings_tile = page.locator(
@@ -889,7 +889,7 @@ def test_pointer_missing_target_renders_and_triggers_sync_all(page, mm_web_url: 
             body=json.dumps(_POINTER_SKILLS_MISSING_TARGET),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     skills_tile = page.locator(
@@ -950,7 +950,7 @@ def test_pointer_out_of_sync_renders_and_navigates_to_leaf(page, mm_web_url: str
             body=json.dumps(_POINTER_SKILLS_OUT_OF_SYNC),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     skills_tile = page.locator(
@@ -1003,7 +1003,7 @@ def test_pointer_priority_order_with_all_three_counts(page, mm_web_url: str) -> 
             body=json.dumps(_POINTER_SKILLS_ALL_THREE),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     skills_tile = page.locator(
@@ -1056,7 +1056,7 @@ def test_pointer_missing_canonical_omitted_on_settings_tile(page, mm_web_url: st
             body=json.dumps(_POINTER_SETTINGS_WITH_MISSING_CANONICAL),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     settings_tile = page.locator(
@@ -1099,7 +1099,7 @@ def test_pointer_absent_on_in_sync_tile(page, mm_web_url: str) -> None:
             body=json.dumps(_HEALTHY_OVERVIEW),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     skills_tile = page.locator(
@@ -1159,7 +1159,7 @@ def test_overview_last_sync_renders_relative_text_and_iso_tooltip(page, mm_web_u
             body=json.dumps(payload),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     row = page.locator("#ctx-overview-content .ctx-overview-last-sync")
@@ -1220,7 +1220,7 @@ def test_overview_last_sync_absent_when_null(page, mm_web_url: str) -> None:
             body=json.dumps(payload),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     assert page.locator("#ctx-overview-content .ctx-overview-last-sync").count() == 0, (
@@ -1259,7 +1259,7 @@ def test_error_tile_surfaces_error_kind_and_message(page, mm_web_url: str) -> No
         "**/api/context/overview**",
         lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(payload)),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     tile = page.locator("#ctx-overview-content .ctx-overview-stat[data-section='ctx-skills']")
@@ -1295,7 +1295,7 @@ def test_parse_error_does_not_suppress_other_pointers(page, mm_web_url: str) -> 
         "**/api/context/overview**",
         lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(payload)),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     tile = page.locator("#ctx-overview-content .ctx-overview-stat[data-section='ctx-skills']")
@@ -1335,7 +1335,7 @@ def test_empty_tiles_show_teaching_pointer(page, mm_web_url: str) -> None:
         "**/api/context/overview**",
         lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps(payload)),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     skills_pointer = page.locator(
@@ -1397,7 +1397,7 @@ def test_sync_all_total_failure_shows_push_failed_not_sync_failed(page, mm_web_u
             body=json.dumps({"detail": "boom"}),
         ),
     )
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
     page.evaluate("() => { _ctxTargetScope = 'project_shared'; }")
 

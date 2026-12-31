@@ -545,6 +545,31 @@ def read_resolved_source(path: Path) -> bytes:
     return data
 
 
+async def refuse_retired_entry(storage, path: Path, data: bytes) -> None:
+    """Refuse to serve a replaced or deleted shared memory whose rows are still there.
+
+    A merge can leave the old text in such a file (ADR-0051), and it was indexed
+    if the repository's marker arrived after it. The next index pass drops the
+    rows; until then its text is not served either.
+    """
+    from memtomem.indexing.redaction_exemption import indexer_text
+    from memtomem.memory_scope import holds_retired_line, is_retired_entry
+
+    text = indexer_text(data, errors="replace")
+    if not holds_retired_line(text):
+        return
+    if "project_shared" in await storage.list_scopes_by_source(path) and await asyncio.to_thread(
+        is_retired_entry, path, "project_shared", text
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This shared memory was replaced or deleted, and the index still holds it. "
+                "Run `mm index` on the project's .memtomem/memories directory."
+            ),
+        )
+
+
 @router.get("/content")
 async def source_content(
     path: str = Query(..., description="Absolute path of the source file"),
@@ -558,6 +583,7 @@ async def source_content(
     # stalled mount cannot hold other requests (#3094), and the bounded regular-
     # file reader still refuses a pipe without waiting (#3800).
     data = await asyncio.to_thread(read_resolved_source, request_path)
+    await refuse_retired_entry(storage, request_path, data)
     text = indexer_text(data, errors="replace")
     return {"path": str(request_path), "content": text, "size": len(data)}
 

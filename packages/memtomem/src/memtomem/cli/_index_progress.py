@@ -191,6 +191,8 @@ async def run_with_progress(
         # day-file-shaped names it could not read.
         "namespaces_restored_from_name": 0,
         "day_file_names_undecoded": 0,
+        # ADR-0051: replaced shared memories whose file still holds text.
+        "retired_files_with_text": 0,
         # #2115: chunks the run skipped as unchanged that carry no vector.
         # Summed across streams like the counters above — a multi-root run
         # reports one total, matching the single ``--force`` that repairs it.
@@ -370,6 +372,7 @@ async def run_with_progress(
                             agg["day_file_names_undecoded"] += evt.get(
                                 "day_file_names_undecoded", 0
                             )
+                            agg["retired_files_with_text"] += evt.get("retired_files_with_text", 0)
                             agg["chunks_missing_vectors"] += evt.get("chunks_missing_vectors", 0)
     finally:
         _close_bar()

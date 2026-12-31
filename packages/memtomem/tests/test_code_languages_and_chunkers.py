@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -299,6 +300,23 @@ class TestTreeSitterCodeChunker:
         types = {c.metadata.chunk_type for c in chunks}
         assert expected_type in types
         assert ChunkType.CODE_BLOCK in types  # inter-symbol/leading/trailing code preserved
+
+    @pytest.mark.parametrize("types_inside", [False, True], ids=["before-0.25", "since-0.25"])
+    def test_types_of_a_file_scoped_namespace_are_top_level(self, types_inside: bool) -> None:
+        """Both trees tree-sitter-c-sharp gives for ``namespace Demo;`` (#4514)."""
+
+        def node(kind: str, *children: SimpleNamespace) -> SimpleNamespace:
+            return SimpleNamespace(type=kind, children=list(children))
+
+        name, types = node("identifier"), [node("class_declaration"), node("enum_declaration")]
+        root = (
+            node("compilation_unit", node("file_scoped_namespace_declaration", name, *types))
+            if types_inside
+            else node("compilation_unit", node("file_scoped_namespace_declaration", name), *types)
+        )
+        found = TreeSitterCodeChunker._iter_top_level_nodes(root)
+        kinds = {n.type for n in types}
+        assert [n for n in found if n.type in kinds] == types
 
     def test_pure_c_header_with_cpp_words_in_comments_stays_c(self) -> None:
         chunker = TreeSitterCodeChunker()

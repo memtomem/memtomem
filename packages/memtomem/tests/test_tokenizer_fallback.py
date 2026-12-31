@@ -211,15 +211,18 @@ class TestFallbackWarning:
             "`search.tokenizer` set to kiwipiepy — MCP servers, `mm web`, `mm shell` and "
             "applications embedding memtomem, for example. Check `mem_status()` on each "
             "MCP server and continue only once it shows `search.tokenizer` as kiwipiepy "
-            "and neither this warning nor `tokenizer_switch_pending` is shown there (a "
+            "and the same version after `Keyword search:` as every other server (`mm web` and "
+            "applications need that version too), and "
+            "neither this warning nor `tokenizer_switch_pending` is shown there (a "
             "kiwipiepy setting that was never saved is "
             "lost on restart, and the warning with it). Then rebuild the keyword index "
             "once, from one of those servers through an MCP client connected to it: "
             '`mem_do(action="config", params={"key": "search.tokenizer", "value": '
             '"kiwipiepy"})`; its reply should say `FTS index rebuilt with kiwipiepy`. '
             "`mm config set search.tokenizer kiwipiepy` does the same only where that "
-            "`mm` has the korean extra and opens the same store (same config, environment "
-            "and working directory)"
+            "`mm` has the korean extra, shows the same version in `mm status` and opens the "
+            "same store (same config, environment and working directory), and where no "
+            "environment variable sets the tokenizer"
         )
 
     def test_mm_status_reports_it(self, monkeypatch, backend):

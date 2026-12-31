@@ -57,6 +57,7 @@ EXPECTED_COMMANDS = {
     "warmup",
     "watchdog",
     "web",
+    "why",
     "wiki",
 }
 

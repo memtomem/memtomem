@@ -23,7 +23,7 @@ import json
 
 import pytest
 
-from .conftest import install_default_stubs
+from .conftest import goto_after_i18n_init, install_default_stubs
 
 pytestmark = pytest.mark.browser
 
@@ -115,7 +115,7 @@ def test_default_is_simple_verdict_and_rows_visible(page, mm_web_url: str) -> No
     the Advanced nav / control bar / tile grid are CSS-hidden, and the toggle
     records the Simple state (Advanced stays one click away as the rollback)."""
     _stub_overview(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
     page.locator(".ctx-overview-simple").wait_for(timeout=3_000)
 
@@ -149,7 +149,7 @@ def test_toggle_exits_to_advanced_then_back(page, mm_web_url: str) -> None:
     bar + tile grid restored, no Simple body) and back to Simple — Advanced is
     the reversible rollback (ADR-0026 D-F)."""
     _stub_overview(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
     page.locator(".ctx-overview-simple").wait_for(timeout=3_000)
 
@@ -181,10 +181,10 @@ def test_toggle_is_keyboard_focusable(page, mm_web_url: str) -> None:
     the document focus on it (so its focus-visible ring + Enter/Space activation
     come for free)."""
     _stub_overview(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     # Start from Advanced (the non-default now) so the Enter press enters Simple.
     page.evaluate("() => localStorage.setItem('memtomem_ctx_simple_mode', '0')")
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     page.locator("#ctx-mode-toggle").focus()
@@ -203,7 +203,7 @@ def test_mcp_not_saved_falls_back_to_manage_and_navigates(page, mm_web_url: str)
     no ``/import`` route and keeps the read-only Manage button. Clicking it leaves
     Simple mode (nav restored) and deep-links into the mcp-servers section."""
     _stub_overview(page, _MCP_RUNTIME_ONLY)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     # Simple is the default — land straight on the verdict + rows, no toggle.
@@ -232,7 +232,7 @@ def test_inline_sync_button_focusable_and_opens_confirm(page, mm_web_url: str) -
     shared confirm modal appears with the Sync title. The not_saved row carries an
     inline Import button alongside."""
     _stub_overview(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     # Simple is the default — land straight on the verdict + rows, no toggle.
@@ -276,7 +276,7 @@ def test_empty_tier_names_items_in_another_tier(page, mm_web_url: str) -> None:
         route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
 
     page.route("**/api/context/overview**", _overview)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     # Simple is the default — land straight on the verdict + rows, no toggle.
@@ -298,7 +298,7 @@ def test_empty_state_shows_hint_and_open_advanced_cta(page, mm_web_url: str) -> 
     first-action CTAs (Import from tools / Create a skill); either one leaves
     Simple mode and deep-links into the Advanced skills section."""
     _stub_overview(page, _EMPTY_OVERVIEW)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
 
     # Simple is the default — land straight on the empty-state hint, no toggle.
@@ -325,7 +325,7 @@ def test_advanced_choice_persists_across_reload(page, mm_web_url: str) -> None:
     Advanced survives a reload (it does not snap back to the Simple default) —
     the toggle is a durable per-user rollback (ADR-0026 D-F)."""
     _stub_overview(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
     page.locator(".ctx-overview-simple").wait_for(timeout=3_000)
 
@@ -337,7 +337,7 @@ def test_advanced_choice_persists_across_reload(page, mm_web_url: str) -> None:
     )
     assert page.evaluate("() => localStorage.getItem('memtomem_ctx_simple_mode')") == "0"
 
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
     # Stayed Advanced on its own: no .ctx-simple class, the tile grid is visible.
     assert "ctx-simple" not in (page.locator("#tab-context-gateway").get_attribute("class") or "")
@@ -352,10 +352,10 @@ def test_persisted_simple_on_non_overview_section_keeps_nav_visible(page, mm_web
     .active)`` — so deep-linking to ``ctx-skills`` with Simple on must still
     show the nav (no trap with the toggle out of view)."""
     _stub_overview(page)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     # Persist the flag as if a prior session enabled Simple, then reload.
     page.evaluate("() => localStorage.setItem('memtomem_ctx_simple_mode', '1')")
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     page.evaluate("() => activateTab('settings')")
     # Deep-link straight to a non-Overview leaf (the trap entry path).
     page.evaluate("() => switchSettingsSection('ctx-skills')")
@@ -395,11 +395,11 @@ def test_project_local_inline_sync_is_write_blocked(page, mm_web_url: str) -> No
         route.fulfill(status=200, content_type="application/json", body="{}")
 
     page.route("**/api/context/skills/sync**", _record_sync)
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     # Start from Advanced so the control bar (Simple-hidden) is reachable to
     # switch tiers; then toggle into Simple to observe the inline write-block.
     page.evaluate("() => localStorage.setItem('memtomem_ctx_simple_mode', '0')")
-    page.goto(mm_web_url)
+    goto_after_i18n_init(page, mm_web_url, lang="en")
     _open_context_gateway(page)
     _switch_tier(page, "project_local")
 

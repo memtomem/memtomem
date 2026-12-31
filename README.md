@@ -56,7 +56,7 @@ uv tool install --python 3.12 'memtomem[all]'
 
 Both the CLI and the plugin server require a copy of Python 3.12 that uv can find or download. If your shell cannot find `mm`, run `uv tool update-shell` and open a new shell.
 
-If you already have saved memories or memtomem settings, skip initialization. Otherwise, create your memory store once by following [step 2 of the plugin quickstart](docs/guides/plugin-quickstart.md#2-shared-setup-initialize-your-user-memory-store-once). That step also explains what to do if uv cannot download Python 3.12.
+If uv cannot download Python 3.12, see [step 2 of the plugin quickstart](docs/guides/plugin-quickstart.md#2-shared-setup-initialize-your-user-memory-store-once). That step also creates a store for personal memories. Project handoffs work without it.
 
 If you already have a manual MCP registration for memtomem, read [Keep manual MCP and plugin skills](docs/guides/mcp-clients.md#keep-manual-mcp-and-plugin-skills) before starting a session with the plugin. Depending on the client, both servers might run, or the client might use only the manual entry. The guide includes a read-only check for each client.
 
@@ -76,13 +76,19 @@ codex plugin marketplace add memtomem/memtomem
 codex plugin add memtomem@memtomem
 ```
 
-Run this command at the root of each Git repository where you want to save project memories.
+Run this command at the root of each Git repository where you want to save project memories. It creates `.memtomem/memories.local` and adds it to `.gitignore`.
 
 ```bash
 mm mem init --scope project_local
 ```
 
-Start a new session from the same Git root. Run `/memtomem:brief` in Claude Code or `$memtomem:memtomem-brief` in Codex CLI. The [plugin quickstart](docs/guides/plugin-quickstart.md) explains how to check the connection and handle an existing manual registration.
+### Your first handoff
+
+1. Start a new session from the same Git root and work on something as usual.
+2. Before you close the session, run `/memtomem:handoff save` in Claude Code or `$memtomem:memtomem-handoff save` in Codex CLI. The agent prints a `handoff_id`.
+3. Start another session from the same Git root, in either agent. Run `/memtomem:handoff resume <handoff_id>` in Claude Code or `$memtomem:memtomem-handoff resume <handoff_id>` in Codex CLI. The agent compares the checkpoint with your repository before it continues.
+
+If you no longer have the ID, run `/memtomem:brief` in Claude Code or `$memtomem:memtomem-brief` in Codex CLI to list the active ones. If a command does not appear or the server does not answer, the [plugin quickstart](docs/guides/plugin-quickstart.md) explains how to check the connection.
 
 For OpenCode, Kimi Code, Antigravity, and Cursor, see [Coding agents](#coding-agents). For other MCP clients, follow the [Quick Start](#quick-start) or [let your coding agent set it up](#set-it-up-from-your-coding-agent).
 

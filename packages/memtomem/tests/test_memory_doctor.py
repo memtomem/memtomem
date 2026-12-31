@@ -229,6 +229,15 @@ class TestDeceivingLines:
         ("- [Live](live.md?view=1)", "query string may not be part of the filename"),
         ("- [Live](live%2Emd)", "percent-escape may not be part of the filename"),
         ("- [Live](urn:live.md)", "a scheme that is neither a url nor a path"),
+        ("- [Live](< live.md>)", "leading space"),
+        ("- [Live](<live.md >)", "trailing space"),
+        ("- [Live](< live.md#s>)", "leading space before a section"),
+        ("- [Live](&#32;live.md)", "leading space as an entity"),
+        ("- [Live](&#9;live.md)", "leading tab as an entity"),
+        ("- [Live](live.md&nbsp;)", "trailing no-break space as an entity"),
+        ("- [Live](live.md&#10;)", "trailing newline as an entity"),
+        ("- [Live](~/live.md)", "home directory to a shell"),
+        ("- [Live](~draft.md)", "a user's home directory to a shell"),
     ]
 
     @pytest.mark.parametrize("line,why", WONT_GUESS, ids=[w for _, w in WONT_GUESS])
@@ -237,6 +246,20 @@ class TestDeceivingLines:
         parsed = parse_memory_index(line + "\n")
         assert parsed.entries[0].unreadable is True, why
         assert parsed.ambiguous_lines == frozenset({1}), why
+
+    @pytest.mark.parametrize(
+        "destination,target",
+        [
+            (" live.md ", "live.md"),  # link syntax, not part of the destination
+            ("<live.md>", "live.md"),
+            ("live.md 'title '", "live.md"),
+            ("a~b.md", "a~b.md"),
+            ("./~draft.md", "./~draft.md"),
+        ],
+    )
+    def test_a_plain_destination_stays_readable(self, destination, target):
+        (entry,) = parse_memory_index(f"- [A]({destination})\n").entries
+        assert (entry.target, entry.unreadable) == (target, False)
 
     def test_doubt_about_one_target_does_not_cover_for_its_neighbour(self):
         """Readability is per entry; only the refusal to delete is per line.
@@ -873,6 +896,28 @@ class TestClassifyLink:
         inner.mkdir()
         assert classify_link("/etc/hosts", root=inner, source_dir=inner) == "outside_root"
 
+    @pytest.mark.parametrize("target", ["~/a.md", "~no-such-user/a.md", "~draft.md", "./~draft.md"])
+    def test_a_tilde_is_a_plain_character(self, tmp_path, monkeypatch, target):
+        from helpers import set_home
+
+        set_home(monkeypatch, tmp_path)
+        (tmp_path / "a.md").write_text("x", encoding="utf-8")
+        root = tmp_path / "memory"
+        root.mkdir()
+        assert classify_link(target, root=root, source_dir=root) == "missing_target"
+        (root / target).parent.mkdir(exist_ok=True)
+        (root / target).write_text("x", encoding="utf-8")
+        assert classify_link(target, root=root, source_dir=root) == "ok"
+
+    @pytest.mark.parametrize(
+        "target,expected",
+        [(" ", "anchor"), (" #s", "anchor"), (" https://example.com/x", "url")],
+    )
+    def test_edge_whitespace_does_not_hide_an_anchor_or_url(self, tmp_path, target, expected):
+        (entry,) = parse_memory_index(f"- [A](<{target}>)\n").entries
+        assert not entry.unreadable
+        assert classify_link(entry.target, root=tmp_path, source_dir=tmp_path) == expected
+
     def test_url_not_a_file(self, tmp_path):
         assert classify_link("https://example.com/x", root=tmp_path, source_dir=tmp_path) == "url"
         assert classify_link("mailto:a@b.com", root=tmp_path, source_dir=tmp_path) == "url"
@@ -903,6 +948,52 @@ class TestBudget:
         m = measure_budget("\n".join(["x"] * 250))
         assert m.over_budget
         assert m.line_count == 250
+
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    def test_a_separator_ends_no_line(self, sep):
+        # #4538: Claude Code 2.1.354 loads 125 lines of two such halves whole.
+        assert measure_budget("\n".join([f"x{sep}x"] * 125)).line_count == 125
+        # The halves are within the target and the line is not; its number is the file's.
+        m = measure_budget(f"a{sep}b\n{'x' * 150}{sep}{'x' * 150}\n")
+        assert (m.line_count, m.overlong_lines) == (2, (2,))
+
+    def test_a_lone_cr_ends_a_line_of_the_file_but_not_of_the_count(self):
+        # Claude Code counts LF only; the Markdown parser, which numbers the other
+        # findings, ends a line at a lone CR too.
+        m = measure_budget("a\rb\r\nc\n" + "x" * 201)
+        assert (m.line_count, m.overlong_lines) == (3, (4,))
+
+    @pytest.mark.parametrize(
+        ("head", "tail"),
+        [("", "\n"), ("", "\n\n\n\n"), ("\n\n\n", ""), ("\ufeff\r\n \n", "\n\u2028\n\t")],
+    )
+    def test_blank_lines_at_the_ends_are_not_counted(self, head, tail):
+        lines = ["x"] * 200
+        m = measure_budget(head + "\n".join(lines) + tail)
+        assert m.line_count == 200
+        assert not m.over_budget
+        assert measure_budget(head + "\n".join([*lines, "x"]) + tail).over_budget
+
+    def test_blank_lines_inside_are_counted(self):
+        assert measure_budget("x\n\n\n\nx").line_count == 5
+
+    @pytest.mark.parametrize("kept", ["\x85", "\x1c", "\u200b"])
+    def test_a_line_that_js_trim_keeps_is_counted(self, kept):
+        body = "\n".join(["x"] * 200)
+        assert measure_budget(f"{body}\n{kept}\n").line_count == 201
+        assert measure_budget(f"{kept}\n{body}").line_count == 201
+
+    @pytest.mark.parametrize("text", ["", "\n", " \r\n\t\n", "\ufeff"])
+    def test_a_blank_file_has_no_lines(self, text):
+        m = measure_budget(text)
+        assert (m.utf16_units, m.line_count, m.over_budget) == (0, 0, False)
+
+    def test_an_overlong_line_is_numbered_and_measured_in_the_file(self):
+        m = measure_budget("\n\n" + "x" * 201 + "\n")
+        assert (m.line_count, m.overlong_lines) == (1, (3,))
+        blank = measure_budget(" " * 201)
+        assert (blank.line_count, blank.overlong_lines) == (0, (1,))
+        assert measure_budget("x" + " " * 200).overlong_lines == (1,)
 
     def test_unit_count_over_cap(self):
         # Short lines, so the file total — not the 200-char per-line cap — trips it.
@@ -1625,6 +1716,57 @@ async def test_unresolvable_target_feeds_neither_conclusion(tmp_path, monkeypatc
     assert not any(f.severity == "error" for f in report.findings)
 
 
+@pytest.mark.parametrize(
+    "destination,shown",
+    [
+        ("<live.md >", "'live.md '"),
+        ("live.md&#10;", r"'live.md\n'"),
+        ("live.md&nbsp;", r"'live.md\xa0'"),
+        ("li&#10;ve.md", r"'li\nve.md'"),
+        ("~live.md", "~live.md"),
+        ("<li ve.md>", "li ve.md"),
+    ],
+)
+def test_an_unreadable_target_is_shown_as_it_was_given(tmp_path, monkeypatch, destination, shown):
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-shown" / "memory"
+    _write(mem_dir / "live.md", "# real\n")
+    _write(mem_dir / "MEMORY.md", f"- [Live]({destination}) — x\n")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "shown.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
+
+    assert by["ambiguous_index_line"].items == [f"L1 [unreadable target] {shown}"]
+    assert "broken_link" not in by
+    assert by["index_orphan"].items == ["live.md"]
+
+
+def test_a_wikilink_that_starts_with_a_tilde_is_a_name_in_the_memory_dir(tmp_path, monkeypatch):
+    # It ended the report with a traceback: ``~draft.md`` was read as a user's home.
+    from helpers import isolate_memtomem_env
+
+    isolate_memtomem_env(monkeypatch)
+    mem_dir = tmp_path / ".claude" / "projects" / "-tilde" / "memory"
+    _write(mem_dir / "a.md", "# a\n")
+    _write(mem_dir / "~draft.md", "# d\n")
+    _write(mem_dir / "MEMORY.md", "- [A](a.md) — [[~draft]] [[~gone]]\n")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "tilde.db"
+    config.indexing.memory_dirs = [mem_dir]
+
+    reports = _gather_reports(config=config, inspect_dirs=[mem_dir])
+    by = _findings_by_check([r for r in reports if not r.path.startswith("(")][0])
+
+    assert by["dangling_wikilink"].items == ["L1 [missing_target] [[~gone]] → ~gone.md"]
+
+
 @pytest.mark.asyncio
 async def test_clean_dir_has_no_findings(tmp_path, monkeypatch):
     from helpers import isolate_memtomem_env
@@ -1798,6 +1940,87 @@ async def test_nested_roots_no_false_uncovered(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["project_shared", "user"])
+async def test_db_coverage_leaves_out_retired_entry_files(tmp_path, monkeypatch, scope):
+    """ADR-0051: no chunks is their finished state. In any other tier the line is text."""
+    from helpers import isolate_memtomem_env
+
+    from memtomem.memory_scope import RETIRED_ENTRY_LINE, SHARED_MEMORY_MARKER
+
+    isolate_memtomem_env(monkeypatch)
+    root = tmp_path / "proj"
+    tier = root / ".memtomem" / "memories"
+    day = tier / "2026-12-28"
+    day.mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / ".memtomem" / SHARED_MEMORY_MARKER).write_text(
+        '{"layout": "entry-files", "version": 1}', encoding="utf-8"
+    )
+    retired = day / "2026-12-28-012345abcdef.md"
+    retired.write_text(f"{RETIRED_ENTRY_LINE}\n\nold text\n", encoding="utf-8")
+    live = day / "2026-12-28-abcdef012345.md"
+    live.write_text("## A\n\ntext\n", encoding="utf-8")
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "doctor.db"
+    roots = "project_memory_dirs" if scope == "project_shared" else "memory_dirs"
+    setattr(config.indexing, roots, [tier])
+    backend = SqliteBackend(
+        config.storage, dimension=0, embedding_provider="none", embedding_model=""
+    )
+    await backend.initialize()
+    await backend.close()
+
+    (report,) = [
+        r for r in _gather_reports(config=config, inspect_dirs=[tier]) if not r.path.startswith("(")
+    ]
+    coverage = _findings_by_check(report)["db_coverage"]
+    expected = [live.name] if scope == "project_shared" else [retired.name, live.name]
+    assert coverage.items == expected
+    assert report.disk_indexable == len(expected)
+
+
+@pytest.mark.requires_symlinks
+async def test_a_retired_entry_beside_a_looping_project_dir_does_not_end_the_report(
+    tmp_path, monkeypatch
+):
+    """Which tier the file is in cannot be told, so it stays in the count."""
+    from helpers import isolate_memtomem_env
+
+    from memtomem.memory_scope import RETIRED_ENTRY_LINE, SHARED_MEMORY_MARKER
+
+    isolate_memtomem_env(monkeypatch)
+    tier = tmp_path / "proj" / ".memtomem" / "memories"
+    retired = tier / "2026-12-28" / "2026-12-28-012345abcdef.md"
+    retired.parent.mkdir(parents=True)
+    retired.write_text(f"{RETIRED_ENTRY_LINE}\n", encoding="utf-8")
+    (tier.parent / SHARED_MEMORY_MARKER).write_text(
+        '{"layout": "entry-files", "version": 1}', encoding="utf-8"
+    )
+    loop = tmp_path / "other" / ".memtomem" / "memories"
+    loop.parent.mkdir(parents=True)
+    loop.symlink_to(loop)
+
+    config = Mem2MemConfig()
+    config.storage.sqlite_path = tmp_path / "doctor.db"
+    config.indexing.project_memory_dirs = [tier, loop]
+    backend = SqliteBackend(
+        config.storage, dimension=0, embedding_provider="none", embedding_model=""
+    )
+    await backend.initialize()
+    await backend.close()
+
+    def coverage() -> list[list[str]]:
+        reports = _gather_reports(config=config, inspect_dirs=[tier])
+        (report,) = [r for r in reports if not r.path.startswith("(")]
+        return [f.items for f in report.findings if f.check == "db_coverage"]
+
+    assert coverage() == [[retired.name]]
+    loop.unlink()
+    loop.mkdir()
+    assert coverage() == []
+
+
 async def test_db_coverage_separates_files_refused_by_indexer(tmp_path, monkeypatch):
     """#4435: ``db_coverage`` must not advise ``mm index <dir>`` for files it skips."""
     from helpers import isolate_memtomem_env
@@ -3213,6 +3436,24 @@ class TestCli:
         assert finding is not None
         assert "24520 UTF-16 units (cap 24400)" in finding["summary"]
 
+    @pytest.mark.parametrize("sep", _NON_BREAKING_SEPARATORS)
+    def test_a_line_has_one_number_in_every_finding(self, doctor_env, monkeypatch, sep):
+        config, mem_dir = doctor_env
+        self._patch_loader(monkeypatch, config)
+        dead = "- [Dead](gone.md) " + "x" * 200
+        _write(mem_dir / "MEMORY.md", f"\n# a{sep}b\n\n{dead}\n\n")
+
+        result = CliRunner().invoke(cli, ["memory", "doctor", "--json"])
+
+        payload = json.loads(result.output)
+        finding = self._budget_finding(payload)
+        assert finding["items"] == ["L4"]
+        assert finding["summary"].endswith(
+            "; 3 lines without blank ones at either end (cap 200); 1 line(s) over 200 chars (in the file: L4)"
+        )
+        found = [f for d in payload["dirs"] for f in d["findings"] if f["check"] == "broken_link"]
+        assert [f["items"] for f in found] == [["L4 [missing_target] gone.md"]]
+
 
 # ── Frontmatter validity (#2719) ────────────────────────────────────
 
@@ -4045,6 +4286,48 @@ class TestApplyFix:
         # Every non-missing_target line — including outside_root — survives.
         for keep in ("# TOC", "exists.md", "etc/passwd", "https://x.com"):
             assert keep in out
+
+    # Nothing named ``live.md`` exists, so these fail wherever the OS cannot
+    # hold the odd name itself (Windows drops a trailing space).
+    @pytest.mark.parametrize(
+        "destination",
+        [
+            "< live.md>",
+            "<live.md >",
+            "< live.md#s>",
+            "&#32;live.md",
+            "&#9;live.md",
+            "live.md&nbsp;",
+            "live.md&#10;",
+            "~/mem/live.md",
+            "~live.md",
+        ],
+    )
+    def test_a_target_read_as_another_path_removes_nothing(
+        self, tmp_path, monkeypatch, destination
+    ):
+        # #4537: the path probed was not the one the link names.
+        from helpers import set_home
+
+        set_home(monkeypatch, tmp_path)
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        spared = f"- [Live]({destination}) — keep\n"
+        text = f"{spared}- [Dead]( gone.md ) — drop\n"
+        index.write_bytes(text.encode("utf-8"))
+        removed, skipped = _apply_fix(index, root, _analysis(text, root))
+        assert removed == [(2, "- [Dead]( gone.md ) — drop")]
+        assert skipped == []
+        assert index.read_bytes() == spared.encode("utf-8")
+
+    @pytest.mark.parametrize("destination", [" gone.md ", "<gone.md>", "./~gone.md"])
+    def test_a_dead_plain_destination_is_still_removed(self, tmp_path, destination):
+        root = self._setup(tmp_path)
+        index = root / "MEMORY.md"
+        text = f"- [Dead]({destination}) — drop\n"
+        index.write_bytes(text.encode("utf-8"))
+        assert _apply_fix(index, root, _analysis(text, root)) == ([(1, text[:-1])], [])
+        assert index.read_bytes() == b""
 
     def test_crlf_survivors_preserved(self, tmp_path):
         root = self._setup(tmp_path)
@@ -5605,11 +5888,24 @@ class TestIndexFileRead:
         assert "broken_link" in findings
         assert "over budget" in findings["budget"]["summary"]
 
-    def test_an_index_inside_the_line_caps_is_under_the_limit(self):
+    def test_the_limit_is_above_the_budget_but_counts_blank_ends(self, env):
         import memtomem.cli.memory_doctor_cmd as mod
 
-        text = ("\U0001f600" * mod._INDEX_MAX_LINE_CHARS + "\r\n") * mod._INDEX_MAX_LINES
-        assert len(text.encode()) <= mod._INDEX_READ_LIMIT_BYTES
+        # Three bytes is the most a UTF-16 unit takes; two units of an emoji take four.
+        widest = max(
+            "\uffff", "\U0001f600", key=lambda c: len(c.encode()) / measure_budget(c).utf16_units
+        )
+        assert widest == "\uffff"
+        assert len((widest * mod._INDEX_MAX_UNITS).encode()) == 73_200 < mod._INDEX_READ_LIMIT_BYTES
+
+        _, index, _ = env
+        text = self._BODY + "\n" * mod._INDEX_READ_LIMIT_BYTES
+        assert not measure_budget(text).over_budget
+        index.write_bytes(text.encode())
+        _, payload = self._run()
+        findings = self._index_findings(payload, index)
+        assert "MEMORY.md is too large to check" in findings["budget"]["summary"]
+        assert "broken_link" not in findings
         # The docs name this number.
         assert mod._INDEX_READ_LIMIT_BYTES == 256 * 1024
 

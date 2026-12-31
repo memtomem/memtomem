@@ -51,6 +51,7 @@ _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "warmup": ("memtomem.cli.warmup_cmd", "warmup"),
     "watchdog": ("memtomem.cli.watchdog_cmd", "watchdog"),
     "web": ("memtomem.cli.web", "web"),
+    "why": ("memtomem.cli.why_cmd", "why"),
     "wiki": ("memtomem.cli.wiki_cmd", "wiki"),
 }
 

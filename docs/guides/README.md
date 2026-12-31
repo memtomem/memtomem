@@ -35,6 +35,9 @@ guides are organized by outcome rather than by feature name.
 
 - **Save and search** — [Core memory tools](reference/core-memory-tools.md)
   covers `mm add`, `mm index`, `mm search`, `mem_add`, and `mem_search`.
+- **Ask why code is the way it is** — [Ask why](why.md) covers `mm why`, which
+  finds the reason in your memories and in the Git history. It works in any
+  repository from the first day.
 - **Bring in existing tool memory** — [Data, config & CLI](reference/data-config-cli.md)
   covers `mm ingest` for Claude, Codex, and Gemini/Antigravity memory, and
   the `import_obsidian` / `import_notion` actions of `mem_do` for Obsidian
@@ -68,6 +71,9 @@ guides are organized by outcome rather than by feature name.
 
 - **[Context Gateway](context-gateway.md)** — keep one Store of Skills,
   Commands, and Subagents and push it to supported AI runtimes.
+- **[Share project memory through git](team-shared-memory.md)**
+  ([한국어](team-shared-memory-ko.md)) — set a repository up so that memories
+  saved on different branches merge without a conflict.
 - **[Multi-device sync](multi-device-sync.md)** — sync markdown memories
   across your own machines with a private git repository.
 
