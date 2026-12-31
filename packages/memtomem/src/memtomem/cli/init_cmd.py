@@ -1695,8 +1695,16 @@ def _step_mcp(state: dict) -> None:
     click.echo("        it already bundles the server, and a manual entry would run a")
     click.echo("        second copy against the same store)")
     click.echo("    [4] Kimi Code (write ~/.kimi-code/mcp.json or $KIMI_CODE_HOME/mcp.json)")
-    default = 1 if claude_found else 3
-    state["mcp_choice"] = nav_prompt("  Select", type=click.IntRange(1, 4), default=default)
+    if claude_found:
+        click.echo("    [5] Claude Code plugin (recommended: the server and the memory workflows;")
+        click.echo("        installs memtomem@memtomem for your user account)")
+    else:
+        click.echo("    [5] Claude Code plugin (claude CLI not found on PATH)")
+    # The plugin, not [1]: `mm doctor --claude-mcp` reports a server registered by
+    # [1] as a duplicate risk, because the plugin the README installs would run a
+    # second one beside it.
+    default = 5 if claude_found else 3
+    state["mcp_choice"] = nav_prompt("  Select", type=click.IntRange(1, 5), default=default)
     click.echo()
 
 
@@ -1721,7 +1729,7 @@ def _emit_plugin_coexistence_note() -> None:
 
 
 def _preflight_mcp_choice(choice: int, *, registration: bool = False) -> bool:
-    if choice not in (1, 2):
+    if choice not in (1, 2, 5):
         return True
     from memtomem.cli._claude_mcp import preflight
 
@@ -1751,6 +1759,114 @@ def _emit_mcp_paste_hints() -> None:
     click.echo("    Gemini CLI      → paste into ~/.gemini/settings.json (deprecated 2026-06-18)")
     click.echo("    Kimi Code       → paste into ~/.kimi-code/mcp.json")
     click.echo("  (Claude Code picks up ./.mcp.json in this project automatically.)")
+
+
+# ── Local model availability ──────────────────────────────────────────
+
+
+def _fall_back_when_model_unavailable(state: dict) -> None:
+    """Set up keyword search when the chosen local model cannot be loaded.
+
+    For a store that already holds vectors, nothing is saved.
+    """
+    from memtomem.cli import _model_check
+    from memtomem.embedding.aliases import approx_size_mb, format_size, resolve_embedder_id
+
+    state.pop("_model_fallback", None)
+    if (state.get("provider") or "").lower() != "onnx" or _model_check.model_set_by_environment():
+        return
+    if _saved_onnx_variant() != "fp32":
+        return  # A quantized variant loads from its local artifact directory.
+    model, dimension = state["model"], state["dimension"]
+    download = not state["non_interactive"] or state.get("_download_model", False)
+    if download and not _model_check.model_cached(model):
+        size = approx_size_mb(resolve_embedder_id(model))
+        about = f" (about {format_size(size)}, once)" if size else ""
+        click.echo(f"  Downloading the semantic search model {model}{about}.")
+        click.echo("  Ctrl-C skips it and sets up keyword search.")
+    reason = _model_check.local_model_problem(model, dimension, download=download)
+    if reason is None:
+        return
+
+    click.secho(f"  The semantic search model {model} is not available: {reason}.", fg="yellow")
+    try:
+        stored = _model_check.model_of_stored_vectors(Path(state["db_path"]).expanduser())
+    except (OSError, RuntimeError, ValueError):
+        stored = ("", "")
+    if stored is None:
+        click.secho("  Setting up keyword search instead; it works without the model.", fg="yellow")
+        click.echo()
+        state["_model_fallback"] = {"model": model, "reason": reason}
+        state["provider"], state["model"], state["dimension"] = "none", "", 0
+        return
+    used = scrub_text("/".join(stored)) if all(stored) else "a model that could not be read"
+    raise click.ClickException(
+        f"The store holds vectors of {used}, so no settings were changed. Run this again when "
+        f"{model} can be downloaded."
+    )
+
+
+def semantic_search_commands(state: dict) -> list[str]:
+    """What turns on, later, the model :func:`_fall_back_when_model_unavailable` left off.
+
+    An ordinary model switch, with the settings this run saved spelled out:
+    ``mm init`` puts back the default of every one it is not given. Each command
+    can be run again, so an interrupted switch is finished by starting over.
+    """
+    model = state["_model_fallback"]["model"]
+    preset = state.get("_preset_applied") or "minimal"
+    spec = get_preset(preset)
+    args = ["init", "--non-interactive", "--preset", preset]
+    if (spec.provider, spec.model) != ("onnx", model):
+        args += ["--provider", "onnx", "--model", model]
+    for flag, value, default in (
+        ("--memory-dir", state["memory_dir"], "~/memories"),
+        ("--db-path", state["db_path"], _default_db_path()),
+        ("--tokenizer", state["tokenizer"], spec.tokenizer),
+        ("--namespace", state["default_ns"], spec.default_namespace),
+        ("--top-k", state["top_k"], spec.default_top_k),
+    ):
+        if value != default:
+            args += [flag, str(value)]
+    if state["enable_auto_ns"] and not spec.enable_auto_ns:
+        args.append("--auto-ns")
+    if state["decay_enabled"] and not spec.decay_enabled:
+        args.append("--decay")
+    if not spec.autodetect_providers:
+        for category in dict.fromkeys(cat for cat, _rule in state.get("provider_rules") or []):
+            args += ["--include-provider", category]
+    folders = dict.fromkeys([state["memory_dir"], *(state.get("provider_dirs") or [])])
+    commands = [args, ["embedding-reset", "--mode", "apply-current"]]
+    lines = [" ".join(map(_hint_quote, command)) for command in commands]
+    lines += [f"index --force {_index_path_arg(folder)}" for folder in folders]
+    return [_cli_command(state, line) for line in lines]
+
+
+def echo_semantic_search_commands(state: dict) -> None:
+    from memtomem.cli._model_check import model_of_stored_vectors
+
+    click.secho(f"  Semantic search is off: {state['_model_fallback']['reason']}.", fg="yellow")
+    db_path = Path(state["db_path"]).expanduser()
+    if _active_db_status(db_path).status != "checked" or model_of_stored_vectors(db_path):
+        # The commands reset the active store, which would delete its vectors.
+        click.echo(
+            "  The active database is not the one set up here, or it holds vectors. Check it:"
+        )
+        click.echo(f"    {_cli_command(state, 'embedding-reset --mode status')}")
+        return
+    click.echo("  To turn it on when the model can be downloaded, close your agents and `mm web`,")
+    click.echo("  then run these in order. If one fails, stop and start again from the first:")
+    for command in semantic_search_commands(state):
+        click.echo(f"    {command}")
+    click.echo("  Run the last command for any other folder you have indexed too.")
+
+
+def _saved_onnx_variant() -> str:
+    try:
+        data = json.loads((Path.home() / ".memtomem/config.json").read_text(encoding="utf-8"))
+        return str(data["embedding"]["onnx_variant"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "fp32"
 
 
 # ── Write config & summary ────────────────────────────────────────────
@@ -2430,6 +2546,18 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         if mismatch is None and not policy_mismatch:
             return
 
+        chunks, vectors = await embedding_reset_counts(storage)
+        if state.get("_model_fallback") and vectors == 0:
+            # Keyword search was chosen for the user, and this deletes nothing.
+            await storage.reset_embedding_meta(
+                dimension=embedding.dimension,
+                provider=embedding.provider,
+                model=embedding.model,
+                policy_fingerprint=policy_fingerprint,
+                max_sequence_tokens=embedding.max_sequence_tokens,
+            )
+            return
+
         shown_stored = mismatch["stored"] if mismatch else stored
         # Both identities are text from outside: the store's rows and the config.
         stored_label = (
@@ -2456,7 +2584,6 @@ async def _check_embedding_mismatch(state: dict, *, interactive: bool) -> None:
         click.echo(
             "  keywords only, and adding, editing, indexing or importing memories is refused."
         )
-        chunks, vectors = await embedding_reset_counts(storage)
         store_is_empty = store_has_nothing_to_reset(chunks, vectors)
         if store_is_empty:
             click.echo("  This store holds no chunks or vectors, so a reset deletes nothing.")
@@ -3303,7 +3430,7 @@ def _provider_seed_hint(provider: str) -> str | None:
     return None
 
 
-def _seed_with_progress(paths: list[Path]) -> bool:
+def _seed_with_progress(paths: list[Path]) -> bool | None:
     """Run :meth:`IndexEngine.index_path_stream` across ``paths`` with a
     single click progress bar. Used by both small-case and large-case
     branches of :func:`_maybe_seed_initial_index` so the progress surface
@@ -3331,6 +3458,8 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     error, IO) prints a yellow warning + manual-rerun hint and returns
     ``False``. The wizard already succeeded at writing config.json so a
     seed-only failure must not abort the overall flow.
+
+    ``None`` means the run finished without error and found nothing to search.
 
     Streaming + bar lifecycle live in :mod:`memtomem.cli._index_progress`
     (shared with ``mm index`` since #656); this function owns the
@@ -3382,9 +3511,7 @@ def _seed_with_progress(paths: list[Path]) -> bool:
         return False
 
     if agg["total_files"] == 0:
-        # No files discovered by the stream — shouldn't happen given the
-        # callers already ensured file_count > 0, but handle defensively.
-        return False
+        return None  # Only files the index rules leave out.
 
     click.echo()
     # ADR-0006 PR-A: surface the redaction-blocked files and non-redaction
@@ -3415,7 +3542,7 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     print_index_errors(
         agg["errors"],
         retryable_errors=agg["retryable_errors"],
-        retry_hint=f"resume with {resume_hint} once the chunk store is reachable.",
+        retry_hint=f"resume with {resume_hint} once the cause is gone.",
     )
 
     # Defensive: if the stream processed files but landed zero chunks
@@ -3424,7 +3551,7 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     # aggregates to zero counters. Known trigger: provider=none
     # (NoopEmbedder dim=0) which leaves the ``chunks_vec`` virtual
     # table uncreated, so ``upsert_chunks`` rolls back every insert
-    # (``feedback_chunks_vec_dim0_legacy.md``). Return False so the
+    # (``feedback_chunks_vec_dim0_legacy.md``). Return None so the
     # Next-steps step 1 stays unmarked and the user knows to investigate
     # rather than seeing a false green success.
     if agg["indexed"] == 0 and agg["skipped"] == 0:
@@ -3432,17 +3559,20 @@ def _seed_with_progress(paths: list[Path]) -> bool:
             # Fully explained by the redaction gate — the blocked summary
             # above is the diagnosis; the upsert/embedder hints would point
             # the wrong way.
-            return False
+            return None
+        if not agg["errors"]:
+            click.echo(f"  None of the {agg['total_files']} file(s) found holds text to search.")
+            return None
         click.secho(
             f"  Seeded {agg['total_files']} file(s) but 0 chunks were indexed — "
             "check logs for upsert errors.",
             fg="yellow",
         )
         click.secho(
-            "  If you switched embedders recently, try `mm embedding-reset --mode apply-current`.",
+            "  If you switched embedders recently, run `mm embedding-reset --mode status`.",
             fg="yellow",
         )
-        return False
+        return None
 
     click.secho(
         f"  Seeded initial index: {agg['total_files']} file(s), "
@@ -3452,8 +3582,37 @@ def _seed_with_progress(paths: list[Path]) -> bool:
     return True
 
 
+def _offer_first_note(notes_dir: Path) -> bool:
+    """Offer one first note when no memory directory holds anything to index.
+
+    Without it a run accepted with Enter ended in an empty store, where the
+    search the summary suggests finds nothing (and looks like a broken setup).
+    """
+    from memtomem.cli._first_note import write_first_note
+
+    click.echo()
+    try:
+        wanted = click.confirm(
+            f"  There is nothing to search yet. Write a first note in {scrub_text(str(notes_dir))}, "
+            "so a search finds something?",
+            default=True,
+        )
+    except click.Abort:
+        return False
+    if not wanted:
+        return False
+    note = write_first_note(notes_dir)
+    if note is None or not _seed_with_progress([note]):
+        raise click.ClickException(
+            "Setup is not complete: the settings are saved, but the first note could not be "
+            "written and indexed, so there is nothing to search. Fix the cause and run "
+            "`mm init` again."
+        )
+    return True
+
+
 def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
-    """Offer an opt-in seed of the wizard's memory dirs.
+    """Offer to seed the index with what the wizard's memory dirs hold.
 
     ``paths`` is the union of ``state["memory_dir"]`` and any
     ``provider_dirs`` accepted during the wizard, dedup-preserving order
@@ -3465,29 +3624,25 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
 
     Policy:
 
-    1. No existing paths / empty union → silent skip. The wizard already
-       printed ``Memory: <dir>``; adding "no files found" noise would
-       confuse.
-    2. Non-TTY (CI, piped ``mm init --non-interactive``) → silent skip. ``click.confirm``
-       with no TTY raises ``Abort``, so we gate explicitly
+    1. No existing paths → silent skip.
+    2. ``--non-interactive``, ``mm setup``, or no TTY → silent skip.
+       ``click.confirm`` with no TTY raises ``Abort``, so we gate explicitly
        (``feedback_click_prompt_needs_isatty_gate.md``).
-    3. Small (both axes under threshold) → short confirm, default No.
-       Enter preserves the legacy "wizard writes config, user runs step
-       1 manually" behavior; explicit ``y`` runs the seed inline.
-    4. Large (either axis over) → advisory + confirm, default No. Advisory
+    3. Nothing to index in any of them → offer a first note
+       (:func:`_offer_first_note`).
+    4. Small (both axes under threshold) → short confirm, default Yes.
+    5. Large (either axis over) → advisory + confirm, default Yes. Advisory
        surfaces the file count, total size, and a provider-specific time
        expectation (``_provider_seed_hint``). ``y`` runs the seed inline
        with a visible progress bar so minutes-long runs don't look
        hung; Ctrl-C cancels and is resumable via ``mm index`` (single
        path) or the Web UI Reindex All button (multi).
 
-    PR #295 lesson: the *default* for both prompts is No because a user
-    blindly pressing Enter through the wizard should not accidentally
-    trigger a multi-minute CPU embedder job. The visible progress bar
-    (when they opt in) is the mitigation for the "is it hung?" failure
-    mode that killed the earlier startup-scan attempt. Note that the
-    wizard seed is confirmation-gated and progress-bar instrumented; it
-    does not re-introduce the silent background scan PR #295 removed.
+    The defaults were No, so that Enter could not start a multi-minute
+    embedding job (PR #295). It ended every such run with an empty store
+    instead. What PR #295 removed was a silent background scan that looked
+    hung; this one is announced with its size, shows a progress bar, and can
+    be cancelled and resumed.
 
     Returns ``True`` iff the seed actually ran (informs whether the
     Next-steps step 1 can be annotated as already-done)."""
@@ -3500,10 +3655,10 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
         c, b = _collect_seed_scale(p, existing)
         file_count += c
         total_bytes += b
+    if state.get("non_interactive") or not sys.stdin.isatty():
+        return False
     if file_count == 0:
-        return False
-    if not sys.stdin.isatty():
-        return False
+        return _offer_first_note(Path(state["memory_dir"]).expanduser())
 
     is_small = file_count <= _SEED_MAX_FILES and total_bytes <= _SEED_MAX_BYTES
     click.echo()
@@ -3550,12 +3705,15 @@ def _maybe_seed_initial_index(paths: list[Path], state: dict) -> bool:
         prompt = "  Start seeding now?"
 
     try:
-        do_seed = click.confirm(prompt, default=False)
+        do_seed = click.confirm(prompt, default=True)
     except click.Abort:
         return False
     if not do_seed:
         return False
-    return _seed_with_progress(existing)
+    seeded = _seed_with_progress(existing)
+    if seeded is None:
+        return _offer_first_note(Path(state["memory_dir"]).expanduser())
+    return seeded
 
 
 def _maybe_offer_startup_backfill(state: dict) -> None:
@@ -4783,10 +4941,23 @@ def _write_config_and_summary(
         kimi_path = _write_kimi_mcp_json(server_cmd, server_args, mcp_env)
         wrote_registration = True
         click.echo(f"  Kimi Code MCP config: wrote {scrub_text(str(kimi_path))}")
+    elif mcp_choice == 5:
+        from memtomem.cli._agent_connect import connect_claude
+
+        click.echo("  Installing the Claude Code plugin...")
+        outcome = connect_claude()
+        if outcome.status == "failed":
+            click.secho(f"  Claude Code: not connected. {outcome.detail}", fg="yellow")
+        else:
+            note = f" ({outcome.detail})" if outcome.detail else ""
+            click.secho(f"  Claude Code: connected{note}", fg="green")
 
     # Summary
     click.echo()
-    click.secho("  Setup complete!", fg="green", bold=True)
+    if state.get("_model_fallback"):
+        click.secho("  Setup complete, with keyword search only.", fg="yellow", bold=True)
+    else:
+        click.secho("  Setup complete!", fg="green", bold=True)
     click.echo()
     if state["provider"] == "none":
         click.echo("  Provider:   none (BM25 keyword search only)")
@@ -4941,13 +5112,9 @@ def _write_config_and_summary(
     # shows up too.
     _emit_remote_inference_summary(config_path, to_stderr=bool(state.get("non_interactive")))
 
-    # Offer to seed the initial index inline. Both small and large cases
-    # now prompt (TTY-only, default No), with a visible progress bar and
-    # Ctrl-C resume hint so long runs don't look hung. Large-case adds a
-    # provider-specific advisory ("bge-m3 CPU → several minutes"). See
-    # _maybe_seed_initial_index for the full policy and
-    # `feedback_pullbased_vs_startup_scan.md` for the PR #295 lesson
-    # that shapes the default-No + progress-bar design.
+    # Offer to seed the initial index inline (TTY-only, default Yes), with a
+    # visible progress bar and Ctrl-C resume hint so long runs don't look
+    # hung. See _maybe_seed_initial_index for the full policy.
     #
     # Seed scope = union of primary memory_dir + provider_dirs, deduped
     # while preserving order. Mirrors the combined_dirs construction
@@ -5069,6 +5236,9 @@ def _write_config_and_summary(
         click.echo(f"    1. {run_prefix}mm index {_index_path_arg(state['memory_dir'])}")
         click.echo(f"    2. {run_prefix}mm search 'your first query'")
         click.echo(f"    3. {run_prefix}mm web  (browse & manage your memories)")
+    if state.get("_model_fallback"):
+        click.echo()
+        echo_semantic_search_commands(state)
     if profile.mm_binary_origin == "uvx":
         # uvx envs are destroyed when the process exits — the next `mm web`
         # invocation starts in a fresh ephemeral env that won't have any
@@ -5462,11 +5632,55 @@ def _override_from_flags(
         state["mcp_choice"] = _MCP_MODE_CHOICES.get(mcp_mode, 3)
 
 
+def set_up_with_defaults(preset: str, memory_dir: str) -> dict:
+    """Write a new config from *preset* without questions, for ``mm setup``.
+
+    The scripted branch of :func:`init` with two differences: the model is
+    downloaded here rather than on first use, so a setup that says it finished
+    did, and every agent memory folder the wizard offers is included. Returns
+    the wizard state; the summary init prints is dropped, because ``mm setup``
+    goes on to do what it suggests.
+    """
+    import contextlib
+    import io
+
+    refusal = _default_db_path_refusal()
+    if refusal is not None:
+        raise click.UsageError(refusal)
+    _validate_env_config()
+    state: dict = {
+        "_profile": _runtime_profile(),
+        "non_interactive": True,
+        "_download_model": True,
+        "_db_path_flag": False,
+        "mcp_choice": _MCP_MODE_CHOICES["skip"],
+    }
+    _apply_preset(state, preset)
+    state["memory_dir"] = memory_dir
+    _resolve_provider_dirs_non_interactive(
+        state, preset, ("claude-memory", "claude-plans", "codex")
+    )
+    if not Path(memory_dir).expanduser().exists():
+        state["_scripted_memory_dir"] = memory_dir
+    _fall_back_when_model_unavailable(state)
+    previous_fts = _previous_fts_target()
+    summary = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(summary):
+            _write_config_and_summary(
+                state, after_config_save=lambda: _reconcile_indexes(state, previous_fts)
+            )
+    except BaseException:
+        click.echo(summary.getvalue())
+        raise
+    return state
+
+
 # ── CLI entry point ───────────────────────────────────────────────────
 
 
 # ``--mcp`` value → the connect step's menu number (see ``_step_mcp``).
-_MCP_MODE_CHOICES: dict[str, int] = {"claude": 1, "json": 2, "skip": 3, "kimi": 4}
+_MCP_MODE_CHOICES: dict[str, int] = {"claude": 1, "json": 2, "skip": 3, "kimi": 4, "plugin": 5}
 
 
 _MODEL_DIMS: dict[str, int] = {
@@ -5547,10 +5761,11 @@ def _model_dimension(provider: str | None, model: str, fallback: int) -> int:
 @click.option(
     "--mcp",
     "mcp_mode",
-    type=click.Choice(["claude", "kimi", "json", "skip"]),
+    type=click.Choice(["claude", "plugin", "kimi", "json", "skip"]),
     default=None,
     help=(
-        "Connect an editor: claude (runs `claude mcp add`, user scope), "
+        "Connect an editor: plugin (installs the Claude Code plugin, user scope), "
+        "claude (runs `claude mcp add`, user scope), "
         "json (writes ./.mcp.json in the current directory), "
         "kimi (writes Kimi Code's mcp.json), or skip."
     ),
@@ -5697,8 +5912,8 @@ def init(
 
     # Explicit requests are checked before wizard steps can create memory
     # directories or settings. --mcp skip / kimi do not inspect Claude.
-    if mcp_mode in ("claude", "json"):
-        _preflight_mcp_choice(1 if mcp_mode == "claude" else 2)
+    if mcp_mode in ("claude", "json", "plugin"):
+        _preflight_mcp_choice(_MCP_MODE_CHOICES[mcp_mode])
     # Before any branch runs its steps, so `_step_mcp` does not ask a question whose
     # answer the flag would discard: the picker branch applies the preset-field flags
     # only after its steps, and the Advanced paths do not apply them at all (#3515).
@@ -5887,6 +6102,7 @@ def init(
             )
 
     state["non_interactive"] = non_interactive
+    _fall_back_when_model_unavailable(state)
     previous_fts = _previous_fts_target()
     _write_config_and_summary(
         state,

@@ -18,6 +18,32 @@
 
 ## 시작하기
 
+명령 한 줄로 memtomem을 설치하고, 코딩 에이전트에 연결하고, 찾은 기억까지 확인할 수 있습니다.
+
+**macOS, Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/memtomem/memtomem/main/install.sh | sh
+```
+
+**Windows**
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/memtomem/memtomem/main/install.ps1 | iex"
+```
+
+질문도, 관리자 권한도 필요 없습니다. [uv](https://docs.astral.sh/uv/)가 없으면 설치하고(Python 3.12는 필요할 때 uv가 내려받습니다) `memtomem[all]`을 설치한 뒤 `mm setup`을 실행합니다.
+
+- 기억 저장소를 만듭니다. 이미 있으면 기존 설정을 그대로 둡니다.
+- Claude Code와 Codex CLI가 남긴 기억 파일을 색인하고, 없으면 첫 메모 하나를 씁니다.
+- 설치된 에이전트를 찾아 연결합니다. Claude Code, Codex CLI, Cursor, Antigravity CLI, OpenCode, Kimi Code, Hermes Agent, OpenClaw를 지원합니다.
+
+처음 실행할 때 약 580MB를 내려받습니다(Linux arm64 기준). 의미 검색 모델은 디스크에서 약 490MB를 차지합니다. 모델을 받지 못하면 키워드 검색으로 설정하고, 나중에 의미 검색을 켜는 명령을 출력합니다. 모델 없이 쓰려면 `sh` 뒤에 `-s -- --preset minimal`을 붙이세요. 에이전트 연결을 해제하려면 `mm setup --undo`를 실행하세요. 일부 에이전트는 직접 실행할 명령을 출력합니다. Alpine Linux는 지원하지 않습니다.
+
+한국어 형태소 분석(`kiwipiepy`)이 필요하면 `mm setup` 대신 `mm init`에서 **Korean-optimized**를 고르세요. 먼저 [한국어 메모와 검색](#한국어-메모와-검색)을 읽어 보세요.
+
+직접 하나씩 설치하려면 아래를 따르세요.
+
 먼저 두 가지를 준비하세요.
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/). 플러그인이 서버를 시작할 때 쓰는 `uvx`도 함께 설치됩니다. uv가 찾거나 내려받을 수 있는 Python 3.12가 필요합니다.

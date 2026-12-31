@@ -718,3 +718,6 @@ class IndexingStats:
     # of somebody on an older version; it is not indexed, so it is counted.
     # Appended last for positional construction compatibility.
     retired_files_with_text: int = 0
+    # One message for each file whose read failed. Its rows are held and nothing
+    # was indexed; ``errors`` leaves it out because the hold is the handling.
+    unread_files: tuple[str, ...] = ()

@@ -698,6 +698,8 @@ class IndexFileResult(_IndexFileBase, total=False):
     # emptied file whose rows were removed. Aggregated into
     # ``IndexingStats.current_files`` by ``index_file`` (#3168).
     current: bool
+    # Why the file could not be read; its rows were held.
+    unread: str
     # The stored key the content was read and committed under, on a receipt
     # hit or a completed write. The hold release compares it to the key it
     # snapshotted (#3180).
@@ -1202,6 +1204,7 @@ class IndexEngine:
             scope_held=any(r.get("scope_held", False) for r in file_results),
             retired_files_with_text=sum(bool(r.get("retired_with_text")) for r in file_results),
             unreported_mutations=unreported_mutations,
+            unread_files=tuple(r["unread"] for r in file_results if "unread" in r),
         )
 
     async def resolve_namespaces_for(
@@ -1503,6 +1506,15 @@ class IndexEngine:
         """Lowercase extensions currently eligible for discovery, stats, and upload."""
         configured = frozenset(ext.lower() for ext in self._config.supported_extensions)
         return (self._registry.supported_extensions() & configured) - NEVER_INDEX_EXTENSIONS
+
+    def is_unsupported_file(self, path: Path) -> bool:
+        """Whether *path* is a file no chunker takes, so indexing it stores nothing.
+
+        The lookup is the one an index run makes on the file it reads, not the
+        extensions a directory walk looks for: a file named directly is indexed
+        whenever its type has a chunker, configured for discovery or not.
+        """
+        return path.is_file() and self._registry.get(resolve_path(path).suffix) is None
 
     def _chunk_projected_content(self, file_path: Path, content: str) -> list[Chunk]:
         if self._config.hard_max_chunk_tokens and file_path.suffix.lower() in ALL_CODE_EXTENSIONS:
@@ -2324,6 +2336,7 @@ class IndexEngine:
             excluded_files=1 if result.get("excluded") else 0,
             relinked_files=1 if result.get("relinked") else 0,
             current_files=1 if result.get("current") else 0,
+            unread_files=(result["unread"],) if "unread" in result else (),
             appended_chunk_ids=tuple(result.get("appended_chunk_ids", ())),
             appended_attribution=result.get("appended_attribution", "unverified"),
         )
@@ -3293,12 +3306,14 @@ class IndexEngine:
             )
         except OSError as exc:
             held = await self._hold_waiting(file_path, f"read_error:{exc.errno}", key=hold_key)
+            message = f"{file_path.name}: cannot be read ({exc.strerror or type(exc).__name__})"
             return {
                 "total": 0,
                 "indexed": 0,
                 "skipped": 0,
                 "deleted": 0,
                 "errors": [],
+                "unread": message,
                 "mutated": held,
             }
 
@@ -4338,6 +4353,7 @@ class IndexEngine:
             retryable_errors: list[str] = []
             blocked_paths: list[str] = []
             exempted_paths: list[str] = []
+            unread_files: list[str] = []
             applied_namespaces: list[str | None] = []
 
             for i, fp in enumerate(files, start=1):
@@ -4469,6 +4485,8 @@ class IndexEngine:
                 unchanged_ids.extend(result.get("unchanged_chunk_ids", ()))
                 all_errors.extend(result.get("errors", []))
                 retryable_errors.extend(result.get("retryable_errors", []))
+                if "unread" in result:
+                    unread_files.append(result["unread"])
                 stream_decision = result.get("namespace_decision")
                 if stream_decision is not None:
                     tally.record(
@@ -4506,6 +4524,7 @@ class IndexEngine:
                 "duration_ms": round(duration, 1),
                 "errors": list(dict.fromkeys(all_errors)),
                 "retryable_errors": list(dict.fromkeys(retryable_errors)),
+                "unread_files": unread_files,
                 "resolved_namespaces": _distinct_sorted(echo_namespaces),
                 "applied_namespaces": _distinct_sorted(applied_namespaces),
                 "blocked_files": agg["blocked"],

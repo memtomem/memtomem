@@ -67,12 +67,11 @@ _REDACTION_BLOCKED_RE = re.compile(
 
 
 def _collect_seed_scale(memory_dir: Path, memory_dirs: Sequence[Path] = ()) -> tuple[int, int]:
-    """Count ``.md`` files and total bytes under ``memory_dir``, recursive.
+    """Count indexable files and total bytes under ``memory_dir``, recursive.
 
     Decision input for :func:`_maybe_seed_initial_index`'s seed-or-skip
-    threshold gate (file-count + size axis). ``.md`` only — other supported
-    extensions (``.json``, ``.py``, etc.) exist but the dominant wizard
-    workflow seeds human-written markdown memos. The progress-bar length is
+    threshold gate (file-count + size axis): files of the types indexed by
+    default, exclusion rules not applied. The progress-bar length is
     no longer derived here; the engine emits a ``discovery`` event with the
     actual file count it plans to process (issue #743). Silent on
     stat/permission errors: a dir the user can't read is one the index
@@ -85,6 +84,7 @@ def _collect_seed_scale(memory_dir: Path, memory_dirs: Sequence[Path] = ()) -> t
     """
     if not memory_dir.exists():
         return 0, 0
+    from memtomem.config import DEFAULT_SUPPORTED_EXTENSIONS
     from memtomem.indexing.engine import WorktreeMemo, _under_nested_worktree
 
     count = 0
@@ -92,7 +92,9 @@ def _collect_seed_scale(memory_dir: Path, memory_dirs: Sequence[Path] = ()) -> t
     roots = list(memory_dirs) or [memory_dir]
     worktree_cache: WorktreeMemo = {}
     try:
-        for f in memory_dir.rglob("*.md"):
+        for f in memory_dir.rglob("*"):
+            if f.suffix.lower() not in DEFAULT_SUPPORTED_EXTENSIONS or not f.is_file():
+                continue
             if _under_nested_worktree(f, roots, worktree_cache):
                 # A nested worktree is a copy of a tree already counted; it
                 # would inflate the seed-or-skip threshold (#2474).
@@ -166,6 +168,9 @@ async def run_with_progress(
         "errors": [],
         "retryable_errors": [],
         "bar_rendered": False,
+        # Files named directly whose extension the indexer does not support:
+        # the engine counts them as walked but stores nothing from them.
+        "unsupported": [],
         # ADR-0006 PR-A: files skipped by the redaction gate (count + paths),
         # aggregated from each stream's ``complete`` event. ``blocked_project_shared``
         # is the subset that is hard-refused even with force_unsafe.
@@ -267,7 +272,10 @@ async def run_with_progress(
                 if config is not None
                 else default_system_prefixes()
             )
+            is_unsupported = getattr(comp.index_engine, "is_unsupported_file", None)
             for p in paths:
+                if is_unsupported is not None and is_unsupported(p):
+                    agg["unsupported"].append(p)
                 stream = comp.index_engine.index_path_stream(
                     p,
                     recursive=recursive,
@@ -349,6 +357,10 @@ async def run_with_progress(
                             retryable_errs = evt.get("retryable_errors") or []
                             if retryable_errs:
                                 agg["retryable_errors"].extend(retryable_errs)
+                            # A file named to a command and not read is a failure here.
+                            unread = evt.get("unread_files") or []
+                            agg["errors"].extend(unread)
+                            agg["retryable_errors"].extend(unread)
                             agg["namespaces_preserved_against_rules"] += evt.get(
                                 "namespaces_preserved_against_rules", 0
                             )
@@ -366,6 +378,25 @@ async def run_with_progress(
         _close_bar()
 
     return agg
+
+
+def unsupported_file_message(path: Path) -> str:
+    """Say that *path* was not indexed because of its extension, and what to do.
+
+    Shared by ``mm index`` and ``mem_index``. The opt-in is not offered for the
+    extensions the indexer never takes, whatever the configuration says.
+    """
+    from memtomem.chunking.code_languages import NEVER_INDEX_EXTENSIONS
+
+    ext = path.suffix.lower()
+    kind = f"{ext} files" if ext else "files without an extension"
+    text = f"Not indexed: memtomem does not index {kind} ({scrub_text(str(path))})."
+    if ext and ext not in NEVER_INDEX_EXTENSIONS:
+        return text + (
+            f' Convert it to Markdown (.md), or add "{scrub_text(ext)}" to '
+            "indexing.supported_extensions in ~/.memtomem/config.json to index it as plain text."
+        )
+    return text + " Save its text as Markdown (.md) to index it."
 
 
 def print_blocked_summary(
