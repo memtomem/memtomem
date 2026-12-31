@@ -137,6 +137,8 @@ def config_set(key: str, value: str) -> None:
 
     from memtomem.config import (
         _migrate_auto_discover_once,
+        _override_path,
+        _read_config_file,
         assign_section_fields,
         rejected_sections,
         save_config_overrides,
@@ -167,8 +169,15 @@ def config_set(key: str, value: str) -> None:
     # Inspect without writes or final profile validation: the requested edit
     # may be precisely what repairs an invalid late-selected profile.
     try:
+        # One read for the build and the migration below, which checks that the
+        # file is still the one the config came from.
+        snapshot = _read_config_file(_override_path(), optional=True)
         cfg = build_fresh_config(
-            migrate=False, strict_overrides=False, quiet=True, validate_profile=False
+            migrate=False,
+            strict_overrides=False,
+            quiet=True,
+            validate_profile=False,
+            _override_snapshot=snapshot,
         )
         egress_before = _EgressSnapshot.of(cfg)
         proposal = cfg.model_copy(deep=True)
@@ -187,7 +196,7 @@ def config_set(key: str, value: str) -> None:
     # auto_discover edit), then apply the already-validated requested value.
     # A repair can still be refused below, and then the file must be unchanged.
     if section_name not in rejected_sections(cfg):
-        _migrate_auto_discover_once(cfg)
+        _migrate_auto_discover_once(cfg, snapshot)
     section_obj = getattr(cfg, section_name)
     old_val = assign_section_fields(section_obj, {field_name: coerced})[field_name]
 

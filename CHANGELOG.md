@@ -279,6 +279,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **An edit of `config.json` saved while the one-time `auto_discover` migration waits for the file
+  is no longer lost (#4570).** The migration wrote the `memory_dirs` list it had computed before the
+  wait. Now it saves and uses its list only when the file is still the one it read. If the file
+  changed, was deleted, or stayed locked for 5 seconds, a later load migrates it if it is still
+  there. Until then the provider directories, such as `~/.codex/memories`, are not added; after
+  such a timeout they were used for that run before. The MCP server, `mm web` and the CLI commands
+  that migrate at startup load the current file instead.
+
 - **The types of a C# file with `namespace Demo;` are recognised again with tree-sitter-c-sharp
   0.25 (#4514).** The `code` extra sets no upper bound, so new installations already have that
   version. It puts the types inside the namespace node, and every chunk of such a file lost its
