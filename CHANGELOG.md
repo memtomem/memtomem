@@ -87,9 +87,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   only Korean or English notes do not need it for this. A store set to `kiwipiepy` needs one
   for the reason above.
 
-- The entries below change what a 0.8.0 caller of the `mm` CLI or an MCP tool sees. They are listed
-  by title under the heading that holds them; read each one before relying on the old behavior.
-  Entries that replace a traceback, a hang or a wrong result with the right one are not listed.
+- The entries below are a selection: the changes most likely to affect a script or a configuration
+  that worked with 0.8.0. They are listed by title under the heading that holds them; read each one
+  before relying on the old behavior. Changed and Fixed hold the rest.
   - Under Added:
     - Status says when a large store's keyword index has no prefix index (#4428).
   - Under Changed:
@@ -1055,11 +1055,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   change. A file that contains `]:` is refused too, because a link definition can disappear without
   changing a chunk. A refusal says why and removes nothing; edit the file by hand in that case.
 
-- **`mem_add` warns when the same text is saved again under another title (#2944).** The warning
-  about similar memories appeared only at a dense score of 0.85 or more, which the same body under a
-  new title mostly did not reach. An entry among the neighbours the check already found now gets
-  the warning too, whatever its score, when `mem_add` wrote it without tags, it fits in one chunk
-  and its text is exactly the new body. The note is still saved.
+- **`mem_add` can warn when the same text is saved again under another title (#2944).** The
+  warning about similar memories appeared only at a dense score of 0.85 or more, which the same body
+  under a new title mostly did not reach. Among the neighbours it already found, the check now also
+  looks for an entry whose text is exactly the new body. The note is still saved.
 
 - **A preview of stored text stays on one line in `mm search`, `mm recall`, `mm shell` and the MCP
   tools (#3558).** A carriage return or a Unicode line separator in a memory could make its preview
