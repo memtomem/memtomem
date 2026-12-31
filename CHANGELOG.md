@@ -90,9 +90,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - The entries below change what a 0.8.0 caller sees. Each names its entry; read it before relying on
   the old behavior. Entries that replace a traceback, a hang or a wrong result with the right one
   are not repeated here.
-  - `mm index` exits `1` when it cannot read a file, and when a file named on the command line is of
-    a type that is not indexed. `mem_index` returns an error for such a file, and a debounced index
-    reports it as skipped. See "`mm index` reports a file it cannot read" and the entry after it.
+  - `mm index` exits `1` when it cannot read a file, and so do `mm index --debounce-window` and
+    `mm index --flush` when they try one; `mem_index` reports the file too. See "`mm index` reports
+    a file it cannot read".
+  - `mm index <file>` exits `1` for a file of a type that is not indexed, and `mem_index` returns
+    an error for it. A debounced index reports such a file as skipped. See "`mm index <file>` and
+    `mem_index` say so when a file's type is not indexed".
   - Pressing Enter through the `mm init` wizard now installs the Claude Code plugin when `claude` is
     on `PATH`, and indexes the notes it found. See the first two entries under Changed.
   - When the semantic search model cannot be downloaded, `mm init` saves keyword search instead of
@@ -104,8 +107,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
     `--provider onnx --model <name>`.
   - `mem_search` and `mem_agent_search` show up to 2,000 characters of each match instead of 500.
     Pass a smaller `top_k` if your client cuts large responses.
-  - `mm config show --json` and `mem_config` show a setting that holds a URL in a masked form
-    (#4378). Read the real value from `config.json`.
+  - When keyword search runs alone, a query that is a question matches any of its words, so
+    `mem_search` can return other chunks for it. See "A question finds the notes that each hold
+    part of its answer when keyword search runs alone".
+  - With reranking on and an English-only model, a query with letters from a non-Latin script keeps
+    the fused order, as with `rerank=false`. See "An English-only reranker skips queries it cannot
+    read".
+  - `mm config show --json` and `mem_config` show a setting that holds a URL in a masked form, and
+    mask `session_trace.langfuse_public_key` too (#4378). The three `session_trace.langfuse_*` text
+    settings refuse a new value that contains `***`, so do not copy a shown value back. Read the
+    real value from where it is set: `config.json`, a `config.d` file or the environment.
+  - With a broken config file, some commands refuse where they went on. `mm config set` exits `1`
+    when a section that failed validation would stay invalid, and `mem_config` does not save an
+    edit of such a section (#4363). `mm reset` refuses when the config names a store it cannot
+    read, and `--yes` and `--force` do not override that (#4389). An embedding reset refuses while
+    a `config.json` or `config.d` file cannot be used (#4336). Repair the file first.
+  - `mm init --fresh` keeps `indexing.read_only_memory_dirs` and three more protection settings it
+    used to remove (#4355). `mm mem init` refuses a project inside a protected directory (#4525), a
+    tier directory that Git tracks under another spelling (#3888), and an
+    `indexing.project_memory_dirs` that is not a list (#4387).
   - A `config.d` file that gives an object for `indexing.supported_extensions` has its `[indexing]`
     section ignored, and the config does not load when that file also sets `read_only_memory_dirs`
     (#4379).
@@ -120,7 +140,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   - `mm context memory-migrate` and `mm context migrate memory` refuse a note under a read-only root
     or a move into one, and a move from or to an ExFAT or FAT32 volume on macOS (#4037).
   - `mem_status` and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks
-    or more until its keyword index is rebuilt once (#4428). Search works as before until then.
+    or more that still has the keyword table from before the prefix index, until that index is
+    rebuilt once (#4428). It is not shown beside a tokenizer warning. Search works as before until
+    then.
+  - `mem_do(action="help")` no longer answers the retired categories `advanced` and `ingest` with
+    where their actions moved (#4400), and `mem_status` has a new warning kind,
+    `config_file_unusable` (#4336).
   - `mm memory doctor` reports an index file over 256 KiB as too large to check, and
     `mm memory doctor --fix` exits `1` for it (#4434).
 
@@ -384,9 +409,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `mm collection search slack "incident review" --json` and `mm collection disconnect slack`.
   The `search` summary named a `NAME` argument the usage line does not show; it now reads
   "Search one collection for QUERY and show links to the original results."
-- **`mem_do` help no longer redirects the `advanced` and `ingest` categories.** 0.7.16 split them
-  up and answered the old names with where each action had moved. Asking for either name now lists
-  the current categories, as for any unknown one. The `ingest` action is unchanged.
+- **`mem_do` help no longer redirects the `advanced` and `ingest` categories (#4400).** 0.7.16
+  split them up and answered the old names with where each action had moved. Asking for either name
+  now lists the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 - **The Web UI has a sidebar, a neutral theme and one look in every tab (#4423).** Navigation moved
   from a header and a row of tabs to a sidebar on the left, which folds into a bar at the top of a
@@ -413,14 +438,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   #4268).** Each group help closes with the notes that are easy to miss, such as that the `mm gc`
   commands only preview until `--apply` is added, and with commands to copy.
 
-- **`mem_do(action="help")` no longer answers the retired categories `advanced` and `ingest`
-  with where their actions moved (#4400).** 0.7.16 split the two categories up and kept the old
-  names as pointers for one more release. Asking for either now lists the current categories, as
-  for any unknown one. The `ingest` action is unchanged.
-
 - **`mm session events` says where to get a session ID (#4269).** Without an ID and without an
-  active session, and for an ID that has no events, the message now points to `mm session list` and
-  `mm session start`. Exit statuses and `--json` output are unchanged.
+  active session, the error now points to `mm session list` and `mm session start`. For an ID given
+  on the command line that has no events, it adds `mm session list`. Exit statuses and `--json`
+  output are unchanged.
 
 ### Fixed
 
@@ -1061,8 +1082,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **`mem_add` warns when the same text is saved again under another title (#2944).** The warning
   about similar memories appeared only at a dense score of 0.85 or more, which the same body under a
-  new title mostly did not reach. A neighbour whose entry holds exactly the new body now gets the
-  warning too, whatever its score. The note is still saved.
+  new title mostly did not reach. Among the neighbours the check already found, an entry that
+  `mem_add` wrote without tags and that holds exactly the new body now gets the warning too,
+  whatever its score. The note is still saved.
 
 - **A preview of stored text stays on one line in `mm search`, `mm recall`, `mm shell` and the MCP
   tools (#3558).** A carriage return or a Unicode line separator in a memory could make its preview
