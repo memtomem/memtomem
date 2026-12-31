@@ -183,6 +183,7 @@ def test_migration_persist_skips_on_timeout(tmp_path, monkeypatch, caplog):
 
     from memtomem.config import (
         Mem2MemConfig,
+        _AutoDiscoverMigration,
         _persist_auto_discover_migration,
         _read_config_file,
     )
@@ -204,8 +205,8 @@ def test_migration_persist_skips_on_timeout(tmp_path, monkeypatch, caplog):
 
         with caplog.at_level(logging.WARNING, logger="memtomem.config"):
             # Must not raise.
-            snapshot = _read_config_file(config_path)
-            assert _persist_auto_discover_migration(snapshot, Mem2MemConfig(), []) == "stale"
+            migration = _AutoDiscoverMigration(_read_config_file(config_path), [], 0)
+            assert _persist_auto_discover_migration(migration, Mem2MemConfig()) == "stale"
 
         assert config_path.read_bytes() == original
         assert any("could not lock" in r.message.lower() for r in caplog.records)

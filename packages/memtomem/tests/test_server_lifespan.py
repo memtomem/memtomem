@@ -19,12 +19,20 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import pytest
 
 import memtomem.server as server_mod
+from memtomem import config as config_mod
+from memtomem.config import Mem2MemConfig
+from memtomem.context._atomic import _file_lock, _lock_path_for, observe_lock_contention
 from memtomem.server import lifespan as lifespan_mod
 from .helpers import set_home
 
@@ -1042,3 +1050,197 @@ async def test_aborted_initialization_still_reloads_config_on_retry(
 
         assert seen == [11, 37], "the retry reused the aborted attempt's config"
         assert ctx.config.search.default_top_k == 37
+
+
+# ── the auto_discover migration and a held lock (#4614) ──────────────
+
+
+@dataclass
+class _LegacyHome:
+    """A config.json without ``auto_discover``, whose lock another writer can hold."""
+
+    path: Path
+    provider: Path
+    built: list[Mem2MemConfig]
+
+    @asynccontextmanager
+    async def held_lock(self, start: Callable[[], asyncio.Task]) -> AsyncIterator[asyncio.Task]:
+        """Hold the lock, start the task, and enter the body once it waits for the lock."""
+        waiting = threading.Event()
+        with (
+            observe_lock_contention(lambda _path: waiting.set()),
+            _file_lock(_lock_path_for(self.path)),
+        ):
+            task = start()
+            while not waiting.is_set() and not task.done():
+                await asyncio.sleep(0.01)
+            assert waiting.is_set()
+            assert not task.done(), "the wait for the lock blocked the event loop"
+            yield task
+
+    def assert_migrated(self) -> None:
+        saved = json.loads(self.path.read_text(encoding="utf-8"))["indexing"]
+        assert saved["auto_discover"] is False
+        assert Path(saved["memory_dirs"][-1]).expanduser() == self.provider
+
+    def assert_lock_free(self) -> None:
+        with _file_lock(_lock_path_for(self.path), timeout=0.1):
+            pass
+
+
+@pytest.fixture
+def legacy_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _LegacyHome:
+    for name in [name for name in os.environ if name.startswith("MEMTOMEM_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("MEMTOMEM_WARMUP__ENABLED", "false")
+    home = tmp_path / "home"
+    (home / ".memtomem").mkdir(parents=True)
+    set_home(monkeypatch, home)
+    provider = tmp_path / "provider"
+    provider.mkdir()
+    monkeypatch.setattr(config_mod, "_canonical_provider_dirs", lambda: [provider])
+    legacy = _LegacyHome(home / ".memtomem" / "config.json", provider, [])
+    legacy.path.write_text("{}", encoding="utf-8")
+
+    async def stop_after_load(config: Mem2MemConfig, **_kwargs: object) -> None:
+        legacy.built.append(config)
+        raise RuntimeError("stop after load")
+
+    import memtomem.server.component_factory as factory_mod
+
+    monkeypatch.setattr(factory_mod, "create_components", stop_after_load)
+    return legacy
+
+
+@pytest.mark.asyncio
+async def test_event_loop_runs_while_the_migration_waits_for_the_lock(
+    legacy_home: _LegacyHome,
+) -> None:
+    async with lifespan_mod.app_lifespan(MagicMock()) as ctx:
+        ctx.register_server_instance = False
+        # This loop holds the lock, so it is released only if the loop runs.
+        async with legacy_home.held_lock(
+            lambda: asyncio.create_task(ctx.ensure_initialized())
+        ) as task:
+            pass
+        with pytest.raises(RuntimeError, match="stop after load"):
+            await task
+
+        legacy_home.assert_migrated()
+        [config] = legacy_home.built
+        assert config is ctx.config
+        assert config.indexing.auto_discover is False
+        assert config.indexing.memory_dirs[-1] == legacy_home.provider
+
+
+@pytest.mark.asyncio
+async def test_edit_during_the_wait_reaches_the_server(legacy_home: _LegacyHome) -> None:
+    edited = json.dumps({"indexing": {"read_only_memory_dirs": [str(legacy_home.provider)]}})
+    async with lifespan_mod.app_lifespan(MagicMock()) as ctx:
+        ctx.register_server_instance = False
+        async with legacy_home.held_lock(
+            lambda: asyncio.create_task(ctx.ensure_initialized())
+        ) as task:
+            legacy_home.path.write_text(edited, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="stop after load"):
+            await task
+
+        assert legacy_home.path.read_text(encoding="utf-8") == edited
+        [config] = legacy_home.built
+        assert config.indexing.read_only_memory_dirs == [legacy_home.provider]
+        assert legacy_home.provider not in config.indexing.memory_dirs
+
+
+@pytest.mark.parametrize("cancelled_by", ["task", "anyio scope"])
+@pytest.mark.asyncio
+async def test_cancel_during_the_wait_settles_the_migration(
+    legacy_home: _LegacyHome, cancelled_by: str
+) -> None:
+    async with lifespan_mod.app_lifespan(MagicMock()) as ctx:
+        ctx.register_server_instance = False
+        handshake = ctx.config
+        scope = anyio.CancelScope()
+
+        async def initialize() -> None:
+            with scope:
+                await ctx.ensure_initialized()
+
+        async with legacy_home.held_lock(lambda: asyncio.create_task(initialize())) as task:
+            if cancelled_by == "task":
+                task.cancel()
+            else:
+                scope.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done(), "the initialization left its writer behind"
+        if cancelled_by == "task":
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+            assert scope.cancelled_caught
+
+        assert ctx.config is handshake
+        assert legacy_home.built == []
+        legacy_home.assert_migrated()
+        legacy_home.assert_lock_free()
+
+        with pytest.raises(RuntimeError, match="stop after load"):
+            await ctx.ensure_initialized()
+        [config] = legacy_home.built
+        assert Path(config.indexing.memory_dirs[-1]) == legacy_home.provider
+
+
+@pytest.mark.asyncio
+async def test_close_during_the_wait_settles_the_migration(legacy_home: _LegacyHome) -> None:
+    async with lifespan_mod.app_lifespan(MagicMock()) as ctx:
+        ctx.register_server_instance = False
+        async with legacy_home.held_lock(
+            lambda: asyncio.create_task(ctx.wait_initialized())
+        ) as waiter:
+            closing = asyncio.create_task(ctx.close())
+            await asyncio.sleep(0.05)
+            assert not closing.done(), "close left the writer behind"
+        await closing
+        with pytest.raises(RuntimeError, match="the server is closing"):
+            await waiter
+
+        assert legacy_home.built == []
+        legacy_home.assert_migrated()
+        legacy_home.assert_lock_free()
+
+
+@pytest.mark.parametrize(
+    "content", ['{"indexing": {"auto_discover": false}}', "{broken"], ids=["migrated", "malformed"]
+)
+@pytest.mark.asyncio
+async def test_no_migration_does_not_ask_for_the_lock(
+    legacy_home: _LegacyHome, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    legacy_home.path.write_text(content, encoding="utf-8")
+    persist = MagicMock()
+    monkeypatch.setattr("memtomem.server.context._persist_auto_discover_migration", persist)
+    async with lifespan_mod.app_lifespan(MagicMock()) as ctx:
+        ctx.register_server_instance = False
+        with pytest.raises(RuntimeError, match="stop after load"):
+            await ctx.ensure_initialized()
+
+    persist.assert_not_called()
+    assert len(legacy_home.built) == 1
+    assert legacy_home.path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.asyncio
+async def test_a_refused_config_is_not_rewritten(
+    legacy_home: _LegacyHome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared daemon refuses a relative path before the migration saves anything."""
+    edited = json.dumps({"session_trace": {"jsonl_path": "traces.jsonl"}})
+    async with lifespan_mod.app_lifespan(MagicMock()) as ctx:
+        ctx.register_server_instance = False
+        monkeypatch.setattr(config_mod, "_refuse_relative_paths", True)
+        legacy_home.path.write_text(edited, encoding="utf-8")
+        with pytest.raises(config_mod.RelativeConfigPathError, match="session_trace.jsonl_path"):
+            await ctx.ensure_initialized()
+
+    assert legacy_home.built == []
+    assert legacy_home.path.read_text(encoding="utf-8") == edited

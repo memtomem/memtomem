@@ -18,12 +18,52 @@
 
 ## 시작하기
 
-Claude Code나 Codex CLI를 쓴다면 [바이브코딩 빠른 시작](docs/guides/vibe-coding-getting-started-ko.md)을 따라 해 보세요. 플러그인을 설치하고 첫 메모를 저장한 뒤 다시 찾는 데 약 10~15분이 걸립니다.
-
-필요한 것은 두 가지입니다.
+먼저 두 가지를 준비하세요.
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/). 플러그인이 서버를 시작할 때 쓰는 `uvx`도 함께 설치됩니다. uv가 찾거나 내려받을 수 있는 Python 3.12가 필요합니다.
 - 플러그인을 추가할 에이전트([Claude Code](https://code.claude.com/docs/en/quickstart) 또는 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)). 설치하고 로그인한 상태여야 합니다.
+
+memtomem을 MCP 서버로 직접 등록해 둔 적이 있다면, 플러그인을 쓰기 전에 [Keep manual MCP and plugin skills](docs/guides/mcp-clients.md#keep-manual-mcp-and-plugin-skills)를 읽어 보세요.
+
+`mm` CLI를 설치합니다.
+
+```bash
+uv tool install --python 3.12 'memtomem[all]'
+```
+
+터미널에서 `mm`을 찾지 못하면 `uv tool update-shell`을 실행하고 새 터미널을 여세요.
+
+그다음 쓰는 에이전트에 플러그인을 추가합니다. 작업을 두 에이전트 사이에서 넘기려면 둘 다 설치하세요.
+
+**Claude Code**
+
+```bash
+claude plugin marketplace add memtomem/memtomem
+claude plugin install memtomem@memtomem
+```
+
+**Codex CLI**
+
+```bash
+codex plugin marketplace add memtomem/memtomem
+codex plugin add memtomem@memtomem
+```
+
+마지막으로 프로젝트의 Git 루트에서 기억 저장소를 등록합니다. `.memtomem/memories.local`을 만들고 `.gitignore`에 추가하는 명령입니다.
+
+```bash
+mm mem init --scope project_local
+```
+
+### 첫 작업 인계
+
+1. 같은 Git 루트에서 새 세션을 열고 평소처럼 작업합니다.
+2. 세션을 닫기 전에 Claude Code에서는 `/memtomem:handoff save`, Codex CLI에서는 `$memtomem:memtomem-handoff save`를 실행합니다. 에이전트가 `handoff_id`를 알려 줍니다.
+3. 같은 Git 루트에서 다른 세션을 엽니다. 어느 에이전트든 괜찮습니다. Claude Code에서는 `/memtomem:handoff resume <handoff_id>`, Codex CLI에서는 `$memtomem:memtomem-handoff resume <handoff_id>`를 실행합니다. 에이전트가 기록을 현재 저장소와 대조한 뒤 작업을 이어 갑니다.
+
+ID를 잊었다면 Claude Code에서 `/memtomem:brief`, Codex CLI에서 `$memtomem:memtomem-brief`를 실행해 확인하세요.
+
+명령이 보이지 않거나 서버가 응답하지 않으면 [바이브코딩 빠른 시작](docs/guides/vibe-coding-getting-started-ko.md)의 연결 확인 단계를 따라 하세요. 개인 메모를 저장하고 검색하는 방법도 이 가이드에 있습니다.
 
 OpenCode, Kimi Code, Antigravity, Cursor의 설치 방법은 영어 README의 [Coding agents](README.md#coding-agents)에서 확인하세요. 다른 MCP 클라이언트를 사용한다면 [MCP Client Setup](docs/guides/mcp-clients.md)을 참고하세요.
 
@@ -39,7 +79,7 @@ OpenCode, Kimi Code, Antigravity, Cursor의 설치 방법은 영어 README의 [C
 - `brief`는 읽기만 합니다.
 - `harvest`는 결정, 버그 수정, 선호를 각각 별도 항목으로 저장합니다.
 
-세 기능을 사용하려면 먼저 프로젝트 기억 저장소를 등록하세요. 프로젝트의 Git 루트에서 [빠른 시작에 나온 등록 명령](docs/guides/vibe-coding-getting-started-ko.md#프로젝트-전용-기억-저장소-만들기)을 실행하면 됩니다. 저장소를 등록하지 않으면 세 기능 모두 실행을 중단합니다.
+세 기능을 사용하려면 먼저 [시작하기](#시작하기)의 `mm mem init` 명령으로 프로젝트 기억 저장소를 등록하세요. 저장소를 등록하지 않으면 세 기능 모두 실행을 중단합니다.
 
 세 기능은 직접 호출할 때만 실행됩니다. 작동 방식과 확인 절차, 에이전트별 명령 이름은 [Project workflows](docs/guides/project-workflows.md)에서 확인하세요. 여러 도구를 번갈아 쓴다면 [여러 코딩 에이전트 사이에서 직접 작업 인계하기](docs/guides/integrations/user-controlled-handoff-ko.md)를 참고하세요.
 
