@@ -92,6 +92,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   `project_local` tiers, work as before. See
   [the guide](docs/guides/team-shared-memory.md) and ADR-0051.
 
+- **`brief`, `handoff` and `harvest` work again with a memtomem 0.8.0 server (#4504).** The plugin
+  marketplaces serve the skills from `main`, while the plugins start the released server. Since
+  the linked-worktree change below, a new installation stopped at its first `handoff save` and
+  asked for a server update that did not exist. With a server that has no `project_dir`, the
+  three workflows now continue when the server's `Project root:` is the Git root, as they did
+  before. A linked worktree still needs the newer server.
+
 - **The project workflows work from a linked git worktree (#3948).** `brief`, `handoff` and
   `harvest` took the project's name from the worktree's directory, so `harvest` stopped there and
   the other two used `shared:<worktree-name>`. They now ask the server which project the worktree

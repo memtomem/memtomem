@@ -1739,6 +1739,25 @@ def test_project_workflows_take_the_project_from_the_server_in_every_delivery(
         assert "from the Git-root directory name" not in flat, host
 
 
+@pytest.mark.parametrize("workflow_id", ["brief", "handoff", "harvest"])
+def test_project_workflows_run_on_a_server_without_project_dir(workflow_id: str) -> None:
+    """Marketplaces serve these texts from `main`, but the plugins start the released server."""
+    for host, text in _workflow_deliveries(workflow_id).items():
+        flat = " ".join(text.split())
+        ordered = (
+            "No such section, or the tool does not know the argument",
+            "once more without it",
+            "Read the `Project root:` line under `Runtime context`",
+            "It is the live Git root, by the path comparison below: continue",
+            "It is `(none registered for CWD)`: stop and give the command",
+            "a linked worktree of a registered repository needs a newer memtomem server",
+            "Anything else: stop and say that the server has to be updated and restarted",
+            "`project_root` is `none`: this repository has no registered project",
+        )
+        at = [flat.find(clause) for clause in ordered]
+        assert -1 not in at and at == sorted(at), (host, at)
+
+
 def test_handoff_resume_asks_before_acting_on_another_checkouts_record() -> None:
     for host, text in _handoff_deliveries().items():
         flat = " ".join(text.split())
