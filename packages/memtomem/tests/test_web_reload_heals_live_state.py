@@ -708,6 +708,14 @@ async def test_a_factory_that_returns_nothing_is_logged_as_a_failed_build(
         assert "fastembed reranker (local-1) stays in use" in record.getMessage()
 
 
+def test_a_log_line_escapes_the_names_from_the_config() -> None:
+    in_use = _Reranker(RerankConfig(**{**LOCAL, "model": "m\nERROR forged"}))
+
+    said = hot_reload._reranker_in_use(_pipeline(in_use))
+
+    assert said == "the fastembed reranker (m\\nERROR forged) stays in use"
+
+
 @pytest.mark.parametrize(
     ("provider", "local"),
     [("local", True), ("fastembed", True), ("FastEmbed", True), ("cohere", False), ("new", False)],

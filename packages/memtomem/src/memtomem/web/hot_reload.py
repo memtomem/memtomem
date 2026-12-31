@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from memtomem._display import escaped
 from memtomem.config import (
     _config_d_path,
     _override_path,
@@ -664,7 +665,7 @@ async def _sync_reranker(
         logger.warning(
             "The config no longer asks for the %s reranker in use; reranking is off until "
             "the configured reranker is loaded",
-            live.provider,
+            escaped(str(live.provider)),
         )
         await search_pipeline.swap_reranker(None, None)
         if not current():
@@ -718,11 +719,16 @@ async def _sync_reranker(
 
 
 def _reranker_in_use(search_pipeline: SearchPipeline) -> str:
-    """What searches rerank with right now, for a log line."""
+    """What searches rerank with right now, for a log line.
+
+    Provider and model come from the config files as written, so control
+    characters are escaped: a line break would start a forged log line.
+    """
     live = search_pipeline.live_rerank_config
     if live is None:
         return "reranking is off"
-    return f"the {live.provider} reranker ({live.model}) stays in use"
+    provider, model = escaped(str(live.provider)), escaped(str(live.model))
+    return f"the {provider} reranker ({model}) stays in use"
 
 
 def _rerank_snapshot(cfg: Any) -> tuple[object, ...] | None:
