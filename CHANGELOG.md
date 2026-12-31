@@ -87,67 +87,42 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   only Korean or English notes do not need it for this. A store set to `kiwipiepy` needs one
   for the reason above.
 
-- The entries below change what a 0.8.0 caller sees. Each names its entry; read it before relying on
-  the old behavior. Entries that replace a traceback, a hang or a wrong result with the right one
-  are not repeated here.
-  - `mm index` exits `1` when it cannot read a file, and so do `mm index --debounce-window` and
-    `mm index --flush` when they try one; `mem_index` reports the file too. See "`mm index` reports
-    a file it cannot read".
-  - `mm index <file>` exits `1` for a file of a type that is not indexed, and `mem_index` returns
-    an error for it. A debounced index reports such a file as skipped. See "`mm index <file>` and
-    `mem_index` say so when a file's type is not indexed".
-  - Pressing Enter through the `mm init` wizard now installs the Claude Code plugin when `claude` is
-    on `PATH`, and indexes the notes it found. See the first two entries under Changed.
-  - When the semantic search model cannot be downloaded, `mm init` saves keyword search instead of
-    the ONNX settings, also with `--non-interactive`, and for a store that already holds vectors it
-    stops before it saves anything. See "`mm init` sets up keyword search when the semantic search
-    model cannot be downloaded".
-  - Running `mm init` again keeps the ONNX model already configured, where the presets and
-    `--provider onnx` without `--model` wrote their own. Name another with
-    `--provider onnx --model <name>`.
-  - `mem_search` and `mem_agent_search` show up to 2,000 characters of each match instead of 500.
-    Pass a smaller `top_k` if your client cuts large responses.
-  - When keyword search runs alone, a query that is a question matches any of its words, so
-    `mem_search` can return other chunks for it. See "A question finds the notes that each hold
-    part of its answer when keyword search runs alone".
-  - With reranking on and an English-only model, a query with letters from a non-Latin script keeps
-    the fused order, as with `rerank=false`. See "An English-only reranker skips queries it cannot
-    read".
-  - `mm config show --json` and `mem_config` show a setting that holds a URL in a masked form, and
-    mask `session_trace.langfuse_public_key` too (#4378). The three `session_trace.langfuse_*` text
-    settings refuse a new value that contains `***`, so do not copy a shown value back. Read the
-    real value from where it is set: `config.json`, a `config.d` file or the environment.
-  - With a broken config file, some commands refuse where they went on. `mm config set` exits `1`
-    when a section that failed validation would stay invalid, and `mem_config` does not save an
-    edit of such a section (#4363). `mm reset` refuses when the config names a store it cannot
-    read, and `--yes` and `--force` do not override that (#4389). An embedding reset refuses while
-    a `config.json` or `config.d` file cannot be used (#4336). Repair the file first.
-  - `mm init --fresh` keeps `indexing.read_only_memory_dirs` and three more protection settings it
-    used to remove (#4355). `mm mem init` refuses a project inside a protected directory (#4525), a
-    tier directory that Git tracks under another spelling (#3888), and an
-    `indexing.project_memory_dirs` that is not a list (#4387).
-  - A `config.d` file that gives an object for `indexing.supported_extensions` has its `[indexing]`
-    section ignored, and the config does not load when that file also sets `read_only_memory_dirs`
-    (#4379).
-  - A new edit of `decay.half_life_days` to `inf` or `nan` is refused, and while `config.json` holds
-    `Infinity` or `NaN` a save of any setting leaves the file as it is (#4462).
-  - From a git worktree outside its main checkout, `mem_add(scope="project_local")` is accepted, and
-    a read with a project-tier `scope` returns the main checkout's project memory where it covered
-    every project (#3948).
-  - `mem_dedup_remove` refuses pairs it removed before: members that are not Markdown files or
-    differ in heading, tags or frontmatter, a file that contains `]:`, and a removal that would
-    change another chunk (#3424).
-  - `mm context memory-migrate` and `mm context migrate memory` refuse a note under a read-only root
-    or a move into one, and a move from or to an ExFAT or FAT32 volume on macOS (#4037).
-  - `mem_status` and `mm status` report `keyword_index_no_prefix_index` for a store of 10,000 chunks
-    or more that still has the keyword table from before the prefix index, until that index is
-    rebuilt once (#4428). It is not shown beside a tokenizer warning. Search works as before until
-    then.
-  - `mem_do(action="help")` no longer answers the retired categories `advanced` and `ingest` with
-    where their actions moved (#4400), and `mem_status` has a new warning kind,
-    `config_file_unusable` (#4336).
-  - `mm memory doctor` reports an index file over 256 KiB as too large to check, and
-    `mm memory doctor --fix` exits `1` for it (#4434).
+- The entries below change what a 0.8.0 caller of the `mm` CLI or an MCP tool sees. They are listed
+  by title under the heading that holds them; read each one before relying on the old behavior.
+  Entries that replace a traceback, a hang or a wrong result with the right one are not listed.
+  - Under Added:
+    - Status says when a large store's keyword index has no prefix index (#4428).
+  - Under Changed:
+    - The default connection of `mm init` is the Claude Code plugin.
+    - Accepting the defaults of `mm init` now leaves something to find.
+    - Running `mm init` again keeps the ONNX model you already configured.
+    - `mem_search` shows up to 2,000 characters of each match instead of 500, and the server
+      instructions tell agents to search before they change code.
+    - A question finds the notes that each hold part of its answer when keyword search runs alone.
+    - A git worktree outside its main checkout shares the main checkout's project memory (#3948).
+    - An English-only reranker skips queries it cannot read.
+    - `mem_do` help no longer redirects the `advanced` and `ingest` categories (#4400).
+  - Under Fixed:
+    - `mm init` sets up keyword search when the semantic search model cannot be downloaded.
+    - `mm index` reports a file it cannot read.
+    - `mm index <file>` and `mem_index` say so when a file's type is not indexed.
+    - Saving a setting no longer writes `Infinity` or `NaN` to `config.json` (#4462).
+    - `mm memory doctor` no longer waits on a named pipe at `MEMORY.md` (#4434).
+    - `mm mem init` refuses a project inside a protected directory (#4525).
+    - An object given for `indexing.supported_extensions` in `config.d` is refused (#4379).
+    - Settings that hold a URL are shown without the credentials in it (#4378).
+    - `mm reset` no longer deletes the default store when the config names another one it cannot
+      read (#4389).
+    - Saving a setting no longer removes a `config.json` section that failed validation (#4363).
+    - Moving a memory between tiers no longer replaces a file or follows a link at the destination
+      (#4037).
+    - An embedding reset also refuses when a config file could not be used at all (#4336).
+    - `mm init --fresh` keeps the read-only and protection settings (#4355).
+    - `mm mem init --scope project_local` refuses when Git tracks notes under another spelling of
+      the tier directory (#3888).
+    - `mm mem init` no longer replaces an `indexing.project_memory_dirs` that is not a list (#4387).
+    - `mem_dedup_remove` refuses a pair unless the two members are the same note in the same context
+      (#3424).
 
 ### Added
 
@@ -1082,9 +1057,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 - **`mem_add` warns when the same text is saved again under another title (#2944).** The warning
   about similar memories appeared only at a dense score of 0.85 or more, which the same body under a
-  new title mostly did not reach. Among the neighbours the check already found, an entry that
-  `mem_add` wrote without tags and that holds exactly the new body now gets the warning too,
-  whatever its score. The note is still saved.
+  new title mostly did not reach. An entry among the neighbours the check already found now gets
+  the warning too, whatever its score, when `mem_add` wrote it without tags, it fits in one chunk
+  and its text is exactly the new body. The note is still saved.
 
 - **A preview of stored text stays on one line in `mm search`, `mm recall`, `mm shell` and the MCP
   tools (#3558).** A carriage return or a Unicode line separator in a memory could make its preview
