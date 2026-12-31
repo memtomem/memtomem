@@ -825,6 +825,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Documentation
 
+- **The READMEs now walk through a first handoff, and the Korean one has the install commands.**
+  The install section ended by telling a new user to run `brief`, which finds nothing in a new
+  project. It now ends with `handoff save` and `handoff resume`, and says that project handoffs
+  work without `mm init`. The Korean README linked to two other pages for the plugin and
+  `mm mem init` commands; it now lists them.
+
 - **The shared-daemon guide now gives memory and search latency with the ONNX embedder
   loaded (#4307).** On one Mac, four sessions launched the way the Claude Code plugin launches
   them held 5.35 GiB RSS as standalone servers and 1.77 GiB sharing one daemon with
