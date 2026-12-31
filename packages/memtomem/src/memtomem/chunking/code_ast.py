@@ -576,7 +576,7 @@ def _classify_js_declaration_uncached(node: Any) -> tuple[str | None, ChunkType,
                     return (None, ChunkType.CODE_BLOCK, None)
                 if first_callable is None:
                     first_callable = callable_val
-            assert first_callable is not None
+            assert first_callable is not None  # nosec B101
             return ("function", ChunkType.JS_FUNCTION, first_callable.child_by_field_name("body"))
         return (None, ChunkType.CODE_BLOCK, None)
     return (None, ChunkType.CODE_BLOCK, None)

@@ -1814,7 +1814,7 @@ def _rank_symbol_candidates(
             ob_val=ob_val,
             oa_val=oa_val,
         )
-        assert tier is not None
+        assert tier is not None  # nosec B101
         sort_key = (tier, float(row[-1]), scope_sort_priority(row[scope_pos]), row[id_pos])
         scored.append((sort_key, orig_idx, row))
 

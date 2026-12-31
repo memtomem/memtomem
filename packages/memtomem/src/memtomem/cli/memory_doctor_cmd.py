@@ -1332,7 +1332,7 @@ def _read_chunk_states(
         rows = conn.execute(
             "SELECT source_file, id, content_hash, heading_hierarchy, start_line, end_line,"
             f" tags, valid_from_unix, valid_to_unix, chunk_type, language, {rc_expr},"
-            f" {ob_expr}, {oa_expr}, {of_expr}"
+            f" {ob_expr}, {oa_expr}, {of_expr}"  # nosec B608 - literals chosen above
             " FROM chunks WHERE substr(source_file, 1, ?) = ?",
             (len(prefix), prefix),
         ).fetchall()
@@ -1509,7 +1509,7 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
         rows = conn.execute(
             "SELECT id, content_hash, heading_hierarchy, start_line, end_line, tags,"
             f" valid_from_unix, valid_to_unix, chunk_type, language, {rc_expr},"
-            f" {ob_expr}, {oa_expr}, {of_expr}"
+            f" {ob_expr}, {oa_expr}, {of_expr}"  # nosec B608 - literals chosen above
             " FROM chunks WHERE source_file = ?",
             (norm_path(Path(source_file)),),
         ).fetchall()
