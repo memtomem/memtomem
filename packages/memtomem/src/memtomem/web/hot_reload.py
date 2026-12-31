@@ -482,6 +482,12 @@ async def reload_if_stale(
     old_cfg = getattr(app.state, "config", None)
     app.state.config = new_cfg
     _tell_storage_rejected_files(app)
+    # Before the first await below, and not in the optional fanout: the pipeline
+    # must hold the sections of the installed config, or a later PATCH changes
+    # objects it does not read (#4622).
+    live_pipeline = getattr(app.state, "search_pipeline", None)
+    if live_pipeline is not None:
+        live_pipeline.apply_config(new_cfg)
     index_engine = getattr(app.state, "index_engine", None)
     if index_engine is not None:
         # Routes resolve the engine before calling ``reload_if_stale``. Update
