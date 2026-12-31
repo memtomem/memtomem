@@ -1412,6 +1412,34 @@ class TestPublicReadmeAndExamples:
             assert brief in section, brief
             assert tier < section.index(brief), brief
 
+    def test_korean_readme_plugin_commands_match_the_english_readme(self) -> None:
+        # The Korean README carries its own install commands instead of a link.
+        korean = _read(_REPO_ROOT / "README.ko.md")
+        for pattern in (self._PLUGIN_INSTALL, r"^uv tool install ", r"^mm mem init "):
+            english = self._bash_lines(self._install_section(_read(_README)), pattern)
+            assert english, pattern
+            assert self._bash_lines(korean, pattern) == english, pattern
+
+    @pytest.mark.parametrize(
+        ("readme", "heading"),
+        [
+            (_README, "## Install"),
+            (_PYPI_README, "## Install"),
+            (_REPO_ROOT / "README.ko.md", "## 시작하기"),
+        ],
+    )
+    def test_first_handoff_saves_before_it_resumes(self, readme: Path, heading: str) -> None:
+        # A new project has no checkpoint, so a first step of `brief` or `resume` finds nothing.
+        section = _heading_section(_read(readme), heading)
+        for command in ("/memtomem:", "$memtomem:memtomem-"):
+            steps = [
+                f"`{command}{step}" for step in ("handoff save`", "handoff resume <", "brief`")
+            ]
+            assert all(step in section for step in steps), steps
+            positions = [section.index(step) for step in steps]
+            assert positions == sorted(positions), steps
+        assert section.index("mm mem init --scope project_local") < section.index("handoff save`")
+
     def test_normal_mcp_examples_do_not_override_saved_memory_dirs(self) -> None:
         mcp_clients = _read(_GUIDES / "mcp-clients.md")
         ordinary, marker, overrides = mcp_clients.partition("## 11. Environment Variable Overrides")
