@@ -1227,3 +1227,20 @@ async def test_no_migration_does_not_ask_for_the_lock(
     persist.assert_not_called()
     assert len(legacy_home.built) == 1
     assert legacy_home.path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.asyncio
+async def test_a_refused_config_is_not_rewritten(
+    legacy_home: _LegacyHome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared daemon refuses a relative path before the migration saves anything."""
+    edited = json.dumps({"session_trace": {"jsonl_path": "traces.jsonl"}})
+    async with lifespan_mod.app_lifespan(MagicMock()) as ctx:
+        ctx.register_server_instance = False
+        monkeypatch.setattr(config_mod, "_refuse_relative_paths", True)
+        legacy_home.path.write_text(edited, encoding="utf-8")
+        with pytest.raises(config_mod.RelativeConfigPathError, match="session_trace.jsonl_path"):
+            await ctx.ensure_initialized()
+
+    assert legacy_home.built == []
+    assert legacy_home.path.read_text(encoding="utf-8") == edited
