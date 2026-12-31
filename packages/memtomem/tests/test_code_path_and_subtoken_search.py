@@ -7058,15 +7058,30 @@ async def test_cited_path_lookups_never_read_the_whole_scope(tmp_path: Path) -> 
             if "chunks_fts" not in stmt
             and ("c.source_stem_cf" in stmt or "c.source_file IN (" in stmt)
         ]
-        shapes = {
-            "stem": any("c.source_stem_cf IS NULL" in stmt for stmt in lookups),
-            "lines": any("json_each" in stmt and "_rng_ord" in stmt for stmt in lookups),
-            "path": any("c.*, 0.0" in stmt for stmt in lookups),
-        }
-        assert all(shapes.values()), shapes
         db = backend._get_db()
-        for stmt in lookups:
-            plan = " | ".join(row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {stmt}"))
-            assert "idx_chunks_scope" not in plan and "SCAN c" not in plan, (plan, stmt)
+
+        def chunk_searches(stmt: str) -> list[str]:
+            plan = [row[3] for row in db.execute(f"EXPLAIN QUERY PLAN {stmt}")]
+            return [step for step in plan if step.startswith(("SEARCH c ", "SCAN c"))]
+
+        # Each statement shape, and the index every read of ``chunks`` in it uses.
+        shapes = {
+            "stem": [s for s in lookups if "c.source_stem_cf IS NULL" in s],
+            "lines": [s for s in lookups if "json_each" in s and "_rng_ord" in s],
+            "path": [s for s in lookups if "c.*, 0.0" in s],
+        }
+        assert all(shapes.values()), {name: len(found) for name, found in shapes.items()}
+        assert sum(len(found) for found in shapes.values()) == len(lookups)
+        expected = {
+            "stem": ["idx_chunks_source_stem_cf (source_stem_cf=?)"] * 2,
+            "lines": ["idx_chunks_source_start (source_file=?"],
+            "path": ["idx_chunks_source (source_file=?)"],
+        }
+        for name, statements in shapes.items():
+            for stmt in statements:
+                searches = chunk_searches(stmt)
+                assert len(searches) == len(expected[name]), (name, searches)
+                for step, index in zip(searches, expected[name], strict=True):
+                    assert f"USING INDEX {index}" in step, (name, step)
     finally:
         await backend.close()

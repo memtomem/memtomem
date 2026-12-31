@@ -1859,8 +1859,9 @@ def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
     ``korean`` extra or configured with ``unicode61``. Subtokens are computed by
     pure regex from ``chunks.(content, heading_hierarchy, retrieval_context)``,
     so the tail is the one ``tokenize_for_fts`` appends when the row is next
-    written or rebuilt. The prefix stays as its writer left it, which is why
-    this pass does not touch the record of the tokenizers that wrote the index
+    written or rebuilt. The prefix stays as its writer tokenized it, with only
+    a literal U+E000 or U+E001 in it replaced by a space, which is why this
+    pass does not touch the record of the tokenizers that wrote the index
     (``fts_tokenizer_record``).
 
     Runs in resumable ``_FTS_SUBTOKEN_BATCH``-row ``BEGIN IMMEDIATE`` batches

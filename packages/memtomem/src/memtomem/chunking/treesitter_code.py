@@ -16,7 +16,7 @@ from memtomem.chunking.code_ast import (
     extract_treesitter_node_name,
     mark_partial_comment_spans_read_only,
     mark_shared_physical_lines_read_only,
-    shared_prefix_lines,
+    displaced_prefix_lines,
     node_line_span,
     parse_with_spec,
 )
@@ -128,9 +128,7 @@ class TreeSitterCodeChunker:
             if raw_start > end_line:
                 continue
             if _is_attachable_prefix_node(node, source):
-                shared = shared_prefix_lines(
-                    node, floor_end=max(last_end, prev_non_symbol_end), total_lines=total_lines
-                )
+                shared = displaced_prefix_lines(node, source, total_lines)
                 if shared:
                     shared_physical_lines.update(shared)
                     pending_shared_prefix = True
@@ -295,13 +293,7 @@ class TreeSitterCodeChunker:
             if "comment" in child.type or child.type == "modifiers":
                 continue
             if child.type in {"attribute_item", "decorator"}:
-                # The opening line belongs to the container's own chunk.
-                open_line = body_open_line if eff_outer_start <= body_open_line else 0
-                shared = shared_prefix_lines(
-                    child,
-                    floor_end=max(last_m_end, prev_body_end, open_line),
-                    total_lines=total_lines,
-                )
+                shared = displaced_prefix_lines(child, source, total_lines)
                 if shared:
                     local_shared.update(shared)
                     pending_shared_prefix = True

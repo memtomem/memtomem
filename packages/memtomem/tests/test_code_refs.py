@@ -1495,11 +1495,16 @@ async def test_read_only_open_refuses_a_store_without_what_search_names(configur
         indexes = {row[1] for row in db.execute("PRAGMA index_list(chunks)")}
         assert columns >= set(CHUNK_COLUMNS_WITHOUT_BUMP)
         assert indexes >= set(CHUNK_INDEXES_SEARCH_NAMES)
-        db.execute("DROP INDEX idx_chunks_source_stem_cf")
-        if lacks == "column":
-            db.execute("DROP TRIGGER clear_source_stem_cf_on_source_update")
-            db.execute("ALTER TABLE chunks DROP COLUMN source_stem_cf")
+        # One at a time: each check has to refuse on its own.
+        if lacks == "index":
+            db.execute("DROP INDEX idx_chunks_source_stem_cf")
+        else:
+            db.execute("ALTER TABLE chunks DROP COLUMN open_code_fence")
         db.commit()
+        columns = {row[1] for row in db.execute("PRAGMA table_info(chunks)")}
+        indexes = {row[1] for row in db.execute("PRAGMA index_list(chunks)")}
+        assert (columns >= set(CHUNK_COLUMNS_WITHOUT_BUMP)) is (lacks == "index")
+        assert (indexes >= set(CHUNK_INDEXES_SEARCH_NAMES)) is (lacks == "column")
     finally:
         db.close()
 
@@ -1510,7 +1515,7 @@ async def test_read_only_open_refuses_a_store_without_what_search_names(configur
 
 async def test_read_only_open_leaves_a_newer_store_to_the_downgrade_fence(configured):
     """A newer release may have dropped a column. That is not an older store to upgrade."""
-    from memtomem.errors import StorageError
+    from memtomem.errors import SchemaDowngradeError
     from memtomem.storage.read_only import open_store_read_only
     from memtomem.storage.sqlite_schema import SCHEMA_VERSION
 
@@ -1525,10 +1530,11 @@ async def test_read_only_open_leaves_a_newer_store_to_the_downgrade_fence(config
     finally:
         db.close()
 
-    with pytest.raises(StorageError) as refused:
+    with pytest.raises(SchemaDowngradeError) as refused:
         async with open_store_read_only(configured.config.storage) as store:
             await store.recall_chunks(limit=1, project_context_root=Path.cwd())
     assert "has not been upgraded yet" not in str(refused.value)
+    assert str(SCHEMA_VERSION + 1) in str(refused.value)
 
 
 def test_command_in_a_linked_worktree_reads_its_project(configured, repo, tmp_path, monkeypatch):

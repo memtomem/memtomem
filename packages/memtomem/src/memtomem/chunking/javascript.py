@@ -19,7 +19,7 @@ from memtomem.chunking.code_ast import (
     is_js_namespace_statement,
     mark_partial_comment_spans_read_only,
     mark_shared_physical_lines_read_only,
-    shared_prefix_lines,
+    displaced_prefix_lines,
     node_line_span,
     unwrap_js_declaration,
 )
@@ -281,13 +281,7 @@ class JavaScriptChunker:
             if child.type in _COMMENT_NODE_TYPES | {"empty_statement"}:
                 continue
             if child.type == "decorator":
-                # The opening line belongs to the container's own chunk.
-                open_line = body_open_line if eff_outer_start <= body_open_line else 0
-                shared = shared_prefix_lines(
-                    child,
-                    floor_end=max(last_m_end, prev_body_end, open_line),
-                    total_lines=total_lines,
-                )
+                shared = displaced_prefix_lines(child, source, total_lines)
                 if shared:
                     local_shared.update(shared)
                     pending_shared_prefix = True

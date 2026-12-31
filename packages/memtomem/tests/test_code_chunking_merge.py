@@ -1483,111 +1483,106 @@ async def test_js_class_expression_shared_closing_brace_before_newline_semicolon
     assert js_file.read_text(encoding="utf-8") == cls_expr_js
 
 
-def _oversized_members(member: str, filler: str, shared_tail: str) -> str:
-    """Forty members of a container, the first one closing with *shared_tail* after its brace."""
-    out = []
-    for i in range(40):
-        body = "\n".join(filler.format(i=i, j=j) for j in range(12))
-        tail = f"    }} {shared_tail}" if i == 0 else "    }"
-        out.append(f"{member.format(i=i)}\n{body}\n        return 0;\n{tail}")
-    return "\n".join(out)
+_RUST_MEMBER = (
+    "    pub fn {name}(&self) -> u64 {{\n"
+    + "".join(
+        f"        let v{j} = self.field_{j} + {j}; // filler to pass the token limit\n"
+        for j in range(12)
+    )
+    + "        0\n    }}"
+)
+_TS_MEMBER = (
+    "    {name}(): number {{\n"
+    + "".join(
+        f"        const v{j} = this.field{j} + {j}; // filler to pass the token limit\n"
+        for j in range(12)
+    )
+    + "        return 0;\n    }}"
+)
+
+
+def _container(header: str, member: str, *, after_first_member: str = "") -> str:
+    """A container over the token limit whose member ``target`` follows the displaced prefix."""
+    names = ["first", "target"] if after_first_member else ["target"]
+    names += [f"method_{i}" for i in range(40)]
+    members = [member.format(name=name) for name in names]
+    if after_first_member:
+        members[0] += f" {after_first_member}"
+    return header + "\n" + "\n".join(members) + "\n}\n"
 
 
 @pytest.mark.parametrize(
-    ("chunker", "name", "source", "shared_tail"),
+    ("chunker", "name", "content", "prefix"),
     [
         pytest.param(
             TreeSitterCodeChunker,
             "engine.rs",
-            "pub struct Engine {{ a: u64 }}\n\nimpl Engine {{\n{members}\n}}\n",
+            _container("impl Engine {", _RUST_MEMBER, after_first_member="#[inline]"),
             "#[inline]",
-            id="rust-attribute",
+            id="rust-on-the-previous-members-closing-line",
+        ),
+        pytest.param(
+            TreeSitterCodeChunker,
+            "engine.rs",
+            _container("impl Engine { #[inline]", _RUST_MEMBER),
+            "#[inline]",
+            id="rust-on-the-containers-opening-line",
+        ),
+        pytest.param(
+            TreeSitterCodeChunker,
+            "engine.rs",
+            _container("struct X; impl X { #[cfg(\n  test\n)]", _RUST_MEMBER),
+            "#[cfg(",
+            id="rust-over-three-lines-from-a-line-another-declaration-shares",
         ),
         pytest.param(
             JavaScriptChunker,
             "engine.ts",
-            "export class Engine {{\n{members}\n}}\n",
+            _container("export class Engine {", _TS_MEMBER, after_first_member="@log()"),
             "@log()",
-            id="ts-decorator",
+            id="ts-on-the-previous-members-closing-line",
+        ),
+        pytest.param(
+            JavaScriptChunker,
+            "engine.ts",
+            _container("export class Engine { @log()", _TS_MEMBER),
+            "@log()",
+            id="ts-on-the-containers-opening-line",
+        ),
+        pytest.param(
+            JavaScriptChunker,
+            "engine.ts",
+            _container("class X {} class Y { @log(\n  1\n)", _TS_MEMBER),
+            "@log(",
+            id="ts-over-three-lines-from-a-line-another-declaration-shares",
         ),
     ],
 )
-def test_prefix_on_the_previous_members_closing_line_marks_both_members_read_only(
-    chunker, name: str, source: str, shared_tail: str
+def test_a_prefix_that_does_not_start_its_line_makes_its_chunks_read_only(
+    chunker, name: str, content: str, prefix: str
 ) -> None:
-    """``} #[inline]``: the next member's attribute sits on a line the previous member's chunk owns.
+    """``} #[inline]``: the next member's attribute sits on a line another chunk owns.
 
-    Deleting or replacing either chunk alone would move the attribute, so both
-    are read-only, and no other member of the container is.
+    Deleting or replacing one of those chunks alone would move the attribute, so
+    every chunk from the attribute's first line to its member's first line is
+    read-only, and no later member is.
     """
-    rust = name.endswith(".rs")
-    members = _oversized_members(
-        "    pub fn method_{i}(&self) -> u64 {{" if rust else "    method{i}(): number {{",
-        "        let v{j} = self.field_{j} + {i} * {j}; // filler to pass the token limit"
-        if rust
-        else "        const v{j} = this.field{j} + {i} * {j}; // filler to pass the token limit",
-        shared_tail,
-    )
-    if rust:
-        members = members.replace("        return 0;\n", "        0\n")
-    content = source.format(members=members)
-    chunks = chunker().chunk_file(Path("/tmp/shared-prefix") / name, content)
+    chunks = chunker().chunk_file(Path("/tmp/displaced-prefix") / name, content)
 
     lines = content.split("\n")
-    shared_line = next(i + 1 for i, line in enumerate(lines) if shared_tail in line)
-    owner = [c for c in chunks if c.metadata.start_line <= shared_line <= c.metadata.end_line]
-    following = [c for c in chunks if c.metadata.start_line == shared_line + 1]
-    assert len(owner) == 1 and len(following) == 1, [
-        (c.metadata.start_line, c.metadata.end_line) for c in chunks
+    prefix_line = next(i + 1 for i, line in enumerate(lines) if prefix in line)
+    target_line = next(i + 1 for i, line in enumerate(lines) if "target(" in line)
+    assert prefix_line < target_line
+
+    def spans(found: list[Chunk]) -> list[tuple[int, int]]:
+        return [(c.metadata.start_line, c.metadata.end_line) for c in found]
+
+    entangled = [
+        c
+        for c in chunks
+        if c.metadata.start_line <= target_line and c.metadata.end_line >= prefix_line
     ]
-    assert shared_tail in owner[0].content
+    assert len(entangled) >= 2, spans(chunks)
     read_only = [c for c in chunks if c.metadata.source_read_only]
-    assert {id(c) for c in read_only} == {id(owner[0]), id(following[0])}, [
-        (c.metadata.start_line, c.metadata.end_line) for c in read_only
-    ]
-
-
-@pytest.mark.parametrize(
-    ("chunker", "name", "opening", "member", "filler", "closing"),
-    [
-        pytest.param(
-            TreeSitterCodeChunker,
-            "engine.rs",
-            "impl Engine { #[inline]",
-            "    pub fn method_{i}(&self) -> u64 {{",
-            "        let v{j} = self.field_{j} + {i} * {j}; // filler to pass the token limit",
-            "        0\n    }",
-            id="rust-attribute",
-        ),
-        pytest.param(
-            JavaScriptChunker,
-            "engine.ts",
-            "export class Engine { @log()",
-            "    method{i}(): number {{",
-            "        const v{j} = this.field{j} + {i} * {j}; // filler to pass the token limit",
-            "        return 0;\n    }",
-            id="ts-decorator",
-        ),
-    ],
-)
-def test_prefix_on_the_containers_opening_line_marks_header_and_first_member_read_only(
-    chunker, name: str, opening: str, member: str, filler: str, closing: str
-) -> None:
-    """``impl Engine { #[inline]``: the first member's attribute sits on the container's line."""
-    members = "\n".join(
-        "\n".join([member.format(i=i), *(filler.format(i=i, j=j) for j in range(12)), closing])
-        for i in range(40)
-    )
-    content = f"{opening}\n{members}\n}}\n"
-    chunks = chunker().chunk_file(Path("/tmp/shared-prefix") / name, content)
-
-    header = [c for c in chunks if c.metadata.start_line == 1]
-    first = [c for c in chunks if c.metadata.start_line == 2]
-    assert len(header) == 1 and len(first) == 1, [
-        (c.metadata.start_line, c.metadata.end_line) for c in chunks
-    ]
-    assert header[0].metadata.end_line == 1
-    read_only = [c for c in chunks if c.metadata.source_read_only]
-    assert {id(c) for c in read_only} == {id(header[0]), id(first[0])}, [
-        (c.metadata.start_line, c.metadata.end_line) for c in read_only
-    ]
+    assert spans(read_only) == spans(entangled)
+    assert len(chunks) - len(read_only) >= 40

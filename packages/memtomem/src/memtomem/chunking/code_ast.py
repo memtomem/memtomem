@@ -211,19 +211,22 @@ def _is_attachable_prefix_node(node: Any, source: bytes) -> bool:
     return True
 
 
-def shared_prefix_lines(node: Any, *, floor_end: int, total_lines: int) -> set[int]:
-    """Lines a decorator or attribute shares with the declaration ending on its first line.
+def displaced_prefix_lines(node: Any, source: bytes, total_lines: int) -> set[int]:
+    """The lines of a decorator or attribute that does not start its own line.
 
     ``} #[inline]`` puts the next method's attribute on the closing line of the
-    previous one, which the previous method's chunk owns: deleting that chunk
-    would take the attribute with it. Returns the lines to mark read-only, none
-    when *node* starts below *floor_end*. The caller also marks the first line
-    of the declaration that *node* belongs to.
+    previous one, and ``impl Engine { #[inline]`` on the container's opening
+    line. Another chunk owns that line, so deleting either chunk would move the
+    attribute. Decided from the text before *node* on its first line, not from
+    where earlier siblings ended: it holds whichever chunk owns the line.
+    Returns no line when *node* starts its line. The caller also marks the first
+    line of the declaration that *node* belongs to.
     """
-    start, end = node_line_span(node, total_lines)
-    if start > floor_end:
+    line_start = source.rfind(b"\n", 0, node.start_byte) + 1
+    if not source[line_start : node.start_byte].strip():
         return set()
-    return {start, floor_end + 1} if end > floor_end else {start}
+    start, end = node_line_span(node, total_lines)
+    return set(range(start, end + 1))
 
 
 def attach_leading_prefix_start_line(
