@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from memtomem.server.client_paths import client_cwd_of
-from memtomem.server.context import CtxType, _get_app_initialized
+from memtomem.server.context import CtxType, _get_app_initialized_apart
 from memtomem.server.tool_registry import register
 
 if TYPE_CHECKING:
@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 NOTHING = "{}"
-#: A hook holds the agent up. What is not known by then is not shown.
+#: A hook holds the agent up. What is not known by then is not shown. A query that SQLite is
+#: running then is still waited for, since it cannot be stopped.
 _SECONDS = 1.5
 _SEARCH_MS = 800
 _MEMORIES = 5
@@ -44,8 +45,9 @@ async def mem_surface(
     """For hooks: one short note that bears on a prompt or an edit, or nothing.
 
     Returns the JSON that a Claude Code hook prints. Most calls return ``{}``,
-    and so does every failure. To ask something yourself, use ``why`` or
-    ``mem_search``. Reads only, and records nothing.
+    and so does a failure, except that commits are still tried when the memories
+    cannot be searched. To ask something yourself, use ``why`` or ``mem_search``.
+    Writes nothing to the store; the server remembers what a session was shown.
 
     Args:
         event: "UserPromptSubmit" (with prompt) or "PreToolUse" (with path, old_text and new_text)
@@ -61,15 +63,20 @@ async def mem_surface(
     }
     if event not in kinds:
         return f"Error: event must be one of {', '.join(kinds)}."
+
+    async def look() -> list[Note]:
+        # The first call starts the server up. That goes on when the time is over.
+        return await kinds[event](await _get_app_initialized_apart(ctx))
+
     try:
-        app = await _get_app_initialized(ctx)
-        notes = await asyncio.wait_for(kinds[event](app), _SECONDS)
+        notes = await asyncio.wait_for(look(), _SECONDS)
     except TimeoutError:
         logger.info("Nothing shown for %s: not found in %s seconds", event, _SECONDS)
         return NOTHING
     except Exception:  # A hook must never get in the way of the work.
         logger.warning("Looking for something to show failed", exc_info=True)
         return NOTHING
+    # Only now: while this one waited, other sessions can have pushed the record of it out.
     seen = _seen_in(session)
     note = next((note for note in notes if note.key not in seen), None)
     if note is None:
@@ -124,8 +131,7 @@ async def _for_prompt(app: AppContext, prompt: str) -> list[Note]:
     if surface is None:
         return []
     memories = await _memories(app, prompt[:1_500])
-    note = await asyncio.to_thread(surface.for_prompt, prompt, memories)
-    return [note] if note else []
+    return await asyncio.to_thread(surface.for_prompt, prompt, memories)
 
 
 async def _for_edit(app: AppContext, path: str, old_text: str, new_text: str) -> list[Note]:
@@ -147,7 +153,10 @@ async def _for_edit(app: AppContext, path: str, old_text: str, new_text: str) ->
 
 
 async def _memories(app: AppContext, query: str) -> list[tuple[str, str, str]]:
-    """The memories a search would return. It is not recorded: nobody searched."""
+    """The memories a search would return. It is not recorded: nobody searched.
+
+    A failed search counts as no memories: the history can still have something to say.
+    """
     from memtomem.errors import SearchDeadlineExceeded
     from memtomem.history.why import _heading, search_query
     from memtomem.runtime.project_context import _resolve_project_context_root
@@ -166,5 +175,8 @@ async def _memories(app: AppContext, query: str) -> list[tuple[str, str, str]]:
             deadline_ms=_SEARCH_MS,
         )
     except SearchDeadlineExceeded:
+        return []
+    except Exception:
+        logger.warning("Searching the memories failed", exc_info=True)
         return []
     return [(str(r.chunk.id), _heading(r), r.chunk.content) for r in results]

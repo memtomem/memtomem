@@ -2786,8 +2786,20 @@ class UnsavedDependencyError(UnusableConfigFileError):
     """A load would not accept an edited section of the merged file (#4431)."""
 
 
-def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
+def _read_config_under_lock(path: Path) -> _ConfigFileSnapshot:
+    """config.json as a writer finds it, with every way of failing to read it captured."""
+    try:
+        return _read_config_file(path, optional=True, require_access=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        return _ConfigFileSnapshot(path, error=exc)
+
+
+def _read_config_for_save(
+    path: Path, config: object, *, snapshot: _ConfigFileSnapshot | None = None
+) -> dict[str, Any]:
     """config.json as the base for saving *config*; ``{}`` when it is missing.
+
+    *snapshot* is the file as the caller already read it under the lock.
 
     Refuses a file whose content the write would lose: one that cannot be read
     as a JSON object, or that holds a known section which is not an object.
@@ -2800,10 +2812,8 @@ def _read_config_for_save(path: Path, config: object) -> dict[str, Any]:
 
     The message names no directory, because the Web UI shows it.
     """
-    try:
-        snapshot = _read_config_file(path, optional=True, require_access=True)
-    except (OSError, UnicodeDecodeError) as exc:
-        snapshot = _ConfigFileSnapshot(path, error=exc)
+    if snapshot is None:
+        snapshot = _read_config_under_lock(path)
     reason = snapshot.unusable_reason() if snapshot.exists else None
     if reason is None and snapshot.exists:
         broken = [
@@ -3175,7 +3185,9 @@ def load_config_overrides(
         environ=_environ,
     )
     if applied and migrate:
-        _migrate_auto_discover_once(config)
+        # The layers below *config* are the caller's, so a file that changed
+        # meanwhile cannot be loaded again here. *config* stays as loaded.
+        _migrate_auto_discover_once(config, snapshot)
 
 
 def _apply_override_snapshot(
@@ -4227,7 +4239,7 @@ def _has_ignored_fragment_for_indexing(config: object) -> bool:
     )
 
 
-def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
+def _migrate_auto_discover_once(config: Mem2MemConfig, snapshot: _ConfigFileSnapshot) -> bool:
     """One-shot migration from legacy ``indexing.auto_discover`` to explicit
     ``memory_dirs`` entries.
 
@@ -4244,9 +4256,14 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     2. Appends each one not already in ``memory_dirs``, except those that
        overlap a ``read_only_memory_dirs`` entry. With both saved, the next
        load can fail or ignore this file's ``indexing`` section (#4524).
-    3. Flips ``auto_discover`` to False in-memory.
-    4. Persists the result to ``~/.memtomem/config.json`` (atomic write)
+    3. Persists the result to ``~/.memtomem/config.json`` (atomic write)
        so subsequent startups see the explicit entries and skip migration.
+    4. Applies it to *config*, with ``auto_discover`` False.
+
+    *snapshot* is the ``config.json`` that *config* was loaded from. Returns
+    False when the file may have changed since: the result was computed from
+    the old content, so neither the file nor *config* gets it, and a caller that
+    can should load again. A later load migrates a file that is still there (#4570).
 
     Brand-new installs (no ``config.json`` yet) skip migration: the wizard
     is the only path that adds provider dirs there. The flag's deprecated
@@ -4258,19 +4275,19 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     while they cannot be read or overlap the list in use, which it would save.
     """
     if not config.indexing.auto_discover:
-        return  # already migrated, or explicitly opted out
+        return True  # already migrated, or explicitly opted out
     if "indexing" in rejected_sections(config):
         # The flag and the list are what was left without the rejected section,
         # so migrating would write them over the user's own (#4363).
-        return
+        return True
     if env_var_owning("indexing", "memory_dirs") is not None:
         # The list is the variable's, not the file's. Leave the flag set, so a
         # load without the variable migrates the saved list (#4388).
-        return
-
-    config_path = _override_path()
-    if not config_path.exists():
-        return  # fresh install — wizard handles provider dirs explicitly
+        return True
+    if not snapshot.exists or snapshot.unusable_reason() is not None:
+        # Fresh install (the wizard handles provider dirs explicitly), or a
+        # file that gave *config* nothing to migrate.
+        return True
 
     import logging
 
@@ -4285,7 +4302,11 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
     try:
         if variables:
             hidden = _build_config(
-                quiet=True, strict_overrides=False, validate_profile=False, _environ=bare
+                quiet=True,
+                strict_overrides=False,
+                validate_profile=False,
+                _override_snapshot=snapshot,
+                _environ=bare,
             ).indexing.read_only_memory_dirs
     except (ConfigError, OSError, RuntimeError, ValueError) as exc:
         # Paths and validator messages come from the files.
@@ -4296,21 +4317,20 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
                 f"cannot be read without {names}: {exc}"
             ),
         )
-        return
+        return True
     if any(roots_overlap(d, entry) for d in config.indexing.memory_dirs for entry in hidden):
         _log.warning(
             "Skipped the auto_discover migration: memory_dirs overlaps a saved "
             "read_only_memory_dirs entry that %s replaces",
             names,
         )
-        return
+        return True
 
     existing = {Path(d).expanduser().resolve() for d in config.indexing.memory_dirs}
     found = [d for d in _canonical_provider_dirs() if d.expanduser().resolve() not in existing]
     protected = [*config.indexing.read_only_memory_dirs, *hidden]
     new_dirs = [d for d in found if not any(roots_overlap(d, entry) for entry in protected)]
 
-    config.indexing.memory_dirs.extend(new_dirs)
     if not getattr(
         config, "_override_sets_memory_dirs", False
     ) and _has_ignored_fragment_for_indexing(config):
@@ -4319,19 +4339,26 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
         # memory for this load, but leave auto_discover set and skip writing
         # config.json so the default list does not shadow the fragment once it
         # is fixed (#4436). A later save compares with the list kept here.
+        config.indexing.memory_dirs.extend(new_dirs)
         config._deferred_memory_dirs = tuple(config.indexing.memory_dirs)
-        return
-    config.indexing.auto_discover = False
+        return True
 
     # Persist the full post-migration memory_dirs list (factory default + any
     # pre-existing entries + newly discovered dirs) so that the explicit
-    # config.json layer reflects the same effective list the migration just
-    # mutated in-memory. Without the full list we'd persist only ``new_dirs``,
+    # config.json layer reflects the same effective list the migration applies
+    # in-memory. Without the full list we'd persist only ``new_dirs``,
     # the REPLACE-on-set semantics of the config.json layer would drop the
     # factory default on the next load, and users would lose
     # ``~/.memtomem/memories`` silently.
-    if not _persist_auto_discover_migration(config_path, config):
-        return
+    outcome = _persist_auto_discover_migration(
+        snapshot, config, [*config.indexing.memory_dirs, *new_dirs]
+    )
+    if outcome == "stale":
+        return False
+    config.indexing.memory_dirs.extend(new_dirs)
+    config.indexing.auto_discover = False
+    if outcome == "unsaved":
+        return True
 
     _log.info(
         "Migrated auto_discover -> explicit memory_dirs: added %d provider path(s), left out %d "
@@ -4339,15 +4366,22 @@ def _migrate_auto_discover_once(config: Mem2MemConfig) -> None:
         "See %s (auto_discover is deprecated and will be removed).",
         len(new_dirs),
         len(found) - len(new_dirs),
-        config_path,
+        snapshot.path,
     )
+    return True
 
 
-def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -> bool:
+def _persist_auto_discover_migration(
+    snapshot: _ConfigFileSnapshot, config: Mem2MemConfig, memory_dirs: list[Path]
+) -> Literal["saved", "unsaved", "stale"]:
     """Write the migration result to ``config.json`` atomically.
 
-    Returns whether it was written. A file that cannot be used, a held lock or
-    a failed write is logged and left for the next load to retry.
+    ``stale``: the file is no longer the *snapshot* that *memory_dirs* was
+    computed from, or a held lock or a failed read kept that from being checked.
+    The holder may have saved an edit already. The whole file is compared, because the
+    ``embedding`` section decides which ``config.d`` values are accepted.
+    ``unsaved``: the file is unchanged, but it cannot be used or the write
+    failed. Both are logged and left for the next load to retry.
 
     Persists the *complete* post-migration ``memory_dirs`` list (factory
     default included) and sets ``indexing.auto_discover`` to False so the
@@ -4357,20 +4391,36 @@ def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -
     import logging
 
     _log = logging.getLogger(__name__)
+    config_path = snapshot.path
 
     # This runs on every legacy-config load at startup, so use a short lock
     # budget: a deferred migration (re-attempted next load) is far cheaper than
     # a 30s stall on every ``mm`` command when another writer holds the lock.
     try:
         with _config_write_lock(config_path, timeout=_MIGRATION_LOCK_BUDGET_S):
+            current = _read_config_under_lock(config_path)
+            if current.error is not None:
+                _log.warning(
+                    "Skipped the auto_discover migration: %s %s",
+                    config_path,
+                    current.unusable_reason(),
+                )
+                return "stale"
+            if not current.exists or current.data != snapshot.data:
+                _log.warning(
+                    "Skipped the auto_discover migration: %s changed while it was running; "
+                    "a later config load retries",
+                    config_path,
+                )
+                return "stale"
             try:
-                existing = _read_config_for_save(config_path, config)
+                existing = _read_config_for_save(config_path, config, snapshot=current)
             except UnusableConfigFileError as exc:
                 _log.warning("Skipped saving the auto_discover migration: %s", exc)
-                return False
+                return "unsaved"
 
             indexing = existing.setdefault("indexing", {})
-            indexing["memory_dirs"] = [str(d) for d in config.indexing.memory_dirs]
+            indexing["memory_dirs"] = [str(d) for d in memory_dirs]
             indexing["auto_discover"] = False
 
             _relativize_config_paths_in_place(existing)
@@ -4378,20 +4428,20 @@ def _persist_auto_discover_migration(config_path: Path, config: Mem2MemConfig) -
                 _atomic_write_json(config_path, existing)
             except UnusableConfigFileError as exc:
                 _log.warning("Skipped saving the auto_discover migration: %s", exc)
-                return False
+                return "unsaved"
             except OSError as exc:
                 _log.warning(
                     "Failed to persist auto_discover migration to %s: %s", config_path, exc
                 )
-                return False
+                return "unsaved"
     except TimeoutError:
         _log.warning(
             "auto_discover migration could not lock %s (another writer holds it); "
             "skipping this run, will retry next config load",
             config_path,
         )
-        return False
-    return True
+        return "stale"
+    return "saved"
 
 
 # Fields that ``save_config_overrides`` persists but ``MUTABLE_FIELDS`` does
