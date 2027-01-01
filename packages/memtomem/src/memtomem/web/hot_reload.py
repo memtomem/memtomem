@@ -639,7 +639,7 @@ async def _sync_reranker(
     """
     # Read once. The PATCH route replaces ``config.rerank`` on the same config
     # object, so a second read after an await can return another section.
-    section = getattr(new_cfg, "rerank", None)
+    section: Any = getattr(new_cfg, "rerank", None)
     wanted = _rerank_section_snapshot(section)
     if wanted is None:
         return
