@@ -27,7 +27,7 @@ function Install-Memtomem {
     # Windows PowerShell 5.1 draws a progress bar that slows a download many times over.
     $ProgressPreference = 'SilentlyContinue'
 
-    $version = if ($env:MEMTOMEM_VERSION) { $env:MEMTOMEM_VERSION } else { '0.8.0' }
+    $version = if ($env:MEMTOMEM_VERSION) { $env:MEMTOMEM_VERSION } else { '0.8.1' }
     $extras = if ($env:MEMTOMEM_EXTRAS) { $env:MEMTOMEM_EXTRAS } else { 'all' }
     $uvVersion = '0.12.17'
     # x64 on ARM too: sqlite-vec has no Windows ARM64 build, and Windows runs x64 programs there.

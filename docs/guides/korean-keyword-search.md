@@ -85,7 +85,7 @@ on your `PATH`, run them as `uvx --from 'memtomem==<version>' mm doctor …`.
 2. Let running indexing commands finish, then restart those processes, each with
    `search.tokenizer` set to `kiwipiepy`.
 3. On each MCP server, check status: it must show `search.tokenizer` as `kiwipiepy`, with
-   neither `tokenizer_fallback` nor `tokenizer_switch_pending`. After memtomem 0.8.0 it also
+   neither `tokenizer_fallback` nor `tokenizer_switch_pending`. From memtomem 0.8.1 it also
    shows the version after `Keyword search:`, such as `kiwipiepy 0.26`. That must be the same
    on every server, and `mm web`, `mm shell` and applications need that version too, because
    another minor version splits some words differently
