@@ -59,6 +59,18 @@ class ChunkType(StrEnum):
     PROCEDURE = "procedure"
 
 
+CODE_CHUNK_TYPES: frozenset[ChunkType] = frozenset(
+    {
+        ChunkType.PYTHON_FUNCTION,
+        ChunkType.PYTHON_CLASS,
+        ChunkType.JS_FUNCTION,
+        ChunkType.CODE_FUNCTION,
+        ChunkType.CODE_CLASS,
+        ChunkType.CODE_BLOCK,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ChunkMetadata:
     source_file: Path
@@ -96,6 +108,7 @@ class ChunkMetadata:
     retrieval_context: str = ""  # bounded description; never part of body identity
     redaction_count: int = 0  # source-level count; indexed projection is read-only
     source_read_only: bool = False  # no safe whole-line source rewrite for this chunk
+    open_code_fence: str = ""  # inherited fence opener spec (e.g. "````python", "~~~") at offset 0
     # The entry's ``> created:`` time, parsed from the file (ADR-0043 §5). Not a
     # stored column: ``chunk_content`` copies it onto ``Chunk.created_at`` so a
     # chunk the store has never seen is dated by its entry, not by the index
@@ -516,6 +529,12 @@ class SearchResult:
     # carries it too. Surfaced in ``output_format="structured"``
     # payloads only — irrelevant to compact/verbose text formats.
     via_session_summary: bool = False
+    # Pre-rescoring retrieval magnitude when monotonic rank rescoring altered
+    # ``score`` (for example, synthetic ``0.0`` path/line-pin rows merged with
+    # strong FTS hits). Threshold gates calibrated against raw FTS5 BM25 scores
+    # consult this when present so synthetic rank ordering never promotes
+    # unrelated rows past ``expansion_score_threshold``.
+    raw_score: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

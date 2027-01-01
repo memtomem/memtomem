@@ -242,6 +242,11 @@ supports up to 2` and exits 1 without touching the data. Upgrade that copy with
 `mm upgrade`. A client that launches its own server, such as an MCP entry
 pinned to an earlier `memtomem==` version, has to move to the same release.
 
+Schema version 4 works the same way. It came with code search: the keyword
+index holds the parts of the `camelCase` names in code chunks, and every chunk
+has a file-name key. A binary that knows only version 3 would write rows
+without them, so it stops with `only supports up to 3`.
+
 The migration also checks for servers that already have the store open. If a
 registered MCP server or `mm web` has it open, the process that would migrate
 changes nothing and fails with a message naming their pids: stop those

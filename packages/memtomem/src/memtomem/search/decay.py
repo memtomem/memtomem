@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from memtomem.models import SearchResult
+    from memtomem.models import Chunk, SearchResult
     from memtomem.storage.sqlite_backend import SqliteBackend
+
+
+def _is_decay_exempt_code_chunk(chunk: Chunk) -> bool:
+    """True when *chunk* is a code chunk eligible for ``exempt_code_chunks``."""
+    from memtomem.chunking.code_languages import ALL_CODE_EXTENSIONS
+    from memtomem.models import CODE_CHUNK_TYPES
+
+    return (
+        chunk.metadata.chunk_type in CODE_CHUNK_TYPES
+        or chunk.metadata.source_file.suffix.lower() in ALL_CODE_EXTENSIONS
+    )
 
 
 def decay_factor(age_days: float, half_life_days: float) -> float:
@@ -34,6 +45,8 @@ def apply_score_decay(
     results: list[SearchResult],
     half_life_days: float = 30.0,
     now: datetime | None = None,
+    *,
+    exempt_code_chunks: bool = False,
 ) -> list[SearchResult]:
     """Re-score search results by multiplying scores with a time-decay factor.
 
@@ -43,6 +56,8 @@ def apply_score_decay(
         results: Search results to decay.
         half_life_days: Decay half-life in days (score halves every N days).
         now: Reference time (defaults to UTC now).
+        exempt_code_chunks: When True, code chunks retain factor 1.0 so older
+            stable code symbols are not attenuated alongside prose notes.
 
     Returns:
         Re-scored, re-ranked list of SearchResult objects.
@@ -57,6 +72,10 @@ def apply_score_decay(
 
     decayed: list[tuple[float, SR]] = []
     for r in results:
+        if exempt_code_chunks and _is_decay_exempt_code_chunk(r.chunk):
+            decayed.append((r.score, r))
+            continue
+
         updated_at = r.chunk.updated_at
         if updated_at.tzinfo is None:
             updated_at = updated_at.replace(tzinfo=timezone.utc)
@@ -68,10 +87,7 @@ def apply_score_decay(
         decayed.append((new_score, r))
 
     decayed.sort(key=lambda t: t[0], reverse=True)
-    return [
-        SR(chunk=r.chunk, score=score, rank=i + 1, source=r.source)
-        for i, (score, r) in enumerate(decayed)
-    ]
+    return [dataclass_replace(r, score=score, rank=i + 1) for i, (score, r) in enumerate(decayed)]
 
 
 @dataclass(frozen=True)

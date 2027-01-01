@@ -2,8 +2,10 @@
 
 Stage order (keyword path, fixed — see ``CLAUDE.md`` invariants):
 expansion → BM25 + dense (parallel, with always-on scope-context filter
-per ADR-0011 §6 and the tag filter per #2191) → RRF fusion →
-cross-encoder rerank (optional) → source filter → validity filter →
+per ADR-0011 §6 and the tag filter per #2191; BM25 also pushes down
+``as_of_unix`` validity and ``exclude_source_roots``) → RRF fusion →
+cross-encoder rerank (optional) → source filter (defensive recheck) →
+validity filter (filters dense rows; defensive recheck for BM25 rows) →
 time-decay → access-freq boost → importance boost → entity-match boost →
 MMR → context-window expansion.
 
@@ -56,14 +58,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import hashlib
 import inspect
 import json
 import logging
 import math
-import os
-import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from functools import lru_cache
@@ -116,12 +115,11 @@ from memtomem.search.reranker.language import reranker_reads_query
 from memtomem.storage.base import ContextWindowRows, SearchMetadataFilter, parse_tag_filter
 from memtomem.storage.fts_tokenizer import is_question
 from memtomem.storage.sqlite_helpers import (
-    WINERROR_CANT_RESOLVE_FILENAME,
-    fold_path_form,
-    is_link_loop,
+    comparison_path as _comparison_path,  # noqa: F401
     match_source_filter_value,
     norm_path,
-    resolve_path,
+    normalize_source_roots as _normalize_source_roots,
+    source_is_excluded as _source_is_excluded,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,6 +150,64 @@ class _MetadataKwargs(TypedDict, total=False):
     calls' boolean keywords (``exhaustive``, ``escalate``)."""
 
     metadata_filter: SearchMetadataFilter
+
+
+class _Bm25PushdownKwargs(TypedDict, total=False):
+    """Optional ``as_of_unix`` and ``exclude_source_roots`` pushdowns accepted by ``bm25_search``."""
+
+    as_of_unix: int
+    exclude_source_roots: tuple[Path, ...]
+
+
+_BM25_EXTRA_KWARGS = frozenset({"as_of_unix", "exclude_source_roots", "any_word"})
+
+
+@lru_cache(maxsize=64)
+def _bm25_accepted_extra_kwargs(target: object) -> frozenset[str]:
+    """Return which of ``_BM25_EXTRA_KWARGS`` *target* accepts."""
+    try:
+        sig = inspect.signature(target)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return _BM25_EXTRA_KWARGS
+    params = sig.parameters.values()
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return _BM25_EXTRA_KWARGS
+    named = {
+        p.name
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return frozenset(named & _BM25_EXTRA_KWARGS)
+
+
+def _bm25_accepts_any_word(bm25_fn: object) -> bool:
+    """Whether *bm25_fn* takes ``any_word``; a backend with the earlier signature does not."""
+    return "any_word" in _bm25_accepted_extra_kwargs(getattr(bm25_fn, "__func__", bm25_fn))
+
+
+def _build_bm25_pushdown_kwargs(
+    bm25_fn: object,
+    *,
+    as_of_unix: int | None,
+    exclude_source_roots: tuple[Path, ...] = (),
+) -> tuple[_Bm25PushdownKwargs, bool]:
+    """Build supported ``as_of_unix`` / ``exclude_source_roots`` kwargs for *bm25_fn*.
+
+    Returns ``(kwargs, pushed_as_of)`` so custom ``StorageBackend`` adapters
+    implementing the previous ``bm25_search`` signature neither raise
+    ``TypeError`` before ``asyncio.create_task`` nor let unfiltered expired
+    BM25 rows enter RRF fusion.
+    """
+    cache_target = getattr(bm25_fn, "__func__", bm25_fn)
+    accepted = _bm25_accepted_extra_kwargs(cache_target)
+    kwargs: _Bm25PushdownKwargs = {}
+    pushed_as_of = False
+    if as_of_unix is not None and "as_of_unix" in accepted:
+        kwargs["as_of_unix"] = as_of_unix
+        pushed_as_of = True
+    if exclude_source_roots and "exclude_source_roots" in accepted:
+        kwargs["exclude_source_roots"] = exclude_source_roots
+    return kwargs, pushed_as_of
 
 
 # Fallback for the rescue leg's RRF weight when no SessionSummaryConfig
@@ -429,6 +485,12 @@ def _matches_metadata(
     if metadata_filter.chunk_types:
         if str(chunk.metadata.chunk_type) not in set(metadata_filter.chunk_types):
             return False
+    if metadata_filter.languages:
+        from memtomem.storage.sqlite_helpers import sqlite_ascii_nocase
+
+        allowed_langs = {sqlite_ascii_nocase(lang) for lang in metadata_filter.languages}
+        if sqlite_ascii_nocase(chunk.metadata.language) not in allowed_langs:
+            return False
     if metadata_filter.tags_any:
         if not set(metadata_filter.tags_any) & set(chunk.metadata.tags):
             return False
@@ -445,107 +507,6 @@ def _matches_metadata(
     if metadata_filter.created_before is not None and created_at >= metadata_filter.created_before:
         return False
     return True
-
-
-def _resolve_up_to_loop_once(path: Path) -> Path:
-    """Resolve ``path`` component-by-component, expanding a symlink loop at most once.
-
-    ``resolve_path`` / ``os.path.realpath`` is not idempotent when a symlink
-    loop's target adds a path component (e.g. ``memories.local ->
-    memories.local/extra``): each resolution appends another ``extra``.
-    Walking from the anchor detects the first looping component and avoids
-    re-expanding it when the path already carries that expansion (#3686).
-    """
-    abs_path = path.absolute()
-    if not abs_path.anchor:
-        return resolve_path(path)
-    cur = Path(abs_path.anchor)
-    parts = abs_path.parts[1:]
-    for idx, part in enumerate(parts):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            try:
-                cur = resolve_path(cur / part)
-            except OSError:
-                return abs_path
-            continue
-        candidate = cur / part
-        if is_link_loop(candidate):
-            try:
-                loop_expanded = resolve_path(candidate)
-            except OSError:
-                return abs_path
-            tail = parts[idx + 1 :]
-            if not tail:
-                return loop_expanded
-            if ".." in tail:
-                try:
-                    return resolve_path(candidate.joinpath(*tail))
-                except OSError:
-                    return abs_path
-            after_loop = candidate.joinpath(*tail)
-            folded_after = Path(fold_path_form(str(after_loop)))
-            folded_expanded = Path(fold_path_form(str(loop_expanded)))
-            if loop_expanded != candidate and (
-                folded_after == folded_expanded or folded_after.is_relative_to(folded_expanded)
-            ):
-                return after_loop
-            return loop_expanded.joinpath(*tail)
-        try:
-            cur = resolve_path(candidate)
-        except OSError:
-            return abs_path
-    return cur
-
-
-def _comparison_path(path: Path | str) -> Path:
-    """``path`` resolved once for comparing a source with an exclusion root.
-
-    Matches the key the indexer stores via :func:`norm_path` (resolved once,
-    with Unicode normalization form folded on platforms where the filesystem
-    folds it), while remaining idempotent across symlink loops whose targets
-    add path components (#3686).
-
-    Python 3.12's ``resolve()`` raises ``RuntimeError`` for a symlink loop
-    (3.13+ returns a path instead). :func:`resolve_path` returns
-    ``os.path.realpath`` there, which keeps the links resolved before the
-    loop, so a pinned root whose tier loops still excludes a hit the index
-    recorded under it (#3670). An ``OSError`` from resolving leaves the
-    spelled absolute path as the key, so the comparison never raises.
-    """
-    p = Path(path).expanduser()
-    try:
-        resolved = resolve_path(p)
-    except OSError:
-        return Path(fold_path_form(str(p.absolute())))
-    try:
-        os.stat(resolved)
-    except OSError as exc:
-        if (
-            exc.errno == errno.ELOOP
-            or getattr(exc, "winerror", None) == WINERROR_CANT_RESOLVE_FILENAME
-            or (
-                sys.platform == "win32"
-                and isinstance(exc, FileNotFoundError)
-                and any(is_link_loop(ancestor) for ancestor in resolved.parents)
-            )
-        ):
-            resolved = _resolve_up_to_loop_once(p)
-    return Path(fold_path_form(str(resolved)))
-
-
-def _normalize_source_roots(roots: tuple[Path, ...] | None) -> tuple[Path, ...]:
-    if not roots:
-        return ()
-    return tuple(sorted({_comparison_path(root) for root in roots}, key=str))
-
-
-def _source_is_excluded(source_file: Path, roots: tuple[Path, ...]) -> bool:
-    if not roots:
-        return False
-    source = _comparison_path(source_file)
-    return any(source == root or source.is_relative_to(root) for root in roots)
 
 
 def _exclude_source_roots(
@@ -1145,6 +1106,14 @@ class SearchPipeline:
             if effective_rrf_weights is not None
             else tuple(self._config.rrf_weights)
         )
+        exempt_code = bool(getattr(self._decay_config, "exempt_code_chunks", False))
+        eb_cfg = self._entity_boost_config
+        eb_enabled = bool(eb_cfg and getattr(eb_cfg, "enabled", False))
+        eb_max = getattr(eb_cfg, "max_boost", 1.0) if eb_enabled else 1.0
+        eb_min_conf = getattr(eb_cfg, "min_confidence", 0.0) if eb_enabled else 0.0
+        eb_types = tuple(getattr(eb_cfg, "query_entity_types", ())) if eb_enabled else ()
+        sym_enabled = bool(eb_cfg and getattr(eb_cfg, "symbol_boost_enabled", False))
+        sym_max = getattr(eb_cfg, "symbol_max_boost", 1.0) if sym_enabled else 1.0
         # ``!r``: the string ``"['a,b']"`` is a comma list and the list
         # ``["a,b"]`` one literal name, and both print as ``['a,b']``.
         raw = (
@@ -1152,7 +1121,8 @@ class SearchPipeline:
             f"|bm25={self._config.enable_bm25}:{self._config.bm25_candidates}"
             f"|dense={self._config.enable_dense}:{self._config.dense_candidates}"
             f"|rrf_k={self._config.rrf_k}|w={cache_rrf_weights}"
-            f"|decay={self._decay_config.enabled}:{self._decay_config.half_life_days}"
+            f"|decay={self._decay_config.enabled}:{self._decay_config.half_life_days}:{exempt_code}"
+            f"|eb={eb_enabled}:{eb_max}:{eb_min_conf}:{eb_types}|sym_eb={sym_enabled}:{sym_max}"
             f"|mmr={self._mmr_config.enabled}:{self._mmr_config.lambda_param}"
             f"|ctx_win={ctx_win}"
             f"|rerank={rerank_signal}"
@@ -1204,6 +1174,8 @@ class SearchPipeline:
         project_context_root: Path | None = None,
         report_failure: Callable[[], None] | None = None,
         namespace_filter: NamespaceFilter | None = None,
+        as_of_unix: int | None = None,
+        exclude_source_roots: tuple[Path, ...] = (),
         any_word_kwargs: _AnyWordKwargs | None = None,
     ) -> set[str]:
         """Stage-1 enrichment lookup against ``archive:session:*``.
@@ -1245,6 +1217,12 @@ class SearchPipeline:
             return set()
 
         archive_filter = NamespaceFilter(pattern="archive:session:*")
+        effective_as_of = int(time.time()) if as_of_unix is None else as_of_unix
+        summary_pushdown_kwargs, summary_pushed_as_of = _build_bm25_pushdown_kwargs(
+            self._storage.bm25_search,
+            as_of_unix=as_of_unix,
+            exclude_source_roots=exclude_source_roots,
+        )
         try:
             summary_hits = await self._storage.bm25_search(
                 query,
@@ -1256,6 +1234,7 @@ class SearchPipeline:
                 scope_filter=scope_filter,
                 project_context_root=project_context_root,
                 **(any_word_kwargs or {}),
+                **summary_pushdown_kwargs,
             )
         except SearchDeadlineExceeded:
             raise
@@ -1265,8 +1244,17 @@ class SearchPipeline:
                 report_failure()
             return set()
 
+        if not summary_pushed_as_of and summary_hits:
+            summary_hits = _apply_validity_filter(summary_hits, effective_as_of)
+        if exclude_source_roots and summary_hits:
+            summary_hits = _exclude_source_roots(summary_hits, exclude_source_roots)
+
         threshold = cfg.expansion_score_threshold
-        candidate_summaries = [r for r in summary_hits if r.score >= threshold]
+        candidate_summaries = [
+            r
+            for r in summary_hits
+            if (r.raw_score if r.raw_score is not None else r.score) >= threshold
+        ]
         if not candidate_summaries:
             return set()
 
@@ -1314,7 +1302,11 @@ class SearchPipeline:
                 report_failure()
             return set()
 
-        return {str(c.metadata.source_file) for c in targets}
+        return {
+            str(c.metadata.source_file)
+            for c in targets
+            if chunk_valid_at(c.metadata, effective_as_of)
+        }
 
     async def _rescue_retrieval(
         self,
@@ -1331,6 +1323,8 @@ class SearchPipeline:
         exhaustive: bool = False,
         report_failure: Callable[[], None] | None = None,
         namespace_filter: NamespaceFilter | None = None,
+        as_of_unix: int | None = None,
+        exclude_source_roots: tuple[Path, ...] = (),
         any_word_kwargs: _AnyWordKwargs | None = None,
         deadline: float | None = None,
     ) -> list[SearchResult]:
@@ -1398,12 +1392,17 @@ class SearchPipeline:
             {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
         )
         rescue_deadline: _DeadlineKwargs = {"deadline": deadline} if deadline is not None else {}
+        rescue_pushdown_kwargs, rescue_pushed_as_of = _build_bm25_pushdown_kwargs(
+            self._storage.bm25_search,
+            as_of_unix=as_of_unix,
+            exclude_source_roots=exclude_source_roots,
+        )
 
         async def _bm25_leg() -> list[SearchResult]:
             if not use_bm25:
                 return []
             try:
-                return await self._storage.bm25_search(
+                hits = await self._storage.bm25_search(
                     query,
                     top_k=oversample,
                     namespace_filter=namespace_filter,
@@ -1412,6 +1411,7 @@ class SearchPipeline:
                     metadata_filter=bm25_filter,
                     source_filter=source_filter,
                     **(any_word_kwargs or {}),
+                    **rescue_pushdown_kwargs,
                     **rescue_deadline,
                 )
             except SearchDeadlineExceeded:
@@ -1421,6 +1421,9 @@ class SearchPipeline:
                 if report_failure is not None:
                     report_failure()
                 return []
+            if not rescue_pushed_as_of and hits and as_of_unix is not None:
+                hits = _apply_validity_filter(hits, as_of_unix)
+            return hits
 
         async def _dense_leg() -> list[SearchResult]:
             if not use_dense or not query_embedding:
@@ -1675,6 +1678,7 @@ class SearchPipeline:
                 fused,
                 half_life_days=self._decay_config.half_life_days,
                 now=datetime.fromtimestamp(effective_as_of, tz=UTC),
+                exempt_code_chunks=bool(getattr(self._decay_config, "exempt_code_chunks", False)),
             )
 
         if self._access_config.enabled and fused:
@@ -1751,6 +1755,7 @@ class SearchPipeline:
         origin: SearchOrigin = "internal",
         record: bool = True,
         *,
+        languages: list[str] | tuple[str, ...] | None = None,
         exhaustive: bool = False,
         deadline_ms: int | None = None,
     ) -> tuple[list[SearchResult], RetrievalStats]:
@@ -1802,10 +1807,15 @@ class SearchPipeline:
         # Passed to storage reads and the embedder only when there is a budget,
         # so a search without one makes exactly the calls it made before.
         deadline_kwargs: _DeadlineKwargs = {"deadline": deadline.at} if deadline else {}
+        from memtomem.storage.sqlite_helpers import sqlite_ascii_nocase
+
         scope_filter = ScopeFilter.parse(scope)
         metadata_candidate = SearchMetadataFilter(
             source_exact=tuple(sorted(set(source_exact or ()))),
             chunk_types=tuple(sorted(set(chunk_types or ()))),
+            languages=tuple(
+                sorted({sqlite_ascii_nocase(lang) for lang in (languages or ()) if lang})
+            ),
             created_from=created_from,
             created_before=created_before,
         )
@@ -1815,6 +1825,7 @@ class SearchPipeline:
             (
                 metadata_candidate.source_exact,
                 metadata_candidate.chunk_types,
+                metadata_candidate.languages,
                 metadata_candidate.created_from,
                 metadata_candidate.created_before,
             )
@@ -1938,6 +1949,12 @@ class SearchPipeline:
             # replaces one, so this call leaves a concurrent interactive
             # search's entry as it found it (the visibility-epoch
             # invalidation just above is the one exception).
+            # Pin one wall-clock instant before cache lookup and retrieval so
+            # cache age, cited-path BM25 resolution, Stage β' validity
+            # filtering, Stage 4 decay, and Stage 8 context expansion all refer
+            # to the same instant and a slow search never extends cache TTL past
+            # ``search_instant + ttl_snapshot``.
+            search_instant = time.time()
             if record and as_of_unix is None and cache_key in self._search_cache:
                 ts, ver, cached_results, cached_stats = self._search_cache[cache_key]
                 # The storage can enter embedding-mismatch degraded mode at
@@ -1962,7 +1979,7 @@ class SearchPipeline:
                 changed_then = bool((cached_stats.mismatch_detail or {}).get("changed_while_open"))
                 if (
                     ver == self._cache_version
-                    and time.time() - ts < ttl_snapshot
+                    and search_instant - ts < ttl_snapshot
                     and cached_stats.dense_suppressed_mismatch == suppressed_now
                     and changed_then == changed_now
                 ):
@@ -1998,6 +2015,7 @@ class SearchPipeline:
                     return results_for_return, run_stats
                 self._search_cache.pop(cache_key, None)
 
+            effective_as_of = as_of_unix if as_of_unix is not None else int(search_instant)
             bm25_k = max(self._config.bm25_candidates, top_k)
             dense_k = max(self._config.dense_candidates, top_k)
             ns_filter = NamespaceFilter.parse(
@@ -2181,6 +2199,15 @@ class SearchPipeline:
             dense_error: str | None = None
             dense_error_code: str | None = None
             bm25_task: asyncio.Task[list[SearchResult]] | None = None
+            bm25_pushdown_kwargs, bm25_pushed_as_of = (
+                _build_bm25_pushdown_kwargs(
+                    self._storage.bm25_search,
+                    as_of_unix=effective_as_of,
+                    exclude_source_roots=normalized_exclusion_roots,
+                )
+                if use_bm25
+                else ({}, True)
+            )
             # ``use_dense`` is also True for a store without vectors, whose
             # dense search returns nothing. Decided once, from the query as the
             # caller wrote it: expansion can move its question mark. A dense
@@ -2188,7 +2215,11 @@ class SearchPipeline:
             # it would take a second full BM25 query on an error path.
             dense_runs = use_dense and getattr(self._storage, "dense_enabled", True) is not False
             any_word_kwargs: _AnyWordKwargs = (
-                {"any_word": True} if not dense_runs and is_question(original_query) else {}
+                {"any_word": True}
+                if not dense_runs
+                and is_question(original_query)
+                and _bm25_accepts_any_word(self._storage.bm25_search)
+                else {}
             )
             try:
                 if use_bm25:
@@ -2202,6 +2233,7 @@ class SearchPipeline:
                             source_filter=source_filter,
                             **any_word_kwargs,
                             **metadata_kwargs,
+                            **bm25_pushdown_kwargs,
                             **deadline_kwargs,
                         )
                     )
@@ -2257,6 +2289,8 @@ class SearchPipeline:
                 elif bm25_task is not None and not bm25_task.cancelled():
                     bm25_task.exception()  # retrieved, so a failure here is never "lost"
 
+            if not bm25_pushed_as_of and bm25_results:
+                bm25_results = _apply_validity_filter(bm25_results, effective_as_of)
             bm25_results = _exclude_source_roots(bm25_results, normalized_exclusion_roots)
             dense_results = _exclude_source_roots(dense_results, normalized_exclusion_roots)
 
@@ -2318,6 +2352,8 @@ class SearchPipeline:
                         project_context_root=project_context_root,
                         report_failure=_mark_rescue_failed,
                         namespace_filter=ns_filter,
+                        as_of_unix=effective_as_of,
+                        exclude_source_roots=normalized_exclusion_roots,
                         any_word_kwargs=any_word_kwargs,
                     )
                     if boost_sources:
@@ -2335,6 +2371,8 @@ class SearchPipeline:
                             exhaustive=exhaustive,
                             report_failure=_mark_rescue_failed,
                             namespace_filter=ns_filter,
+                            as_of_unix=effective_as_of,
+                            exclude_source_roots=normalized_exclusion_roots,
                             any_word_kwargs=any_word_kwargs,
                             **deadline_kwargs,
                         )
@@ -2511,9 +2549,9 @@ class SearchPipeline:
             # Stage β': temporal-validity filter (RFC §Pipeline integration).
             # AND-combined with the source filter via sequential application —
             # a chunk must pass both to survive. Default ``as_of`` is the
-            # current wall-clock; explicit values bypass the result cache so
-            # historical queries don't poison default-path cache slots.
-            effective_as_of = as_of_unix if as_of_unix is not None else int(time.time())
+            # current wall-clock pinned at ``effective_as_of`` above; explicit
+            # values bypass the result cache so historical queries don't poison
+            # default-path cache slots.
             if fused:
                 fused = _apply_validity_filter(fused, effective_as_of)
 
@@ -2528,6 +2566,9 @@ class SearchPipeline:
                     deepcopy(fused),
                     half_life_days=self._decay_config.half_life_days,
                     now=datetime.fromtimestamp(effective_as_of, tz=UTC),
+                    exempt_code_chunks=bool(
+                        getattr(self._decay_config, "exempt_code_chunks", False)
+                    ),
                 )
 
             # Stage 6: Access-frequency boost
@@ -2557,37 +2598,53 @@ class SearchPipeline:
                     max_boost=getattr(self._importance_config, "max_boost", 1.5),
                 )
 
-            # Stage 7b: Entity-match boost
-            if (
-                self._entity_boost_config
-                and getattr(self._entity_boost_config, "enabled", False)
-                and fused
-            ):
-                from memtomem.search.entity_boost import apply_entity_boost, extract_query_entities
-
-                entity_keys = extract_query_entities(
-                    query,
-                    getattr(
-                        self._entity_boost_config,
-                        "query_entity_types",
-                        ("technology", "person", "date"),
-                    ),
-                )
-                # No entities in the query → no signal. Skip before touching
-                # storage rather than issuing a query that can only match
-                # nothing.
-                if entity_keys:
-                    entity_matches = await self._storage.get_matching_entities(
-                        [str(r.chunk.id) for r in fused],
-                        entity_keys,
-                        min_confidence=getattr(self._entity_boost_config, "min_confidence", 0.0),
+            # Stage 7b: Entity-match and opt-in code-symbol boost
+            if self._entity_boost_config and fused:
+                if getattr(self._entity_boost_config, "enabled", False):
+                    from memtomem.search.entity_boost import (
+                        apply_entity_boost,
+                        extract_query_entities,
                     )
-                    if entity_matches:
-                        fused = apply_entity_boost(
+
+                    entity_keys = extract_query_entities(
+                        query,
+                        getattr(
+                            self._entity_boost_config,
+                            "query_entity_types",
+                            ("technology", "person", "date"),
+                        ),
+                    )
+                    # No entities in the query → no signal. Skip before touching
+                    # storage rather than issuing a query that can only match
+                    # nothing.
+                    if entity_keys:
+                        entity_matches = await self._storage.get_matching_entities(
+                            [str(r.chunk.id) for r in fused],
+                            entity_keys,
+                            min_confidence=getattr(
+                                self._entity_boost_config, "min_confidence", 0.0
+                            ),
+                        )
+                        if entity_matches:
+                            fused = apply_entity_boost(
+                                fused,
+                                entity_matches,
+                                len(entity_keys),
+                                max_boost=getattr(self._entity_boost_config, "max_boost", 1.5),
+                            )
+
+                if getattr(self._entity_boost_config, "symbol_boost_enabled", False):
+                    from memtomem.search.entity_boost import (
+                        apply_symbol_boost,
+                        extract_query_code_symbols,
+                    )
+
+                    query_symbols = extract_query_code_symbols(query)
+                    if query_symbols:
+                        fused = apply_symbol_boost(
                             fused,
-                            entity_matches,
-                            len(entity_keys),
-                            max_boost=getattr(self._entity_boost_config, "max_boost", 1.5),
+                            query_symbols,
+                            max_boost=getattr(self._entity_boost_config, "symbol_max_boost", 1.35),
                         )
 
             # Stage 7c: MMR diversity re-ranking. Last of the ranking stages:
@@ -2705,12 +2762,19 @@ class SearchPipeline:
                 else None
             )
 
-            # Store in TTL cache only if version hasn't changed during search.
+            # Store in TTL cache only if version hasn't changed during search
+            # and the pinned pre-retrieval instant is still within ttl_snapshot.
             # Skip the write when ``as_of_unix`` was explicit so that a
             # historical-query result never overwrites the default-path slot
             # (next default caller would otherwise be served a past-snapshot
             # filtering of the same query).
-            if record and as_of_unix is None and self._cache_version == version_at_start:
+            if (
+                record
+                and as_of_unix is None
+                and self._cache_version == version_at_start
+                and ttl_snapshot > 0
+                and time.time() - search_instant < ttl_snapshot
+            ):
                 # ``dataclass_replace`` is shallow: without the copy the cached
                 # entry and the stats just handed to the caller would share one
                 # ``hidden_by_prefix`` dict, and a caller mutating it would edit
@@ -2726,7 +2790,7 @@ class SearchPipeline:
                     mismatch_detail=deepcopy(stats.mismatch_detail),
                 )
                 self._search_cache[cache_key] = (
-                    time.time(),
+                    search_instant,
                     version_at_start,
                     fused,
                     cache_stats,

@@ -358,7 +358,7 @@ def _scope_sql(
     return f"({boundary} OR {widen})", widen_params
 
 
-def _validity_sql(as_of_unix: int | None, alias: str) -> tuple[str, list]:
+def validity_sql(as_of_unix: int | None, alias: str = "") -> tuple[str, list]:
     """``chunk_valid_at``: inclusive on both ends, ``NULL`` = unbounded."""
     if as_of_unix is None:
         return "", []
@@ -367,3 +367,6 @@ def _validity_sql(as_of_unix: int | None, alias: str) -> tuple[str, list]:
         f"AND ({alias}valid_to_unix IS NULL OR {alias}valid_to_unix >= ?))",
         [as_of_unix, as_of_unix],
     )
+
+
+_validity_sql = validity_sql

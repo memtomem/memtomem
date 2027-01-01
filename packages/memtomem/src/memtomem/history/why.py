@@ -349,7 +349,7 @@ class _History:
         # Only Korean needs it, and it is slow on a long history.
         if not _HANGUL_RE.search(text):
             return text
-        return tokenize_for_fts(text, tokenizer=self._tokenizer)
+        return tokenize_for_fts(text, tokenizer=self._tokenizer, camel_subtokens=False)
 
     # -- asking --
 
