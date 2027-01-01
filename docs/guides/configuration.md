@@ -27,8 +27,9 @@ logged once at INFO, so the unprefixed variables above have no effect in
 ([MCP client setup](mcp-clients.md#11-environment-variable-overrides)).
 `PYTHON_DOTENV_DISABLED=1` turns the file off; the Hermes plugin's bundled
 server entry sets it, so under Hermes a `.env` does not configure that server.
-The same entry sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` and holds `huggingface-hub` at 1.20 or
-later, so under Hermes model downloads use neither a saved Hugging Face login nor `HF_TOKEN`.
+The same entry sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`, and the `onnx` extra it installs requires
+`huggingface-hub` 1.20 or later, so under Hermes model downloads use neither a saved Hugging
+Face login nor `HF_TOKEN`.
 
 ```bash
 # Example: switch from Ollama to OpenAI
@@ -807,7 +808,7 @@ store with different tokenizers, each can miss the notes the other one indexed. 
 of `kiwipiepy`, such as 0.25 and 0.26, are different tokenizers too: each splits some Korean words
 its own way. Two patch versions are treated as the same.
 
-From the release after 0.8.0, the store records which tokenizers have written to its keyword index
+From 0.8.1, the store records which tokenizers have written to its keyword index
 since it was last empty or rebuilt. Status reports `keyword_index_tokenizer_mismatch` when they are
 not exactly the one the reporting process uses. Beside a `tokenizer_fallback` warning it is left
 out, because that warning's remedy already ends in a rebuild. No warning does not prove that the
