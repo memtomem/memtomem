@@ -520,6 +520,8 @@ class TestFormatterTruncation:
             heading_hierarchy = []
             namespace = "default"
             source_file = "/tmp/test.md"
+            start_line = 0
+            end_line = 0
 
         class FakeChunk:
             content = "x" * 2000
@@ -543,6 +545,8 @@ class TestFormatterTruncation:
             heading_hierarchy = []
             namespace = "default"
             source_file = "/tmp/test.md"
+            start_line = 0
+            end_line = 0
 
         class FakeChunk:
             content = "x" * 2000 + "y" * 34

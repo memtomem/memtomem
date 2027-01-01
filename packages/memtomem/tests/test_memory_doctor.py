@@ -1073,6 +1073,12 @@ def _insert_chunk(
     tags: tuple[str, ...] = (),
     valid_from_unix: int | None = None,
     valid_to_unix: int | None = None,
+    chunk_type: str = "raw_text",
+    language: str = "en",
+    retrieval_context: str = "",
+    overlap_before: int = 0,
+    overlap_after: int = 0,
+    open_code_fence: str = "",
 ) -> None:
     """Insert one ``chunks`` row (read-only doctor never touches FTS).
 
@@ -1086,8 +1092,9 @@ def _insert_chunk(
     db.execute(
         "INSERT INTO chunks (id, content, content_hash, source_file, heading_hierarchy, "
         "start_line, end_line, created_at, updated_at, access_count, last_accessed_at, "
-        "importance_score, tags, valid_from_unix, valid_to_unix) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "importance_score, tags, valid_from_unix, valid_to_unix, chunk_type, language, "
+        "retrieval_context, overlap_before, overlap_after, open_code_fence) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             chunk_id,
             content if content is not None else f"content of {chunk_id}",
@@ -1104,6 +1111,12 @@ def _insert_chunk(
             json.dumps(list(tags)),
             valid_from_unix,
             valid_to_unix,
+            chunk_type,
+            language,
+            retrieval_context,
+            overlap_before,
+            overlap_after,
+            open_code_fence,
         ),
     )
     db.commit()
@@ -2222,6 +2235,12 @@ def _insert_real_chunks(backend, config, path: Path, *, updated_at=_FIXTURE_INDE
             tags=tuple(c.metadata.tags),
             valid_from_unix=c.metadata.valid_from_unix,
             valid_to_unix=c.metadata.valid_to_unix,
+            chunk_type=c.metadata.chunk_type.value,
+            language=c.metadata.language,
+            retrieval_context=c.metadata.retrieval_context,
+            overlap_before=c.metadata.overlap_before,
+            overlap_after=c.metadata.overlap_after,
+            open_code_fence=c.metadata.open_code_fence,
         )
     return len(chunks)
 
@@ -3270,6 +3289,274 @@ class TestChunkContentParity:
             )
 
         assert Counter(_state_of(c) for c in doctor) == Counter(persisted.values())
+
+    @pytest.mark.asyncio
+    async def test_pre_retrieval_context_readonly_db_still_detects_staleness(
+        self, tmp_path, monkeypatch
+    ):
+        """A pre-2026-09-08 DB lacking ``chunks.retrieval_context`` opened read-only
+        must still run staleness checks rather than degrading to ``None``."""
+        import sqlite3
+        from helpers import isolate_memtomem_env
+        from memtomem.cli.memory_doctor_cmd import _read_chunk_states, _read_source_state
+
+        isolate_memtomem_env(monkeypatch)
+        mem_dir = tmp_path / ".claude" / "projects" / "-pre-rc" / "memory"
+        mem_dir.mkdir(parents=True)
+        note = mem_dir / "note.md"
+        note.write_text("# Heading\n\n```python\ndef run():\n    return 1\n```\n", encoding="utf-8")
+
+        config = Mem2MemConfig()
+        config.storage.sqlite_path = tmp_path / "legacy_rc.db"
+        config.indexing.memory_dirs = [mem_dir]
+        config.indexing.enrich_markdown_code_fences = True
+
+        backend = SqliteBackend(
+            config.storage, dimension=0, embedding_provider="none", embedding_model=""
+        )
+        await backend.initialize()
+        try:
+            _insert_real_chunks(backend, config, note)
+        finally:
+            await backend.close()
+
+        with sqlite3.connect(config.storage.sqlite_path) as raw_db:
+            raw_db.execute("ALTER TABLE chunks DROP COLUMN retrieval_context")
+            raw_db.commit()
+
+        assert _read_chunk_states(config.storage.sqlite_path, str(mem_dir.resolve())) is not None
+        assert _read_source_state(config.storage.sqlite_path, str(note.resolve())) is not None
+        assert "stale_index" not in _stale_findings(config, mem_dir)
+
+        note.write_text("# Heading\n\n```python\ndef run():\n    return 2\n```\n", encoding="utf-8")
+        assert _stale_findings(config, mem_dir)["stale_index"].items == ["note.md"]
+
+    @pytest.mark.asyncio
+    async def test_llm_enrichment_and_markdown_fence_enrichment_detect_structural_drift(
+        self, tmp_path, monkeypatch, fake_e5_tokenizer
+    ):
+        """With LLM chunk description enrichment enabled, toggling deterministic
+        ``enrich_markdown_code_fences`` still registers as stale while unchanged
+        LLM-described chunks stay fresh."""
+        from types import SimpleNamespace
+        from helpers import isolate_memtomem_env
+        from memtomem.embedding.noop import NoopEmbedder
+        from memtomem.indexing.engine import IndexEngine
+
+        class _FakeLLM:
+            _config = SimpleNamespace(model="fake-llm", base_url="", timeout=5.0)
+
+            async def generate(
+                self, prompt: str, *, system: str = "", max_tokens: int = 128
+            ) -> str:
+                return "Concise synthetic summary of the code block."
+
+        isolate_memtomem_env(monkeypatch)
+        mem_dir = tmp_path / ".claude" / "projects" / "-llm-fence" / "memory"
+        mem_dir.mkdir(parents=True)
+        note = mem_dir / "note.md"
+        note.write_text(
+            "# Setup Guide\n\n```python\ndef initialize_worker() -> int:\n    return 7\n```\n",
+            encoding="utf-8",
+        )
+
+        config = Mem2MemConfig()
+        config.storage.sqlite_path = tmp_path / "llm_fence.db"
+        config.indexing.memory_dirs = [mem_dir]
+        config.indexing.hard_max_chunk_tokens = 384
+        config.indexing.chunk_tokenizer_path = str(fake_e5_tokenizer)
+        config.indexing.chunk_context_tokens = 128
+        config.indexing.chunk_model_tokens = 600
+        config.indexing.enrich_chunk_context = True
+        config.indexing.enrich_markdown_code_fences = False
+        config.llm.enabled = True
+
+        backend = SqliteBackend(
+            config.storage, dimension=0, embedding_provider="none", embedding_model=""
+        )
+        await backend.initialize()
+        try:
+            engine = IndexEngine(
+                storage=backend,
+                embedder=NoopEmbedder(),
+                config=config.indexing,
+                namespace_config=config.namespace,
+                llm=_FakeLLM(),  # type: ignore[arg-type]
+            )
+            await engine.index_file(note)
+            stored_chunks = await backend.list_chunks_by_source(note)
+            assert len(stored_chunks) == 1
+            assert "\nDescription: " in stored_chunks[0].metadata.retrieval_context
+
+            # 1) Same settings: generated Description suffix is ignored -> fresh
+            assert "stale_index" not in _stale_findings(config, mem_dir)
+
+            # 2) Toggle deterministic fence enrichment ON while LLM enrichment stays ON -> stale
+            config.indexing.enrich_markdown_code_fences = True
+            assert _stale_findings(config, mem_dir)["stale_index"].items == ["note.md"]
+
+            # 3) Re-index with BOTH enrichments ON -> fresh again, and toggling OFF -> stale
+            engine_both = IndexEngine(
+                storage=backend,
+                embedder=NoopEmbedder(),
+                config=config.indexing,
+                namespace_config=config.namespace,
+                llm=_FakeLLM(),  # type: ignore[arg-type]
+            )
+            await engine_both.index_file(note)
+            assert "stale_index" not in _stale_findings(config, mem_dir)
+
+            config.indexing.enrich_markdown_code_fences = False
+            assert _stale_findings(config, mem_dir)["stale_index"].items == ["note.md"]
+
+            # 4) Python docstring containing ``Description: ...`` never triggers false stale_index
+            config.indexing.enrich_markdown_code_fences = True
+            await engine_both.index_file(note)
+            py_file = mem_dir / "m.py"
+            py_file.write_text(
+                'def load(path: str) -> str:\n    """Description: load a file."""\n    return path\n',
+                encoding="utf-8",
+            )
+            await engine_both.index_file(py_file)
+            await engine_both.index_file(py_file)
+            assert "stale_index" not in _stale_findings(config, mem_dir)
+
+            # 5) Failed LLM enrichment retains full structural context; edits in its second half
+            # (beyond chunk_context_tokens // 2) are still detected as stale.
+            class _FailingLLM:
+                _config = SimpleNamespace(model="fail-llm", base_url="", timeout=5.0)
+
+                async def generate(
+                    self, prompt: str, *, system: str = "", max_tokens: int = 128
+                ) -> str:
+                    raise RuntimeError("offline")
+
+            from memtomem.chunking.bounded import TokenBudget
+
+            fallback_py = mem_dir / "fallback.py"
+            doc_tail_v1 = "alpha_v1"
+            doc_tail_v2 = "beta_v22"
+            fallback_py.write_text(
+                f'def compute_value(x: int) -> int:\n    """Header summary. {doc_tail_v1}"""\n    return x\n',
+                encoding="utf-8",
+            )
+            engine_fail = IndexEngine(
+                storage=backend,
+                embedder=NoopEmbedder(),
+                config=config.indexing,
+                namespace_config=config.namespace,
+                llm=_FailingLLM(),  # type: ignore[arg-type]
+            )
+            await engine_fail.index_file(fallback_py)
+            assert "stale_index" not in _stale_findings(config, mem_dir)
+
+            # Simulate stale second-half structural context in DB while keeping content_hash synced
+            fb_rows = await backend.list_chunks_by_source(fallback_py)
+            assert len(fb_rows) == 1
+            assert "\nDescription: " not in fb_rows[0].metadata.retrieval_context
+            assert doc_tail_v1.strip() in fb_rows[0].metadata.retrieval_context
+            stale_tail_ctx = fb_rows[0].metadata.retrieval_context.replace(
+                doc_tail_v1.strip(), doc_tail_v2.strip()
+            )
+            half_budget = config.indexing.chunk_context_tokens // 2
+            tb = TokenBudget(config.indexing)
+            assert tb.trim(stale_tail_ctx, half_budget) == tb.trim(
+                fb_rows[0].metadata.retrieval_context, half_budget
+            )
+            backend._get_db().execute(
+                "UPDATE chunks SET retrieval_context=? WHERE id=?",
+                (stale_tail_ctx, str(fb_rows[0].id)),
+            )
+            backend._get_db().commit()
+            assert _stale_findings(config, mem_dir)["stale_index"].items == ["fallback.py"]
+
+            from memtomem.cli.memory_doctor_cmd import _llm_enriched_context_matches
+
+            assert _llm_enriched_context_matches("\nDescription: summary", "", lambda s: s) is True
+            assert _llm_enriched_context_matches("Description: summary", "", lambda s: s) is False
+
+            # 6) Extreme tiny chunk_context_tokens (8 / 16 truncating inside "\nDescription: ",
+            # and 1 raising ValueError on a multi-byte character) never misreport or crash doctor.
+            for tiny_ctx in (8, 16):
+                tiny_dir = tmp_path / ".claude" / "projects" / f"-tiny-{tiny_ctx}" / "memory"
+                tiny_dir.mkdir(parents=True)
+                tiny_note = tiny_dir / "tiny.md"
+                tiny_note.write_text("# Head\n\nBody paragraph text.\n", encoding="utf-8")
+
+                tiny_cfg = Mem2MemConfig()
+                tiny_cfg.storage.sqlite_path = tmp_path / f"tiny_{tiny_ctx}.db"
+                tiny_cfg.indexing.memory_dirs = [tiny_dir]
+                tiny_cfg.indexing.hard_max_chunk_tokens = 384
+                tiny_cfg.indexing.chunk_tokenizer_path = str(fake_e5_tokenizer)
+                tiny_cfg.indexing.chunk_context_tokens = tiny_ctx
+                tiny_cfg.indexing.chunk_model_tokens = 600
+                tiny_cfg.indexing.enrich_chunk_context = True
+                tiny_cfg.llm.enabled = True
+
+                tiny_backend = SqliteBackend(
+                    tiny_cfg.storage, dimension=0, embedding_provider="none", embedding_model=""
+                )
+                await tiny_backend.initialize()
+                try:
+                    tiny_engine = IndexEngine(
+                        storage=tiny_backend,
+                        embedder=NoopEmbedder(),
+                        config=tiny_cfg.indexing,
+                        namespace_config=tiny_cfg.namespace,
+                        llm=_FakeLLM(),  # type: ignore[arg-type]
+                    )
+                    await tiny_engine.index_file(tiny_note)
+                    assert "stale_index" not in _stale_findings(tiny_cfg, tiny_dir)
+                finally:
+                    await tiny_backend.close()
+
+            subchar_dir = tmp_path / ".claude" / "projects" / "-tiny-1" / "memory"
+            subchar_dir.mkdir(parents=True)
+            subchar_note = subchar_dir / "한글.md"
+            subchar_note.write_text("본문 텍스트\n", encoding="utf-8")
+
+            subchar_cfg = Mem2MemConfig()
+            subchar_cfg.storage.sqlite_path = tmp_path / "tiny_1.db"
+            subchar_cfg.indexing.memory_dirs = [subchar_dir]
+            subchar_cfg.indexing.hard_max_chunk_tokens = 384
+            subchar_cfg.indexing.chunk_tokenizer_path = str(fake_e5_tokenizer)
+            subchar_cfg.indexing.chunk_context_tokens = 1
+            subchar_cfg.indexing.chunk_model_tokens = 600
+            subchar_cfg.indexing.enrich_chunk_context = True
+            subchar_cfg.llm.enabled = True
+
+            subchar_backend = SqliteBackend(
+                subchar_cfg.storage, dimension=0, embedding_provider="none", embedding_model=""
+            )
+            await subchar_backend.initialize()
+            try:
+                subchar_engine = IndexEngine(
+                    storage=subchar_backend,
+                    embedder=NoopEmbedder(),
+                    config=subchar_cfg.indexing,
+                    namespace_config=subchar_cfg.namespace,
+                    llm=_FakeLLM(),  # type: ignore[arg-type]
+                )
+                await subchar_engine.index_file(subchar_note)
+                assert "stale_index" not in _stale_findings(subchar_cfg, subchar_dir)
+                # Force a stored retrieval_context mismatch and a multibyte-first
+                # structural context so budget.trim("한글", 1) raises ValueError cleanly.
+                from memtomem.cli.memory_doctor_cmd import _structural_context_trimmer
+
+                trimmer_1 = _structural_context_trimmer(subchar_cfg)
+                assert trimmer_1 is not None
+                assert _llm_enriched_context_matches("stale-ctx", "한글", trimmer_1) is False
+                ko_rows = await subchar_backend.list_chunks_by_source(subchar_note)
+                subchar_backend._get_db().execute(
+                    "UPDATE chunks SET retrieval_context=? WHERE id=?",
+                    ("stale-ctx", str(ko_rows[0].id)),
+                )
+                subchar_backend._get_db().commit()
+                assert _stale_findings(subchar_cfg, subchar_dir)["stale_index"].items == ["한글.md"]
+            finally:
+                await subchar_backend.close()
+        finally:
+            await backend.close()
 
 
 class TestCli:

@@ -11,8 +11,13 @@ process can add rows of its own kind, and only that process knows it did.
 Each is named as :func:`~memtomem.storage.fts_tokenizer.tokenizer_identity` gives
 it, so two minor versions of kiwipiepy are two tokenizers here.
 
-The two writers of ``chunks_fts.content`` keep the record, in the transaction
-that writes the rows: ``SqliteBackend.upsert_chunks`` and ``rebuild_fts``.
+The writers that tokenize ``chunks_fts.content`` keep the record, in the
+transaction that writes the rows: ``SqliteBackend.upsert_chunks``,
+``update_chunk_line_ranges`` for a chunk whose type changed, and
+``rebuild_fts``. The one-time pass that appends the parts of ``camelCase`` names
+(``sqlite_schema._rewrite_fts_subtokens``) keeps each row's tokenized text,
+apart from the two reserved marker characters, and adds a tail no tokenizer
+decides, so it leaves the record alone.
 Statements that delete rows do not touch it. The next write into an empty index
 starts it again instead, which is why :func:`read_fts_tokenizers` answers
 "unknown" for an empty index whatever the row says.

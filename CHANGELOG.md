@@ -5,6 +5,54 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Upgrading
+
+- **The database moves to schema version 4, and earlier releases cannot open it afterwards.**
+  The first process of this release to open the database migrates it. An earlier binary then
+  stops with `This database has schema version 4, but this memtomem binary only supports up to 3`
+  and exit code 1, without touching the data, and says how to upgrade. Any client that
+  launches its own copy of the server, such as an MCP entry pinned to an earlier `memtomem==`
+  version, has to move to this release too. An earlier release would write rows that code search
+  cannot use: code chunks without the parts of their `camelCase` names, chunks without the
+  file-name key, and chunks that share a line without the read-only mark. See
+  [Schema version errors after an upgrade](docs/guides/reference/operations.md#schema-version-errors-after-an-upgrade).
+
+- **The first start after the upgrade rewrites part of the keyword index once, and keyword search
+  returns other results for file paths and code names.** The first process that opens a store
+  adds the parts of `camelCase` names to the keyword rows of code chunks, and a file-name key to
+  every chunk. On a copy of a store with 57,932 chunks that took 6 to 7 seconds in three runs, 1.4
+  of them with the database locked for other writers, and the file grew by 9 MB. A run that is
+  interrupted goes on at the next start. Notes keep their words as written: with the parts on every chunk, `PostgreSQL`
+  and `ConfigMap` in prose matched by their halves, 132 of the 240 queries of the hybrid retrieval
+  benchmark returned other results, and its Korean track fell below a floor.
+  Measured on an earlier copy of the same store (57,806 chunks) with keyword search alone, 40 queries of each kind built from the store's
+  own Python files, top 10, this release against the one before:
+  - A path, such as `search/pipeline.py`: a chunk of that file came first for 32 queries and was
+    returned for 39. Before it was returned for none, and 26 queries found nothing. Median 2.1 ms
+    before, 2.0 ms now.
+  - A path and a line, such as `search/pipeline.py:1700`: the chunk that holds the line came
+    first for 37. Before, all 40 found nothing. 1.5 ms before, 4.1 ms now.
+  - A path and a name, such as `code_refs.py::CodeVerifier`: the chunk that defines the name came
+    first for all 40. Before, all 40 found nothing. 2.3 ms before, 7.3 ms now.
+  - A path and two words from the file: a chunk of that file came first for 33, before for 9.
+    16 ms before, 20 ms now.
+  - Two words of a class name, such as `search pipeline` for `SearchPipeline`: the class's file was
+    returned for 29, before for 21, and came first for 12, before for 14. 3.5 ms before, 3.6 ms
+    now.
+  - Four words in a row from a note: the note was returned for 24 both times, and the ten results
+    differed for 5 queries. 4.1 ms before, 4.0 ms now.
+
+### Added
+
+- **Opt-in code-symbol ranking boost, code decay exemption, retrieval profile schema v4, Markdown code-fence enrichment, and Python token/AST `symbol_gone` verification.**
+  `EntityBoostConfig` adds opt-in `symbol_boost_enabled` (default `False`) and `symbol_max_boost` (`1.35`), boosting code chunks and fenced-code Markdown sections whose defined or referenced identifiers match code symbols in the query without penalizing prose notes; `DecayConfig` adds opt-in `exempt_code_chunks` (default `False`) to preserve time-decay score `1.0` on code chunks across both keyword and filter-only searches; retrieval-profile documents advance to `PROFILE_SCHEMA_VERSION = 4` while preserving v1–v3 canonical shapes and default-off `profile_fingerprint` hashes. `IndexingConfig` adds opt-in `enrich_markdown_code_fences` (default `False` for zero re-embedding and 11-key structured JSON payload stability on default upgrades); when enabled, Markdown sections containing fenced code blocks record `# H1 > ## H2` breadcrumbs on line 1 of `retrieval_context` alongside normalized fence language tags and extracted symbols while keeping `MARKDOWN_SECTION` prose classification (omitting `chunk_type` and `language` keys). In `mem_verify_code` and `mm memory verify` ([ADR-0049](docs/adr/0049-code-citations-verified-at-read-time.md) D2), Python `path::symbol` checks (`.py`, `.pyi`) now exclude `#` comments and AST docstring literals symmetrically on both the worktree copy and the baseline blob while keeping `NAME` tokens and word-boundary matches in non-docstring strings (including f-strings) live, falling back symmetrically to word-boundary text matching when either blob is non-Python or fails Python parsing.
+
+- **Cited-path BM25 matching with 1:1 note/code interleaving and camelCase/PascalCase/ACRONYMCase FTS5 subtoken indexing.**
+  BM25 queries citing file paths with recognized extensions (`pipeline.py`, `pipeline.py:1700`, `pipeline.py:10:5`, `pipeline.py#L10-L20`, `code_refs.py::CodeVerifier`, `@src/search/pipeline.py`, `~/work/pipeline.py`, POSIX `search/pipeline.py`, or Windows `src\search\pipeline.py`) now match visible, in-scope `chunks.source_file` values on segment boundaries before `LIMIT` (exact case first, with caseless fallback when no visible exact-case file exists), allocate cited-file queues round-robin so per-file line pins and multi-file citations never starve sibling files, and interleave cited-file chunks 1:1 with citing prose/code notes (completely bypassed when `bm25_path_fallback=False`, preserving `#3205` isolation). For code chunks, FTS5 indexing now appends a 2-PUA sentinel subtoken tail for 2..14-part `camelCase`, `PascalCase`, and `ACRONYMCase` identifiers up to 96 characters (`getUserById` → `User`, `getHttpClientByName` → `Http`, `Client`, `ChunkerRegistry` → `Registry`, `HTMLHeaderParser` → `Header`, `Parser`, `HeaderParser`) while keeping plural acronyms (`LLMs`, `URLs`, `APIs`, `PRs`) intact and without false phrase matches across body/subtoken boundaries. Existing stores migrate `chunks_fts.content` automatically on open in resumable 1,000-row batches (`fts_subtokens_v1`) without invoking `kiwipiepy`, preserving pre-existing Korean morphological tokens even when opened without `memtomem[korean]`; Quality Lab's `index` FTS fingerprint updates once when the subtoken tail is added.
+
+- **Code-aware `chunk_type` and `language` filters across `mem_search`, `mem_ask`, `mm search`, and `GET /api/search`, plus line coordinates in search results.**
+  `chunk_type` accepts `ChunkType` values and aliases (`code`, `doc`, `prose`, `class`, `function`); `language` accepts language names, code extensions (`.py`, `.ts`, `.h` → `c,cpp`), or `code` (rejecting unknown values with an error / HTTP 422). Compact and verbose search headers now append `(Lstart-end)` / `| Lstart-end` when line coordinates are present, and structured search/recall payloads include `chunk_type` and `language` on code chunks while keeping the existing minimal key set on prose chunks. On stores larger than `VEC_MAX_KNN_K` (4,096), `dense_search` uses an indexed `chunks` probe and `CROSS JOIN chunks_vec` rowid lookups when an indexed metadata SQL filter matches at most 1,024 visible rows and adaptive KNN under-fills `top_k`. Python, JS/TS, and tree-sitter code chunkers now index top-level imports/statements and standalone comments as `CODE_BLOCK`, classify JS/TS classes/interfaces/enums/namespaces as `CODE_CLASS`, attach leading doc comments/attributes/decorators to JS/TS and tree-sitter symbols, subdivide oversized classes within `max_chunk_tokens`, and protect code chunks from heterogeneous cross-type merges on the default chunker path (when `hard_max_chunk_tokens > 0` is enabled, bounded code packing continues to fold short spans across symbol boundaries into `code_block`, so use `chunk_type="code"` to match packed multi-symbol spans). Existing stores should run `mm index` to populate the new `CODE_CLASS` / `CODE_BLOCK` classifications and newly indexed top-level statements and standalone comments (`mm index` refreshes `chunk_type` and `language` in place without re-embedding unchanged chunks, and `mm memory doctor` flags files whose stored `chunk_type` or `language` drifted).
+
 ### Fixed
 
 - **A reload of `mm web` that failed once no longer keeps the next one from updating the reranker

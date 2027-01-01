@@ -28,6 +28,7 @@ from memtomem.chunking.markdown import _parse_validity_bound
 from memtomem.config import TargetScope
 from memtomem.constants import NON_SYSTEM_NAMESPACES
 from memtomem.models import InvalidScopeFilterError, ScopeFilter
+from memtomem.storage.base import parse_chunk_type_filter, parse_language_filter
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -334,6 +335,8 @@ async def run_search(
     top_k: int = 10,
     source_filter: str | None = None,
     tag_filter: str | None = None,
+    chunk_type: str | None = None,
+    language: str | None = None,
     namespace: str | None = None,
     current_namespace: str | None = None,
     as_of: str | None = None,
@@ -389,10 +392,18 @@ async def run_search(
     # the core directly and would otherwise hand the pipeline a scope no
     # surface would have accepted.
     scope = validate_scope_vocabulary(scope)
+    parsed_chunk_types = parse_chunk_type_filter(chunk_type)
+    parsed_languages = parse_language_filter(language)
 
     effective_ns = namespace or current_namespace
 
     rrf_weights = rrf_weights_from(bm25_weight, dense_weight)
+
+    extra_meta_kwargs: dict[str, Any] = {}
+    if parsed_chunk_types:
+        extra_meta_kwargs["chunk_types"] = parsed_chunk_types
+    if parsed_languages:
+        extra_meta_kwargs["languages"] = parsed_languages
 
     results, stats = await pipeline.search(
         query=query,
@@ -409,6 +420,7 @@ async def run_search(
         record=record,
         origin=origin,
         deadline_ms=deadline_ms,
+        **extra_meta_kwargs,
     )
 
     # Trust-UX hints shared across formats. The archive notice is emitted

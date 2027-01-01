@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter, ScopeFilter
 from memtomem.runtime.project_context import _resolve_project_context_from_dirs
 from memtomem.services.search_service import validate_scope_vocabulary
+from memtomem.storage.base import parse_chunk_type_filter, parse_language_filter
 from memtomem.web.deps import get_config, get_search_pipeline, get_storage
 from memtomem.web.frontmatter import leading_frontmatter_flags
 from memtomem.web.namespace_param import NAMESPACE_EXACT_DESCRIPTION, namespace_argument
@@ -32,6 +33,7 @@ async def search(
     source_filter: str | None = Query(None),
     source_exact: list[str] | None = Query(None),
     chunk_type: list[str] | None = Query(None),
+    language: list[str] | None = Query(None),
     created_from: datetime | None = Query(None),
     created_before: datetime | None = Query(None),
     tag_filter: str | None = Query(None),
@@ -68,6 +70,7 @@ async def search(
     q = (q or "").strip()
     source_exact = [value.strip() for value in (source_exact or []) if value.strip()]
     chunk_type = [value.strip() for value in (chunk_type or []) if value.strip()]
+    language = [value.strip() for value in (language or []) if value.strip()]
     for name, value in (("created_from", created_from), ("created_before", created_before)):
         if value is not None and value.utcoffset() is None:
             raise HTTPException(status_code=422, detail=f"{name} must include a timezone offset")
@@ -100,17 +103,25 @@ async def search(
         NamespaceFilter.parse(namespace_value)
         scope = validate_scope_vocabulary(scope)
         ScopeFilter.parse(scope)
+        resolved_chunk_types = list(parse_chunk_type_filter(chunk_type))
+        resolved_languages = list(parse_language_filter(language))
     except InvalidFilterSyntaxError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if not q and not (
-        tag_filter or source_filter or source_exact or chunk_type or created_from or created_before
+        tag_filter
+        or source_filter
+        or source_exact
+        or resolved_chunk_types
+        or resolved_languages
+        or created_from
+        or created_before
     ):
         raise HTTPException(
             status_code=400,
             detail=(
                 "Provide at least one of q, tag_filter, source_filter, source_exact, "
-                "chunk_type, created_from, or created_before."
+                "chunk_type, language, created_from, or created_before."
             ),
         )
 
@@ -131,13 +142,14 @@ async def search(
     # write those records through the user's browser. The UI sends the token on
     # its searches.
     recorded = request_carries_csrf_token(request)
+    extra_pipeline_kwargs = {"languages": resolved_languages} if resolved_languages else {}
     try:
         results, rstats = await pipeline.search(
             query=q,
             top_k=top_k,
             source_filter=source_filter,
             source_exact=source_exact,
-            chunk_types=chunk_type,
+            chunk_types=resolved_chunk_types,
             created_from=created_from,
             created_before=created_before,
             tag_filter=tag_filter,
@@ -147,6 +159,7 @@ async def search(
             project_context_root=project_context_root,
             origin="web",
             record=recorded,
+            **extra_pipeline_kwargs,
         )
     except Exception as exc:
         logger.error("Search failed: %s", exc, exc_info=True)

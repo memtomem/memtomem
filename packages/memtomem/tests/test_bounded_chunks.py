@@ -111,10 +111,13 @@ def test_parser_failure_still_lossless_and_bounded(bounded_config):
 @pytest.mark.parametrize("suffix", [".js", ".ts", ".tsx", ".jsx"])
 def test_js_ts_unicode_and_fallback(suffix, bounded_config):
     text = "// 주석\nclass 계산기 { 더하기(값) {\n" + "값 += 1;\n" * 60 + "return 값; } }\n"
+    from memtomem.models import ChunkType
+
     chunks = chunk_code(Path("module" + suffix), text, bounded_config)
     assert "".join(c.content for c in chunks) == text
     assert_bounded(chunks, bounded_config)
-    if any(c.metadata.chunk_type.value != "raw_text" for c in chunks):
+    symbol_types = {ChunkType.JS_FUNCTION, ChunkType.CODE_CLASS, ChunkType.CODE_FUNCTION}
+    if any(c.metadata.chunk_type in symbol_types for c in chunks):
         assert any("더하기" in c.metadata.heading_hierarchy for c in chunks)
 
 

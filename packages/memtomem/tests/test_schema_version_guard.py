@@ -371,14 +371,27 @@ def test_source_span_migration_keeps_legacy_evidence_unknown_and_fences_old_writ
             "VALUES ('old-id', 'old-body', 'hash', '/never/read.md', '2026-01-01', '2026-01-01')"
         )
         _seed_schema_version(db, "1")
-        before = db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone()
+        before_cols = [r[1] for r in db.execute("PRAGMA table_info(chunks)")]
+        before = dict(
+            zip(
+                before_cols,
+                db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone(),
+                strict=True,
+            )
+        )
         _create_tables(db)
-        after = db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone()
-        assert after[:-1] == before
-        assert after[-1] is None
+        after_cols = [r[1] for r in db.execute("PRAGMA table_info(chunks)")]
+        after_row = db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone()
+        after = dict(zip(after_cols, after_row, strict=True))
+        assert before["source_stem_cf"] is None
+        assert after["source_stem_cf"] == "read"
+        assert after["source_span_hash"] is None
+        assert {
+            k: v for k, v in after.items() if k not in {"source_span_hash", "source_stem_cf"}
+        } == {k: v for k, v in before.items() if k != "source_stem_cf"}
         assert _stored_version(db) == str(SCHEMA_VERSION)
         _create_tables(db)  # Idempotent, still no evidence manufactured.
-        assert db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone() == after
+        assert db.execute("SELECT * FROM chunks WHERE id='old-id'").fetchone() == after_row
         changes = db.total_changes
         monkeypatch.setattr(sqlite_schema, "SCHEMA_VERSION", 1)
         with pytest.raises(SchemaDowngradeError):

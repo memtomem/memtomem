@@ -18,6 +18,8 @@ import logging
 import re
 from importlib.metadata import PackageNotFoundError, version as distribution_version
 
+from memtomem.models import CODE_CHUNK_TYPES
+
 _log = logging.getLogger(__name__)
 
 # FTS5 barewords are intentionally narrow. Quote any query token containing
@@ -54,6 +56,77 @@ _QUESTION_MARKERS = frozenset(
 _WITHOUT_EDGES_RE = re.compile(r"\w(?:.*\w)?")
 
 TOKENIZERS = ("unicode61", "kiwipiepy")
+
+# The stored ``chunk_type`` values whose rows carry the subtoken tail.
+_NAME_PART_CHUNK_TYPES = frozenset(chunk_type.value for chunk_type in CODE_CHUNK_TYPES)
+
+# 2-PUA sentinel separating the primary tokenized FTS body from extracted
+# camelCase/PascalCase/ACRONYMCase subtokens. ``unicode61`` indexes U+E000 and
+# U+E001 as distinct Private Use Area token characters, placing non-matching
+# separator tokens between the primary body and every subtoken so adjacent
+# subtokens are never adjacent FTS5 phrase positions (preventing false phrase
+# matches such as ``"bar.Chunker"`` or ``"Verifier HTML"``).
+_SUBTOKEN_SENTINEL = "\n\ue000\ue001 "
+_SUBTOKEN_SEP = " \ue000 "
+
+_CAMEL_WORD_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?![A-Za-z0-9])")
+_CAMEL_PART_RE = re.compile(
+    r"[A-Z]{2,}[0-9]*s(?=[A-Z][a-z]|$)"
+    r"|[A-Z][0-9]+[a-z]+(?=[A-Z]|$)"
+    r"|[A-Z]+(?=[A-Z][a-z])"
+    r"|[A-Z]?[a-z]+(?:[0-9]+[a-z]+)*[0-9]*"
+    r"|[A-Z]+[0-9]*"
+    r"|[0-9]+"
+)
+_MID_DIGIT_LOWER_RE = re.compile(r"[0-9][a-z]{2,}|[A-Za-z][0-9][a-z][0-9]")
+_NUMERONYM_RE = re.compile(r"(?i)(?:i18n|l10n|a11y|o11y|k8s)")
+
+
+def extract_camel_subtokens(text: str) -> list[str]:
+    """Extract lowercased subtokens from camelCase, PascalCase, and ACRONYMCase words.
+
+    Pure-regex and dependency-free so startup FTS migrations can derive the exact
+    same subtoken tail without importing or invoking ``kiwipiepy``. Every mixed-case
+    alphabetic identifier of 3..96 characters and 2..14 parts (including ``Http`` /
+    ``Html`` / ``Xml`` names, coordinate names like ``xAxisYAxis`` or ``getXAndY``,
+    short-part names like ``getUserById``, and long test class names) is indexed
+    without vowel or single-letter heuristics. ``snake_case`` words are skipped
+    because ``unicode61`` and ``kiwipiepy`` split underscores natively; plural
+    acronyms (``LLMs``, ``URLs``, ``APIs``, ``PRs``) and numeronyms (``I18n``,
+    ``K8s``) stay single units; and digit-bearing tokens with 3+ numeric parts or
+    encoded digit-letter runs (hex literals, JWTs, base64 blobs) are skipped. For
+    3+ part compounds (e.g. ``HTMLHeaderParser``), up to four trailing multi-part
+    suffixes (``headerparser``) are also emitted so camelCase suffix queries match
+    via FTS5 prefix terms without altering query tokenization.
+    """
+    if not text:
+        return []
+    seen: dict[str, None] = {}
+    for m in _CAMEL_WORD_RE.finditer(text):
+        word = m.group(0)
+        if len(word) < 3 or len(word) > 96 or word.islower() or word.isupper():
+            continue
+        parts = _CAMEL_PART_RE.findall(word)
+        if len(parts) < 2 or len(parts) > 14:
+            continue
+        if not word.isalpha():
+            digit_parts = sum(1 for p in parts if any(c.isdigit() for c in p))
+            if digit_parts >= 3:
+                continue
+            if _MID_DIGIT_LOWER_RE.search(_NUMERONYM_RE.sub("", word)):
+                continue
+        lower_parts = [p.lower() for p in parts]
+        for lp in lower_parts:
+            if len(lp) >= 2 and not lp.isdigit():
+                seen[lp] = None
+        if len(lower_parts) >= 3:
+            start_idx = max(1, len(lower_parts) - 5)
+            for idx in range(start_idx, len(lower_parts) - 1):
+                suffix = "".join(lower_parts[idx:])
+                if len(suffix) >= 2 and not suffix.isdigit():
+                    seen[suffix] = None
+    return list(seen)
+
 
 # The loaded analyser, shared by every backend that tokenizes with kiwipiepy:
 # it is expensive to build and holds no per-database state.
@@ -172,6 +245,7 @@ def tokenize_for_fts(
     use_or: bool = False,
     tokenizer: str = "unicode61",
     split_han_kana: bool = True,
+    camel_subtokens: bool = False,
 ) -> str:
     """Tokenize *text* for FTS5 insertion or query.
 
@@ -193,24 +267,52 @@ def tokenize_for_fts(
 
     *split_han_kana* is False for a table whose rows are not written by this
     function (``hybrid_store``).
+
+    *camel_subtokens* appends the parts of ``camelCase`` names for insertion.
+    The writers of ``chunks_fts`` pass it for code chunks only
+    (:func:`indexes_name_parts`). The parts are terms of their own, and in
+    prose they are the halves of ordinary words such as ``PostgreSQL`` and
+    ``ConfigMap``: with a tail on every chunk, 132 of the 240 queries of the
+    hybrid retrieval benchmark returned other results, and the Korean track
+    fell below a floor (``genre_hit@1`` 0.70 to 0.60).
     """
     if not text:
         return text
 
     validate_tokenizer(tokenizer)
+    clean = (
+        text.replace("\ue000", " ").replace("\ue001", " ")
+        if ("\ue000" in text or "\ue001" in text)
+        else text
+    )
     if tokenizer == "kiwipiepy" and _get_kiwi() is not None:
-        tokens = _kiwi_tokenize(text)
+        tokens = _kiwi_tokenize(clean)
         if for_query:
             parts = [_format_query_token(t) for t in tokens]
             joiner = " OR " if use_or else " "
             return joiner.join(parts)
-        return " ".join(tokens)
+        base = " ".join(tokens)
+    else:
+        # unicode61: near pass-through for insertion, prefix-wildcard for query
+        split = split_han_kana and tokenizer == "unicode61"
+        if for_query:
+            return _apply_prefix_wildcard(clean, use_or=use_or, split_han_kana=split)
+        base = _index_han_kana(clean) if split else clean
 
-    # unicode61: near pass-through for insertion, prefix-wildcard for query
-    split = split_han_kana and tokenizer == "unicode61"
-    if for_query:
-        return _apply_prefix_wildcard(text, use_or=use_or, split_han_kana=split)
-    return _index_han_kana(text) if split else text
+    subtokens = extract_camel_subtokens(clean) if camel_subtokens else []
+    if not subtokens:
+        return base
+    return f"{base}{_SUBTOKEN_SENTINEL}{_SUBTOKEN_SEP.join(subtokens)}"
+
+
+def indexes_name_parts(chunk_type: object) -> bool:
+    """Whether a chunk of *chunk_type* gets the parts of its ``camelCase`` names indexed.
+
+    *chunk_type* is a ``ChunkType`` or its stored value. One rule for every
+    writer of ``chunks_fts.content``, so a row reads the same whether it was
+    upserted, rebuilt or rewritten by the one-time pass.
+    """
+    return getattr(chunk_type, "value", chunk_type) in _NAME_PART_CHUNK_TYPES
 
 
 def holds_han_kana(text: str) -> bool:

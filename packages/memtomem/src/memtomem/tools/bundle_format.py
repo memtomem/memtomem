@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -23,6 +24,7 @@ BUNDLE_VERSION = "4"
 MAX_BUNDLE_BYTES = 100 * 1024 * 1024
 SCOPES = {"user", "project_local", "project_shared"}
 INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
+_OPEN_CODE_FENCE_RE = re.compile(r"^(`{3,}|~{3,})([a-z0-9_+#.-]*)$")
 
 
 class BundleValidationError(ValueError):
@@ -202,6 +204,13 @@ def validate_records(records: list, relations: list, version: str) -> None:
                 raise invalid(where, key)
         if "source_read_only" in record and type(record["source_read_only"]) is not bool:
             raise invalid(where, "source_read_only")
+        if "open_code_fence" in record:
+            _string(record["open_code_fence"], where, "open_code_fence")
+            if (
+                record["open_code_fence"]
+                and _OPEN_CODE_FENCE_RE.fullmatch(record["open_code_fence"]) is None
+            ):
+                raise invalid(where, "open_code_fence")
         for key in ("created_at", "updated_at"):
             if key in record:
                 timestamp(record[key], where, key)

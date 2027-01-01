@@ -405,9 +405,15 @@ def _move(db: sqlite3.Connection, old: str, new: str) -> None:
         "WHERE rowid IN (SELECT rowid FROM chunks WHERE source_file=?)",
         (sqlite_helpers.fts_source_text(new), old),
     )
+    cols = {row[1] for row in db.execute("PRAGMA table_info(chunks)").fetchall()}
     changed += db.execute(
         "UPDATE chunks SET source_file=? WHERE source_file=?", (new, old)
     ).rowcount
+    if "source_stem_cf" in cols:
+        db.execute(
+            "UPDATE chunks SET source_stem_cf=? WHERE source_file=?",
+            (sqlite_helpers.cited_source_stem_key(new), new),
+        )
     for table in _KEYED_TABLES:
         changed += db.execute(
             f"UPDATE {table} SET source_file=? WHERE source_file=?",  # nosec B608

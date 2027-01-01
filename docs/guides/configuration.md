@@ -1151,6 +1151,7 @@ is no in-place retarget.
 | `MEMTOMEM_INDEXING__CHUNK_CONTEXT_TOKENS` | `512` | Separate heading/description budget |
 | `MEMTOMEM_INDEXING__CHUNK_MODEL_TOKENS` | `8192` | Composed retrieval input ceiling, including special tokens |
 | `MEMTOMEM_INDEXING__ENRICH_CHUNK_CONTEXT` | `false` | Optional cached LLM descriptions; requires hard-budget mode |
+| `MEMTOMEM_INDEXING__ENRICH_MARKDOWN_CODE_FENCES` | `false` | Opt-in Markdown code-fence enrichment: records the section's `# H1 > ## H2` breadcrumb plus normalized fence languages (`py` → `python`), declared `Symbols:`, and referenced compound `Identifiers:` in `retrieval_context` (re-index with `mm index` after toggling) |
 | `MEMTOMEM_INDEXING__MIN_CHUNK_TOKENS` | `128` | Merge threshold for short chunks |
 | `MEMTOMEM_INDEXING__CHUNK_OVERLAP_TOKENS` | `0` | Token overlap between adjacent chunks |
 | `MEMTOMEM_INDEXING__STRUCTURED_CHUNK_MODE` | `original` | JSON/YAML/TOML chunking: `original` or `recursive` |
@@ -1742,6 +1743,8 @@ The composite score (0–1) maps to a boost of `[1.0, max_boost]`. Runs as Stage
 | `MEMTOMEM_ENTITY_BOOST__MAX_BOOST` | `1.5` | Maximum score multiplier (must be ≥ 1.0) |
 | `MEMTOMEM_ENTITY_BOOST__QUERY_ENTITY_TYPES` | `["technology", "person", "date"]` | Entity types extracted from the query |
 | `MEMTOMEM_ENTITY_BOOST__MIN_CONFIDENCE` | `0.0` | Ignore stored entities below this confidence (0.0–1.0) |
+| `MEMTOMEM_ENTITY_BOOST__SYMBOL_BOOST_ENABLED` | `false` | Opt-in Stage-7b code-symbol boost for code chunks and fenced-code Markdown sections matching code symbols in the query (works independently of `chunk_entities`) |
+| `MEMTOMEM_ENTITY_BOOST__SYMBOL_MAX_BOOST` | `1.35` | Maximum score multiplier for the code-symbol boost (must be ≥ 1.0; declared symbols receive full weight, in-code/fence references receive half weight, and plain prose is untouched) |
 
 Entities are extracted from the **query** (regex only — never the LLM, which would
 add latency to every search) and matched against the entities stored for each
@@ -1803,6 +1806,7 @@ PascalCase technology guesses (0.5) while keeping known-term matches (0.9).
 |----------|---------|-------------|
 | `MEMTOMEM_DECAY__ENABLED` | `false` | Enable time-based score decay |
 | `MEMTOMEM_DECAY__HALF_LIFE_DAYS` | `30.0` | Days until decay factor = 0.5 |
+| `MEMTOMEM_DECAY__EXEMPT_CODE_CHUNKS` | `false` | When `true`, code chunks keep decay factor `1.0` so stable source symbols do not age out alongside prose notes |
 
 ## MMR (Maximal Marginal Relevance)
 
