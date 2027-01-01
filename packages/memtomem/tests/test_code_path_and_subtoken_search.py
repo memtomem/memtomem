@@ -4795,18 +4795,15 @@ class TestTokenizerIndependentResumableSubtokenMigration:
             lower_l90 = _make_chunk(
                 "/virtual/r/my plan.md", "# Lower line 90\n", start_line=88, end_line=92
             )
-            await backend.upsert_chunks(
-                [
-                    bare_l1,
-                    bare_l10,
-                    bare_l90,
-                    upper_l1,
-                    upper_l90,
-                    lower_l1,
-                    lower_l10_decoy,
-                    lower_l90,
-                ]
-            )
+            # One call per file, as the indexer does: on Windows the two
+            # spellings are equal ``Path`` keys, and one call would store both
+            # files under the first spelling.
+            for of_one_file in (
+                [bare_l1, bare_l10, bare_l90],
+                [upper_l1, upper_l90],
+                [lower_l1, lower_l10_decoy, lower_l90],
+            ):
+                await backend.upsert_chunks(of_one_file)
 
             # Major 3 E2E: "My plan.md:10 MY plan.md:90" must NEVER promote
             # lower_l10_decoy (from lowercase "/virtual/r/my plan.md") via the
@@ -4821,7 +4818,7 @@ class TestTokenizerIndependentResumableSubtokenMigration:
             # bare "/virtual/r/plan.md" line 90, never "/virtual/r/My plan.md".
             hits_url = await backend.bm25_search("https://example.org/?q=My plan.md:90", top_k=3)
             assert hits_url[0].chunk.id == bare_l90.id
-            assert all(str(h.chunk.metadata.source_file) == "/virtual/r/plan.md" for h in hits_url)
+            assert {h.chunk.metadata.source_file.name for h in hits_url} == {"plan.md"}
 
             # Add upper_l10 with start_line=10 (> lower_l10_decoy's start_line=8 so
             # SQLite ORDER BY start_line would pick lower_l10_decoy if merged):
