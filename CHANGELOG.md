@@ -53,6 +53,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Code-aware `chunk_type` and `language` filters across `mem_search`, `mem_ask`, `mm search`, and `GET /api/search`, plus line coordinates in search results.**
   `chunk_type` accepts `ChunkType` values and aliases (`code`, `doc`, `prose`, `class`, `function`); `language` accepts language names, code extensions (`.py`, `.ts`, `.h` → `c,cpp`), or `code` (rejecting unknown values with an error / HTTP 422). Compact and verbose search headers now append `(Lstart-end)` / `| Lstart-end` when line coordinates are present, and structured search/recall payloads include `chunk_type` and `language` on code chunks while keeping the existing minimal key set on prose chunks. On stores larger than `VEC_MAX_KNN_K` (4,096), `dense_search` uses an indexed `chunks` probe and `CROSS JOIN chunks_vec` rowid lookups when an indexed metadata SQL filter matches at most 1,024 visible rows and adaptive KNN under-fills `top_k`. Python, JS/TS, and tree-sitter code chunkers now index top-level imports/statements and standalone comments as `CODE_BLOCK`, classify JS/TS classes/interfaces/enums/namespaces as `CODE_CLASS`, attach leading doc comments/attributes/decorators to JS/TS and tree-sitter symbols, subdivide oversized classes within `max_chunk_tokens`, and protect code chunks from heterogeneous cross-type merges on the default chunker path (when `hard_max_chunk_tokens > 0` is enabled, bounded code packing continues to fold short spans across symbol boundaries into `code_block`, so use `chunk_type="code"` to match packed multi-symbol spans). Existing stores should run `mm index` to populate the new `CODE_CLASS` / `CODE_BLOCK` classifications and newly indexed top-level statements and standalone comments (`mm index` refreshes `chunk_type` and `language` in place without re-embedding unchanged chunks, and `mm memory doctor` flags files whose stored `chunk_type` or `language` drifted).
 
+### Fixed
+
+- **A reload of `mm web` that failed once no longer keeps the next one from updating the reranker
+  (#4624).** When the file watcher update failed during a reload, the next reload compared the new
+  config with itself and left a reranker that `config.json` had turned off or replaced running
+  until a restart; with Cohere, queries and candidate text kept going there.
+  `embedding.onnx_batch_size` had the same problem. The next reload that succeeds now publishes
+  the batch size and compares the reranker with the one in use: it turns that one off when the
+  config says so, and otherwise builds and loads the configured one. A reranker that sends text
+  to a remote provider is turned off before that replacement is built and loaded, so searches run
+  without reranking during the load and when it fails; before, they kept the remote one. A local
+  reranker stays in use until its replacement is loaded, and after a failed load, as before.
+
 ## [0.8.1] — 2027-01-01
 
 ### Upgrading
