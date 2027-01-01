@@ -548,6 +548,34 @@ def pytest_fixture_setup(fixturedef, request):
 
 
 @pytest.fixture(autouse=True)
+def _local_model_available(
+    _real_home_write_guard: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``mm init`` / ``mm setup`` find the local model usable, without asking.
+
+    The real check downloads the model or asks the model host for it, so an
+    init test would depend on the network. A subprocess still runs it.
+    """
+    monkeypatch.setattr("memtomem.cli._model_check.local_model_problem", lambda *_a, **_k: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_agent_cli(_real_home_write_guard: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Connecting an agent never runs the ``claude`` or ``codex`` on this machine.
+
+    Their plugin commands clone a repository and edit the agent's settings.
+    """
+    from memtomem.cli import _agent_connect
+
+    monkeypatch.setattr(
+        _agent_connect,
+        "_run",
+        lambda argv, **_k: _agent_connect._Ran(False, f"{argv[0]} is not run in tests"),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _fresh_remote_inference_announcements():
     """Each test starts with no remote endpoint announced yet.
 

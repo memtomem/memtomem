@@ -108,6 +108,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 - **Code-aware `chunk_type` and `language` filters across `mem_search`, `mem_ask`, `mm search`, and `GET /api/search`, plus line coordinates in search results.**
   `chunk_type` accepts `ChunkType` values and aliases (`code`, `doc`, `prose`, `class`, `function`); `language` accepts language names, code extensions (`.py`, `.ts`, `.h` → `c,cpp`), or `code` (rejecting unknown values with an error / HTTP 422). Compact and verbose search headers now append `(Lstart-end)` / `| Lstart-end` when line coordinates are present, and structured search/recall payloads include `chunk_type` and `language` on code chunks while keeping the existing minimal key set on prose chunks. On stores larger than `VEC_MAX_KNN_K` (4,096), `dense_search` uses an indexed `chunks` probe and `CROSS JOIN chunks_vec` rowid lookups when an indexed metadata SQL filter matches at most 1,024 visible rows and adaptive KNN under-fills `top_k`. Python, JS/TS, and tree-sitter code chunkers now index top-level imports/statements and standalone comments as `CODE_BLOCK`, classify JS/TS classes/interfaces/enums/namespaces as `CODE_CLASS`, attach leading doc comments/attributes/decorators to JS/TS and tree-sitter symbols, subdivide oversized classes within `max_chunk_tokens`, and protect code chunks from heterogeneous cross-type merges on the default chunker path (when `hard_max_chunk_tokens > 0` is enabled, bounded code packing continues to fold short spans across symbol boundaries into `code_block`, so use `chunk_type="code"` to match packed multi-symbol spans). Existing stores should run `mm index` to populate the new `CODE_CLASS` / `CODE_BLOCK` classifications and newly indexed top-level statements and standalone comments (`mm index` refreshes `chunk_type` and `language` in place without re-embedding unchanged chunks, and `mm memory doctor` flags files whose stored `chunk_type` or `language` drifted).
 
+- **One command installs memtomem and sets it up.** `install.sh` (macOS and Linux) and
+  `install.ps1` (Windows) install uv if it is missing, from a pinned release checked against its
+  SHA-256, then `memtomem[all]`, and run `mm setup`. They ask nothing, need no administrator
+  rights, use `HTTPS_PROXY`, run nothing when their own download is cut off, and can be run again.
+  Alpine and other musl-based systems are refused before anything is installed, because
+  `sqlite-vec` has no build for them. The PowerShell script has not been run on Windows yet.
+
+- **`mm setup` goes from an installed package to a memory an agent can find, without questions.** It
+  creates the store with the wizard's defaults, indexes the Claude Code and Codex memory files
+  `mm init` offers (or writes one first note), connects the coding agents it finds, and ends with a
+  real search; it exits 1 when that finds nothing. It prints one line per agent for Claude Code,
+  Codex CLI, Cursor, Antigravity CLI, OpenCode, Kimi Code, Hermes Agent and OpenClaw. An existing
+  store keeps its settings, and an agent that already has memtomem is left alone, so it can be run
+  again. `mm setup --undo` removes the `memtomem` entry it added to an agent's settings file, unless
+  that entry was changed since, and prints the command to run for each agent it connected through
+  that agent's own CLI. Memories and settings are kept.
+  When the semantic search model cannot be downloaded, it sets up keyword search and prints the
+  commands that turn semantic search on later.
 - **`mem_do(action="surface")` gives a client's hook one note that fits, or nothing.** On a prompt,
   that is a memory or a commit message that shares enough rare words with it, and a name from the
   code if the prompt has one. Before an edit, it is the reason that a commit gave for the lines the
@@ -224,6 +242,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **The default connection of `mm init` is the Claude Code plugin.** With `claude` on `PATH`,
+  Enter registered a server by hand, which `mm doctor --claude-mcp` then reported as a duplicate
+  risk beside the plugin the README installs. The wizard now offers the plugin as choice 5 and
+  selects it by default, and `--mcp plugin` does the same in scripts. If the plugin cannot be
+  installed, its own launch command is registered instead, which the check accepts. Choices 1 to 4
+  and `--mcp claude` work as before.
+
+- **Accepting the defaults of `mm init` now leaves something to find.** The wizard asked whether to
+  index the notes it found with No as the default, and asked nothing on a machine without notes, so
+  pressing Enter ended in an empty store. The prompt now defaults to Yes, for large folders too, with
+  the size, a progress bar and Ctrl-C to stop. With nothing to index, the wizard offers to write a
+  first note, `memtomem-installed.md`, saying when memtomem was installed. `--non-interactive` still
+  indexes nothing.
+
 - **Running `mm init` again keeps the ONNX model you already configured.** The English
   and Korean-optimized presets, and `--provider onnx` without `--model`, wrote their own model over
   the configured one, for example `multilingual-e5-small` over `bge-m3`. The store then held vectors of the old model, and the
@@ -329,6 +361,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   the current categories, as for any unknown one. The `ingest` action is unchanged.
 
 ### Fixed
+
+- **`mm init` sets up keyword search when the semantic search model cannot be downloaded.** Behind
+  a proxy that refuses the model host, or offline, the recommended preset printed `Setup complete!`
+  and every later `mm add` and `mm search` failed with `403 Forbidden`, keyword search included. The
+  wizard now downloads and loads the model before it saves the config, and Ctrl-C skips the download;
+  `--non-interactive` asks the model host for it without downloading. When the model is not
+  available, setup says why, saves keyword search instead, and prints the commands that turn
+  semantic search on later. For a store that already holds vectors, init stops before it saves
+  anything.
+
+- **`mm index` reports a file it cannot read.** It printed `Indexed 1 file(s)` and exited 0; it now
+  names the file and exits 1, and `mem_index` reports it too. `mm index --debounce-window` and
+  `mm index --flush` now exit 1 when they try such a file, which stays queued. The fifth failed
+  attempt drops it from the queue and says so.
+
+- **`mm index <file>` and `mem_index` say so when a file's type is not indexed.** Naming a file
+  of a type no chunker takes, such as `notes.jsonl`, printed `Indexed 1 file(s): 0 new` and
+  exited 0, although nothing in it could be found. It now prints `Not indexed`, with the setting
+  that opts the extension in, and exits 1; `mem_index` returns an error. A directory still skips
+  such files, and a debounced index reports them as skipped.
 
 - **`mm web` searches with the settings of a `config.json` edited outside it (#4622).** The server
   read a new `search`, `decay` or `mmr` value and showed it in Settings, but searches kept the old
@@ -887,6 +939,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   fixed pillow is released.
 
 ### Documentation
+
+- **The README gives the measured install size.** `memtomem[all]` takes about 440 MB on macOS and
+  515 MB on Linux (0.8.0, arm64, without the model), not 340 MB, and memtomem without extras about
+  70 MB, not 50 MB.
 
 - **The READMEs now walk through a first handoff, and the Korean one has the install commands.**
   The install section ended by telling a new user to run `brief`, which finds nothing in a new

@@ -181,7 +181,7 @@ class TestIndexStreamConversion:
         assert f"ERROR: {permanent}" in out
         assert f"ERROR (retryable): {retryable}" in out
         assert out.count(retryable) == 1
-        assert "re-run the same `mm index` command once the chunk store is reachable" in out
+        assert "re-run the same `mm index` command once the cause is gone" in out
 
 
 class TestDebounceIndexClassification:
@@ -290,13 +290,12 @@ class TestDebounceIndexClassification:
 
         out = capsys.readouterr().out
         assert "ERROR (retryable): /tmp/pending.md" in out
-        assert "queued entries will drain later" in out
+        assert "These stay queued" in out
         assert "Dropped (permanent): 1" in out
         assert "fix the cause, then: mm index /tmp/broken.md" in out
         assert "Dropped after 5 retryable attempts: 1" in out
         exhausted_line = next(line for line in out.splitlines() if "/tmp/exhausted.md" in line)
-        assert "once the chunk store is reachable" in exhausted_line
-        assert "fix the cause" not in exhausted_line
+        assert "fix the cause, then: mm index /tmp/exhausted.md" in exhausted_line
 
     def test_json_output_keeps_legacy_arrays_and_adds_retryable_subsets(
         self, capsys: pytest.CaptureFixture[str]

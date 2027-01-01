@@ -1526,12 +1526,19 @@ Limits to know:
 - **One list of handoffs.** All worktrees that share a project share its
   handoffs. Resume asks before it acts on one saved in another checkout.
 
-### Provider memory folders (opt-in via `mm init`)
+### Provider memory folders
 
-memtomem can index AI tool memory folders alongside `~/.memtomem/memories`,
-but only when you explicitly opt in during `mm init`. The wizard's
-"Provider memory folders" step lists the folders found on your machine.
-Choose which categories to include.
+memtomem can index AI tool memory folders alongside your notes directory. Which
+command and preset you run decides whether it does:
+
+- `mm setup` includes every category it finds, with either preset.
+- `mm init` with the English or Korean preset includes every category it finds.
+- `mm init --preset minimal` includes none, unless you name one with
+  `--include-provider <category>`.
+- `mm init --advanced` lists the folders it finds and asks about each category.
+
+To leave them out, run `mm init --preset minimal` or `mm init --advanced` instead
+of `mm setup`.
 
 | Category | Source | Scope |
 |----------|--------|-------|
