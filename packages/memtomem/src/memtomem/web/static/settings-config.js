@@ -601,20 +601,19 @@ function _syncConfigToUI() {
 
 // The Reranker card's note that the configured reranker is not the one in use.
 // Fills the host that loadConfig puts in the card, and touches no form field,
-// so it can follow a refetch while the user edits.
+// so it can follow a refetch while the user edits. The host is a live region:
+// it stays in the page while empty, and its text is set only when it changes.
 function _syncRerankLiveNote() {
   const el = qs('config-rerank-live-note');
   if (!el) return;
   const live = STATE.serverConfig?.config_rerank_live;
-  if (!live || live.matches_config) {
-    el.textContent = '';
-    hide(el);
-    return;
+  let text = '';
+  if (live && !live.matches_config) {
+    text = live.active
+      ? t('settings.config.rerank_live_previous', { provider: live.provider, model: live.model })
+      : t('settings.config.rerank_live_off');
   }
-  el.textContent = live.active
-    ? t('settings.config.rerank_live_previous', { provider: live.provider, model: live.model })
-    : t('settings.config.rerank_live_off');
-  show(el);
+  if (el.textContent !== text) el.textContent = text;
 }
 
 async function loadConfig() {
@@ -629,12 +628,11 @@ async function loadConfig() {
     // ``config.json`` override (defaults + env + fragments), powering the per-
     // field ↺ button below. Missing it is non-fatal — reset buttons simply
     // stay disabled.
-    const [live, defaults] = await Promise.all([
-      api('GET', '/api/config'),
-      api('GET', '/api/config/defaults').catch(() => null),
-    ]);
-    STATE.serverConfig = live;
-    STATE.serverDefaults = defaults;
+    // The live config is published as soon as it arrives: a refetch can end
+    // while the defaults are still on their way, and its answer is the newer one.
+    const defaults = api('GET', '/api/config/defaults').catch(() => null);
+    STATE.serverConfig = await api('GET', '/api/config');
+    STATE.serverDefaults = await defaults;
     contentEl.innerHTML = '';
     _renderReloadBanner(STATE.serverConfig);
 
@@ -675,7 +673,6 @@ async function loadConfig() {
         note.id = 'config-rerank-live-note';
         note.className = 'config-live-note';
         note.setAttribute('role', 'status');
-        note.hidden = true;
         card.appendChild(note);
       }
 
@@ -767,7 +764,6 @@ async function loadConfig() {
     });
 
     const sections = Array.from(contentEl.querySelectorAll('.config-card[data-section]'), (card) => card.dataset.section);
-    _syncRerankLiveNote();
     _syncSearchConfig();
     _lastConfigGuideSection = null;
     _renderConfigSectionSwitcher(sections);
@@ -787,6 +783,9 @@ async function loadConfig() {
 
     hide(loadingEl);
     show(contentEl);
+    // Filled once the card is on screen: a live region that arrives with its
+    // text already set is often not announced.
+    setTimeout(_syncRerankLiveNote, 0);
   } catch (err) {
     loadingEl.innerHTML = emptyState('⚙', t('settings.config.load_failed', { error: err.message }));
   }

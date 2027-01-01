@@ -2092,12 +2092,11 @@ button.sources-group-more-btn { width: calc(100% - 16px); margin: 4px 8px 6px; f
 .toast-action:hover { background: rgba(var(--accent-rgb), 0.12); }
 
 /* Config tab → Sources tab breadcrumb (Indexing card footer) */
-.config-live-note {
-  margin: 8px 16px; padding: 10px 14px; border-radius: var(--radius);
+.config-live-note:not(:empty) {
+  margin: 8px 0; padding: 10px 14px; border-radius: var(--radius);
   font-size: var(--text-sm); line-height: 1.5;
   background: var(--warning-bg); color: var(--text);
 }
-.config-live-note[hidden] { display: none; }
 .config-breadcrumb {
   padding: 10px 16px;
   font-size: var(--text-sm);

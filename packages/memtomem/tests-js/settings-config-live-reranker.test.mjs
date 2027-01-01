@@ -50,26 +50,35 @@ async function openSettings(live, { enabled = true, booted = MATCH } = {}) {
   responses['/api/config'] = payload(live, enabled);
   await window.loadConfig();
   await flush();
-  return { window, document: window.document, responses };
+  const { document } = window;
+  document.querySelector('.config-section-chip[data-section="rerank"]').click();
+  return { window, document, responses };
 }
 
 const notes = (document) => document.querySelectorAll('[data-section="rerank"] .config-live-note');
 const note = (document) => {
   const all = notes(document);
   expect(all.length).toBe(1);
+  // Neither it, its card nor the panel is hidden: an empty note is a live region in place.
+  for (const el of [all[0], all[0].closest('.config-card'), document.getElementById('config-content')]) {
+    expect(el.hidden).toBe(false);
+  }
   return all[0];
 };
 const status = (document) => document.getElementById('search-config-info').textContent;
 
 function stubPatch(window, body) {
   const original = window.fetch;
+  const sent = [];
   window.fetch = async (input, init = {}) => {
     const url = typeof input === 'string' ? input : input?.url;
     if (url?.startsWith('/api/config') && init.method === 'PATCH') {
+      sent.push(JSON.parse(init.body));
       return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
     }
     return original(input, init);
   };
+  return sent;
 }
 
 function edit(window, key, value) {
@@ -83,14 +92,12 @@ function edit(window, key, value) {
 describe('the note in the Reranker card', () => {
   it('says that reranking is off', async () => {
     const { document } = await openSettings(OFF);
-    expect(note(document).hidden).toBe(false);
     expect(note(document).textContent).toContain(OFF_TEXT);
     expect(note(document).getAttribute('role')).toBe('status');
   });
 
   it('names the previous reranker while that one is in use', async () => {
     const { document } = await openSettings(PREVIOUS);
-    expect(note(document).hidden).toBe(false);
     expect(note(document).textContent).toBe(PREVIOUS_TEXT);
   });
 
@@ -98,9 +105,8 @@ describe('the note in the Reranker card', () => {
     ['matches', MATCH],
     ['is null', null],
     ['is absent', undefined],
-  ])('is hidden when the report %s', async (_name, live) => {
+  ])('is empty when the report %s', async (_name, live) => {
     const { document } = await openSettings(live);
-    expect(note(document).hidden).toBe(true);
     expect(note(document).textContent).toBe('');
   });
 
@@ -121,9 +127,46 @@ describe('the note in the Reranker card', () => {
 
     responses['/api/config'] = payload(MATCH);
     await window.fetchServerConfig();
-    expect(note(document).hidden).toBe(true);
+    expect(note(document).textContent).toBe('');
     expect(input.isConnected).toBe(true);
     expect(input.value).toBe('77');
+  });
+
+  it('is not written again when nothing changed', async () => {
+    const { window, document } = await openSettings(OFF);
+    const text = note(document).firstChild;
+    await window.fetchServerConfig();
+    expect(note(document).firstChild).toBe(text);
+  });
+
+  it('arrives after its card is on screen', async () => {
+    const { window, document } = await openSettings(OFF);
+    await window.loadConfig();
+    expect(document.getElementById('config-content').hidden).toBe(false);
+    expect(note(document).textContent).toBe('');
+    await flush();
+    expect(note(document).textContent).toContain(OFF_TEXT);
+  });
+
+  it('keeps a newer answer that came while the defaults were loading', async () => {
+    const { window, document, responses } = await openSettings(MATCH);
+    const original = window.fetch;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    window.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url;
+      if (url?.startsWith('/api/config/defaults')) await gate;
+      return original(input, init);
+    };
+    const opening = window.loadConfig();
+    await flush();
+    responses['/api/config'] = payload(OFF);
+    await window.fetchServerConfig();
+    release();
+    await opening;
+    await flush();
+    expect(note(document).textContent).toContain(OFF_TEXT);
+    expect(status(document)).not.toContain('Reranking on');
   });
 
   it('goes after a save that brings the two in line', async () => {
@@ -137,16 +180,19 @@ describe('the note in the Reranker card', () => {
     responses['/api/config'] = payload(MATCH);
     document.querySelector('.config-save-btn[data-section="rerank"]').click();
     await flush();
-    expect(note(document).hidden).toBe(true);
+    expect(note(document).textContent).toBe('');
   });
 
   it('stays, with the edit, after a save that was rejected', async () => {
     const { window, document } = await openSettings(PREVIOUS);
-    stubPatch(window, { applied: [], rejected: ['rerank.enabled: boom'], fts_rebuild: null });
+    const sent = stubPatch(window, { applied: [], rejected: ['rerank.enabled: boom'], fts_rebuild: null });
     const input = edit(window, 'max_pool', '77');
     document.querySelector('.config-save-btn[data-section="rerank"]').click();
     await flush();
+    expect(sent).toEqual([{ rerank: { max_pool: 77 } }]);
+    expect(document.querySelector('#toast-container .toast-error')).not.toBe(null);
     expect(note(document).textContent).toBe(PREVIOUS_TEXT);
+    expect(input.isConnected).toBe(true);
     expect(input.value).toBe('77');
   });
 
