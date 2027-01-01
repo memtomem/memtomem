@@ -5,6 +5,8 @@ Only the file watcher and the reranker factory are stubbed: the factory
 returns rerankers that count their calls, loads and closes, and it records
 whether a reranker was in use at the moment it was called.
 
+The last part covers what ``GET /api/config`` reports about the reranker in use.
+
 ``GET /api/config`` catches what a reload raises, so a test that needs to know
 how a reload ended awaits ``reload_if_stale`` itself.
 
@@ -940,3 +942,151 @@ def test_a_log_line_escapes_the_names_from_the_config() -> None:
 )
 def test_only_known_local_providers_count_as_local(provider: str, local: bool) -> None:
     assert rerank_provider_is_local(provider) is local
+
+
+# -- what GET /api/config says about the reranker in use (#4642) ---------------
+
+OFF_LIVE = {"active": False, "provider": None, "model": None}
+LOCAL_LIVE = {"active": True, "provider": "fastembed", "model": "local-1"}
+REMOTE_LIVE = {"active": True, "provider": "cohere", "model": "remote-1"}
+
+
+def _client(app) -> httpx.AsyncClient:
+    transport = httpx.ASGITransport(app=app)
+    return httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1")
+
+
+async def _get_config(app) -> dict[str, Any]:
+    async with _client(app) as client:
+        response = await client.get("/api/config")
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize(("previous", "live"), [(COHERE, OFF_LIVE), (LOCAL, LOCAL_LIVE)])
+async def test_the_config_response_reports_a_failed_load(
+    server: _Server, previous: dict[str, object], live: dict[str, object]
+) -> None:
+    server.write(rerank=previous)
+    server.factory.loads["local-2"] = _refuse
+    async with _serving(server) as app:
+        server.write(rerank={**LOCAL, "model": "local-2"})
+        data = await _get_config(app)
+
+        assert (data["rerank"]["enabled"], data["rerank"]["model"]) == (True, "local-2")
+        assert data["config_rerank_live"] == {"matches_config": False, **live}
+
+
+async def test_the_config_response_follows_a_load(server: _Server) -> None:
+    server.write(rerank=COHERE)
+    load = server.blocked_load("local-1")
+    async with _serving(server) as app:
+        server.write(rerank=LOCAL)
+        first = server.spawn(_get_config(app))
+        await load.wait_started()
+
+        during = await asyncio.wait_for(_get_config(app), WAIT_S / 2)
+        assert during["rerank"]["provider"] == "fastembed"
+        assert during["config_rerank_live"] == {"matches_config": False, **OFF_LIVE}
+
+        await load.finish()
+        assert (await first)["config_rerank_live"] == {"matches_config": True, **LOCAL_LIVE}
+        assert (await _get_config(app))["config_rerank_live"] == {
+            "matches_config": True,
+            **LOCAL_LIVE,
+        }
+
+
+@pytest.mark.parametrize(("rerank", "live"), [(COHERE, REMOTE_LIVE), ({**COHERE, **OFF}, OFF_LIVE)])
+async def test_the_config_response_reports_a_match(
+    server: _Server, rerank: dict[str, object], live: dict[str, object]
+) -> None:
+    server.write(rerank=rerank)
+    async with _serving(server) as app:
+        data = await _get_config(app)
+        assert data["config_rerank_live"] == {"matches_config": True, **live}
+
+
+async def test_the_config_response_reports_another_key_without_the_keys(server: _Server) -> None:
+    old, new = "old-key-sentinel", "new-key-sentinel"
+    server.write(rerank={**LOCAL, "api_key": old})
+    async with _serving(server) as app:
+        assert app.state.search_pipeline.live_rerank_config.api_key == old
+        server.factory.loads["local-1"] = _refuse
+        server.write(rerank={**LOCAL, "api_key": new})
+        data = await _get_config(app)
+
+        assert app.state.config.rerank.api_key == new
+        assert data["config_rerank_live"] == {"matches_config": False, **LOCAL_LIVE}
+        assert old not in json.dumps(data) and new not in json.dumps(data)
+
+
+async def test_the_config_response_reports_a_reranker_that_should_be_off(server: _Server) -> None:
+    server.write(rerank=COHERE)
+    async with _serving(server) as app:
+        server.fail_watcher_once()
+        server.write(rerank={**COHERE, **OFF})
+        data = await _get_config(app)
+        assert data["rerank"]["enabled"] is False
+        assert data["config_rerank_live"] == {"matches_config": False, **REMOTE_LIVE}
+
+        data = await _get_config(app)
+        assert data["config_rerank_live"] == {"matches_config": True, **OFF_LIVE}
+
+
+@pytest.mark.parametrize("persist", ["true", "false"])
+async def test_the_config_response_follows_a_save(server: _Server, persist: str) -> None:
+    server.write(rerank=COHERE)
+    async with _serving(server) as app:
+        async with _client(app) as client:
+            response = await client.patch(
+                f"/api/config?persist={persist}", json={"rerank": {"enabled": False}}
+            )
+        assert [change["field"] for change in response.json()["applied"]] == ["rerank.enabled"]
+
+        data = await _get_config(app)
+        assert data["rerank"]["enabled"] is False
+        assert data["config_rerank_live"] == {"matches_config": True, **OFF_LIVE}
+
+
+async def test_a_config_kept_after_a_broken_edit_is_what_the_report_compares(
+    server: _Server,
+) -> None:
+    server.write(rerank=LOCAL)
+    async with _serving(server) as app:
+        server.write(rerank={**LOCAL, **OFF})
+        stat = server.path.stat()
+        server.path.write_text("{", encoding="utf-8")
+        os.utime(server.path, ns=(stat.st_mtime_ns, stat.st_mtime_ns))
+        data = await _get_config(app)
+
+        assert data["config_reload_error"] is not None
+        assert data["rerank"]["enabled"] is True
+        assert data["config_rerank_live"] == {"matches_config": True, **LOCAL_LIVE}
+
+
+async def test_a_superseded_load_reports_the_newest_config(server: _Server) -> None:
+    server.write(rerank=COHERE)
+    load = server.blocked_load("local-1")
+    async with _serving(server) as app:
+        server.write(rerank=LOCAL)
+        first = server.spawn(_get_config(app))
+        await load.wait_started()
+        server.write(rerank={**LOCAL, "model": "local-2"})
+        newest = {"matches_config": True, **LOCAL_LIVE, "model": "local-2"}
+        second = await asyncio.wait_for(_get_config(app), WAIT_S / 2)
+        assert second["config_rerank_live"] == newest
+
+        await load.finish()
+        data = await first
+        assert data["rerank"]["model"] == "local-2"
+        assert data["config_rerank_live"] == newest
+
+
+async def test_the_default_config_describes_no_running_reranker(server: _Server) -> None:
+    server.write(rerank=COHERE)
+    async with _serving(server) as app:
+        async with _client(app) as client:
+            data = (await client.get("/api/config/defaults")).json()
+        assert "config_rerank_live" in data
+        assert data["config_rerank_live"] is None

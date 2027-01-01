@@ -62,6 +62,7 @@ from memtomem.errors import TransactionOwnedError
 from memtomem.inference_endpoints import rerank_provider_is_local
 from memtomem._settlement import settle_shielded_result
 from memtomem.search.reranker.base import close_reranker_safely
+from memtomem.web.schemas.config import ConfigRerankLiveOut
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -664,9 +665,8 @@ async def _sync_reranker(
     if not current():
         return
     live = search_pipeline.live_rerank_config
-    live_state = _RERANK_OFF if live is None else _rerank_section_snapshot(live)
-    wanted_state = wanted if wanted[0] else _RERANK_OFF
-    if live_state == wanted_state:
+    wanted_state = _wanted_rerank_state(wanted)
+    if _live_rerank_state(live) == wanted_state:
         return
     if app is not None:
         if not getattr(app.state, "rerank_pending", True):
@@ -758,6 +758,36 @@ def _reranker_in_use(search_pipeline: SearchPipeline) -> str:
         return "reranking is off"
     provider, model = escaped(str(live.provider)), escaped(str(live.model))
     return f"the {provider} reranker ({model}) stays in use"
+
+
+def live_reranker_report(
+    cfg: Any, search_pipeline: SearchPipeline | None
+) -> ConfigRerankLiveOut | None:
+    """Which reranker is in use, and whether it is the one ``cfg`` asks for.
+
+    Uses the comparison of :func:`_sync_reranker`, so a reload that sees
+    nothing to do and a report of a match mean the same. ``None`` when there is
+    no pipeline to ask or ``cfg`` has no usable rerank section.
+    """
+    wanted = _rerank_snapshot(cfg)
+    if wanted is None or search_pipeline is None:
+        return None
+    live = search_pipeline.live_rerank_config
+    return ConfigRerankLiveOut(
+        matches_config=_live_rerank_state(live) == _wanted_rerank_state(wanted),
+        active=live is not None,
+        provider=None if live is None else live.provider,
+        model=None if live is None else live.model,
+    )
+
+
+def _wanted_rerank_state(wanted: tuple[object, ...]) -> tuple[object, ...]:
+    """The state a config snapshot asks for: every disabled section is the same "off"."""
+    return wanted if wanted[0] else _RERANK_OFF
+
+
+def _live_rerank_state(live: RerankConfig | None) -> tuple[object, ...] | None:
+    return _RERANK_OFF if live is None else _rerank_section_snapshot(live)
 
 
 def _rerank_snapshot(cfg: Any) -> tuple[object, ...] | None:

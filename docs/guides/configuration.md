@@ -150,7 +150,12 @@ This means:
     load fails or is interrupted; the server logs a failed load.
   - A local reranker stays in use until its replacement is loaded, and after a failed load.
   - A load that failed or was interrupted is not tried again when you edit other settings. Change
-    the `rerank` settings, turn reranking off and on again, or restart `mm web`.
+    the `rerank` settings, turn reranking off and on again, or restart `mm web`. After a restart a
+    local model is loaded by the first search that uses it, not at startup.
+  - While the configured reranker is not the one in use, the Reranker card in Settings says so.
+    `GET /api/config` reports it as `config_rerank_live`: whether the reranker in use matches the
+    config, whether one is in use, and its provider and model. An open page shows the state of its
+    last request, so reopen Settings to see whether a load has ended.
   - A search that has already taken its reranker at that moment still uses it, so it can still
     send its text to the previous provider.
   - When the reload fails before it reaches the reranker, for example in the file watcher update,

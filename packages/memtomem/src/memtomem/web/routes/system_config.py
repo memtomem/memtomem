@@ -89,6 +89,7 @@ from memtomem.web.schemas.config import (
     ConfigPatchChange,
     ConfigPatchRequest,
     ConfigPatchResponse,
+    ConfigRerankLiveOut,
     ConfigRerankOut,
     ConfigResponse,
     ConfigSearchOut,
@@ -265,6 +266,7 @@ def _build_config_response(
     mtime_ns: int = -1,
     reload_error: str | None = None,
     storage: object | None = None,
+    rerank_live: ConfigRerankLiveOut | None = None,
 ) -> ConfigResponse:
     """Build ConfigResponse from a Mem2MemConfig instance."""
     from memtomem.config import EmbeddingConfig, IndexingConfig
@@ -349,6 +351,7 @@ def _build_config_response(
             )
             for diagnostic in getattr(cfg, "load_diagnostics", ())
         ],
+        config_rerank_live=rerank_live,
     )
 
 
@@ -381,6 +384,7 @@ async def get_config_endpoint(
         mtime_ns=hr.get_config_mtime_ns(),
         reload_error=err.message if err is not None else None,
         storage=live_storage,
+        rerank_live=_hot_reload.live_reranker_report(cfg, search_pipeline),
     )
 
 

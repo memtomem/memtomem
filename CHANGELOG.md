@@ -66,6 +66,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   without reranking during the load and when it fails; before, they kept the remote one. A local
   reranker stays in use until its replacement is loaded, and after a failed load, as before.
 
+- **Settings says when the configured reranker is not the one in use (#4642).** While a new
+  reranker loads, and after a load that failed, `mm web` searches without reranking or with the
+  previous reranker, but Settings and the search status line showed only the config. The Reranker
+  card now has a note for both cases, "Reranking on" follows the reranker in use, and the pool
+  badge is hidden while the two differ. `GET /api/config` has a new field, `config_rerank_live`.
+
 ## [0.8.1] — 2027-01-01
 
 ### Upgrading
