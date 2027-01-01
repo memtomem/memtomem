@@ -1,6 +1,8 @@
 """Tests for template rendering."""
 
 import json
+from datetime import datetime, timezone
+
 import pytest
 from memtomem.templates import render_template, list_templates, TEMPLATE_NAMES
 
@@ -24,6 +26,7 @@ class TestRenderTemplate:
         assert "**Decision**: Redis cluster" in result
 
     def test_meeting_auto_date(self):
+        before = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         result = render_template(
             "meeting",
             json.dumps(
@@ -36,8 +39,10 @@ class TestRenderTemplate:
                 }
             ),
         )
+        after = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         assert "Meeting: Standup" in result
-        assert "2026-" in result  # auto-filled date
+        # Two dates, so that a run across midnight UTC passes too.
+        assert any(f"**Date**: {day}\n" in result for day in (before, after))
 
     def test_debug_plain_text(self):
         result = render_template("debug", "Server crashed on startup")
