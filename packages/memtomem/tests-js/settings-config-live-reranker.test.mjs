@@ -135,6 +135,7 @@ describe('the note in the Reranker card', () => {
   it('is not written again when nothing changed', async () => {
     const { window, document } = await openSettings(OFF);
     const text = note(document).firstChild;
+    expect(text).not.toBe(null);
     await window.fetchServerConfig();
     expect(note(document).firstChild).toBe(text);
   });
@@ -149,7 +150,7 @@ describe('the note in the Reranker card', () => {
   });
 
   it('keeps a newer answer that came while the defaults were loading', async () => {
-    const { window, document, responses } = await openSettings(MATCH);
+    const { window, document, responses } = await openSettings(OFF);
     const original = window.fetch;
     let release;
     const gate = new Promise((resolve) => { release = resolve; });
@@ -158,8 +159,11 @@ describe('the note in the Reranker card', () => {
       if (url?.startsWith('/api/config/defaults')) await gate;
       return original(input, init);
     };
+    responses['/api/config'] = payload(MATCH);
     const opening = window.loadConfig();
     await flush();
+    // The status line does not wait for the defaults.
+    expect(status(document)).toContain('Reranking on');
     responses['/api/config'] = payload(OFF);
     await window.fetchServerConfig();
     release();

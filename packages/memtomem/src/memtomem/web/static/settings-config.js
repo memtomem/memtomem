@@ -632,6 +632,7 @@ async function loadConfig() {
     // while the defaults are still on their way, and its answer is the newer one.
     const defaults = api('GET', '/api/config/defaults').catch(() => null);
     STATE.serverConfig = await api('GET', '/api/config');
+    _syncSearchConfig();
     STATE.serverDefaults = await defaults;
     contentEl.innerHTML = '';
     _renderReloadBanner(STATE.serverConfig);
@@ -764,7 +765,6 @@ async function loadConfig() {
     });
 
     const sections = Array.from(contentEl.querySelectorAll('.config-card[data-section]'), (card) => card.dataset.section);
-    _syncSearchConfig();
     _lastConfigGuideSection = null;
     _renderConfigSectionSwitcher(sections);
     _applyConfigFilter();
