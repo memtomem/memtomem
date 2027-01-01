@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 import memtomem.search.reranker.factory as reranker_factory
@@ -518,6 +519,218 @@ async def test_a_changed_api_key_replaces_the_instance(server: _Server) -> None:
         assert remote.closes == 1
 
 
+# -- one load per change ------------------------------------------------------
+
+
+@pytest.mark.parametrize("first", [COHERE, {**LOCAL, "model": "local-0"}], ids=["remote", "local"])
+async def test_unrelated_edits_during_a_load_start_no_second_one(
+    server: _Server, first: dict[str, object]
+) -> None:
+    server.write(rerank=first)
+    load = server.blocked_load("local-1")
+    async with _serving(server) as app:
+        server.write(rerank=LOCAL)
+        reload = server.spawn(_reload(app))
+        await load.wait_started()
+
+        for top_k in (3, 4, 5):
+            server.write(rerank=LOCAL, search={"default_top_k": top_k})
+            # A reload that took the change on again would wait for its own load.
+            assert await asyncio.wait_for(_reload(app), WAIT_S / 2) is True
+        assert server.factory.models.count("local-1") == 1
+
+        await load.finish()
+        assert await reload is True
+        candidate = server.factory.last("local-1")
+        assert _live(app) is candidate
+        assert candidate.loads == 1
+        assert candidate.closes == 0
+        assert await _search(app, "zebra") == 5
+
+
+async def _swap_without_reload(
+    app, factory: _Factory, rerank: dict[str, object]
+) -> _Reranker | None:
+    """Change the installed config and the live reranker together, without a reload.
+
+    These are the steps of the PATCH route. That route accepts only
+    ``enabled`` and the pool sizes; this helper can set up other states too.
+    """
+    section = RerankConfig(**rerank)
+    reranker = factory(section)
+    app.state.config.rerank = section
+    await app.state.search_pipeline.swap_reranker(reranker, section if reranker else None)
+    return reranker
+
+
+async def test_a_remote_reranker_swapped_in_during_a_load_is_turned_off_by_the_next_edit(
+    server: _Server,
+) -> None:
+    server.write(rerank={**LOCAL, "model": "local-0"})
+    load = server.blocked_load("local-1")
+    async with _serving(server) as app:
+        server.write(rerank=LOCAL)
+        first = server.spawn(_reload(app))
+        await load.wait_started()
+        remote = await _swap_without_reload(app, server.factory, COHERE)
+        assert remote is not None and _live(app) is remote
+
+        again = server.blocked_load("local-1")
+        server.write(rerank=LOCAL, search={"default_top_k": 3})
+        second = server.spawn(_reload(app))
+        await again.wait_started()
+        assert _live(app) is None
+        assert remote.closes == 1
+
+        await load.finish()
+        await again.finish()
+        assert await first is True
+        assert await second is True
+        assert _live(app).config.model == "local-1"
+
+
+@pytest.mark.parametrize("how", ["saved", "failed_reload"])
+async def test_a_stuck_load_does_not_block_its_settings(server: _Server, how: str) -> None:
+    """Reranking is turned off without a reload that reaches the reranker, then on again."""
+    server.write(rerank={**LOCAL, "model": "local-0"})
+    stuck = server.blocked_load("local-1")
+    async with _serving(server) as app:
+        server.write(rerank=LOCAL)
+        server.spawn(_reload(app))
+        await stuck.wait_started()
+        if how == "saved":
+            await _swap_without_reload(app, server.factory, {**LOCAL, **OFF})
+        else:
+            server.fail_watcher_once()
+            server.write(rerank={**LOCAL, **OFF})
+            with pytest.raises(OSError, match="watcher boom"):
+                await _reload(app)
+
+        server.factory.loads.clear()
+        server.write(rerank=LOCAL, search={"default_top_k": 3})
+        assert await asyncio.wait_for(_reload(app), WAIT_S / 2) is True
+        assert _live(app) is server.factory.last("local-1")
+        assert server.factory.models.count("local-1") == 2
+
+
+async def test_an_unrelated_edit_during_the_remote_close_builds_nothing_more(
+    server: _Server,
+) -> None:
+    server.write(rerank=COHERE)
+    async with _serving(server) as app:
+        remote = _live(app)
+        remote.close_gate = server.gate()
+        server.write(rerank=LOCAL)
+        first = server.spawn(_reload(app))
+        await asyncio.wait_for(remote.closing.wait(), WAIT_S)
+
+        server.write(rerank=LOCAL, search={"default_top_k": 3})
+        assert await _reload(app) is True
+        remote.close_gate.set()
+        assert await first is True
+        assert server.factory.models.count("local-1") == 1
+        assert _live(app) is server.factory.last("local-1")
+
+
+async def test_a_remote_change_cancelled_during_the_close_waits_for_a_rerank_edit(
+    server: _Server,
+) -> None:
+    changed = {**COHERE, "model": "remote-2"}
+    server.write(rerank=COHERE)
+    async with _serving(server) as app:
+        remote = _live(app)
+        remote.close_gate = server.gate()
+        server.write(rerank=changed)
+        reload = server.spawn(_reload(app))
+        await asyncio.wait_for(remote.closing.wait(), WAIT_S)
+        reload.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload
+        assert _live(app) is None
+        remote.close_gate.set()
+
+        server.write(rerank=changed, search={"default_top_k": 3})
+        assert await _reload(app) is True
+        assert _live(app) is None
+
+        server.write(rerank={**changed, "api_key": "k2"})
+        assert await _reload(app) is True
+        assert _live(app) is server.factory.last("remote-2")
+
+
+async def test_turning_the_reranker_off_and_on_starts_a_new_load(server: _Server) -> None:
+    """A load that never ends must not keep its settings from being loaded again."""
+    server.write(rerank={**LOCAL, **OFF})
+    stuck = server.blocked_load("local-1")
+    async with _serving(server) as app:
+        server.write(rerank=LOCAL)
+        first = server.spawn(_reload(app))
+        await stuck.wait_started()
+        server.write(rerank={**LOCAL, **OFF})
+        assert await _reload(app) is True
+
+        again = server.blocked_load("local-1")
+        server.write(rerank=LOCAL)
+        second = server.spawn(_reload(app))
+        await again.wait_started()
+
+        # The end of the superseded load does not hand the change out again.
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        server.write(rerank=LOCAL, search={"default_top_k": 3})
+        assert await asyncio.wait_for(_reload(app), WAIT_S / 2) is True
+        assert server.factory.models.count("local-1") == 2
+
+        await again.finish()
+        assert await second is True
+        assert _live(app) is server.factory.last("local-1")
+
+
+async def test_a_cancelled_load_is_not_started_again_by_an_older_reload(server: _Server) -> None:
+    """Two reloads of one edit: the load of the second is cancelled while the first still waits."""
+    server.write(rerank={**LOCAL, "model": "local-0"})
+    async with _serving(server) as app:
+        waiting, release = server.gate_watcher_once()
+        load = server.blocked_load("local-1")
+        server.write(rerank=LOCAL)
+        first = server.spawn(_reload(app))
+        await asyncio.wait_for(waiting.wait(), WAIT_S)
+        second = server.spawn(_reload(app))
+        await load.wait_started()
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+
+        release.set()
+        assert await asyncio.wait_for(first, WAIT_S / 2) is True
+        assert server.factory.models.count("local-1") == 1
+
+
+async def test_reranking_can_be_turned_off_in_settings_after_a_failed_load(
+    server: _Server,
+) -> None:
+    """A save reloads a changed file first; that must not load the failed model again."""
+    server.write(rerank={**LOCAL, "model": "local-0"})
+    server.factory.loads["local-1"] = _refuse
+    async with _serving(server) as app:
+        server.write(rerank=LOCAL)
+        assert await _reload(app) is True
+        assert _live(app) is not None
+
+        server.blocked_load("local-1")
+        server.write(rerank=LOCAL, search={"default_top_k": 3})
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            save = client.patch("/api/config", json={"rerank": {"enabled": False}})
+            response = await asyncio.wait_for(save, WAIT_S / 2)
+
+        assert response.status_code == 200
+        assert [change["field"] for change in response.json()["applied"]] == ["rerank.enabled"]
+        assert _live(app) is None
+        assert server.factory.models.count("local-1") == 1
+
+
 # -- a local reranker stays ---------------------------------------------------
 
 
@@ -540,13 +753,18 @@ async def test_a_local_reranker_stays_while_and_after_a_failed_load(server: _Ser
         assert _live(app) is local
         assert local.closes == 0
 
-        # The rerank section is the same in both configs; the live state still
-        # differs from it, so the next reload tries again.
-        server.factory.loads["local-2"] = _refuse
+        # An unrelated edit takes effect and does not load the model again.
+        server.factory.loads.clear()
         server.write(rerank={**LOCAL, "model": "local-2"}, search={"default_top_k": 3})
         assert await _reload(app) is True
         assert await _search(app, "zebra") == 3
-        assert server.factory.models.count("local-2") == 2
+        assert server.factory.models.count("local-2") == 1
+        assert _live(app) is local
+
+        # An edit of the rerank settings does.
+        server.write(rerank={**LOCAL, "model": "local-2", "min_pool": 25})
+        assert await _reload(app) is True
+        assert _live(app) is server.factory.last("local-2")
 
 
 async def test_a_leased_local_reranker_is_closed_when_the_search_ends(server: _Server) -> None:

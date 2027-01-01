@@ -149,6 +149,8 @@ This means:
     Searches run without reranking until the replacement is loaded, and stay without it when the
     load fails or is interrupted; the server logs a failed load.
   - A local reranker stays in use until its replacement is loaded, and after a failed load.
+  - A load that failed or was interrupted is not tried again when you edit other settings. Change
+    the `rerank` settings, turn reranking off and on again, or restart `mm web`.
   - A search that has already taken its reranker at that moment still uses it, so it can still
     send its text to the previous provider.
   - When the reload fails before it reaches the reranker, for example in the file watcher update,

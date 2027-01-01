@@ -64,8 +64,11 @@ from memtomem._settlement import settle_shielded_result
 from memtomem.search.reranker.base import close_reranker_safely
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from fastapi import FastAPI
 
+    from memtomem.config import RerankConfig
     from memtomem.search.pipeline import SearchPipeline
     from memtomem.storage.sqlite_backend import SqliteBackend
 
@@ -483,6 +486,11 @@ async def reload_if_stale(
 
     old_cfg = getattr(app.state, "config", None)
     app.state.config = new_cfg
+    if _rerank_snapshot(old_cfg) != _rerank_snapshot(new_cfg):
+        # Kept on the app, not in this call: when a step before the reranker
+        # fails, the next reload compares equal configs (#4624).
+        # ``_sync_reranker`` takes it.
+        app.state.rerank_pending = True
     _tell_storage_rejected_files(app)
     # Before the first await below, and not in the optional fanout: the pipeline
     # must hold the sections of the installed config, or a later PATCH changes
@@ -636,6 +644,11 @@ async def _sync_reranker(
     its replacement is built and loaded, so a replacement that fails, never
     finishes loading or loses its caller cannot leave text going to it. A
     local one stays in use until the replacement is installed.
+
+    The live reranker differs from the config until a load ends, so that
+    difference alone does not say that there is work to do. With an ``app``,
+    the change is taken from ``app.state.rerank_pending`` by one call. A load
+    that fails is not tried again until the rerank settings change.
     """
     # Read once. The PATCH route replaces ``config.rerank`` on the same config
     # object, so a second read after an await can return another section.
@@ -655,9 +668,25 @@ async def _sync_reranker(
     wanted_state = wanted if wanted[0] else _RERANK_OFF
     if live_state == wanted_state:
         return
+    if app is not None:
+        if not getattr(app.state, "rerank_pending", True):
+            # Another call took this change on: it is still loading, or it failed.
+            return
+        app.state.rerank_pending = False
+    await _replace_reranker(section, live, wanted_state, search_pipeline, current)
 
-    # No await since ``current()``, and ``swap_reranker`` publishes before its
-    # first await: both swaps below act on one instant's config and reranker.
+
+async def _replace_reranker(
+    section: Any,
+    live: RerankConfig | None,
+    wanted_state: tuple[object, ...],
+    search_pipeline: SearchPipeline,
+    current: Callable[[], bool],
+) -> None:
+    """Turn off what has to go first, then build, load and install ``section``."""
+    # No await since the caller read ``live`` and ``current()``, and
+    # ``swap_reranker`` publishes before its first await: both swaps below act
+    # on one instant's config and reranker.
     if wanted_state is _RERANK_OFF:
         await search_pipeline.swap_reranker(None, None)
         return
