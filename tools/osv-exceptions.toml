@@ -13,60 +13,6 @@
 # reason = "No fixed release; affected path is not reachable"
 # ignoreUntil = 2026-08-01
 
-# toml 4.3.0 in packages/opencode-memtomem/package-lock.json (dev), published
-# 2026-10-22. GHSA-h895-cgqg-jf52 named the package `tome` until OSV matched it to
-# toml on 2026-10-26. Remove when @opencode-ai/plugin moves to an effect that allows
-# toml>=5.0.1. Re-checked 2026-11-11: the plugin's dev builds through 2026-11-09 still pin
-# effect 4.0.0-beta.83, and even effect 4.0.0-beta.103 requires toml ^4.1.2. Re-checked
-# 2026-12-18: plugin 1.19.6 (latest, 2026-11-17) and its dev build of that day still pin
-# effect 4.0.0-beta.83, which requires toml ^4.1.1.
-
-[[exceptions]]
-id = "GHSA-4qx8-w7c3-pj3p"
-owner = "memtomem"
-reason = "toml (npm) flaw reached only by parsing untrusted TOML; dev-only, pulled by @opencode-ai/plugin through effect 4.0.0-beta.83, which requires toml ^4.1.1 (plugin 1.19.6, its latest, still pins it); the plugin ships no dependencies and its build parses no untrusted TOML"
-ignoreUntil = 2027-01-20
-
-[[exceptions]]
-id = "GHSA-9j65-hcg3-gc64"
-owner = "memtomem"
-reason = "toml (npm) flaw reached only by parsing untrusted TOML; dev-only, pulled by @opencode-ai/plugin through effect 4.0.0-beta.83, which requires toml ^4.1.1 (plugin 1.19.6, its latest, still pins it); the plugin ships no dependencies and its build parses no untrusted TOML"
-ignoreUntil = 2027-01-20
-
-[[exceptions]]
-id = "GHSA-9qmh-m7c6-f92p"
-owner = "memtomem"
-reason = "toml (npm) flaw reached only by parsing untrusted TOML; dev-only, pulled by @opencode-ai/plugin through effect 4.0.0-beta.83, which requires toml ^4.1.1 (plugin 1.19.6, its latest, still pins it); the plugin ships no dependencies and its build parses no untrusted TOML"
-ignoreUntil = 2027-01-20
-
-[[exceptions]]
-id = "GHSA-h895-cgqg-jf52"
-owner = "memtomem"
-reason = "toml (npm) flaw reached only by parsing untrusted TOML; dev-only, pulled by @opencode-ai/plugin through effect 4.0.0-beta.83, which requires toml ^4.1.1 (plugin 1.19.6, its latest, still pins it); the plugin ships no dependencies and its build parses no untrusted TOML"
-ignoreUntil = 2027-01-20
-
-# zod 4.1.8 in packages/opencode-memtomem/package-lock.json (dev), published
-# 2026-10-01 and revised 2026-10-23. Remove when @opencode-ai/plugin allows zod>=4.6.6.
-# Re-checked 2026-11-11: its dev builds through 2026-11-09 still pin zod 4.1.8.
-# Re-checked 2026-12-18: 1.19.6 (latest) and its dev, beta and next builds pin zod 4.1.8.
-
-[[exceptions]]
-id = "GHSA-mrhx-c7xc-m3w5"
-owner = "memtomem"
-reason = "zod (npm) flaw reached only by validating untrusted input against an unbounded array schema; dev-only, @opencode-ai/plugin pins zod 4.1.8 exactly (plugin 1.19.6, its latest, still does); the plugin imports only types from it, ships no dependencies, and its build validates nothing"
-ignoreUntil = 2027-01-20
-
-# effect 4.0.0-beta.83 in packages/opencode-memtomem/package-lock.json (dev),
-# published 2026-11-10. Remove when @opencode-ai/plugin allows effect>=4.0.0-beta.103.
-# Re-checked 2026-11-11: its dev builds through 2026-11-09 still pin 4.0.0-beta.83.
-# Re-checked 2026-12-18: 1.19.6 (latest) and its dev build of 2026-11-17 still pin it.
-
-[[exceptions]]
-id = "GHSA-chp3-j5qr-2vfr"
-owner = "memtomem"
-reason = "effect (npm) flaw reached only by building a Set-Cookie header from untrusted cookie name, domain or path; dev-only, @opencode-ai/plugin pins effect 4.0.0-beta.83 exactly (plugin 1.19.6, its latest, still does); opencode-memtomem imports only types from @opencode-ai/plugin and nothing from effect, ships no dependencies, and neither it nor its build sets cookies"
-ignoreUntil = 2027-01-20
-
 # orjson 3.11.9 in uv.lock (optional langgraph extra / langchain-memtomem).
 # PYSEC-2026-4403, PYSEC-2026-4405, PYSEC-2026-4406 were disclosed in Dec 2026
 # with no fixed release yet (3.11.9 was the latest on PyPI). Re-checked 2026-12-18:
