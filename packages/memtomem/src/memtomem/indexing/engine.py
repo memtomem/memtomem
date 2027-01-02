@@ -5895,7 +5895,7 @@ def _merge_short_chunks(
         # any one occurrence of that parent.
         return (
             meta.section_start_line is not None
-            and len(path_starts[meta.source_file, meta.heading_hierarchy]) > 1
+            and len(path_starts.get((meta.source_file, meta.heading_hierarchy), ())) > 1
         )
 
     def can_pack(left: Chunk, right: Chunk, *, current_is_short: bool = False) -> bool:

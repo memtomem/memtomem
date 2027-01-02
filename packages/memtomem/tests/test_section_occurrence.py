@@ -1,14 +1,23 @@
 """Markdown section coordinates survive splitting, indexing and exchange (#3003)."""
 
+import json
 from pathlib import Path
 
 import pytest
 
 from memtomem.chunking.markdown import MarkdownChunker
+from memtomem.cli import memory_doctor_cmd as doctor
 from memtomem.indexing.engine import _merge_short_chunks
+from memtomem.server import resources
+from memtomem.server.context import AppContext
 from memtomem.storage.sqlite_schema import create_tables
 from memtomem.tools.bundle_format import BUNDLE_VERSION, BundleValidationError, validate_records
-from memtomem.tools.export_import import _dict_to_chunk, _export_chunk_record
+from memtomem.tools.export_import import (
+    _carry_local_metadata,
+    _dict_to_chunk,
+    _export_chunk_record,
+)
+from memtomem.web.schemas.core import chunk_to_out
 
 
 def test_long_section_shares_its_heading_line_across_splits():
@@ -105,3 +114,59 @@ async def test_incremental_update_backfills_then_moves_unchanged_body(bm25_only_
     _, edited = await storage.list_chunks_by_source(path)
     assert edited.content == "Deny"
     assert edited.metadata.section_start_line == 3
+
+
+def test_a_legacy_import_does_not_keep_the_old_section_start():
+    (prior,) = MarkdownChunker().chunk_file(Path("notes.md"), "# Notes\n## Decision\nAllow")
+    record = _export_chunk_record(prior)
+    del record["section_start_line"]
+    incoming = _dict_to_chunk(record)[0]
+    _carry_local_metadata(incoming, prior, record, legacy=True)
+    assert prior.metadata.section_start_line == 2
+    assert incoming.metadata.section_start_line is None
+
+
+async def test_the_chunk_resource_and_the_web_response_carry_the_section_start(
+    bm25_only_components, monkeypatch
+):
+    comp, directory = bm25_only_components
+    path = directory / "notes.md"
+    path.write_text("# Notes\n\n## Decision\nAllow\n", encoding="utf-8")
+    await comp.index_engine.index_file(path)
+    (chunk,) = await comp.storage.list_chunks_by_source(path)
+    assert chunk.metadata.section_start_line == 3
+    assert chunk_to_out(chunk).section_start_line == 3
+
+    async def app():
+        return AppContext.from_components(comp)
+
+    monkeypatch.setattr(resources, "_get_active_app_initialized", app)
+    assert json.loads(await resources.chunk_resource(str(chunk.id)))["section_start_line"] == 3
+
+
+@pytest.mark.parametrize(
+    ("change", "verdict"),
+    [
+        (None, "fresh"),
+        ("UPDATE chunks SET section_start_line=9", "stale"),
+        ("UPDATE chunks SET section_start_line=NULL", "fresh"),
+        ("ALTER TABLE chunks DROP COLUMN section_start_line", "fresh"),
+    ],
+)
+async def test_doctor_reports_a_wrong_section_start_but_not_a_missing_one(
+    bm25_only_components, change, verdict
+):
+    """Every Markdown row lacks it right after the upgrade, and no file changed."""
+    comp, directory = bm25_only_components
+    path = directory / "notes.md"
+    path.write_text("## Decision\nAllow\n", encoding="utf-8")
+    await comp.index_engine.index_file(path)
+    db = comp.storage._get_db()
+    if change is not None:
+        db.execute(change)
+        db.commit()
+    db_path = Path(comp.config.storage.sqlite_path)
+    chunks = doctor._rechunk(comp.index_engine, path)
+    by_dir = doctor._read_chunk_states(db_path, str(directory))
+    for state in (doctor._read_source_state(db_path, str(path)), *by_dir.values()):
+        assert state and doctor._confirm_stale(state, chunks) == verdict
