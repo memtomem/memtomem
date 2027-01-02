@@ -72,6 +72,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   card now has a note for both cases, "Reranking on" follows the reranker in use, and the pool
   badge is hidden while the two differ. `GET /api/config` has a new field, `config_rerank_live`.
 
+- **Home lists a remote reranker that is still in use (#4645).** When a config reload of `mm web`
+  failed before it reached the reranker, searches could still send text to Cohere while the list of
+  remote inference endpoints showed only what the config asked for. The list now has the remote
+  reranker in use. `GET /api/system/model-readiness` also describes the reranker in use; after a
+  failed load it reported the new model as ready although the previous one was loaded.
+
 ## [0.8.1] — 2027-01-01
 
 ### Upgrading

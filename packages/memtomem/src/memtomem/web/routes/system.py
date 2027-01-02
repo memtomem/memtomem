@@ -41,6 +41,7 @@ from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
     get_config,
     get_embedder,
+    get_search_pipeline,
     get_storage,
 )
 from memtomem.web.routes import system_config, system_indexing
@@ -347,11 +348,26 @@ async def get_bootstrap_state(request: Request) -> dict[str, Any]:
 
 
 @router.get("/inference-endpoints", response_model=InferenceEndpointsResponse)
-async def get_inference_endpoints(config=Depends(get_config)) -> InferenceEndpointsResponse:
-    """Configured inference endpoints and whether each sends text off the machine."""
-    from memtomem.inference_endpoints import NOT_COVERED, describe_inference_endpoints
+async def get_inference_endpoints(
+    config=Depends(get_config), pipeline=Depends(get_search_pipeline)
+) -> InferenceEndpointsResponse:
+    """Inference endpoints and whether each sends text off the machine.
 
-    endpoints = describe_inference_endpoints(config.embedding, config.llm, config.rerank)
+    They are the configured ones, except that a remote reranker in use is
+    listed whatever the config says: after a reload that did not complete it
+    still gets queries and candidate text (#4645).
+    """
+    from memtomem.inference_endpoints import (
+        NOT_COVERED,
+        describe_inference_endpoints,
+        rerank_provider_is_local,
+    )
+
+    rerank = config.rerank
+    live = pipeline.live_rerank_config
+    if live is not None and not rerank_provider_is_local(live.provider):
+        rerank = live
+    endpoints = describe_inference_endpoints(config.embedding, config.llm, rerank)
     return InferenceEndpointsResponse(
         endpoints=[
             InferenceEndpointOut(

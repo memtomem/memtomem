@@ -289,7 +289,7 @@ class ModelReadinessResponse(BaseModel):
 
 
 class InferenceEndpointOut(BaseModel):
-    """One configured inference endpoint of an active component."""
+    """One inference endpoint: configured, or of the reranker in use."""
 
     component: Literal["embedding", "llm", "rerank"]
     provider: str
@@ -299,11 +299,12 @@ class InferenceEndpointOut(BaseModel):
 
 
 class InferenceEndpointsResponse(BaseModel):
-    """``GET /api/inference-endpoints``: what the running config sends where.
+    """``GET /api/inference-endpoints``: configured endpoints and the remote reranker in use.
 
-    Lists the active embedding / LLM / reranker endpoints, local ones included
-    (``remote`` tells them apart). ``not_covered`` names what this list does
-    not describe.
+    Lists the embedding / LLM / reranker endpoints that the config turns on,
+    local ones included (``remote`` tells them apart). A remote reranker in use
+    takes the place of the configured one. ``not_covered`` names what this list
+    does not describe.
     """
 
     endpoints: list[InferenceEndpointOut]
