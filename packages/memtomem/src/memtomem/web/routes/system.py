@@ -41,6 +41,8 @@ from memtomem.web import hot_reload as _hot_reload
 from memtomem.web.deps import (
     get_config,
     get_embedder,
+    get_live_embedding_config,
+    get_live_llm_config,
     get_search_pipeline,
     get_storage,
 )
@@ -349,25 +351,36 @@ async def get_bootstrap_state(request: Request) -> dict[str, Any]:
 
 @router.get("/inference-endpoints", response_model=InferenceEndpointsResponse)
 async def get_inference_endpoints(
-    config=Depends(get_config), pipeline=Depends(get_search_pipeline)
+    config=Depends(get_config),
+    live_embedding=Depends(get_live_embedding_config),
+    live_llm=Depends(get_live_llm_config),
+    pipeline=Depends(get_search_pipeline),
 ) -> InferenceEndpointsResponse:
     """Inference endpoints and whether each sends text off the machine.
 
-    They are the configured ones, except that a remote reranker in use is
-    listed whatever the config says: after a reload that did not complete it
-    still gets queries and candidate text (#4645).
+    They are the configured ones, except that a remote one in use takes the
+    place of its component's: it still gets text, whatever the config says. The
+    embedder and the LLM stay in use until a restart (#4646), the reranker
+    after a reload that did not complete (#4645).
     """
+    from memtomem.config import LLMConfig, RerankConfig
     from memtomem.inference_endpoints import (
         NOT_COVERED,
         describe_inference_endpoints,
-        rerank_provider_is_local,
+        remote_endpoints,
     )
 
-    rerank = config.rerank
-    live = pipeline.live_rerank_config
-    if live is not None and not rerank_provider_is_local(live.provider):
-        rerank = live
-    endpoints = describe_inference_endpoints(config.embedding, config.llm, rerank)
+    # The default sections are disabled: they stand for a client that does not exist.
+    in_use = remote_endpoints(
+        live_embedding, live_llm or LLMConfig(), pipeline.live_rerank_config or RerankConfig()
+    )
+    configured = describe_inference_endpoints(config.embedding, config.llm, config.rerank)
+    by_component = {ep.component: ep for ep in [*configured, *in_use]}
+    endpoints = [
+        by_component[component]
+        for component in ("embedding", "llm", "rerank")
+        if component in by_component
+    ]
     return InferenceEndpointsResponse(
         endpoints=[
             InferenceEndpointOut(

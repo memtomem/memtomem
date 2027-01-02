@@ -107,6 +107,7 @@ def _make_components(
     comp.embedder = MagicMock()
     comp.search_pipeline = MagicMock()
     comp.index_engine = MagicMock()
+    comp.llm = None
     comp.embedding_broken = embedding_broken
     return comp
 

@@ -66,6 +66,7 @@ from memtomem.web.deps import (
     get_config,
     get_embedder,
     get_index_engine,
+    get_live_embedding_config,
     get_live_embedding_identity,
     get_search_pipeline,
     get_storage,
@@ -1923,6 +1924,7 @@ def _component_for(
 async def get_model_readiness(
     request: Request,
     embedder=Depends(get_embedder),
+    live_embedding=Depends(get_live_embedding_config),
     config=Depends(get_config),
     pipeline=Depends(get_search_pipeline),
 ) -> ModelReadinessResponse:
@@ -1934,13 +1936,16 @@ async def get_model_readiness(
     waiting for ``state="ready"`` so the user sees what's happening
     instead of a frozen Search button.
     """
-    emb_cfg = config.embedding
+    # The flags are those of the embedder in use, so the names are too: a reload
+    # replaces the config but not the embedder (#4646). With ``none`` no model is
+    # in use, though the section can hold the name of an earlier one.
+    embeds = live_embedding.provider.lower() != "none"
     embedder_component = _component_for(
-        provider=emb_cfg.provider,
-        model=emb_cfg.model,
+        provider=live_embedding.provider,
+        model=live_embedding.model if embeds else None,
         holder=embedder,
         enabled=True,
-        artifact_path=getattr(emb_cfg, "onnx_artifact_path", ""),
+        artifact_path=live_embedding.onnx_artifact_path,
     )
 
     # The flags are those of the reranker in use, so its provider and model are

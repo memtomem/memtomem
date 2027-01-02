@@ -17,7 +17,7 @@ from fastapi import HTTPException, Request
 # rationale). Issue #577 motivated this gate.
 
 if TYPE_CHECKING:
-    from memtomem.config import Mem2MemConfig
+    from memtomem.config import EmbeddingConfig, LLMConfig, Mem2MemConfig
     from memtomem.embedding.base import EmbeddingProvider
     from memtomem.embedding.identity import EmbeddingIdentity
     from memtomem.indexing.engine import IndexEngine
@@ -57,6 +57,16 @@ def get_embedder(request: Request) -> EmbeddingProvider:
 def get_live_embedding_identity(request: Request) -> EmbeddingIdentity:
     """What ``app.state.embedder`` embeds with, which a config reload does not change."""
     return _require_app_state(request, "live_embedding_identity")
+
+
+def get_live_embedding_config(request: Request) -> EmbeddingConfig:
+    """The settings ``app.state.embedder`` was built with, whatever a reload installed since."""
+    return _require_app_state(request, "live_embedding_config")
+
+
+def get_live_llm_config(request: Request) -> LLMConfig | None:
+    """The settings ``app.state.llm`` was built with, or None when there is no LLM client."""
+    return _require_app_state(request, "live_llm_config")
 
 
 def get_config(request: Request) -> Mem2MemConfig:
