@@ -14,7 +14,6 @@ they write, so the refusal reaches the caller with nothing changed.
 
 from __future__ import annotations
 
-import sys
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from pathlib import Path, PurePosixPath
 
 from memtomem._runtime_paths import _hint_quote
 from memtomem.indexing.privacy_gate import RemedySurface
+from memtomem.storage import sqlite_helpers
 from memtomem.storage.sqlite_helpers import fold_path_form
 
 PROJECT_SCOPES = frozenset({"project_shared", "project_local"})
@@ -142,7 +142,7 @@ def key_spellings(key: str) -> list[str]:
     keep their NFD key, which a lookup by the folded key does not find.
     """
     spellings = [key]
-    if sys.platform == "darwin":
+    if sqlite_helpers.FOLDS_UNICODE_FORMS:
         nfd = unicodedata.normalize("NFD", key)
         if nfd != key:
             spellings.append(nfd)
@@ -237,6 +237,29 @@ def twin_detail(key: str, twin: str, *, op: str, surface: RemedySurface = "neutr
         "rows there, which removes index rows only and does not change the file, then retry; "
         "if it lists neither, edit the file directly instead."
     )
+
+
+def mixed_rebuild_detail(
+    key: str, namespaces: Iterable[str], *, op: str, surface: RemedySurface = "neutral"
+) -> str:
+    """The refusal for a rewrite whose re-index would rebuild a mixed file (#3409).
+
+    Rows under a legacy Unicode spelling make the re-index rewrite the whole
+    file, which puts chunks of several namespaces in one. As in
+    :func:`scope_change_detail`, only ``mcp`` names host paths and commands.
+    """
+    what = (
+        f"{op} refused: {Path(key).name} is indexed under an older Unicode spelling of its path "
+        f"and its chunks span several namespaces ({', '.join(sorted(namespaces))}); re-indexing "
+        "it would put them all in one, and nothing was written."
+    )
+    if surface == "mcp":
+        return (
+            f"{what} To do that on purpose, run `mm index --force --namespace <name> "
+            f"{_hint_quote(key)}`, then look the chunk up again and retry. To keep the "
+            "namespaces apart, use a separate file for each."
+        )
+    return f"{what} Split the file so each namespace has its own, then retry."
 
 
 def scope_held_notice(op: str) -> str:
