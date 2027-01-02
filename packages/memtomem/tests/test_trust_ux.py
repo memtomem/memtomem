@@ -310,6 +310,7 @@ class TestArchiveHint:
             "tags",
             "source_file",
             "heading_hierarchy",
+            "section_start_line",
             "start_line",
             "end_line",
         }
@@ -398,6 +399,19 @@ class TestArchiveHint:
         assert "hints" not in parsed
         # No scores → no scale to name (#1767).
         assert "score_scale" not in parsed
+
+    async def test_search_structured_identifies_each_section(self, trust_components):
+        from memtomem.server.tools.search import mem_search
+
+        comp, directory = trust_components
+        path = directory / "notes.md"
+        path.write_text("## Decision\nAllow quartz\n## Decision\nDeny quartz\n", encoding="utf-8")
+        await comp.index_engine.index_file(path)
+        out = await mem_search(query="quartz", output_format="structured", ctx=_search_ctx(comp))
+        assert {r["content"]: r["section_start_line"] for r in json.loads(out)["results"]} == {
+            "Allow quartz": 1,
+            "Deny quartz": 3,
+        }
 
     async def test_search_structured_emits_score_scale(self, trust_components):
         """#1767: structured payloads name the scale the scores are on so

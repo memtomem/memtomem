@@ -130,7 +130,7 @@ class TestAppendEntry:
 class TestDefaultHeadingUniqueness:
     """Two untitled entries must never share a heading.
 
-    ``indexing.engine._can_merge`` treats an identical ``heading_hierarchy`` as
+    Older indexers treated an identical ``heading_hierarchy`` as
     permission to pack two short chunks into one, so entries appended under the
     same auto-heading were folded together: the earlier entry's text was
     swallowed and the file's chunk ids were re-minted, invalidating any id
@@ -163,7 +163,7 @@ class TestDefaultHeadingUniqueness:
         """A truncated suffix is not enough. Every block in one `mem_batch_add`
         shares a millisecond stamp, so the suffix is the only discriminator for
         up to 500 entries — at 32 bits that is roughly a 3e-5 birthday collision
-        per batch, and one collision restores the merge this prevents."""
+        per batch, risking a merge on older indexers."""
         heading = format_entry_block("body").splitlines()[1]
         suffix = heading.split()[-1]
         assert len(suffix) == 32

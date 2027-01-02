@@ -72,6 +72,7 @@ def state_hash(db: sqlite3.Connection, source: Path) -> str:
         "id",
         "content_hash",
         "heading_hierarchy",
+        "section_start_line",
         "start_line",
         "end_line",
         "tags",

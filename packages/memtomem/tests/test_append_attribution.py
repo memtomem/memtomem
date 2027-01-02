@@ -256,8 +256,9 @@ class TestMerged:
     @pytest.mark.asyncio
     async def test_a_short_entry_merged_into_the_previous_section(self, stack):
         comp, engine, path = stack
-        await _append(engine, path, "zqfirst short.", title="Same")
-        stats = await _append(engine, path, "zqsecond short.", title="Same")
+        path.write_text("# Entries\n", encoding="utf-8")
+        await _append(engine, path, "zqfirst short.", title="First")
+        stats = await _append(engine, path, "zqsecond short.", title="Second")
 
         merged = await _id_holding(comp, path, "zqsecond")
         assert merged == await _id_holding(comp, path, "zqfirst")

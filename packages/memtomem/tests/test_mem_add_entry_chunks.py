@@ -165,7 +165,7 @@ class TestSplit:
         # chunk is one of the entry's, which the qualifier says.
         app, ctx, mem_dir = bounded_store
         path = mem_dir / "a.md"
-        path.write_text("## Same\n\nzqpending short\n", encoding="utf-8")
+        path.write_text("# Entries\n## Pending\n\nzqpending short\n", encoding="utf-8")
         body = "zqbody " + "x" * 300 + "\n\nRelated: zqcite"
 
         result = await _add(ctx, content=body, title="Same", file="a.md")
@@ -346,12 +346,12 @@ class TestUnderTheE5Profile:
 class TestNotExact:
     @pytest.mark.asyncio
     async def test_a_merge_into_a_pending_section_says_so(self, store):
-        # The entry continues an unindexed section under the same heading, in
+        # The entry packs with an unindexed sibling, in
         # one chunk that also holds the other writer's text.
         app, ctx, mem_dir = store
         path = mem_dir / "a.md"
         await _add(ctx, content="zqone " + LONG, title="Other", file="a.md")
-        _append_raw(path, "\n## Same\n\nzqpending short\n")
+        _append_raw(path, "\n# Entries\n## Pending\n\nzqpending short\n")
 
         result = await _add(ctx, content="zqtwo short", title="Same", file="a.md")
 

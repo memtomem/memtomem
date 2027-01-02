@@ -215,9 +215,9 @@ class TestMarkdownFenceEnrichmentUnit:
         assert "fetch_items" in ctx_lines[1]
         assert "drain_queue" in ctx_lines[1]
 
-    def test_structured_search_and_recall_preserve_11_key_default_and_prose_shape(self):
+    def test_structured_search_and_recall_preserve_default_and_prose_shape(self):
         md = "# Guide\n\n## Example\n\n```py\ndef run_check():\n    pass\n```\n"
-        expected_11_keys = {
+        expected_keys = {
             "rank",
             "score",
             "source",
@@ -227,11 +227,12 @@ class TestMarkdownFenceEnrichmentUnit:
             "content",
             "source_file",
             "heading_hierarchy",
+            "section_start_line",
             "start_line",
             "end_line",
         }
 
-        # Default (enrich_markdown_code_fences=False): exact 11-key minimal shape.
+        # Default (enrich_markdown_code_fences=False): exact minimal shape.
         (default_chunk,) = MarkdownChunker(IndexingConfig()).chunk_file(Path("/notes/guide.md"), md)
         default_search = json.loads(
             _format_structured_results(
@@ -239,7 +240,7 @@ class TestMarkdownFenceEnrichmentUnit:
             )
         )
         default_recall = json.loads(_format_recall_structured([default_chunk]))
-        assert set(default_search["results"][0]) == expected_11_keys
+        assert set(default_search["results"][0]) == expected_keys
         assert set(default_recall["results"][0]) == {
             "chunk_id",
             "namespace",
@@ -250,6 +251,7 @@ class TestMarkdownFenceEnrichmentUnit:
             "tags",
             "source_file",
             "heading_hierarchy",
+            "section_start_line",
             "start_line",
             "end_line",
         }
@@ -264,7 +266,7 @@ class TestMarkdownFenceEnrichmentUnit:
             )
         )
         enriched_recall = json.loads(_format_recall_structured([enriched_chunk]))
-        assert set(enriched_search["results"][0]) == expected_11_keys | {"retrieval_context"}
+        assert set(enriched_search["results"][0]) == expected_keys | {"retrieval_context"}
         assert "chunk_type" not in enriched_search["results"][0]
         assert "language" not in enriched_search["results"][0]
         assert "chunk_type" not in enriched_recall["results"][0]

@@ -247,6 +247,10 @@ index holds the parts of the `camelCase` names in code chunks, and every chunk
 has a file-name key. A binary that knows only version 3 would write rows
 without them, so it stops with `only supports up to 3`.
 
+Schema version 5 adds the line where a Markdown section starts. An older binary
+would move a chunk without updating it. No release stopped at version 4, so a
+store from 0.8.1 or earlier goes straight to 5.
+
 The migration also checks for servers that already have the store open. If a
 registered MCP server or `mm web` has it open, the process that would migrate
 changes nothing and fails with a message naming their pids: stop those
