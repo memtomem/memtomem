@@ -3518,6 +3518,9 @@ class IndexEngine:
 
         # ADR-0051, read once for the receipt, the chunks and the result.
         entry_file = keeps_entry_file(decision_path, scope_val)
+        # Empty policy certifies only the snapshot this pass indexed (#3426).
+        # Dedup checks its bytes and rows afresh. Only a normal pass can
+        # produce a policy digest that lets a later pass skip chunking.
         receipt_policy = ""
         # Hash the text directly. ``digest()`` exists for structured policy
         # payloads and pushes its argument through ``json.dumps`` first, which
@@ -4052,7 +4055,7 @@ class IndexEngine:
             # Refuse a lasting relink after the transaction's last await,
             # before comparing content (#3180).
             _require_same_source(file_path, source_key)
-            if receipt_policy and receipt_storage is not None:
+            if receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record
 
                 # External writers do not hold our advisory lock. Never mark a
@@ -4065,7 +4068,10 @@ class IndexEngine:
                 # then finds the connection taken ("SQLite transaction is owned
                 # by another task"). The read is a bounded cost paid once per
                 # actually-mutated file.
-                if not _source_still_holds(file_path, content):
+                # A check-only receipt pins the input already read, including
+                # a CRUD write's bound descriptor. Do not reopen that path
+                # here: it may now name another file (#3320).
+                if receipt_policy and not _source_still_holds(file_path, content):
                     raise RetryableError("Source changed while indexing; retry latest generation")
                 if len(persisted_upserts) == len(diff_result.to_upsert):
                     record(

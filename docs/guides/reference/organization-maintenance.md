@@ -287,7 +287,9 @@ mem_dedup_merge(keep_id="<id-1a>", delete_ids=["<id-1b>"], dry_run=False)
 >
 > If either file is missing, removal fails. In contrast, `mem_delete(chunk_id)` deletes the index row of a missing file. A refusal explains why nothing was removed.
 >
-> Run `mm index <file>` to write the required receipt. The following do not write one — `mm index --force`, reindexing after a memory write, and indexing with `indexing.enrich_chunk_context` or `indexing.auto_summarize` enabled.
+> If either file lacks a receipt, run `mm index <file>` and scan again. A completed SQLite index pass records the file and its stored rows even after a memory write, with `--force`, with a namespace override or with context enrichment or automatic summaries enabled. These receipts let removal check the pair without skipping work on the next index pass.
+>
+> In the Maintenance panel, choose **Keep A** or **Keep B**. The default merges tags and removes the other chunk from the index only. Select the checkbox in the confirmation dialog to delete the indicated lines from the source file instead. This calls `POST /api/dedup/remove` with `remove_id` and `keep_id`. It checks both files, leaves the kept chunk’s tags alone and never falls back to an index-only merge if a check fails.
 >
 > Read both files first. Matching text can still mean different things, for example when a relative link resolves in different directories.
 >

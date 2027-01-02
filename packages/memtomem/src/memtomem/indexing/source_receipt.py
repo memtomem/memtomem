@@ -216,6 +216,8 @@ def reusable(db: Any, source_key: str, source_hash: str, policy: str, dimension:
     the policy already differs after the upgrade, but its code identity is only
     the version when the source fingerprint is unavailable (#4002).
     """
+    if not policy:  # Check-only receipts must never short-circuit an index pass.
+        return None
     with read_snapshot(db):
         row = db.execute(
             "SELECT source_hash, policy, state_hash, keyed_by_pass FROM source_index_receipts"

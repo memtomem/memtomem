@@ -699,7 +699,9 @@ _TRANSACTION_SITES = {
     "server/tools/importers.py": [True],
     # _gated_delete_transaction: mem_delete's Gate-B probe and its source or
     # namespace delete in one transaction (#3202).
-    "server/tools/memory_crud.py": [True],
+    # The second site is _mutate_file_and_reindex: the rows a checked duplicate
+    # removal left, read on the writer after the index pass (#3426).
+    "server/tools/memory_crud.py": [True, True],
     "server/tools/consolidation.py": [True],
     # Tag rename, delete and merge, writer before the tag lock (#3182).
     "services/tag_management.py": [True, True, True],

@@ -843,6 +843,8 @@ READERS: dict[str, tuple[str, str | None]] = {
     # Print no remedy: a gate, a flag, or the startup snapshot.
     "quality/state.py::nondeterministic_stages": ("silent", None),
     "runtime/components.py::create_components": ("silent", None),
+    # Duplicate removal stops before rewriting the source and suggests no reset.
+    "server/tools/dedup_decay.py::_check_pair": ("silent", None),
     "web/routes/system.py::get_bootstrap_state": ("silent", None),
     # The revert acts on the record; its refusals are tracked in #4467.
     "server/tools/status_config.py::_revert_to_stored_locked": ("revert", None),
