@@ -726,37 +726,61 @@ async def test_append_checks_legacy_namespaces_before_writing(
     assert [tuple(row) for row in db.execute(sql)] == before
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("folds_unicode_forms")
-@pytest.mark.parametrize("surface", ["mcp", "batch", "cli", "web"])
-@pytest.mark.parametrize("split", [True, False])
-async def test_the_mix_override_indexes_the_entry_it_writes(
-    bm25_only_components, monkeypatch, surface, split
-):
-    """Without a namespace, a rebuild of two spellings uses the one the write resolves to.
-
-    A mixed file under one spelling is not rebuilt, so its other rows stay put.
-    """
-    comp, root = bm25_only_components
+async def _mixed(comp, root: Path, *, second_key: str, first_key: str = "nfc") -> Path:
+    """``café.md`` with a ``work`` and a ``personal`` row, each under the spelling given."""
     comp.config.namespace.default_namespace = "work"
     path = root / "café.md"
     path.write_text(_NOTE, encoding="utf-8")
     assert (await comp.index_engine.index_file(path, namespace="work")).indexed_chunks == 2
     key = sqlite_helpers.norm_path(path)
-    other = unicodedata.normalize("NFD", key) if split else key
+    keys = {"nfc": key, "nfd": unicodedata.normalize("NFD", key)}
     db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file=?", (keys[first_key],))
     db.execute(
         "UPDATE chunks SET source_file=?, namespace='personal' WHERE content LIKE '%second%'",
-        (other,),
+        (keys[second_key],),
     )
     db.commit()
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize("surface", ["mcp", "batch", "cli", "web", "langgraph"])
+@pytest.mark.parametrize(
+    ("state", "override"),
+    [
+        ("split", True),
+        ("one spelling", True),
+        ("empty", True),
+        ("empty", False),
+        ("missing", True),
+        ("missing", False),
+    ],
+)
+async def test_an_append_the_mix_guard_lets_through_is_indexed(
+    bm25_only_components, monkeypatch, surface, state, override
+):
+    """The rebuild of two spellings needs a namespace, so the append names one first.
+
+    An empty or missing file passes the guard without the override and can still
+    have rows. A mixed file under one spelling is not rebuilt: its rows stay put.
+    """
+    if surface == "langgraph" and override:
+        pytest.skip("the LangGraph store has no override")
+    comp, root = bm25_only_components
+    path = await _mixed(comp, root, second_key="nfc" if state == "one spelling" else "nfd")
+    if state == "empty":
+        path.write_text("", encoding="utf-8")
+    elif state == "missing":
+        path.unlink()
 
     entry = "another entry about the osprey"
     if surface == "web":
         async with _web_client(comp) as client:
             response = await client.post(
                 "/api/add",
-                json={"content": entry, "file": path.name, "allow_namespace_mix": True},
+                json={"content": entry, "file": path.name, "allow_namespace_mix": override},
             )
         assert response.status_code == 200, response.text
     elif surface == "cli":
@@ -770,12 +794,19 @@ async def test_the_mix_override_indexes_the_entry_it_writes(
             yield comp
 
         monkeypatch.setattr(_bootstrap, "cli_components", components)
-        await _add(entry, None, [], path.name, allow_namespace_mix=True)
+        await _add(entry, None, [], path.name, allow_namespace_mix=override)
+    elif surface == "langgraph":
+        from memtomem.integrations.langgraph import MemtomemStore
+
+        store = MemtomemStore()
+        store._components = comp
+        result = await store.add(entry, file=str(path))
+        assert "error" not in result, result
     else:
         from memtomem.server.tools.memory_crud import mem_add, mem_batch_add
 
         ctx = StubCtx(AppContext.from_components(comp))
-        options = {"file": path.name, "allow_namespace_mix": True, "ctx": ctx}
+        options = {"file": path.name, "allow_namespace_mix": override, "ctx": ctx}
         if surface == "mcp":
             answer = await mem_add(content=entry, **options)
         else:
@@ -783,9 +814,63 @@ async def test_the_mix_override_indexes_the_entry_it_writes(
         assert not answer.startswith("Error"), answer
 
     assert path.read_text(encoding="utf-8").count(entry) == 1
+    db = comp.storage._get_db()
     rows = db.execute("SELECT source_file, namespace, content FROM chunks").fetchall()
-    assert {row[0] for row in rows} == {key}
+    assert {row[0] for row in rows} == {sqlite_helpers.norm_path(path)}
     assert [row[1] for row in rows if "osprey" in row[2]] == ["work"]
-    if surface != "web":  # The web route always names the namespace it resolved.
-        kept = {row[1] for row in rows if "second" in row[2]}
-        assert kept == ({"work"} if split else {"personal"})
+    kept = {row[1] for row in rows if "second" in row[2]}
+    assert kept == {"split": {"work"}, "one spelling": {"personal"}}.get(state, set())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize("surface", ["mcp", "web"])
+@pytest.mark.parametrize("op", ["edit", "delete"])
+async def test_a_rewrite_that_would_rebuild_a_mixed_file_is_refused_first(
+    bm25_only_components, monkeypatch, surface, op
+):
+    comp, root = bm25_only_components
+    path = await _mixed(comp, root, first_key="nfd", second_key="nfd")
+    db = comp.storage._get_db()
+    sql = "SELECT id, source_file, namespace, content FROM chunks ORDER BY id"
+    before, data = [tuple(row) for row in db.execute(sql)], path.read_bytes()
+    chunk_id = next(row[0] for row in before if "second" in row[3])
+
+    async def no_index(*args, **kwargs):
+        raise AssertionError("the file was re-indexed")
+
+    monkeypatch.setattr(comp.index_engine, "index_file", no_index)
+    if surface == "mcp":
+        ctx = StubCtx(AppContext.from_components(comp))
+        if op == "edit":
+            answer = await mem_edit(chunk_id, "osprey", ctx=ctx)
+        else:
+            answer = await mem_delete(chunk_id=chunk_id, ctx=ctx)
+        assert "nothing was written" in answer and "mm index --force --namespace" in answer
+    else:
+        async with _web_client(comp) as client:
+            if op == "edit":
+                response = await client.patch(
+                    f"/api/chunks/{chunk_id}", json={"new_content": "osprey"}
+                )
+            else:
+                response = await client.delete(f"/api/chunks/{chunk_id}")
+        assert response.status_code == 409, response.text
+        answer = response.text
+        assert str(root) not in answer
+    assert "span several namespaces" in answer
+    assert path.read_bytes() == data
+    assert [tuple(row) for row in db.execute(sql)] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("folds_unicode_forms")
+async def test_the_command_in_the_mixed_refusal_makes_the_edit_possible(bm25_only_components):
+    comp, root = bm25_only_components
+    path = await _mixed(comp, root, first_key="nfd", second_key="nfd")
+    await comp.index_engine.index_file(path, force=True, namespace="work")
+    rows = await comp.storage.list_chunks_by_source(path)
+    chunk = next(row for row in rows if "second" in row.content)
+    ctx = StubCtx(AppContext.from_components(comp))
+    answer = await mem_edit(str(chunk.id), "osprey", ctx=ctx)
+    assert answer.startswith("Memory updated"), answer

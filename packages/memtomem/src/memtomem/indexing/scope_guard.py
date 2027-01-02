@@ -239,6 +239,29 @@ def twin_detail(key: str, twin: str, *, op: str, surface: RemedySurface = "neutr
     )
 
 
+def mixed_rebuild_detail(
+    key: str, namespaces: Iterable[str], *, op: str, surface: RemedySurface = "neutral"
+) -> str:
+    """The refusal for a rewrite whose re-index would rebuild a mixed file (#3409).
+
+    Rows under a legacy Unicode spelling make the re-index rewrite the whole
+    file, which puts chunks of several namespaces in one. As in
+    :func:`scope_change_detail`, only ``mcp`` names host paths and commands.
+    """
+    what = (
+        f"{op} refused: {Path(key).name} is indexed under an older Unicode spelling of its path "
+        f"and its chunks span several namespaces ({', '.join(sorted(namespaces))}); re-indexing "
+        "it would put them all in one, and nothing was written."
+    )
+    if surface == "mcp":
+        return (
+            f"{what} To do that on purpose, run `mm index --force --namespace <name> "
+            f"{_hint_quote(key)}`, then look the chunk up again and retry. To keep the "
+            "namespaces apart, use a separate file for each."
+        )
+    return f"{what} Split the file so each namespace has its own, then retry."
+
+
 def scope_held_notice(op: str) -> str:
     """What a by-id rewrite tells its caller when its re-index held the source instead.
 

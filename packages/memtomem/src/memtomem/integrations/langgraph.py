@@ -695,7 +695,7 @@ class MemtomemStore:
             AppendLockError,
             async_writable_memory_file_lock,
         )
-        from memtomem.memory_scope import namespace_mix_refusal
+        from memtomem.memory_scope import namespace_for_append, namespace_mix_refusal
 
         # Issue #2005: refuse rather than let re-chunking restamp the existing
         # entries' namespace. Guard, append and re-index share one lock span —
@@ -736,6 +736,9 @@ class MemtomemStore:
                 )
                 if mix_err is not None:
                     return {"error": "namespace_mix_refused", "detail": mix_err}
+                index_namespace = await namespace_for_append(
+                    index_engine=comp.index_engine, target=target, effective_ns=effective_namespace
+                )
 
                 from memtomem.indexing.engine import PrivacyRejection
                 from memtomem.tools.memory_mutation import (
@@ -776,7 +779,7 @@ class MemtomemStore:
                 try:
                     stats = await comp.index_engine.index_file(
                         target,
-                        namespace=effective_namespace,
+                        namespace=index_namespace,
                         ingress_guarded=True,
                         force_unsafe=needs_valve,
                         valve_text=(

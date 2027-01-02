@@ -5086,14 +5086,16 @@ class IndexEngine:
         """Why a by-id rewrite of the source stored as ``stored_key`` must not run (#2923).
 
         Asked under the caller's source locks, before it writes. ``None`` means
-        the rewrite may proceed. Three refusals: the key now resolves to another
+        the rewrite may proceed. Four refusals: the key now resolves to another
         file, so the write would land there; the file is also stored under
         another spelling of its path, whose rows would keep serving the lines
-        the rewrite removes (#3408); or re-indexing the file would store the
-        source's project rows under another scope or project root.
+        the rewrite removes (#3408); re-indexing the file would store the
+        source's project rows under another scope or project root; or it would
+        rebuild a file whose rows span several namespaces (#3409).
         """
         from memtomem.indexing.scope_guard import (
             key_spellings,
+            mixed_rebuild_detail,
             relinked_detail,
             scope_change,
             scope_change_detail,
@@ -5153,9 +5155,13 @@ class IndexEngine:
                 can_reindex_in_place=(scope_val == owning_tier),
             )
         change = scope_change(((r[1], r[2]) for r in rows), scope_val, project_root)
-        if change is None:
-            return None
-        return scope_change_detail(change, stored_key, op=op, surface=surface)
+        if change is not None:
+            return scope_change_detail(change, stored_key, op=op, surface=surface)
+        # A plain pass refuses a mixed file only when it has to rebuild it.
+        decision = await self._namespace_decision(decision_path)
+        if decision.reason == "mixed_force_refused":
+            return mixed_rebuild_detail(stored_key, decision.stored, op=op, surface=surface)
+        return None
 
     _EXCLUDED_DIRS = frozenset(
         {
