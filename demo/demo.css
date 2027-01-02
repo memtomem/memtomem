@@ -1,0 +1,11 @@
+/* Banner the static demo adds above the real Web UI header. */
+.mm-demo-banner {
+  padding: 6px 16px;
+  font: 0.82rem/1.45 var(--font, system-ui, sans-serif);
+  color: var(--text, #f1f4f9);
+  background: rgba(var(--accent-rgb, 124, 156, 255), 0.14);
+  border-bottom: 1px solid rgba(var(--accent-rgb, 124, 156, 255), 0.35);
+  text-align: center;
+}
+.mm-demo-banner a { color: var(--accent, #7c9cff); font-weight: 600; }
+.mm-demo-banner [hidden] { display: none; }
