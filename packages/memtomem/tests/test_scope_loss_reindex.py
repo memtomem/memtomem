@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
+import stat
 import unicodedata
 from pathlib import Path
 
@@ -242,8 +242,10 @@ async def test_an_emptied_file_still_deletes_and_escalation_is_not_judged(
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(sys.platform != "darwin", reason="NFC/NFD fold only on macOS")
-async def test_a_legacy_nfd_key_is_judged_and_held(bm25_only_components, tmp_path: Path) -> None:
+async def test_a_legacy_nfd_key_is_judged_and_held(
+    bm25_only_components, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("memtomem.storage.sqlite_helpers.FOLDS_UNICODE_FORMS", True)
     comp, _ = bm25_only_components
     root, local, _shared = _project(tmp_path, "proj")
     comp.config.indexing.project_memory_dirs = [local]
@@ -257,14 +259,10 @@ async def test_a_legacy_nfd_key_is_judged_and_held(bm25_only_components, tmp_pat
     comp.config.indexing.project_memory_dirs = []
     stats = await comp.index_engine.index_file(target, force=True)
 
-    # Judged and refused, but not held under the legacy key: no clean pass
-    # would ever release it. ``scope_held`` says nothing was hidden. The rows
-    # keep their project scope (they also stay searchable with their indexed
-    # content, a limit of the pre-existing NFC/NFD key split, #2926).
     assert stats.errors and "no longer registered" in stats.errors[0]
-    assert not stats.scope_held
+    assert stats.scope_held
     assert _user_rows(comp) == 0
-    assert _hold_reason(comp, nfd_key) is None
+    assert _hold_reason(comp, nfd_key) == SCOPE_LOST_HOLD
     rows = (
         comp.storage._get_db()
         .execute("SELECT DISTINCT scope FROM chunks WHERE source_file=?", (nfd_key,))
@@ -280,12 +278,68 @@ async def test_a_legacy_nfd_key_is_judged_and_held(bm25_only_components, tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(sys.platform != "darwin", reason="NFC/NFD fold only on macOS")
-async def test_a_partly_legacy_source_does_not_claim_its_memory_is_hidden(
-    bm25_only_components, tmp_path: Path
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize("mount", ["nfd_only", "zero_inode", "missing_legacy_zero_inode"])
+async def test_unverified_legacy_key_still_protects_project_scope(
+    bm25_only_components, tmp_path: Path, monkeypatch, mount
 ) -> None:
-    # Rows under both spellings: the folded key's rows are held, the legacy
-    # NFD rows cannot be, so the result must not report the source as hidden.
+    comp, _ = bm25_only_components
+    _root, local, _shared = _project(tmp_path, "proj")
+    comp.config.indexing.project_memory_dirs = [local]
+    comp.index_engine._config.min_chunk_tokens = 0
+    target = await _indexed_note(comp, local, "café.md")
+    key = str(target)
+    legacy = unicodedata.normalize("NFD", key)
+    db = comp.storage._get_db()
+    db.execute("UPDATE chunks SET source_file=? WHERE source_file=?", (legacy, key))
+    db.commit()
+    sql = "SELECT id,source_file,scope,project_root FROM chunks ORDER BY id"
+    before = [tuple(row) for row in db.execute(sql)]
+    assert len(before) == 2
+    assert all(row[1:3] == (legacy, "project_local") for row in before)
+
+    comp.config.indexing.project_memory_dirs = []
+    if mount == "nfd_only":
+        temporary = target.rename(local / "temporary.md")
+        target = Path(legacy)
+        temporary.rename(target)
+    target.write_text(_NOTE + "\n## Added\n\nprivate falcon addition\n", encoding="utf-8")
+    # Simulate each mount even on APFS, where both spellings resolve.
+    info = target.stat()
+    fields = list(info)
+    fields[stat.ST_INO] = 0
+    no_inode = os.stat_result(fields)
+    lstat = os.lstat
+
+    def mount_lstat(path, *args, **kwargs):
+        if mount == "missing_legacy_zero_inode":
+            if path == key:
+                return no_inode
+            if path == legacy:
+                raise FileNotFoundError(legacy)
+        if path == legacy:
+            if mount == "zero_inode":
+                return no_inode
+            return info
+        if path == key and mount == "nfd_only":
+            raise FileNotFoundError(key)
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", mount_lstat)
+    stats = await comp.index_engine.index_file(target, force=False)
+    assert _user_rows(comp) == 0
+    assert stats.errors and "no longer registered" in stats.errors[0]
+    assert [tuple(row) for row in db.execute(sql)] == before
+    # A spelling we cannot verify is evidence for refusal only.
+    assert not stats.scope_held
+    assert _hold_reason(comp, legacy) is None
+
+
+@pytest.mark.asyncio
+async def test_a_partly_legacy_source_is_held_under_both_keys(
+    bm25_only_components, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("memtomem.storage.sqlite_helpers.FOLDS_UNICODE_FORMS", True)
     comp, _ = bm25_only_components
     _root, local, _shared = _project(tmp_path, "proj")
     comp.config.indexing.project_memory_dirs = [local]
@@ -301,7 +355,8 @@ async def test_a_partly_legacy_source_does_not_claim_its_memory_is_hidden(
     comp.config.indexing.project_memory_dirs = []
     stats = await comp.index_engine.index_file(target, force=True)
 
-    assert stats.errors and not stats.scope_held
+    assert stats.errors and stats.scope_held
+    assert _hold_reason(comp, nfd_key) == SCOPE_LOST_HOLD
     assert _user_rows(comp) == 0
     assert _hold_reason(comp, str(target)) == SCOPE_LOST_HOLD
 
