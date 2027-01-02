@@ -436,35 +436,230 @@ class TestProvenance:
             await storage.dense_search(VEC, probe_identity=OLD)
         assert raised.value.mismatch["changed_while_open"] is True
 
-    async def test_a_stamp_that_moves_during_the_open_is_a_change_to_a_search(self, tmp_path):
-        """The open's reads are not one snapshot: the baseline can be the newer stamp.
+    async def test_a_stamp_that_moves_during_the_open_is_a_change_to_a_search(
+        self, tmp_path, monkeypatch
+    ):
+        """#4466: the open's stamp reads and baseline come from one snapshot.
 
-        Nothing is recorded then, and the rows equal the baseline, so only the
-        absence of a record tells the probe that this process took the store
-        for its own.
+        A switch that commits after that snapshot (still inside initialize())
+        leaves both the mismatch record (None) and the baseline (OLD) agreeing,
+        so both searches and refused writes see the change as changed_while_open.
         """
+        import memtomem.storage.sqlite_backend as backend_mod
+        from memtomem.storage.sqlite_meta import MetaManager
+
         db_path = tmp_path / "shared.db"
         await _seed(db_path, OLD)
         storage = _backend(db_path, OLD)
-        real, calls = storage._read_stamp_rows, []
+        seen_in_txn: list[bool] = []
+        real_get_meta = MetaManager.get_meta
 
-        def read(db):
-            if not calls:
-                _peer_switches(db_path, NEW)
-            calls.append(db)
-            return real(db)
+        def recording_get_meta(meta_self, key: str):
+            if key == "embedding_provider" and meta_self is storage._meta:
+                seen_in_txn.append(meta_self._get_db().in_transaction)
+            return real_get_meta(meta_self, key)
 
-        storage._read_stamp_rows = read  # type: ignore[method-assign]
+        real_probe = backend_mod.probe_legacy_source_keys
+
+        async def switch_after_stamp(db):
+            _peer_switches(db_path, NEW)
+            return await real_probe(db)
+
+        monkeypatch.setattr(MetaManager, "get_meta", recording_get_meta)
+        monkeypatch.setattr(backend_mod, "probe_legacy_source_keys", switch_after_stamp)
         await storage.initialize()
         try:
-            del storage._read_stamp_rows
-            assert len(calls) == 1 and storage.embedding_mismatch is None
-            assert storage._stamp_baseline["embedding_model"] == "model-new"
+            assert seen_in_txn and all(seen_in_txn)
+            assert storage.embedding_mismatch is None
+            assert storage._stamp_baseline["embedding_model"] == "model-old"
             with pytest.raises(StaleQueryEmbeddingError) as raised:
                 await storage.dense_search(VEC, probe_identity=OLD)
             assert raised.value.mismatch["changed_while_open"] is True
+            refusal = await _refused_write(storage)
+            assert RESTART in str(refusal)
+            assert _changed(storage) is True
         finally:
             await storage.close()
+
+    @from_open
+    async def test_a_peer_resolving_mismatch_clears_record_on_accepted_write(self, opened):
+        """#4466 sequence 1: once another process resets to match, an accepted write clears."""
+        db_path, storage = opened
+        assert storage.embedding_mismatch is not None
+        assert storage.embedding_mismatch["stored"]["model"] == "model-new"
+
+        _peer_switches(db_path, OLD)
+        await storage.upsert_chunks([make_chunk("after peer reset", embedding=VEC, source="ok.md")])
+        assert storage.embedding_mismatch is None
+        assert storage._stamp_baseline["embedding_model"] == "model-old"
+
+        # A subsequent move away from OLD is now seen against the updated baseline.
+        _peer_switches(db_path, NEW)
+        refusal = await _refused_write(storage)
+        assert RESTART in str(refusal)
+        assert _changed(storage) is True
+
+    async def test_a_peer_resolving_dimension_mismatch_clears_and_updates_dimension(self, tmp_path):
+        """#4466 sequence 1: resolving a dimension mismatch updates _dimension and writes vecs."""
+        db_path = tmp_path / "dim-resolve.db"
+        wide = _identity("model-new", dimension=DIM * 2)
+        wide_seed = _backend(db_path, wide)
+        await wide_seed.initialize()
+        await wide_seed.upsert_chunks(
+            [make_chunk("wide note", embedding=[1.0] + [0.0] * (DIM * 2 - 1), source="w.md")]
+        )
+        await wide_seed.close()
+        storage = _backend(db_path, OLD)
+        await storage.initialize()
+        try:
+            mismatch = storage.embedding_mismatch
+            assert mismatch is not None and mismatch["dimension_mismatch"] is True
+            assert mismatch["stored"]["dimension"] == DIM * 2
+            assert mismatch["configured"]["dimension"] == DIM
+
+            _peer_switches(db_path, OLD)
+            await storage.upsert_chunks([make_chunk("narrow ok", embedding=VEC, source="ok.md")])
+            assert storage.embedding_mismatch is None
+            assert storage._dimension == DIM
+            assert storage._configured_dimension == DIM
+            assert storage._has_vec_table is True
+            assert (await storage.read_embedding_stamp_fresh())["vectors"] == 2
+        finally:
+            await storage.close()
+
+    async def test_a_second_refusal_takes_the_whole_stored_side_from_that_stamp(self, opened):
+        """#4466 sequence 2: consecutive refusals never mix fields from two stamps."""
+        db_path, storage = opened
+        assert storage.embedding_mismatch is None
+
+        # Refusal 1: model + policy + dimension all differ.
+        _peer_switches(
+            db_path,
+            _identity("model-new", dimension=DIM * 2, policy="ollama:v2"),
+            embedding_max_sequence_tokens="512",
+        )
+        await _refused_write(storage)
+        first = storage.embedding_mismatch
+        assert first is not None
+        assert (
+            first["dimension_mismatch"],
+            first["model_mismatch"],
+            first["policy_mismatch"],
+        ) == (True, True, True)
+        assert first["stored"] == {
+            "dimension": DIM * 2,
+            "provider": "ollama",
+            "model": "model-new",
+            "policy_fingerprint": "ollama:v2",
+            "max_sequence_tokens": 512,
+        }
+
+        # Refusal 2: dimension and model now match OLD; only policy differs.
+        _peer_switches(
+            db_path,
+            _identity("model-old", dimension=DIM, policy="ollama:v3"),
+            embedding_max_sequence_tokens="256",
+        )
+        await _refused_write(storage)
+        second = storage.embedding_mismatch
+        assert second is not None
+        assert (
+            second["dimension_mismatch"],
+            second["model_mismatch"],
+            second["policy_mismatch"],
+        ) == (False, False, True)
+        assert second["stored"] == {
+            "dimension": DIM,
+            "provider": "ollama",
+            "model": "model-old",
+            "policy_fingerprint": "ollama:v3",
+            "max_sequence_tokens": 256,
+        }
+        assert second["configured"] == {
+            "dimension": DIM,
+            "provider": "ollama",
+            "model": "model-old",
+            "policy_fingerprint": OLD.policy_fingerprint,
+            "max_sequence_tokens": 0,
+        }
+        assert second["changed_while_open"] is True
+
+    async def test_a_dimension_mismatch_at_open_keeps_configured_dimension_across_refusals(
+        self, tmp_path
+    ):
+        """#4466: configured dimension survives a dimension-matching model refusal."""
+        db_path = tmp_path / "cfg-dim.db"
+        wide = _identity("model-new", dimension=DIM * 2)
+        wide_seed = _backend(db_path, wide)
+        await wide_seed.initialize()
+        await wide_seed.upsert_chunks(
+            [make_chunk("wide note", embedding=[1.0] + [0.0] * (DIM * 2 - 1), source="w.md")]
+        )
+        await wide_seed.close()
+        storage = _backend(db_path, OLD)
+        await storage.initialize()
+        try:
+            assert storage.embedding_mismatch["dimension_mismatch"] is True
+            # Peer moves to configured dimension (DIM) with a different model and matching policy.
+            _peer_switches(
+                db_path,
+                _identity("model-third", dimension=DIM, policy=OLD.policy_fingerprint),
+                embedding_max_sequence_tokens="128",
+            )
+            await _refused_write(storage)
+            mismatch = storage.embedding_mismatch
+            assert mismatch is not None
+            assert (
+                mismatch["dimension_mismatch"],
+                mismatch["model_mismatch"],
+                mismatch["policy_mismatch"],
+            ) == (False, True, False)
+            assert mismatch["stored"] == {
+                "dimension": DIM,
+                "provider": "ollama",
+                "model": "model-third",
+                "policy_fingerprint": OLD.policy_fingerprint,
+                "max_sequence_tokens": 128,
+            }
+            assert mismatch["configured"]["dimension"] == DIM
+            assert mismatch["changed_while_open"] is True
+        finally:
+            await storage.close()
+
+    async def test_a_deleted_policy_row_never_clears_a_policy_mismatch_or_echoes_configured(
+        self, opened
+    ):
+        """#4466: absent rows neither clear an active mismatch nor echo the prior stamp."""
+        import sqlite3
+
+        db_path, storage = opened
+        # Refusal 1: policy mismatch against ollama:v2.
+        _peer_switches(
+            db_path,
+            _identity("model-old", policy="ollama:v2"),
+            embedding_max_sequence_tokens="512",
+        )
+        await _refused_write(storage)
+        assert storage.embedding_mismatch["policy_mismatch"] is True
+
+        # Deleting the policy row leaves the mismatch active on the next write.
+        with sqlite3.connect(db_path) as db:
+            db.execute("DELETE FROM _memtomem_meta WHERE key='embedding_policy_fingerprint'")
+        await storage.upsert_chunks([make_chunk("still active", embedding=VEC, source="keep.md")])
+        assert storage.embedding_mismatch is not None
+        assert storage.embedding_mismatch["policy_mismatch"] is True
+
+        # Refusal 2 with a missing policy row reports policy and cap as None.
+        _peer_switches(db_path, NEW, embedding_max_sequence_tokens="512")
+        with sqlite3.connect(db_path) as db:
+            db.execute("DELETE FROM _memtomem_meta WHERE key='embedding_policy_fingerprint'")
+        await _refused_write(storage)
+        mismatch = storage.embedding_mismatch
+        assert mismatch is not None
+        assert mismatch["model_mismatch"] is True
+        assert mismatch["policy_mismatch"] is False
+        assert mismatch["stored"]["policy_fingerprint"] is None
+        assert mismatch["stored"]["max_sequence_tokens"] is None
 
     @from_open
     async def test_a_probe_under_a_mismatch_from_open_reports_no_change(self, opened):
