@@ -9,14 +9,22 @@ made, so no reader has to clean the text afterwards.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import http
 import logging
 from typing import TYPE_CHECKING, Any
 
-from memtomem.inference_endpoints import is_plainly_written, origin_of
+from memtomem.inference_endpoints import (
+    announce_url,
+    is_plainly_written,
+    origin_of,
+    split_query,
+)
 
 if TYPE_CHECKING:
     import httpx
+
+    from memtomem.inference_endpoints import Component
 
 
 def _phrase(status_code: int) -> str:
@@ -65,28 +73,45 @@ def check_headers(headers: dict[str, str]) -> dict[str, str]:
     return headers
 
 
-def _require_http_origin(url: str) -> None:
-    """Raise unless *url* is a plainly written http(s) URL with a host. The error quotes nothing.
+def _invalid_base_url() -> httpx.UnsupportedProtocol:
+    """A transport error naming ``base_url`` without quoting it."""
+    import httpx
 
-    httpx takes ``user:password@host`` for a URL whose scheme is the user, and the
-    error for that scheme, at the first request, names it. It would send
-    ``https://user:12/34@host`` to the host ``user``, the API key and the text with it.
+    return httpx.UnsupportedProtocol(
+        "The configured base_url is not a valid URL: it needs http:// or https:// and a host. "
+        "Percent-encode @, /, ? and # in a user name or password, and @ after the host (%40)"
+    )
+
+
+def _require_http_origin(url: str) -> None:
+    """Raise unless *url* is a plainly written http(s) URL httpx can rebuild.
+
+    The error quotes nothing. httpx takes ``user:password@host`` for a URL whose
+    scheme is the user, and the error for that scheme, at the first request,
+    names it. It would send ``https://user:12/34@host`` to the host ``user``,
+    the API key and the text with it. ``httpx.URL(url)`` also defers
+    encoded-component length checks until ``copy_with`` or ``AsyncClient``
+    rebuilds the URL, and lets ``UnicodeEncodeError`` / ``OverflowError`` escape
+    on malformed hosts or surrogates.
     """
     import httpx
 
     try:
         parsed = httpx.URL(url)
+        # Trigger the same component-length and encoding checks that resolvers
+        # (``copy_with``) and ``AsyncClient._enforce_trailing_slash`` perform.
+        raw_path = parsed.raw_path
+        parsed.copy_with(raw_path=raw_path)
+        if b"?" not in raw_path and not raw_path.endswith(b"/"):
+            parsed.copy_with(raw_path=raw_path + b"/")
         usable = (
             parsed.scheme in ("http", "https") and bool(parsed.raw_host) and is_plainly_written(url)
         )
-    except httpx.InvalidURL:
+    except (httpx.InvalidURL, ValueError, OverflowError):
         usable = False
     if not usable:
         # A transport error, which the callers handle; ``InvalidURL`` is not one.
-        raise httpx.UnsupportedProtocol(
-            "The configured base_url is not a valid URL: it needs http:// or https:// and a host. "
-            "Percent-encode @, /, ? and # in a user name or password, and @ after the host (%40)"
-        )
+        raise _invalid_base_url() from None
 
 
 def open_client(*, configured: str = "", **options: Any) -> httpx.AsyncClient:
@@ -112,6 +137,40 @@ def open_client(*, configured: str = "", **options: Any) -> httpx.AsyncClient:
             "The HTTP client could not be built: a URL in its settings, such as a proxy "
             "from the environment, is not valid"
         ) from None
+
+
+def open_endpoint_client(
+    component: Component,
+    provider: str,
+    configured: str,
+    resolve: Callable[[str, str], str],
+    **options: Any,
+) -> httpx.AsyncClient:
+    """Validate *configured*, resolve and split it, open the client, and announce if remote.
+
+    Validating *configured* before *resolve* and :func:`split_query` ensures a
+    malformed ``base_url`` fails with ``UnsupportedProtocol`` naming ``base_url``
+    rather than an unhandled ``InvalidURL`` or ``UnicodeEncodeError`` from
+    rebuilding the URL (and prevents falling back to an unstripped ``/v1`` URL).
+    """
+    import httpx
+
+    if configured:
+        _require_http_origin(configured)
+    try:
+        resolved = resolve(provider, configured)
+        base, params = split_query(resolved)
+    except (httpx.InvalidURL, ValueError, OverflowError):
+        raise _invalid_base_url() from None
+    client = open_client(
+        configured=configured,
+        base_url=base,
+        params=params,
+        **options,
+    )
+    # After the client: it refuses a URL that is no http(s) origin, and this names the host.
+    announce_url(component, provider, resolved)
+    return client
 
 
 class _OriginOnly(logging.Filter):

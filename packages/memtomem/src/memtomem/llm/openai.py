@@ -6,11 +6,11 @@ import logging
 
 import httpx
 
-from memtomem._http_urls import open_client, raise_for_status
+from memtomem._http_urls import open_endpoint_client, raise_for_status
 from memtomem.config import LLMConfig
 from memtomem.embedding.retry import RateLimitError, parse_retry_after, with_retry
 from memtomem.errors import LLMError
-from memtomem.inference_endpoints import announce_url, llm_base_url, origin_of, split_query
+from memtomem.inference_endpoints import llm_base_url, origin_of
 
 logger = logging.getLogger(__name__)
 
@@ -25,17 +25,14 @@ class OpenAILLM:
             headers: dict[str, str] = {}
             if self._config.api_key:
                 headers["Authorization"] = f"Bearer {self._config.api_key}"
-            resolved = llm_base_url("openai", self._config.base_url)
-            base, params = split_query(resolved)
-            self._client = open_client(
-                configured=self._config.base_url,
-                base_url=base,
-                params=params,
+            self._client = open_endpoint_client(
+                "llm",
+                "openai",
+                self._config.base_url,
+                llm_base_url,
                 headers=headers,
                 timeout=self._config.timeout,
             )
-            # After the client: it refuses a URL that is no http(s) origin, and this names the host.
-            announce_url("llm", "openai", resolved)
         return self._client
 
     @with_retry(

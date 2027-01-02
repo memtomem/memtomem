@@ -218,6 +218,13 @@ async def test_a_password_that_breaks_the_url_is_not_quoted(name: str, caplog) -
         "https://host.example pathmark/v1",
         "https://host.example,pathmark/v1",
         "https://[fe80::1%25eth0,pathmark]/v1",
+        "http://[fe80::1%이더넷_usermark]/pathmark/v1",
+        "https://usermark:passmark@h.example/\ud800/pathmark/v1?key=querymark",
+        f"https://h.example/{'한' * 7400}/pathmark/v1",
+        f"https://h.example/{'한' * 7400}/pathmark?key=querymark",
+        f"https://h.example/v1?k={' ' * 22000}&key=querymark",
+        f"https://{'한' * 7400}_usermark@h.example/v1",
+        f"https://h.example/v1#{'한' * 7400}_pathmark",
     ],
     ids=[
         "no-scheme",
@@ -233,6 +240,13 @@ async def test_a_password_that_breaks_the_url_is_not_quoted(name: str, caplog) -
         "space",
         "comma",
         "ipv6-zone",
+        "non-ascii-ipv6-zone",
+        "lone-surrogate",
+        "over-long-path-v1",
+        "over-long-path-query",
+        "over-long-query-spaces",
+        "over-long-user",
+        "over-long-fragment",
     ],
 )
 @pytest.mark.parametrize("name", list(PROVIDERS))
@@ -244,13 +258,57 @@ async def test_a_url_that_is_no_http_origin_is_refused_unquoted(
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: built.append(kwargs))
     provider = PROVIDERS[name]()
     provider._config.base_url = url
-    with pytest.raises(Exception) as failed:
+    with pytest.raises((EmbeddingError, LLMError)) as failed:
         await _ask(provider)
     formatted = "".join(traceback.format_exception(failed.value))
+    assert "base_url" in formatted
     assert "not a valid URL" in formatted
     assert not shown(formatted + caplog.text)
     assert "Remote inference:" not in caplog.text
     assert built == []
+
+
+@pytest.mark.parametrize("name", list(PROVIDERS))
+async def test_a_url_whose_parse_overflows_names_base_url_unquoted(
+    monkeypatch: pytest.MonkeyPatch, name: str, caplog
+) -> None:
+    def overflow(_url: str) -> httpx.URL:
+        raise OverflowError("Python int too large to convert to C ssize_t")
+
+    monkeypatch.setattr(httpx, "URL", overflow)
+    provider = PROVIDERS[name]()
+    provider._config.base_url = URL
+    with pytest.raises((EmbeddingError, LLMError)) as failed:
+        await _ask(provider)
+    formatted = "".join(traceback.format_exception(failed.value))
+    assert "base_url" in formatted
+    assert "not a valid URL" in formatted
+    assert not shown(formatted + caplog.text)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[fe80::1%이더넷]/v1",
+        f"https://h.example/{'한' * 7400}/v1",
+    ],
+    ids=["non-ascii-ipv6-zone", "over-long-path-v1"],
+)
+def test_mm_index_names_base_url_when_httpx_cannot_read_or_rebuild_it(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    import json
+
+    notes = _write_config(tmp_path, monkeypatch)
+    path = tmp_path / ".memtomem" / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["embedding"] |= {"provider": "openai", "api_key": "k", "base_url": url}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    result = CliRunner().invoke(cli, ["index", str(notes)])
+    assert result.exit_code == 1, result.output
+    assert "base_url" in result.output
+    assert "not a valid URL" in result.output
+    assert "proxy" not in result.output
 
 
 @pytest.mark.parametrize(
