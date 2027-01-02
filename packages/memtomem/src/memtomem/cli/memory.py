@@ -336,6 +336,7 @@ async def _add(
             guard = _guard_entry(tags)
         from memtomem.memory_scope import (
             entry_file_exists_refusal,
+            namespace_for_mixed_append,
             namespace_mix_refusal,
         )
 
@@ -481,6 +482,12 @@ async def _add(
                     )
                     if mix_err is not None:
                         raise click.ClickException(mix_err)
+                    if allow_namespace_mix:
+                        effective_ns = await namespace_for_mixed_append(
+                            index_engine=comp.index_engine,
+                            target=target,
+                            effective_ns=effective_ns,
+                        )
                     # The re-index after the append judges the whole file, so
                     # refuse a file whose content may not be indexed before
                     # writing anything.

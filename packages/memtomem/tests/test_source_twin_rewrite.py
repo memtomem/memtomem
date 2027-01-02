@@ -724,3 +724,68 @@ async def test_append_checks_legacy_namespaces_before_writing(
     assert "allow_namespace_mix" in error and "'personal'" in error and "'work'" in error
     assert path.read_bytes() == original
     assert [tuple(row) for row in db.execute(sql)] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("folds_unicode_forms")
+@pytest.mark.parametrize("surface", ["mcp", "batch", "cli", "web"])
+@pytest.mark.parametrize("split", [True, False])
+async def test_the_mix_override_indexes_the_entry_it_writes(
+    bm25_only_components, monkeypatch, surface, split
+):
+    """Without a namespace, a rebuild of two spellings uses the one the write resolves to.
+
+    A mixed file under one spelling is not rebuilt, so its other rows stay put.
+    """
+    comp, root = bm25_only_components
+    comp.config.namespace.default_namespace = "work"
+    path = root / "café.md"
+    path.write_text(_NOTE, encoding="utf-8")
+    assert (await comp.index_engine.index_file(path, namespace="work")).indexed_chunks == 2
+    key = sqlite_helpers.norm_path(path)
+    other = unicodedata.normalize("NFD", key) if split else key
+    db = comp.storage._get_db()
+    db.execute(
+        "UPDATE chunks SET source_file=?, namespace='personal' WHERE content LIKE '%second%'",
+        (other,),
+    )
+    db.commit()
+
+    entry = "another entry about the osprey"
+    if surface == "web":
+        async with _web_client(comp) as client:
+            response = await client.post(
+                "/api/add",
+                json={"content": entry, "file": path.name, "allow_namespace_mix": True},
+            )
+        assert response.status_code == 200, response.text
+    elif surface == "cli":
+        from contextlib import asynccontextmanager
+
+        from memtomem.cli import _bootstrap
+        from memtomem.cli.memory import _add
+
+        @asynccontextmanager
+        async def components():
+            yield comp
+
+        monkeypatch.setattr(_bootstrap, "cli_components", components)
+        await _add(entry, None, [], path.name, allow_namespace_mix=True)
+    else:
+        from memtomem.server.tools.memory_crud import mem_add, mem_batch_add
+
+        ctx = StubCtx(AppContext.from_components(comp))
+        options = {"file": path.name, "allow_namespace_mix": True, "ctx": ctx}
+        if surface == "mcp":
+            answer = await mem_add(content=entry, **options)
+        else:
+            answer = await mem_batch_add([{"key": "Osprey", "value": entry}], **options)
+        assert not answer.startswith("Error"), answer
+
+    assert path.read_text(encoding="utf-8").count(entry) == 1
+    rows = db.execute("SELECT source_file, namespace, content FROM chunks").fetchall()
+    assert {row[0] for row in rows} == {key}
+    assert [row[1] for row in rows if "osprey" in row[2]] == ["work"]
+    if surface != "web":  # The web route always names the namespace it resolved.
+        kept = {row[1] for row in rows if "second" in row[2]}
+        assert kept == ({"work"} if split else {"personal"})

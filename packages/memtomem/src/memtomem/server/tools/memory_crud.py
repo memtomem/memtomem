@@ -28,6 +28,7 @@ from memtomem.memory_scope import (
     MemoryScopeError,
     entry_file_exists_refusal,
     entry_is_link,
+    namespace_for_mixed_append,
 )
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
@@ -1937,6 +1938,12 @@ async def _mem_add_core(
                         mix_err = await _namespace_mix_refusal(
                             app, target, effective_ns, allow_namespace_mix=allow_namespace_mix
                         )
+                        if allow_namespace_mix:
+                            effective_ns = await namespace_for_mixed_append(
+                                index_engine=app.index_engine,
+                                target=target,
+                                effective_ns=effective_ns,
+                            )
                         if mix_err is not None:
                             return await refused(mix_err)
                         # The re-index after the append judges the whole file, so a
@@ -3709,6 +3716,12 @@ async def mem_batch_add(
                         mix_err = await _namespace_mix_refusal(
                             app, target, effective_ns, allow_namespace_mix=allow_namespace_mix
                         )
+                        if allow_namespace_mix:
+                            effective_ns = await namespace_for_mixed_append(
+                                index_engine=app.index_engine,
+                                target=target,
+                                effective_ns=effective_ns,
+                            )
                         if mix_err is not None:
                             return await refused(mix_err)
                         # The re-index after the append judges the whole file, so a

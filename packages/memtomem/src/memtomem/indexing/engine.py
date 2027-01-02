@@ -3931,7 +3931,7 @@ class IndexEngine:
                 self._llm,
                 cast("SqliteBackend", self._storage),
                 source_key=source_key,
-                check_source=lambda: _require_same_source(file_path, source_key),
+                check_source=check_read_source,
             )
         source_keys = tuple(aliases) if aliases else (source_key,)
         existing_state = await self._stored_chunk_state(source_keys)

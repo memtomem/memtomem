@@ -1144,6 +1144,32 @@ def namespace_name_mix_error(
     )
 
 
+async def namespace_for_mixed_append(
+    *, index_engine: Any, target: Path, effective_ns: str | None
+) -> str | None:
+    """The namespace to index an append with when the caller overrides the mix guard.
+
+    A file stored under two Unicode spellings is rebuilt as a whole, and the
+    indexer refuses that without a named namespace when its rows span several.
+    The override accepts the mix, so name the one the write resolves to before
+    the append: a refusal afterwards leaves the entry in the file, not indexed.
+    The indexer does not refuse any other file, so those keep ``effective_ns``.
+    A failed lookup keeps it too: the guard offers the override for that case.
+    """
+    from memtomem.indexing.engine import IndexEngine
+
+    if effective_ns is not None or not isinstance(index_engine, IndexEngine):
+        return effective_ns
+    try:
+        decision = await index_engine.namespace_decision_for(target)
+    except Exception:
+        logger.warning("could not resolve the namespace of %s", target, exc_info=True)
+        return None
+    if decision.reason != "mixed_force_refused":
+        return None
+    return stored_namespace(decision.target)
+
+
 async def namespace_mix_refusal(
     *,
     index_engine: Any,
