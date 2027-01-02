@@ -16,6 +16,12 @@ from memtomem.embedding.identity import (
 )
 from memtomem.errors import EmbeddingDimensionMismatchError, SchemaDowngradeError
 from memtomem.models import ORIGIN_CONSOLIDATION_POLICY
+from memtomem.storage.fts_tokenizer import (
+    _SUBTOKEN_SENTINEL,
+    _SUBTOKEN_SEP,
+    extract_camel_subtokens,
+    indexes_name_parts,
+)
 from memtomem.storage.sqlite_helpers import fts_source_text, utc_stamp
 from memtomem.storage.sqlite_meta import MetaManager
 
@@ -53,6 +59,14 @@ _TS_REPAIR_BATCH = 1000
 # full path before #3208 and holds ``fts_source_text`` of it since. Bump
 # (``..._v2``) to force a re-run if that function's output changes.
 _FTS_SOURCE_TEXT_KEY = "fts_source_text_v1"
+
+# Resumable migration key for appending camelCase/PascalCase/ACRONYMCase
+# subtoken tails to ``chunks_fts.content`` without re-tokenizing existing FTS
+# heads (holds ``"cursor:<rowid>"`` while in progress, ``"done"`` once complete).
+_FTS_SUBTOKENS_KEY = "fts_subtokens_v1"
+
+# Rows per short ``BEGIN IMMEDIATE`` batch during ``_rewrite_fts_subtokens``.
+_FTS_SUBTOKEN_BATCH = 1000
 
 # The keyword index. Every plain query word is a prefix term (``w*``, see
 # ``fts_tokenizer._format_query_token``), and without a prefix index FTS5
@@ -112,10 +126,13 @@ _UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
 # can't DROP, or a trigger that repopulates a cleared table, falls outside that
 # envelope and DOES require a bump.
 # Older writers cannot maintain source_span_hash alongside line ranges (#2371),
-# and older readers cannot hide held/pending source chunks (#2498).
-# Schema 3 writers update line ranges on hash matches without moving
+# and older readers cannot hide held/pending source chunks (#2498). Older
+# writers also leave out what code search reads (#4604): the ``camelCase``
+# parts in the ``chunks_fts.content`` of code chunks, ``chunks.source_stem_cf``,
+# and ``source_read_only`` on chunks that share a physical line.
+# Writers before schema 5 update line ranges on hash matches without moving
 # section_start_line, leaving a plausible but stale section coordinate (#3003).
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA_VERSION_KEY = "schema_version"
 SCHEMA_MIGRATED_AT_KEY = "schema_migrated_at"
@@ -431,6 +448,18 @@ def create_tables(
         if "duplicate column" not in str(e).lower():
             raise
 
+    try:
+        db.execute("ALTER TABLE chunks ADD COLUMN open_code_fence TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e).lower():
+            raise
+
+    try:
+        db.execute("ALTER TABLE chunks ADD COLUMN source_stem_cf TEXT")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e).lower():
+            raise
+
     db.execute(CREATE_CHUNKS_FTS_SQL)
 
     # Determine effective dimension: stored meta > config
@@ -591,6 +620,17 @@ def create_tables(
         CREATE INDEX IF NOT EXISTS idx_chunks_source
         ON chunks(source_file)
     """)
+    db.execute("DROP INDEX IF EXISTS idx_chunks_nonascii_source")
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chunks_source_stem_cf
+        ON chunks(source_stem_cf)
+    """)
+    # Builds of this change from before SCHEMA_VERSION 4 created a trigger
+    # that cleared the key when an older process moved a file. No older
+    # process writes to this store any more, and the trigger would clear the
+    # key on a move that keeps the file name.
+    db.execute("DROP TRIGGER IF EXISTS clear_source_stem_cf_on_source_update")
+    _backfill_source_stem_cf(db)
     # Context-window expansion (#2237) seeks the rows adjacent to an anchor by
     # ``(source_file, start_line, rowid)`` and counts a file's rows in that
     # order. The single-column index above answers the equality but leaves
@@ -607,6 +647,14 @@ def create_tables(
     db.execute("""
         CREATE INDEX IF NOT EXISTS idx_chunks_namespace
         ON chunks(namespace)
+    """)
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chunks_chunk_type
+        ON chunks(chunk_type)
+    """)
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_chunks_language
+        ON chunks(language COLLATE NOCASE)
     """)
     db.execute("""
         CREATE INDEX IF NOT EXISTS idx_chunks_created_at
@@ -931,6 +979,7 @@ def create_tables(
     _repair_unicode_escaped_tags(db, meta)
     _repair_non_utc_chunk_timestamps(db, meta)
     _rewrite_fts_source_text(db, meta)
+    _rewrite_fts_subtokens(db, meta)
 
     # --- Entity extraction table ---
     db.execute("""
@@ -1243,6 +1292,8 @@ def create_tables(
     prior_row = db.execute(
         "SELECT value FROM _memtomem_meta WHERE key = ?", (_SCHEMA_VERSION_KEY,)
     ).fetchone()
+    if (read_schema_version(db) or 0) < 4:
+        _complete_code_search_columns(db)
     stamped = db.execute(
         """
         INSERT INTO _memtomem_meta(key, value) VALUES(?, ?)
@@ -1737,6 +1788,214 @@ def _rewrite_fts_source_text(db: sqlite3.Connection, meta: MetaManager) -> int:
         if owns_txn:
             db.rollback()
         raise
+
+
+def _parse_fts_subtoken_cursor(raw: str | None) -> int:
+    if raw and raw.startswith("cursor:"):
+        try:
+            return max(0, int(raw[len("cursor:") :]))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _desired_fts_with_subtokens(
+    current_fts: str | None,
+    content: str | None,
+    heading_json: str | None,
+    retrieval_context: str | None,
+    chunk_type: str | None,
+) -> str:
+    base_fts = current_fts or ""
+    raw_body = content or ""
+    if retrieval_context:
+        raw_source = f"{retrieval_context}\n\n{raw_body}"
+    elif heading_json:
+        raw_source = raw_body
+        try:
+            headings = json.loads(heading_json)
+            if (
+                isinstance(headings, list)
+                and headings
+                and all(isinstance(h, str) for h in headings)
+            ):
+                raw_source = " > ".join(headings) + "\n\n" + raw_body
+        except (ValueError, TypeError):
+            pass
+    else:
+        raw_source = raw_body
+    clean_raw_retrieval = (
+        raw_source.replace("\ue000", " ").replace("\ue001", " ")
+        if ("\ue000" in raw_source or "\ue001" in raw_source)
+        else raw_source
+    )
+    # Computed for every chunk type: a note that an earlier build gave a tail
+    # has to lose it, and only the tail it would have got identifies it.
+    expected_tail = _SUBTOKEN_SEP.join(extract_camel_subtokens(clean_raw_retrieval))
+    if expected_tail and _SUBTOKEN_SENTINEL in base_fts:
+        candidate_head, candidate_tail = base_fts.rsplit(_SUBTOKEN_SENTINEL, 1)
+        is_generated_tail = (
+            candidate_tail == expected_tail
+            and "\ue000" not in candidate_head
+            and "\ue001" not in candidate_head
+            and (
+                _SUBTOKEN_SENTINEL not in raw_source
+                or candidate_head == clean_raw_retrieval
+                or len(candidate_head.split()) >= len(clean_raw_retrieval.split())
+            )
+        )
+        raw_head = candidate_head if is_generated_tail else base_fts
+    else:
+        raw_head = base_fts
+    head = raw_head.replace("\ue000", " ").replace("\ue001", " ")
+    if not expected_tail or not indexes_name_parts(chunk_type):
+        return head
+    return f"{head}{_SUBTOKEN_SENTINEL}{expected_tail}"
+
+
+def _rewrite_subtoken_batch(db: sqlite3.Connection, after: int) -> tuple[int, int, bool]:
+    """Bring one batch of FTS rows past rowid *after* to the shared rule.
+
+    Returns the last rowid read, the rows rewritten, and whether that was the end.
+    """
+    rows = db.execute(
+        "SELECT f.rowid, f.content, c.content, c.heading_hierarchy, c.retrieval_context, "
+        "c.chunk_type "
+        "FROM chunks_fts f JOIN chunks c ON c.rowid = f.rowid "
+        "WHERE f.rowid > ? ORDER BY f.rowid LIMIT ?",
+        (after, _FTS_SUBTOKEN_BATCH),
+    ).fetchall()
+    changes = [
+        (desired, rowid)
+        for rowid, current_fts, c_content, c_heading, c_ctx, c_type in rows
+        if (
+            desired := _desired_fts_with_subtokens(current_fts, c_content, c_heading, c_ctx, c_type)
+        )
+        != current_fts
+    ]
+    if changes:
+        db.executemany("UPDATE chunks_fts SET content = ? WHERE rowid = ?", changes)
+    return (rows[-1][0] if rows else after), len(changes), len(rows) < _FTS_SUBTOKEN_BATCH
+
+
+def _complete_code_search_columns(db: sqlite3.Connection) -> None:
+    """Check every row once more, in the transaction that moves the stamp to 4.
+
+    The passes before this one commit as they go. Until the stamp moves, a
+    process of an earlier release can still write a row without a stem key or a
+    tail behind them, also after ``done`` was recorded, and nothing looks for
+    such a row afterwards. Under the write lock no writer can: this reads all
+    rows and writes only the ones that differ, few after the earlier passes.
+    """
+    _backfill_source_stem_cf(db)
+    after, done = 0, False
+    while not done:
+        after, _changed, done = _rewrite_subtoken_batch(db, after)
+
+
+def _rewrite_fts_subtokens(db: sqlite3.Connection, meta: MetaManager) -> int:
+    """Append camelCase/PascalCase/ACRONYMCase subtoken tails to the rows of code chunks.
+
+    Which rows those are is ``fts_tokenizer.indexes_name_parts``, the rule the
+    other writers of ``chunks_fts.content`` use.
+
+    Tokenizer-independent: preserves each row's existing ``chunks_fts.content``
+    prefix (``head``) verbatim — never calling ``tokenize_for_fts`` or
+    ``kiwipiepy`` — so a Korean database built with ``kiwipiepy`` keeps 100% of
+    its morphological tokens even when first opened by a process without the
+    ``korean`` extra or configured with ``unicode61``. Subtokens are computed by
+    pure regex from ``chunks.(content, heading_hierarchy, retrieval_context)``,
+    so the tail is the one ``tokenize_for_fts`` appends when the row is next
+    written or rebuilt. The prefix stays as its writer tokenized it, with only
+    a literal U+E000 or U+E001 in it replaced by a space, which is why this
+    pass does not touch the record of the tokenizers that wrote the index
+    (``fts_tokenizer_record``).
+
+    Runs in resumable ``_FTS_SUBTOKEN_BATCH``-row ``BEGIN IMMEDIATE`` batches
+    recording ``cursor:<rowid>`` until ``done`` when called outside an existing
+    transaction, keeping per-batch write-lock hold times well below SQLite's
+    busy timeout on large stores.
+
+    This pass does the bulk of the work in short transactions and is not the
+    last word: ``_complete_code_search_columns`` checks every row again when the
+    stamp moves to 4. After that a binary that would write such rows can no
+    longer open the store.
+    """
+    state = meta.get_meta(_FTS_SUBTOKENS_KEY)
+    if state == "done":
+        return 0
+
+    in_caller_txn = db.in_transaction
+    rewritten = 0
+    after = _parse_fts_subtoken_cursor(state)
+    while True:
+        if not in_caller_txn:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            live_row = db.execute(
+                "SELECT value FROM _memtomem_meta WHERE key = ?",
+                (_FTS_SUBTOKENS_KEY,),
+            ).fetchone()
+            live_val = str(live_row[0]) if live_row and live_row[0] is not None else None
+            if live_val == "done":
+                if not in_caller_txn:
+                    db.execute("COMMIT")
+                return rewritten
+            after = max(after, _parse_fts_subtoken_cursor(live_val))
+            after, changed, done = _rewrite_subtoken_batch(db, after)
+            rewritten += changed
+            db.execute(
+                "INSERT OR REPLACE INTO _memtomem_meta(key, value) VALUES (?, ?)",
+                (_FTS_SUBTOKENS_KEY, "done" if done else f"cursor:{after}"),
+            )
+            if not in_caller_txn:
+                db.execute("COMMIT")
+            if done:
+                return rewritten
+        except Exception:
+            if not in_caller_txn:
+                db.rollback()
+            raise
+
+
+def _backfill_source_stem_cf(db: sqlite3.Connection) -> int:
+    """Populate ``chunks.source_stem_cf`` for any rows still holding ``NULL``.
+
+    Queries ``WHERE source_stem_cf IS NULL`` after ``idx_chunks_source_stem_cf``
+    exists, so already-populated stores finish in a single $O(\\log N)$ B-tree
+    probe touching zero rows.
+    """
+    from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
+    missing_sources = [
+        row[0]
+        for row in db.execute(
+            "SELECT DISTINCT source_file FROM chunks WHERE source_stem_cf IS NULL"
+        ).fetchall()
+        if row[0] is not None
+    ]
+    if not missing_sources:
+        return 0
+    in_caller_txn = db.in_transaction
+    updated = 0
+    for i in range(0, len(missing_sources), 500):
+        batch = missing_sources[i : i + 500]
+        if not in_caller_txn:
+            db.execute("BEGIN IMMEDIATE")
+        try:
+            cur = db.executemany(
+                "UPDATE chunks SET source_stem_cf = ? "
+                "WHERE source_file = ? AND source_stem_cf IS NULL",
+                [(cited_source_stem_key(sf), sf) for sf in batch],
+            )
+            updated += max(0, cur.rowcount)
+            if not in_caller_txn:
+                db.execute("COMMIT")
+        except Exception:
+            if not in_caller_txn:
+                db.rollback()
+            raise
+    return updated
 
 
 def _canonical_utc_or_none(value: str) -> str | None:

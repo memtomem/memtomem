@@ -191,6 +191,15 @@ def split_query(url: str) -> tuple[str, httpx.QueryParams | None]:
     return str(parsed.copy_with(query=None)), (httpx.QueryParams(query) if query else None)
 
 
+def rerank_provider_is_local(provider: str) -> bool:
+    """Whether a reranker of this provider keeps the text on the machine.
+
+    The id is compared as the reranker factory reads it, ignoring case. An
+    unknown id is not local, as everywhere in this module.
+    """
+    return provider.lower() in _LOCAL_RERANK_PROVIDERS
+
+
 def rerank_base_url(provider: str) -> str:
     """Base URL the remote reranker dials (Cohere has no setting for it)."""
     return COHERE_BASE_URL
@@ -356,10 +365,9 @@ def describe_inference_endpoints(
         llm_provider = llm.provider.lower()
         endpoints.append(_classify_configured("llm", llm_provider, llm.base_url, llm_base_url))
 
-    if rerank.enabled:
+    if rerank.enabled and not rerank_provider_is_local(rerank.provider):
         rr_provider = rerank.provider.lower()
-        if rr_provider not in _LOCAL_RERANK_PROVIDERS:
-            endpoints.append(classify_url("rerank", rr_provider, rerank_base_url(rr_provider)))
+        endpoints.append(classify_url("rerank", rr_provider, rerank_base_url(rr_provider)))
 
     return endpoints
 

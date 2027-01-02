@@ -60,7 +60,11 @@ def app(home: Path):
     storage = AsyncMock()
     storage.rebuild_fts = AsyncMock(return_value=0)
     search_pipeline = AsyncMock()
+    search_pipeline.apply_config = MagicMock()  # synchronous on the real pipeline
     search_pipeline.invalidate_cache = MagicMock()
+    # No reranker in use. A mock attribute would read as an active remote one,
+    # which a reload turns off.
+    search_pipeline.live_rerank_config = None
 
     application.state.storage = storage
     application.state.search_pipeline = search_pipeline
@@ -238,6 +242,8 @@ class TestLoadWarningsOnTheRunningConfig:
 
         _write_config(home, {**saved, "rerank": {**rejected, "max_pool": 200}})
         assert (await client.get("/api/config")).json()["config_load_warnings"] == []
+        # Reranking is disabled in every config here and none is in use.
+        app.state.search_pipeline.swap_reranker.assert_not_awaited()
 
     async def test_a_save_does_not_clear_a_rejection_it_did_not_repair(
         self, home: Path, app, client: AsyncClient

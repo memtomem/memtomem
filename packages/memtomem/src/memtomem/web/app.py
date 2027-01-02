@@ -583,6 +583,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             raise
 
+        # Before the load: an edit saved while startup runs must read as a
+        # change afterwards, or a later save writes the old values over it.
+        signature_at_load = hot_reload.current_signature()
         comp = await create_components()
         # Which embedder class was built. The sync below can change the
         # config's provider, but not the class of an embedder that exists.
@@ -640,6 +643,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         live_embedding = copy.copy(comp.config.embedding)
         live_embedding.provider = built_provider
         live_embedding_identity = EmbeddingIdentity.from_config(live_embedding)
+        # Likewise for the LLM client: a reload replaces the config, not the
+        # client (#4646).
+        live_llm = None if comp.llm is None else copy.copy(comp.config.llm)
 
         # Ensure memory_dirs exist
         for d in comp.config.indexing.memory_dirs:
@@ -694,6 +700,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.storage = comp.storage
         app.state.embedder = comp.embedder
         app.state.live_embedding_identity = live_embedding_identity
+        app.state.live_embedding_config = live_embedding
+        app.state.live_llm_config = live_llm
         app.state.search_pipeline = comp.search_pipeline
         app.state.index_engine = comp.index_engine
         app.state.dedup_scanner = DedupScanner(comp.storage)
@@ -709,7 +717,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Set once a failed resume could not be cleaned up, which bars further
         # in-process attempts — see ``WatcherResumer.can_retry``.
         app.state.file_watcher_resume_blocked = False
-        hot_reload.initialize_reload_state(app)
+        hot_reload.initialize_reload_state(app, signature_at_load)
         published = True
         app.state.startup_state = "ready"
         yield
@@ -809,6 +817,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "storage",
                 "embedder",
                 "live_embedding_identity",
+                "live_embedding_config",
+                "live_llm_config",
                 "search_pipeline",
                 "index_engine",
                 "dedup_scanner",

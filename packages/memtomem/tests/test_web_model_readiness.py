@@ -29,7 +29,9 @@ def _config(
 ) -> SimpleNamespace:
     """Minimal config stand-in with just the fields the readiness endpoint reads."""
     return SimpleNamespace(
-        embedding=SimpleNamespace(provider=embedder_provider, model=embedder_model),
+        embedding=SimpleNamespace(
+            provider=embedder_provider, model=embedder_model, onnx_artifact_path=""
+        ),
         rerank=SimpleNamespace(
             enabled=rerank_enabled,
             provider=rerank_provider,
@@ -58,9 +60,13 @@ def _make_app(config: SimpleNamespace, embedder: _StubLoader, reranker: _StubLoa
     app = create_app(lifespan=None, mode="prod")
     app.state.config = config
     app.state.embedder = embedder
-    # The reranker lives on ``search_pipeline._reranker`` in production.
-    # Build a stub pipeline carrying just that attribute.
-    pipeline_stub = SimpleNamespace(_reranker=reranker)
+    app.state.live_embedding_config = config.embedding
+    # The reranker lives on the search pipeline in production, next to the
+    # config it was installed with.
+    pipeline_stub = SimpleNamespace(
+        _reranker=reranker,
+        live_rerank_config=None if reranker is None else config.rerank,
+    )
     app.state.search_pipeline = pipeline_stub
     # Bypass the require_configured gate (no real ``~/.memtomem/config.json``).
     app.dependency_overrides[require_configured] = lambda: None
@@ -99,6 +105,19 @@ def test_embedder_cold_when_no_load_attempt(fake_cache_absent):
     assert body["embedder"]["provider"] == "onnx"
     assert body["embedder"]["model"] == "bge-small-en-v1.5"
     assert body["embedder"]["cache_present"] is False
+
+
+def test_the_cache_probe_gets_the_settings_of_the_embedder_in_use(fake_cache_present):
+    app = _make_app(_config(), _StubLoader(), reranker=None)
+    app.state.live_embedding_config = SimpleNamespace(
+        provider="onnx", model="bge-m3", onnx_artifact_path="/in-use"
+    )
+    app.state.config.embedding.onnx_artifact_path = "/configured"
+    with TestClient(app) as c:
+        body = c.get("/api/system/model-readiness").json()
+    assert body["embedder"]["model"] == "bge-m3"
+    [call] = fake_cache_present.call_args_list
+    assert call.args[1:] == ("BAAI/bge-m3", "/in-use")
 
 
 def test_embedder_downloading_when_loading_and_cache_absent(fake_cache_absent):

@@ -42,6 +42,7 @@ DIM = 8
 OLLAMA_A = {"provider": "ollama", "model": "model-a", "dimension": DIM}
 OLLAMA_B = {"provider": "ollama", "model": "model-b", "dimension": DIM}
 ONNX = {"provider": "onnx", "model": "bge-m3", "dimension": DIM}
+LIVE_STATE = ("live_embedding_identity", "live_embedding_config", "live_llm_config")
 # The two models of the report: different vectors, one dimension.
 MINILM_L6 = "all-MiniLM-L6-v2"
 MINILM_L12 = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -343,9 +344,14 @@ async def test_a_provider_adopted_from_the_store_is_not_the_embedders(site, monk
         return await real_register(comp)
 
     monkeypatch.setattr(web_app, "_acquire_instance_registration_settled", _reset_elsewhere_first)
+    site.configure({**OLLAMA_A, "base_url": "https://ollama.example"})
     async with site.serve() as server:
         assert server.app.state.config.embedding.provider == "openai"
         assert server.app.state.embedder.model_name == "model-b"
+        [endpoint] = (await server.client.get("/api/inference-endpoints")).json()["endpoints"]
+        assert (endpoint["provider"], endpoint["host"]) == ("ollama", "ollama.example")
+        readiness = (await server.client.get("/api/system/model-readiness")).json()["embedder"]
+        assert (readiness["provider"], readiness["model"]) == ("ollama", "model-b")
         detail = await _assert_refused(
             server, stamp=("openai", "model-b", DIM, "openai:v1"), vectors=[]
         )
@@ -441,8 +447,17 @@ async def test_a_failed_identity_read_publishes_no_component(site, monkeypatch) 
         async with web_app._lifespan(app):
             pytest.fail("the lifespan must not start")
     assert app.state.startup_state == "failed"
-    for name in ("config", "storage", "embedder", "index_engine", "live_embedding_identity"):
+    for name in ("config", "storage", "embedder", "index_engine", *LIVE_STATE):
         assert not hasattr(app.state, name), name
+
+
+async def test_the_live_settings_are_removed_at_shutdown(site) -> None:
+    site.configure(OLLAMA_A)
+    async with site.serve() as server:
+        for name in LIVE_STATE:
+            assert hasattr(server.app.state, name), name
+    for name in LIVE_STATE:
+        assert not hasattr(server.app.state, name), name
 
 
 @pytest.mark.parametrize("provider", ["openai", "ollama"], ids=["other-provider", "same-provider"])

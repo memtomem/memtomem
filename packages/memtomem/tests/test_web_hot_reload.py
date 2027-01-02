@@ -83,7 +83,11 @@ def app(home: Path):
     storage.rebuild_fts = AsyncMock(return_value=0)
     storage.set_fts_tokenizer = MagicMock()  # synchronous on the real backend
     search_pipeline = AsyncMock()
+    search_pipeline.apply_config = MagicMock()  # synchronous on the real pipeline
     search_pipeline.invalidate_cache = MagicMock()
+    # No reranker in use. A mock attribute would read as an active remote one,
+    # which a reload turns off.
+    search_pipeline.live_rerank_config = None
     index_engine = AsyncMock()
     embedder = AsyncMock()
 

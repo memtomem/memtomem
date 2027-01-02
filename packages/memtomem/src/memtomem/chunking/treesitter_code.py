@@ -8,8 +8,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memtomem.chunking.base import split_source_lines
+from memtomem.chunking.code_ast import (
+    _TRANSPARENT_TOP_LEVEL_WRAPPERS,
+    _is_attachable_prefix_node,
+    attach_leading_prefix_start_line,
+    estimate_code_tokens,
+    extract_treesitter_node_name,
+    mark_partial_comment_spans_read_only,
+    mark_shared_physical_lines_read_only,
+    displaced_prefix_lines,
+    node_line_span,
+    parse_with_spec,
+)
 from memtomem.chunking.code_languages import (
-    SPECS_BY_NAME,
     TREESITTER_CODE_EXTENSIONS,
     TreeSitterLanguageSpec,
     spec_for_extension,
@@ -20,157 +31,22 @@ from memtomem.models import Chunk, ChunkMetadata, ChunkType
 if TYPE_CHECKING:
     from memtomem.config import IndexingConfig
 
+__all__ = [
+    "TreeSitterCodeChunker",
+    "extract_treesitter_node_name",
+    "parse_with_spec",
+]
+
 logger = logging.getLogger(__name__)
-
-# Wrappers whose direct children should be inspected as top-level declarations:
-# C/C++ preprocessor blocks (e.g. ``#ifndef FOO_H ... #endif`` include guards), and
-# ``namespace Demo;`` in C#, which holds the types after it since tree-sitter-c-sharp
-# 0.25 and stands beside them before that.
-_TRANSPARENT_TOP_LEVEL_WRAPPERS: frozenset[str] = frozenset(
-    {"preproc_ifdef", "preproc_if", "file_scoped_namespace_declaration"}
-)
-
-# Non-code C AST nodes skipped when checking whether a ``.h`` file uses C++
-# keywords (so comments like ``/* this class of bugs */`` stay labelled ``c``).
-_CPP_HINT_SKIP_NODES: frozenset[str] = frozenset(
-    {"comment", "string_literal", "char_literal", "preproc_arg", "system_lib_string"}
-)
-_CPP_KEYWORD_TOKENS: frozenset[bytes] = frozenset({b"namespace", b"template", b"class"})
-
-
-def _has_non_comment_cpp_keyword(root: Any, source: bytes) -> bool:
-    """True when the C parse tree holds a C++ keyword outside comments/literals."""
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        if node.type in _CPP_HINT_SKIP_NODES:
-            continue
-        if (
-            node.type in ("identifier", "type_identifier")
-            and source[node.start_byte : node.end_byte] in _CPP_KEYWORD_TOKENS
-        ):
-            return True
-        stack.extend(node.children)
-    return False
-
-
-# Wrapper/declarator node types we unwrap recursively to find a symbol's name.
-_UNWRAP_NAME_TYPES: frozenset[str] = frozenset(
-    {
-        "type_spec",
-        "function_declarator",
-        "pointer_declarator",
-        "reference_declarator",
-        "qualified_identifier",
-        "parenthesized_declarator",
-        "array_declarator",
-        "template_declaration",
-        "function_definition",
-        "class_specifier",
-        "struct_specifier",
-        "enum_specifier",
-    }
-)
-
-
-def extract_treesitter_node_name(
-    node: Any, source: bytes, spec: TreeSitterLanguageSpec, *, depth: int = 0
-) -> str:
-    """Extract a symbol's display name using UTF-8 byte offsets."""
-    if depth > 6 or node is None:
-        return ""
-
-    # Rust ``impl Trait for Type`` or ``impl Type``: format clearly.
-    if node.type == "impl_item":
-        trait_node = node.child_by_field_name("trait")
-        type_node = node.child_by_field_name("type")
-        if trait_node is not None and type_node is not None:
-            trait_name = source[trait_node.start_byte : trait_node.end_byte].decode(
-                errors="replace"
-            )
-            type_name = source[type_node.start_byte : type_node.end_byte].decode(errors="replace")
-            return f"{trait_name} for {type_name}"
-        if type_node is not None:
-            return source[type_node.start_byte : type_node.end_byte].decode(errors="replace")
-
-    # C++ template_declaration wraps the actual class/function declaration.
-    if node.type == "template_declaration":
-        for child in node.named_children:
-            if child.type != "template_parameter_list":
-                name = extract_treesitter_node_name(child, source, spec, depth=depth + 1)
-                if name:
-                    return name
-
-    # Go type_declaration wraps one or more type_spec nodes.
-    if node.type == "type_declaration":
-        for child in node.named_children:
-            if child.type == "type_spec":
-                name = extract_treesitter_node_name(child, source, spec, depth=depth + 1)
-                if name:
-                    return name
-
-    for field in spec.name_fields:
-        target = node.child_by_field_name(field)
-        if target is None:
-            continue
-        if target.type in spec.name_node_types:
-            return source[target.start_byte : target.end_byte].decode(errors="replace")
-        if target.type in _UNWRAP_NAME_TYPES:
-            nested = extract_treesitter_node_name(target, source, spec, depth=depth + 1)
-            if nested:
-                return nested
-        # Field exists with a composite identifier (e.g. C++ qualified_identifier or Ruby scope_resolution).
-        return source[target.start_byte : target.end_byte].decode(errors="replace")
-
-    for child in node.named_children:
-        if child.type in spec.name_node_types:
-            return source[child.start_byte : child.end_byte].decode(errors="replace")
-        if child.type in _UNWRAP_NAME_TYPES:
-            nested = extract_treesitter_node_name(child, source, spec, depth=depth + 1)
-            if nested:
-                return nested
-    return ""
-
-
-def parse_with_spec(
-    spec: TreeSitterLanguageSpec, source: bytes, suffix: str
-) -> tuple[Any, TreeSitterLanguageSpec]:
-    """Parse *source* using *spec*, retrying once with an alternate spec when configured.
-
-    For ambiguous extensions such as ``.h``, C is tried first; if the C grammar
-    reports syntax errors (typical for C++ headers containing ``class`` /
-    ``namespace`` / ``template``), we retry with the configured ``cpp`` spec.
-    """
-    from tree_sitter import Language, Parser
-
-    tree = Parser(Language(spec.load_language())).parse(source)
-    should_retry = tree.root_node.has_error or (
-        suffix == ".h" and _has_non_comment_cpp_keyword(tree.root_node, source)
-    )
-    if should_retry:
-        for ext, retry_name in spec.retry_spec_by_extension:
-            if suffix == ext:
-                retry_spec = SPECS_BY_NAME.get(retry_name)
-                if retry_spec is not None:
-                    try:
-                        retry_tree = Parser(Language(retry_spec.load_language())).parse(source)
-                    except Exception:
-                        break
-                    if not retry_tree.root_node.has_error:
-                        return retry_tree, retry_spec
-                break
-    return tree, spec
 
 
 class TreeSitterCodeChunker:
     """Lossless AST-aware chunker for Tier-1B programming languages.
 
-    Extracts top-level symbol chunks (``CODE_CLASS`` / ``CODE_FUNCTION``) and
-    preserves every non-blank inter-symbol region (imports, macros, prototypes,
-    top-level constants/commands) as ``CODE_BLOCK`` chunks via
-    :class:`GenericCodeChunker`. Falls back cleanly to ``GenericCodeChunker``
-    when the optional grammar is unavailable, parsing fails, ``root_node.has_error``
-    is set, or the file has no top-level symbols.
+    Extracts top-level symbol chunks (``CODE_CLASS`` / ``CODE_FUNCTION``),
+    subdivides oversized container symbols (> ``max_chunk_tokens``) along member
+    declarations, and preserves every non-blank inter-symbol region as
+    ``CODE_BLOCK`` chunks via :class:`GenericCodeChunker`.
     """
 
     def __init__(
@@ -232,33 +108,79 @@ class TreeSitterCodeChunker:
         lines = split_source_lines(content)
         total_lines = len(lines)
         module_stem = file_path.stem
+        max_tokens = self._fallback._max_tokens
 
-        # Collect non-overlapping top-level symbol spans (1-based inclusive lines),
-        # looking through ``_TRANSPARENT_TOP_LEVEL_WRAPPERS``.
-        symbols: list[tuple[int, int, str, ChunkType]] = []
+        symbols: list[tuple[int, int, str, ChunkType, Any]] = []
         last_end = 0
-        for node in self._iter_top_level_nodes(tree.root_node):
+        prev_non_symbol_end = 0
+        pending_shared_prefix = False
+        shared_physical_lines: set[int] = set()
+        top_nodes = [n for n in self._iter_top_level_nodes(tree.root_node) if n.is_named]
+        for idx, node in enumerate(top_nodes):
+            if "comment" in node.type or node.type in {"empty_statement", "modifiers"}:
+                continue
+            if (
+                node.type == "expression_statement"
+                and source[node.start_byte : node.end_byte].strip() == b";"
+            ):
+                continue
+            raw_start, end_line = node_line_span(node, total_lines)
+            if raw_start > end_line:
+                continue
+            if _is_attachable_prefix_node(node, source):
+                shared = displaced_prefix_lines(node, source, total_lines)
+                if shared:
+                    shared_physical_lines.update(shared)
+                    pending_shared_prefix = True
+                continue
             if node.type not in active_spec.top_level_types:
+                pending_shared_prefix = False
+                if raw_start <= last_end:
+                    shared_physical_lines.add(raw_start)
+                    if end_line > last_end:
+                        shared_physical_lines.add(last_end + 1)
+                prev_non_symbol_end = max(prev_non_symbol_end, end_line)
                 continue
-            start_line = node.start_point[0] + 1
-            end_line = min(total_lines, node.end_point[0] + 1)
-            if start_line <= last_end or start_line > end_line:
-                continue
+
+            floor_end = max(last_end, prev_non_symbol_end)
+            had_shared_prefix = pending_shared_prefix
+            pending_shared_prefix = False
+            if raw_start <= floor_end:
+                shared_physical_lines.add(raw_start)
+                if end_line <= floor_end:
+                    prev_non_symbol_end = max(prev_non_symbol_end, end_line)
+                    continue
+                start_line = floor_end + 1
+                shared_physical_lines.add(start_line)
+            else:
+                start_line = attach_leading_prefix_start_line(
+                    top_nodes,
+                    idx,
+                    raw_start,
+                    min_line=floor_end + 1,
+                    total_lines=total_lines,
+                    source=source,
+                )
+                if had_shared_prefix:
+                    shared_physical_lines.add(start_line)
             name = extract_treesitter_node_name(node, source, active_spec)
             ctype = self._classify_node(node, active_spec)
-            symbols.append((start_line, end_line, name, ctype))
-            last_end = end_line
+            symbols.append((start_line, end_line, name, ctype, node))
+            last_end = max(last_end, end_line)
 
         if not symbols:
-            return self._fallback.chunk_file(
+            fallback_chunks = self._fallback.chunk_file(
                 file_path, content, language=active_spec.name, chunk_type=ChunkType.CODE_BLOCK
             )
+            return mark_partial_comment_spans_read_only(
+                tree.root_node,
+                self._mark_shared_lines_read_only(fallback_chunks, shared_physical_lines),
+                total_lines,
+            )
 
-        # Lossless partition: emit inter-symbol gaps as CODE_BLOCK and symbols as
-        # CODE_CLASS / CODE_FUNCTION so zero non-blank lines are dropped.
         chunks: list[Chunk] = []
         cursor = 1
-        for start_line, end_line, name, ctype in symbols:
+        for start_line, end_line, name, ctype, node in symbols:
             if cursor < start_line:
                 chunks.extend(
                     self._fallback.chunk_line_range(
@@ -272,20 +194,38 @@ class TreeSitterCodeChunker:
                 )
             body = "\n".join(lines[start_line - 1 : end_line])
             if body.strip():
-                chunks.append(
-                    Chunk(
-                        content=body,
-                        metadata=ChunkMetadata(
-                            source_file=file_path,
-                            heading_hierarchy=(module_stem, name) if name else (module_stem,),
-                            chunk_type=ctype,
-                            start_line=start_line,
-                            end_line=end_line,
-                            language=active_spec.name,
-                        ),
+                hierarchy = (module_stem, name) if name else (module_stem,)
+                if ctype == ChunkType.CODE_CLASS and estimate_code_tokens(body) > max_tokens:
+                    sub = self._subdivide_class_node(
+                        file_path,
+                        lines,
+                        node,
+                        source,
+                        active_spec,
+                        outer_start=start_line,
+                        outer_end=end_line,
+                        hierarchy=hierarchy,
+                        max_tokens=max_tokens,
+                        total_lines=total_lines,
+                        shared_physical_lines=shared_physical_lines,
+                    )
+                    if sub:
+                        chunks.extend(sub)
+                        cursor = max(cursor, end_line + 1)
+                        continue
+                chunks.extend(
+                    self._emit_or_split(
+                        file_path,
+                        lines,
+                        start_line,
+                        end_line,
+                        hierarchy=hierarchy,
+                        chunk_type=ctype,
+                        language=active_spec.name,
+                        max_tokens=max_tokens,
                     )
                 )
-            cursor = end_line + 1
+            cursor = max(cursor, end_line + 1)
 
         if cursor <= total_lines:
             chunks.extend(
@@ -299,7 +239,214 @@ class TreeSitterCodeChunker:
                 )
             )
 
-        return chunks
+        return mark_partial_comment_spans_read_only(
+            tree.root_node,
+            self._mark_shared_lines_read_only(chunks, shared_physical_lines),
+            total_lines,
+        )
+
+    @staticmethod
+    def _mark_shared_lines_read_only(
+        chunks: list[Chunk], shared_physical_lines: set[int]
+    ) -> list[Chunk]:
+        return mark_shared_physical_lines_read_only(chunks, shared_physical_lines)
+
+    def _subdivide_class_node(
+        self,
+        file_path: Path,
+        lines: list[str],
+        node: Any,
+        source: bytes,
+        spec: TreeSitterLanguageSpec,
+        *,
+        outer_start: int | None = None,
+        outer_end: int | None = None,
+        hierarchy: tuple[str, ...],
+        max_tokens: int,
+        total_lines: int,
+        shared_physical_lines: set[int] | None = None,
+    ) -> list[Chunk]:
+        body = None
+        for body_field in spec.body_fields:
+            body = node.child_by_field_name(body_field)
+            if body is not None:
+                break
+        if body is None:
+            for child in node.named_children:
+                if child.type in spec.body_fields:
+                    body = child
+                    break
+        if body is None:
+            return []
+
+        raw_outer_start, raw_outer_end = node_line_span(node, total_lines)
+        eff_outer_start = outer_start if outer_start is not None else raw_outer_start
+        eff_outer_end = outer_end if outer_end is not None else raw_outer_end
+        body_open_line = body.start_point[0] + 1
+        members: list[tuple[int, int, str, ChunkType]] = []
+        local_shared: set[int] = set()
+        last_m_end = 0
+        prev_body_end = 0
+        pending_shared_prefix = False
+        body_children = list(body.named_children)
+        for idx, child in enumerate(body_children):
+            if "comment" in child.type or child.type == "modifiers":
+                continue
+            if child.type in {"attribute_item", "decorator"}:
+                shared = displaced_prefix_lines(child, source, total_lines)
+                if shared:
+                    local_shared.update(shared)
+                    pending_shared_prefix = True
+                continue
+            raw_start, m_end = node_line_span(child, total_lines)
+            if m_end < eff_outer_start or raw_start > m_end:
+                continue
+            if raw_start < eff_outer_start:
+                raw_start = eff_outer_start
+            m_name = (
+                extract_treesitter_node_name(child, source, spec)
+                if child.type in spec.symbol_types
+                else ""
+            )
+            had_shared_prefix = pending_shared_prefix
+            pending_shared_prefix = False
+            if not m_name:
+                if raw_start <= last_m_end:
+                    local_shared.add(raw_start)
+                    if m_end > last_m_end:
+                        local_shared.add(last_m_end + 1)
+                prev_body_end = max(prev_body_end, m_end)
+                continue
+
+            open_floor = (
+                body_open_line
+                if raw_start <= body_open_line and eff_outer_start <= body_open_line
+                else 0
+            )
+            floor_end = max(last_m_end, prev_body_end, open_floor)
+            if raw_start <= floor_end:
+                local_shared.add(raw_start)
+                if m_end <= floor_end:
+                    prev_body_end = max(prev_body_end, m_end)
+                    continue
+                m_start = floor_end + 1
+                local_shared.add(m_start)
+            else:
+                prefix_min = max(
+                    floor_end + 1,
+                    body_open_line + 1 if raw_start > body_open_line else eff_outer_start,
+                )
+                m_start = attach_leading_prefix_start_line(
+                    body_children,
+                    idx,
+                    raw_start,
+                    min_line=prefix_min,
+                    total_lines=total_lines,
+                    source=source,
+                )
+                if had_shared_prefix:
+                    local_shared.add(m_start)
+            _, body_close_line = node_line_span(body, total_lines)
+            if m_end >= body_close_line:
+                local_shared.add(m_end)
+            m_type = self._classify_node(child, spec)
+            members.append((m_start, m_end, m_name, m_type))
+            last_m_end = max(last_m_end, m_end)
+            prev_body_end = max(prev_body_end, m_end)
+
+        if not members:
+            return []
+        if (
+            len(members) == 1
+            and members[0][0] == eff_outer_start
+            and members[0][1] == eff_outer_end
+        ):
+            return []
+        if shared_physical_lines is not None:
+            shared_physical_lines.update(local_shared)
+
+        out: list[Chunk] = []
+        cursor = eff_outer_start
+        for m_start, m_end, m_name, m_type in members:
+            if cursor < m_start:
+                out.extend(
+                    self._emit_or_split(
+                        file_path,
+                        lines,
+                        cursor,
+                        m_start - 1,
+                        hierarchy=hierarchy,
+                        chunk_type=ChunkType.CODE_CLASS,
+                        language=spec.name,
+                        max_tokens=max_tokens,
+                    )
+                )
+            out.extend(
+                self._emit_or_split(
+                    file_path,
+                    lines,
+                    m_start,
+                    m_end,
+                    hierarchy=(*hierarchy, m_name),
+                    chunk_type=m_type,
+                    language=spec.name,
+                    max_tokens=max_tokens,
+                )
+            )
+            cursor = m_end + 1
+        if cursor <= eff_outer_end:
+            out.extend(
+                self._emit_or_split(
+                    file_path,
+                    lines,
+                    cursor,
+                    eff_outer_end,
+                    hierarchy=hierarchy,
+                    chunk_type=ChunkType.CODE_CLASS,
+                    language=spec.name,
+                    max_tokens=max_tokens,
+                )
+            )
+        return out
+
+    def _emit_or_split(
+        self,
+        file_path: Path,
+        lines: list[str],
+        start_line: int,
+        end_line: int,
+        *,
+        hierarchy: tuple[str, ...],
+        chunk_type: ChunkType,
+        language: str,
+        max_tokens: int,
+    ) -> list[Chunk]:
+        body = "\n".join(lines[start_line - 1 : end_line])
+        if not body.strip():
+            return []
+        if estimate_code_tokens(body) <= max_tokens:
+            return [
+                Chunk(
+                    content=body,
+                    metadata=ChunkMetadata(
+                        source_file=file_path,
+                        heading_hierarchy=hierarchy,
+                        chunk_type=chunk_type,
+                        start_line=start_line,
+                        end_line=end_line,
+                        language=language,
+                    ),
+                )
+            ]
+        return self._fallback.chunk_line_range(
+            file_path,
+            lines,
+            start_line,
+            end_line,
+            language=language,
+            chunk_type=chunk_type,
+            heading_hierarchy=hierarchy,
+        )
 
     @classmethod
     def _iter_top_level_nodes(cls, parent: Any) -> list[Any]:

@@ -27,7 +27,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from memtomem.config import IndexingConfig, SearchConfig, TargetScope
+from memtomem.config import EmbeddingConfig, IndexingConfig, SearchConfig, TargetScope
 from memtomem.context.projects import KnownProjectsStore
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats, SearchResult
 from memtomem.search.pipeline import RetrievalStats
@@ -381,6 +381,8 @@ def app(_isolated_config_paths: Path):
     # configured / no regen job running. Tests that exercise the
     # bulk-regenerate flow override ``app.state.llm`` directly.
     application.state.llm = None
+    application.state.live_llm_config = None
+    application.state.live_embedding_config = EmbeddingConfig()
     application.state.summary_regen = None
     cfg = FakeConfig()
     # ``cfg.indexing`` is built fresh per ``FakeConfig()`` (see its ``__init__``),
@@ -1424,6 +1426,42 @@ class TestSearch:
         assert kwargs["created_from"].tzinfo is not None
         assert kwargs["created_before"] > kwargs["created_from"]
         assert kwargs["origin"] == "web"
+
+    async def test_search_chunk_type_and_language_aliases_422_and_axis_only(
+        self, app, client: AsyncClient
+    ):
+        # 1) HTTP 422 on unknown chunk_type or unknown language / non-code extension
+        bad_ct = await client.get("/api/search", params={"q": "test", "chunk_type": "bogus_type"})
+        assert bad_ct.status_code == 422
+        assert "bogus_type" in bad_ct.json().get("detail", "")
+
+        bad_lang = await client.get("/api/search", params={"q": "test", "language": "pyhton"})
+        assert bad_lang.status_code == 422
+        assert "pyhton" in bad_lang.json().get("detail", "")
+
+        bad_ext = await client.get("/api/search", params={"q": "test", "language": ".md"})
+        assert bad_ext.status_code == 422
+
+        # 2) Alias expansion for chunk_type and language
+        app.state.search_pipeline.search.reset_mock()
+        ok_alias = await client.get(
+            "/api/search",
+            params=[("q", "header"), ("chunk_type", "class"), ("language", ".h")],
+        )
+        assert ok_alias.status_code == 200, ok_alias.text
+        kwargs = app.state.search_pipeline.search.await_args.kwargs
+        assert kwargs["chunk_types"] == ["python_class", "code_class"]
+        assert kwargs["languages"] == ["c", "cpp"]
+
+        # 3) language-only and chunk_type-only requests without q succeed (not 400)
+        app.state.search_pipeline.search.reset_mock()
+        lang_only = await client.get("/api/search", params={"language": "rust"})
+        assert lang_only.status_code == 200, lang_only.text
+        assert app.state.search_pipeline.search.await_args.kwargs["query"] == ""
+        assert app.state.search_pipeline.search.await_args.kwargs["languages"] == ["rust"]
+
+        type_only = await client.get("/api/search", params={"chunk_type": "function"})
+        assert type_only.status_code == 200, type_only.text
 
     async def test_search_rejects_a_namespace_mixing_a_comma_list_with_a_glob(
         self, client: AsyncClient

@@ -315,9 +315,9 @@ Why per category:
   `mem_index`. Embedding model
   versions can diverge across machines; tracking the DB makes that worse,
   not better. SQLite WAL/SHM are inherently process-local; copying them
-  mid-write corrupts. After a store is upgraded to schema version 4 for Markdown
-  section coordinates, older binaries supporting only schema 3 or earlier
-  refuse to open it. Keep every machine on the same
+  mid-write corrupts. The schema is versioned too: releases after 0.8.1 migrate
+  a store to schema version 5 the first time they open it, and an earlier release
+  then refuses it (`only supports up to 3`). Keep every machine on the same
   release, or rebuild from markdown.
 - **`.server.pid`, `.current_session`** — process / session state.
   Nonsensical on a different machine.

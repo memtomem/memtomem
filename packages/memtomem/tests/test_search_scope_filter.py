@@ -454,6 +454,7 @@ async def test_cache_key_distinct_per_project_context(storage, tmp_path):
     pipeline._decay_config = type("D", (), {"enabled": False, "half_life_days": 30.0})()
     pipeline._mmr_config = type("M", (), {"enabled": False, "lambda_param": 0.7})()
     pipeline._context_window_config = None
+    pipeline._entity_boost_config = None
 
     key_a = pipeline._cache_key(
         "query", 10, None, None, None, None, scope=None, project_context_root=Path("/proj/a")

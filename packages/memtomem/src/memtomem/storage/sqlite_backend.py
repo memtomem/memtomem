@@ -88,6 +88,8 @@ from memtomem.storage.orphan_gc import (
     sweep_orphan_project_root,
 )
 from memtomem.storage.legacy_source_keys import (
+    SourceKeyLookup,
+    StoredSpelling,
     probe_legacy_source_keys,
     rekey_legacy_source_keys,
     use_preprobed_legacy_keys,
@@ -96,6 +98,7 @@ from memtomem.storage.sqlite_meta import MetaManager
 from memtomem.storage.sqlite_namespace import NamespaceOps
 from memtomem.storage.sqlite_scope import scope_context_sql
 from memtomem.storage.sqlite_search_ops import (  # noqa: F401
+    EXACT_FALLBACK_MAX_CANDIDATES,
     VEC_MAX_KNN_K,
     _FTS_CONTENT_COLUMN,
     _FTS_SOURCE_COLUMN,
@@ -623,6 +626,7 @@ class SqliteBackend(
             preprobed = await probe_legacy_source_keys(self._db)
             with use_preprobed_legacy_keys(preprobed):
                 rekey_legacy_source_keys(self._db)
+            self._source_keys = SourceKeyLookup(self._db)
         except (EmbeddingDimensionMismatchError, SchemaDowngradeError):
             self._discard_partial_connections()
             raise
@@ -2240,7 +2244,9 @@ class SqliteBackend(
             TokenBudget(config)
         self._chunk_budget_config = config.model_copy(deep=True)
 
-    async def upsert_chunks(self, chunks: Sequence[Chunk], *, source_key: str | None = None) -> int:
+    async def upsert_chunks(
+        self, chunks: Sequence[Chunk], *, source_key: str | None = None, importing: bool = False
+    ) -> int:
         """Insert or update ``chunks``; return how many of their ids are stored afterwards.
 
         ``source_key`` is the stored key of the one file the chunks come from, as
@@ -2357,9 +2363,12 @@ class SqliteBackend(
 
             # ``norm_path`` resolves on disk; a batch is usually one file's chunks.
             norm_sources = {
-                source: norm_path(source) if source_key is None else source_key
-                for source in {c.metadata.source_file for c in chunks}
+                source: norm_path(Path(source)) if source_key is None else source_key
+                for source in {str(c.metadata.source_file) for c in chunks}
             }
+            from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
+            norm_stems = {source: cited_source_stem_key(ns) for source, ns in norm_sources.items()}
             to_update = [
                 (c, existing_rowid_map[str(c.id)])
                 for c in chunks
@@ -2369,17 +2378,18 @@ class SqliteBackend(
 
             if to_update:
                 db.executemany(
-                    """UPDATE chunks SET content=?, content_hash=?, source_file=?,
+                    """UPDATE chunks SET content=?, content_hash=?, source_file=?, source_stem_cf=?,
                        heading_hierarchy=?, section_start_line=?, chunk_type=?, start_line=?, end_line=?,
                        language=?, tags=?, namespace=?, updated_at=?,
                        valid_from_unix=?, valid_to_unix=?,
-                       scope=?, project_root=?, origin=?, source_span_hash=?, retrieval_context=?, redaction_count=?, overlap_before=?, overlap_after=?, source_read_only=?
+                       scope=?, project_root=?, origin=?, source_span_hash=?, retrieval_context=?, redaction_count=?, overlap_before=?, overlap_after=?, source_read_only=?, open_code_fence=?
                        WHERE id=?""",
                     [
                         (
                             c.content,
                             c.content_hash,
-                            norm_sources[c.metadata.source_file],
+                            norm_sources[str(c.metadata.source_file)],
+                            norm_stems[str(c.metadata.source_file)],
                             json.dumps(list(c.metadata.heading_hierarchy)),
                             c.metadata.section_start_line,
                             c.metadata.chunk_type.value,
@@ -2400,6 +2410,7 @@ class SqliteBackend(
                             c.metadata.overlap_before,
                             c.metadata.overlap_after,
                             int(c.metadata.source_read_only),
+                            c.metadata.open_code_fence,
                             str(c.id),
                         )
                         for c, _ in to_update
@@ -2409,8 +2420,12 @@ class SqliteBackend(
                     "UPDATE chunks_fts SET content=?, source_file=? WHERE rowid=?",
                     [
                         (
-                            _fts.tokenize_for_fts(c.retrieval_content, tokenizer=tokenizer),
-                            fts_source_text(norm_sources[c.metadata.source_file]),
+                            _fts.tokenize_for_fts(
+                                c.retrieval_content,
+                                tokenizer=tokenizer,
+                                camel_subtokens=_fts.indexes_name_parts(c.metadata.chunk_type),
+                            ),
+                            fts_source_text(norm_sources[str(c.metadata.source_file)]),
                             rowid,
                         )
                         for c, rowid in to_update
@@ -2463,19 +2478,20 @@ class SqliteBackend(
                 # are created for race losers.
                 db.executemany(
                     """INSERT OR IGNORE INTO chunks
-                       (id, content, content_hash, source_file, heading_hierarchy, section_start_line,
+                       (id, content, content_hash, source_file, source_stem_cf, heading_hierarchy, section_start_line,
                         chunk_type, start_line, end_line, language, tags,
                         namespace, created_at, updated_at,
                         overlap_before, overlap_after,
                         valid_from_unix, valid_to_unix,
-                        scope, project_root, origin, source_span_hash, retrieval_context, redaction_count, source_read_only)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        scope, project_root, origin, source_span_hash, retrieval_context, redaction_count, source_read_only, open_code_fence)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     [
                         (
                             str(c.id),
                             c.content,
                             c.content_hash,
-                            norm_sources[c.metadata.source_file],
+                            norm_sources[str(c.metadata.source_file)],
+                            norm_stems[str(c.metadata.source_file)],
                             json.dumps(list(c.metadata.heading_hierarchy)),
                             c.metadata.section_start_line,
                             c.metadata.chunk_type.value,
@@ -2497,6 +2513,7 @@ class SqliteBackend(
                             c.metadata.retrieval_context,
                             c.metadata.redaction_count,
                             int(c.metadata.source_read_only),
+                            c.metadata.open_code_fence,
                         )
                         for c in to_insert
                     ],
@@ -2553,8 +2570,12 @@ class SqliteBackend(
                         [
                             (
                                 new_rowid_map[str(c.id)],
-                                _fts.tokenize_for_fts(c.retrieval_content, tokenizer=tokenizer),
-                                fts_source_text(norm_sources[c.metadata.source_file]),
+                                _fts.tokenize_for_fts(
+                                    c.retrieval_content,
+                                    tokenizer=tokenizer,
+                                    camel_subtokens=_fts.indexes_name_parts(c.metadata.chunk_type),
+                                ),
+                                fts_source_text(norm_sources[str(c.metadata.source_file)]),
                             )
                             for c in to_insert
                             if str(c.id) in new_rowid_map
@@ -2572,6 +2593,10 @@ class SqliteBackend(
                             vec_inserts,
                         )
 
+            # Only bundle restores must reject twins. Metadata writers can
+            # legitimately update a store that already has both spellings.
+            if importing:
+                self._source_keys.reject_twins(db, set(norm_sources.values()))
             if not self._in_transaction:
                 db.commit()
         except StorageError:
@@ -2603,8 +2628,10 @@ class SqliteBackend(
 
         Incremental indexing reuses the stored UUID when content hashes match.
         A sibling edit can still shift that chunk's source lines, though, so the
-        diff path must refresh the chunk range and section start while leaving FTS,
-        vectors, timestamps, and personalization untouched (#1788). The original
+        diff path must refresh the chunk range and section start while leaving
+        vectors, timestamps, and personalization untouched (#1788). The keyword
+        row is written again only when the chunk type changes between one that
+        has name parts and one that has not. The original
         source-span hash is refreshed in the same transaction, even when only
         that evidence changed or was missing on a legacy row (#2371).
 
@@ -2625,12 +2652,19 @@ class SqliteBackend(
             for id_batch in _param_batches(ids):
                 rows.extend(
                     db.execute(
-                        "SELECT id, rowid, start_line, end_line, source_span_hash, "
-                        "source_read_only, section_start_line FROM chunks "
-                        f"WHERE id IN ({placeholders(len(id_batch))})",
+                        f"SELECT id, rowid, start_line, end_line, source_span_hash, "
+                        f"source_read_only, chunk_type, language, open_code_fence, "
+                        f"overlap_before, overlap_after, section_start_line "
+                        f"FROM chunks WHERE id IN ({placeholders(len(id_batch))})",
                         id_batch,
                     ).fetchall()
                 )
+            from memtomem.storage.sqlite_helpers import coerce_nonneg_int_overlap
+
+            def _overlap_differs(raw: object, expected: int) -> bool:
+                val, ok = coerce_nonneg_int_overlap(raw)
+                return (not ok) or (raw is None) or (val != expected)
+
             changed = [
                 (chunk_by_id[row[0]], row[1])
                 for row in rows
@@ -2638,8 +2672,15 @@ class SqliteBackend(
                     row[2] != chunk_by_id[row[0]].metadata.start_line
                     or row[3] != chunk_by_id[row[0]].metadata.end_line
                     or row[4] != chunk_by_id[row[0]].metadata.source_span_hash
+                    or row[5] not in (0, 1)
                     or bool(row[5]) != chunk_by_id[row[0]].metadata.source_read_only
-                    or row[6] != chunk_by_id[row[0]].metadata.section_start_line
+                    or row[6] != str(chunk_by_id[row[0]].metadata.chunk_type)
+                    or row[7] != chunk_by_id[row[0]].metadata.language
+                    or (row[8] is not None and not isinstance(row[8], str))
+                    or (row[8] or "") != chunk_by_id[row[0]].metadata.open_code_fence
+                    or _overlap_differs(row[9], chunk_by_id[row[0]].metadata.overlap_before)
+                    or _overlap_differs(row[10], chunk_by_id[row[0]].metadata.overlap_after)
+                    or row[11] != chunk_by_id[row[0]].metadata.section_start_line
                 )
             ]
             if not changed:
@@ -2651,19 +2692,53 @@ class SqliteBackend(
             )
             db.executemany(
                 "UPDATE chunks SET start_line=?, end_line=?, source_span_hash=?, "
-                "source_read_only=?, section_start_line=? WHERE id=?",
+                "source_read_only=?, chunk_type=?, language=?, open_code_fence=?, "
+                "overlap_before=?, overlap_after=?, section_start_line=? WHERE id=?",
                 [
                     (
                         chunk.metadata.start_line,
                         chunk.metadata.end_line,
                         chunk.metadata.source_span_hash,
                         int(chunk.metadata.source_read_only),
+                        str(chunk.metadata.chunk_type),
+                        chunk.metadata.language,
+                        chunk.metadata.open_code_fence,
+                        chunk.metadata.overlap_before,
+                        chunk.metadata.overlap_after,
                         chunk.metadata.section_start_line,
                         str(chunk.id),
                     )
                     for chunk, _ in changed
                 ],
             )
+            stored_type = {row[1]: row[6] for row in rows}
+            retyped = [
+                (chunk, rowid)
+                for chunk, rowid in changed
+                if _fts.indexes_name_parts(stored_type[rowid])
+                != _fts.indexes_name_parts(chunk.metadata.chunk_type)
+            ]
+            if retyped:
+                tokenizer = self._fts_tokenizer
+                db.executemany(
+                    "UPDATE chunks_fts SET content=? WHERE rowid=?",
+                    [
+                        (
+                            _fts.tokenize_for_fts(
+                                chunk.retrieval_content,
+                                tokenizer=tokenizer,
+                                camel_subtokens=_fts.indexes_name_parts(chunk.metadata.chunk_type),
+                            ),
+                            rowid,
+                        )
+                        for chunk, rowid in retyped
+                    ],
+                )
+                note_fts_rows_written(
+                    db,
+                    _fts.tokenizer_identity(_fts.usable_tokenizer(tokenizer)),
+                    index_was_empty=False,
+                )
             if not self._in_transaction:
                 db.commit()
         except Exception as exc:
@@ -3366,11 +3441,23 @@ class SqliteBackend(
             # A bound parameter, not CURRENT_TIMESTAMP: SQLite renders that as
             # a space-separated, offset-less string, which sorts before every
             # canonical ISO row and skews lexical MAX(updated_at) orderings.
+            from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
             stamp = utc_stamp(datetime.now(timezone.utc))
             db.execute(
                 "UPDATE chunks SET source_file=?, scope=?, project_root=?, "
                 "updated_at=? WHERE source_file=?",
-                (new_norm, new_scope, project_root, stamp, old_norm),
+                (
+                    new_norm,
+                    new_scope,
+                    project_root,
+                    stamp,
+                    old_norm,
+                ),
+            )
+            db.execute(
+                "UPDATE chunks SET source_stem_cf=? WHERE source_file=?",
+                (cited_source_stem_key(new_norm), new_norm),
             )
             # Batched (#2265): ``rowids`` is the file's whole row set. The
             # extra ``new_norm`` parameter rides along in each batch, so the
@@ -3464,10 +3551,22 @@ class SqliteBackend(
         if reason is not None:
             logger.info("Not moving the policy summary of %s with it: %s", old_norm, reason)
             return
+        from memtomem.storage.sqlite_helpers import cited_source_stem_key
+
         db.execute(
             "UPDATE chunks SET source_file=?, scope=?, project_root=?, updated_at=? "
             "WHERE source_file=?",
-            (new_summary, new_scope, project_root, stamp, old_summary),
+            (
+                new_summary,
+                new_scope,
+                project_root,
+                stamp,
+                old_summary,
+            ),
+        )
+        db.execute(
+            "UPDATE chunks SET source_stem_cf=? WHERE source_file=?",
+            (cited_source_stem_key(new_summary), new_summary),
         )
         for rowid_batch in _param_batches([row[0] for row in rows]):
             db.execute(
@@ -3569,7 +3668,8 @@ class SqliteBackend(
                     conn.execute(CREATE_CHUNKS_FTS_SQL)
                     tokenizer = self._fts_tokenizer
                     cursor = conn.execute(
-                        "SELECT rowid, content, source_file, heading_hierarchy, retrieval_context FROM chunks"
+                        "SELECT rowid, content, source_file, heading_hierarchy,"
+                        " retrieval_context, chunk_type FROM chunks"
                     )
                     total = 0
                     try:
@@ -3589,6 +3689,7 @@ class SqliteBackend(
                                                 else _rebuild_fts_retrieval(r[1], r[3])
                                             ),
                                             tokenizer=tokenizer,
+                                            camel_subtokens=_fts.indexes_name_parts(r[5]),
                                         ),
                                         fts_source_text(r[2]),
                                     )
@@ -3663,6 +3764,26 @@ class SqliteBackend(
             (norm_path(source_file),),
         ).fetchall()
         return {row[0]: row[1] for row in rows}
+
+    async def source_alias_snapshot(self, source: str) -> dict[str, StoredSpelling]:
+        """Read committed spellings before stat, without waiting for the writer."""
+        if self._transaction_owner is not None or (
+            self._db is not None and self._db.in_transaction
+        ):
+            async with self._lease_read_db() as reader:
+                return SourceKeyLookup().snapshot(reader, source)
+        # No await between the ownership check and the cached lookup.
+        return self._source_keys.snapshot(self._get_db(), source)
+
+    def legacy_keys_for_hold(self, source: str) -> list[str]:
+        """Discover keys on the writer after acquiring the privacy hold transaction."""
+        return self._source_keys.legacy_keys(self._get_db(), source)
+
+    def check_source_aliases(self, source: str, snapshot: dict[str, StoredSpelling]) -> None:
+        """Recheck even an empty snapshot under the writer lock (#3409)."""
+        from memtomem.storage.legacy_source_keys import validate_source_aliases
+
+        validate_source_aliases(self._source_keys, self._get_db(), source, snapshot)
 
     async def get_chunk_index_state(
         self, source_file: Path, *, as_stored: bool = False
@@ -4900,6 +5021,7 @@ class SqliteBackend(
             retrieval_context=extra.get("retrieval_context") or "",
             redaction_count=int(extra.get("redaction_count") or 0),
             source_read_only=bool(extra.get("source_read_only")),
+            open_code_fence=str(extra.get("open_code_fence") or ""),
         )
 
         # --- timestamps (always timezone-aware) ---

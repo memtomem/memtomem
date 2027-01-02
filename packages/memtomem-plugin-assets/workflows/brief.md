@@ -39,7 +39,17 @@ task-relevant searches and reports only recent updates, active handoff IDs, and 
    - The result starts with `Error: project_dir`, or with another `Error` that does not say the
      argument is unknown: stop and report it unchanged.
    - No such section, or the tool does not know the argument: the memtomem server is older than
-     this workflow. Stop and say that it has to be updated and restarted.
+     this workflow and cannot place a linked worktree. If the tool refused the argument, call
+     `mem_status` once more without it. Read the `Project root:` line under `Runtime context`,
+     where a leading `~` is the home directory and a trailing ` (bound)` is not part of the path,
+     and take the first case that applies:
+     - It is the live Git root, by the path comparison below: continue. The live Git root is the
+       **project root** below.
+     - It is `(none registered for CWD)`: stop and give the command
+       `mm mem init --scope project_local`, to be run in the repository's main checkout. Say that
+       a linked worktree of a registered repository needs a newer memtomem server instead.
+     - Anything else: stop and say that the server has to be updated and restarted to work from
+       this directory.
    - `project_root` is `none`: this repository has no registered project. Stop and give the
      command `mm mem init --scope project_local`, to be run in the repository's main checkout,
      never in a linked worktree, where it would register a separate project.

@@ -95,6 +95,7 @@ class GenericCodeChunker:
         *,
         language: str,
         chunk_type: ChunkType,
+        heading_hierarchy: tuple[str, ...] | None = None,
     ) -> list[Chunk]:
         """Chunk 1-based inclusive ``lines[start_line - 1 : end_line]`` losslessly."""
         if start_line > end_line or start_line < 1 or end_line > len(lines):
@@ -120,6 +121,10 @@ class GenericCodeChunker:
         max_chars = max_tokens * _TOKEN_CHAR_RATIO
         chunks: list[Chunk] = []
 
+        resolved_hierarchy = (
+            heading_hierarchy if heading_hierarchy is not None else (file_path.stem,)
+        )
+
         def emit_range(s: int, e: int) -> None:
             text = "\n".join(lines[s - 1 : e])
             if not text.strip():
@@ -129,7 +134,7 @@ class GenericCodeChunker:
                     content=text,
                     metadata=ChunkMetadata(
                         source_file=file_path,
-                        heading_hierarchy=(file_path.stem,),
+                        heading_hierarchy=resolved_hierarchy,
                         chunk_type=chunk_type,
                         start_line=s,
                         end_line=e,

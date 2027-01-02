@@ -85,6 +85,10 @@ async def test_incremental_update_backfills_then_moves_unchanged_body(bm25_only_
     db.execute("ALTER TABLE chunks DROP COLUMN section_start_line")
     create_tables(db, storage._meta, 1024, "none", "")
     db.commit()
+    # Opening a store reads the column order; the restored column is the last now.
+    storage._chunk_column_positions = {
+        row[1]: row[0] for row in db.execute("PRAGMA table_info(chunks)")
+    }
     (legacy,) = await storage.list_chunks_by_source(path)
     assert legacy.metadata.section_start_line is None
 

@@ -12,7 +12,6 @@ import os
 import sqlite3
 import stat as stat_module
 import time
-from collections import Counter
 from collections.abc import (
     Callable,
     Iterable,
@@ -62,7 +61,14 @@ from memtomem.memory_scope import (
     retired_entry_text,
 )
 from memtomem.shared_entry import stamp_entry_metadata
-from memtomem.models import Chunk, ChunkMetadata, IndexingStats, stored_namespace
+from memtomem.models import (
+    CODE_CHUNK_TYPES,
+    Chunk,
+    ChunkMetadata,
+    ChunkType,
+    IndexingStats,
+    stored_namespace,
+)
 from memtomem.session_provenance import chunk_context
 from memtomem.storage.base import WRITER_WAIT_S
 from memtomem.storage.source_holds import REDACTION_BLOCKED_HOLD, RELINKED_HOLD
@@ -131,6 +137,7 @@ if TYPE_CHECKING:
     from memtomem.indexing.privacy_projection import IndexProjection
     from memtomem.llm.base import LLMProvider
     from memtomem.storage.base import StorageBackend
+    from memtomem.storage.legacy_source_keys import StoredSpelling
     from memtomem.storage.sqlite_backend import SqliteBackend
 
 logger = logging.getLogger(__name__)
@@ -312,7 +319,9 @@ def _decision_path(file_path: Path) -> Path:
         return file_path
 
 
-def _require_same_source(file_path: Path, source_key: str) -> None:
+def _require_same_source(
+    file_path: Path, source_key: str, *, expected: os.stat_result | None = None
+) -> None:
     """Stop a pass whose path names another source than the one it read (#3173, #3180).
 
     Lookups use the stored key even if a link comes and goes during one
@@ -321,6 +330,42 @@ def _require_same_source(file_path: Path, source_key: str) -> None:
     """
     if norm_path(file_path) != source_key:
         raise SourceRelinkedError("Source path now names another file than the one read; retry")
+    # Two spellings can still agree after both were replaced. Compare to
+    # the inode checked against the opened descriptor before reading.
+    if expected is not None:
+        try:
+            if expected.st_ino and os.path.samestat(expected, file_path.stat()):
+                return
+        except OSError as exc:
+            raise SourceRelinkedError("Source identity unavailable during re-index; retry") from exc
+        raise SourceRelinkedError("Source replaced during re-index; retry")
+
+
+def _check_fold_collision(source_key: str, expected: os.stat_result) -> None:
+    """A folded key need not exist on disk, but must not name a different file."""
+    try:
+        dest = os.lstat(source_key)
+    except FileNotFoundError:
+        # A form-preserving mount may have only the original NFD entry.
+        return
+    except OSError as exc:
+        raise SourceRelinkedError("Cannot check folded source for a collision; retry") from exc
+    # Two zero inodes on the same volume cannot establish identity.
+    if not expected.st_ino or not os.path.samestat(expected, dest):
+        raise SourceRelinkedError("Folded source path names a different file; retry")
+
+
+def _require_unlinked_chunks(db: sqlite3.Connection, ids: Iterable[str]) -> None:
+    linked = db.execute(
+        "SELECT 1 FROM chunk_links WHERE "
+        "source_id IN (SELECT value FROM json_each(?1)) OR "
+        "target_id IN (SELECT value FROM json_each(?1)) LIMIT 1",
+        (json.dumps(list(ids)),),
+    ).fetchone()
+    if linked:
+        raise ValueError(
+            "Reindex would remove linked chunk identities; explicit link migration is required"
+        )
 
 
 def _sqlite_busy(exc: BaseException) -> bool:
@@ -699,6 +744,8 @@ class IndexFileResult(_IndexFileBase, total=False):
     # emptied file whose rows were removed. Aggregated into
     # ``IndexingStats.current_files`` by ``index_file`` (#3168).
     current: bool
+    # Why the file could not be read; its rows were held.
+    unread: str
     # The stored key the content was read and committed under, on a receipt
     # hit or a completed write. The hold release compares it to the key it
     # snapshotted (#3180).
@@ -1203,6 +1250,7 @@ class IndexEngine:
             scope_held=any(r.get("scope_held", False) for r in file_results),
             retired_files_with_text=sum(bool(r.get("retired_with_text")) for r in file_results),
             unreported_mutations=unreported_mutations,
+            unread_files=tuple(r["unread"] for r in file_results if "unread" in r),
         )
 
     async def resolve_namespaces_for(
@@ -1474,8 +1522,20 @@ class IndexEngine:
                 furthest_end, furthest_index = end, index
         for index, chunk in enumerate(chunks):
             span = (chunk.metadata.start_line, chunk.metadata.end_line)
+            omits_nonblank = False
+            if (
+                _is_code_chunk(chunk)
+                and chunk.line_map is not None
+                and 1 <= span[0] <= span[1] <= len(source_lines)
+            ):
+                owned_lines = {ln for ln in chunk.line_map if ln > 0}
+                omits_nonblank = any(
+                    ln not in owned_lines and bool(source_lines[ln - 1].strip())
+                    for ln in range(span[0], span[1] + 1)
+                )
             read_only = (
                 chunk.metadata.source_read_only
+                or omits_nonblank
                 or bool(chunk.metadata.redaction_count)
                 or index in shared_lines
                 or incompatible_lines
@@ -1505,6 +1565,15 @@ class IndexEngine:
         configured = frozenset(ext.lower() for ext in self._config.supported_extensions)
         return (self._registry.supported_extensions() & configured) - NEVER_INDEX_EXTENSIONS
 
+    def is_unsupported_file(self, path: Path) -> bool:
+        """Whether *path* is a file no chunker takes, so indexing it stores nothing.
+
+        The lookup is the one an index run makes on the file it reads, not the
+        extensions a directory walk looks for: a file named directly is indexed
+        whenever its type has a chunker, configured for discovery or not.
+        """
+        return path.is_file() and self._registry.get(resolve_path(path).suffix) is None
+
     def _chunk_projected_content(self, file_path: Path, content: str) -> list[Chunk]:
         if self._config.hard_max_chunk_tokens and file_path.suffix.lower() in ALL_CODE_EXTENSIONS:
             from memtomem.chunking.bounded import chunk_code
@@ -1518,6 +1587,8 @@ class IndexEngine:
             return chunk_json(
                 file_path, content, self._config, source_labels=self._chunk_source_labels
             )
+        from memtomem.chunking.base import split_source_lines
+
         chunks = self._registry.chunk_file(file_path, content)
         # Post-processing: merge short chunks + add overlap
         chunks = _merge_short_chunks(
@@ -1525,6 +1596,7 @@ class IndexEngine:
             self._config.min_chunk_tokens,
             self._config.max_chunk_tokens,
             self._config.target_chunk_tokens,
+            source_lines=split_source_lines(content),
         )
         if self._config.chunk_overlap_tokens > 0:
             chunks = _add_overlap(chunks, self._config.chunk_overlap_tokens)
@@ -1619,6 +1691,13 @@ class IndexEngine:
             # through a link validated that source, not this one (#3180).
             written_key = None if written_source is None else written_source.key
             hold_key = norm_path(path) if written_key is None else written_key
+            from memtomem.storage.sqlite_backend import SqliteBackend
+
+            aliases = (
+                await self._storage.source_alias_snapshot(hold_key)
+                if isinstance(self._storage, SqliteBackend)
+                else {}
+            )
             hold_generation = await self._storage.source_hold_snapshot(
                 Path(hold_key), as_stored=True
             )
@@ -1689,6 +1768,7 @@ class IndexEngine:
                     written_source=written_source,
                     opened=opened,
                     read_key=hold_key,
+                    aliases=aliases,
                     on_mutation=on_mutation,
                     missing_only=missing_only,
                 )
@@ -2325,6 +2405,7 @@ class IndexEngine:
             excluded_files=1 if result.get("excluded") else 0,
             relinked_files=1 if result.get("relinked") else 0,
             current_files=1 if result.get("current") else 0,
+            unread_files=(result["unread"],) if "unread" in result else (),
             appended_chunk_ids=tuple(result.get("appended_chunk_ids", ())),
             appended_attribution=result.get("appended_attribution", "unverified"),
         )
@@ -2357,8 +2438,25 @@ class IndexEngine:
         """
         if key is None:
             key = await asyncio.to_thread(norm_path, file_path)
+        return await self._hold_stored_keys((key,), reason)
+
+    async def _hold_stored_keys(self, keys: Iterable[str], reason: str) -> bool:
+        """Hide every captured spelling together under the same writer wait."""
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
+        held = False
         async with self._storage.transaction(wait=WRITER_WAIT_S):
-            return await self._storage.hold_source(Path(key), reason, as_stored=True)
+            if reason == REDACTION_BLOCKED_HOLD and isinstance(self._storage, SqliteBackend):
+                # An import can add a legacy key while we wait for the writer.
+                keys = {
+                    spelling
+                    for source in keys
+                    for spelling in (source, *self._storage.legacy_keys_for_hold(source))
+                }
+            for key in keys:
+                if await self._storage.hold_source(Path(key), reason, as_stored=True):
+                    held = True
+        return held
 
     async def is_duplicate(
         self,
@@ -2474,6 +2572,7 @@ class IndexEngine:
         force: bool = False,
         reassign: bool = False,
         new_source_namespace: str | None = None,
+        aliases: Mapping[str, StoredSpelling] | None = None,
     ) -> NamespaceDecision:
         """Resolve ``file_path``'s namespace and record why (issue #2061).
 
@@ -2483,8 +2582,8 @@ class IndexEngine:
         | plain or ``force`` | one, unanimous | preserved |
         | plain or ``force`` | none, day-file name decodes | the name's namespace (ADR-0043) |
         | plain or ``force`` | none | ``new_source_namespace`` if given, else rules → auto_ns → default |
-        | plain (no force) | several | rules — only the *changed* chunks move, which is the pre-existing ADR-0032 ambiguity |
-        | ``force`` | several | refused (:class:`NamespaceMixedUnderForceError`) — force rewrites *every* row, so one namespace would swallow the rest |
+        | incremental (no force or rebuild) | several | rules — only the *changed* chunks move, which is the pre-existing ADR-0032 ambiguity |
+        | ``force`` or Unicode rebuild | several | refused (:class:`NamespaceMixedUnderForceError`) — rewriting *every* row would collapse the namespaces |
         | ``reassign`` | any | rules, deliberately overwriting what is stored |
 
         ``new_source_namespace`` is the session-inheritance slot (#2104). A
@@ -2510,11 +2609,28 @@ class IndexEngine:
         """
         if explicit_ns is not None:
             return NamespaceDecision(target=explicit_ns, reason="explicit")
+        from memtomem.storage import sqlite_helpers
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
         try:
+            # Indexing supplies the pre-read snapshot. A preview needs the same
+            # key and namespace set before a caller pins an explicit namespace.
+            if (
+                source_key is None
+                and sqlite_helpers.FOLDS_UNICODE_FORMS
+                and isinstance(self._storage, SqliteBackend)
+            ):
+                source_key = norm_path(file_path)
+                aliases = await self._storage.source_alias_snapshot(source_key)
             source = file_path if source_key is None else Path(source_key)
             stored = tuple(
                 await self._storage.namespaces_for_source(source, as_stored=source_key is not None)
             )
+            if aliases:
+                alias_namespaces = {
+                    row[2] for spelling in aliases.values() for row in spelling.rows
+                }
+                stored = tuple(sorted(set(stored) | alias_namespaces))
         except Exception as exc:
             raise NamespaceResolutionError(
                 f"could not read the stored namespace for {file_path}: {exc}"
@@ -2556,13 +2672,14 @@ class IndexEngine:
             )
             return NamespaceDecision(target=target, stored=stored, reason=reason)
 
-        if len(stored) > 1 and force:
+        # A Unicode rebuild rewrites every current chunk even on a plain pass.
+        if len(stored) > 1 and (force or aliases):
             return NamespaceDecision(target=ruled, stored=stored, reason="mixed_force_refused")
 
         if not stored:
             return self._unstored_namespace_decision(file_path, ruled, new_source_namespace)
 
-        # Several namespaces, no ``force``: only the changed chunks take this.
+        # An incremental pass writes only the changed chunks.
         return NamespaceDecision(target=ruled, stored=stored, reason="resolved")
 
     def _unstored_namespace_decision(
@@ -2980,9 +3097,18 @@ class IndexEngine:
             self._storage, chunks, enabled=self._config.extract_entities
         )
 
+    async def _stored_chunk_state(
+        self, source_keys: tuple[str, ...]
+    ) -> dict[str, tuple[str, tuple[str, ...], tuple[str, ...], int | None, int | None, str]]:
+        """Read captured spellings verbatim, preferring destination IDs on equal content."""
+        state = {}
+        for key in source_keys:
+            state.update(await self._storage.get_chunk_index_state(Path(key), as_stored=True))
+        return state
+
     async def _summary_coverage_to_carry(
         self,
-        source_key: str,
+        source_keys: tuple[str, ...],
         decision_path: Path,
         existing_state: Mapping[str, object],
         diff_result: DiffResult,
@@ -3016,7 +3142,7 @@ class IndexEngine:
         (only,) = existing_state
         if UUID(only) not in deleted:
             return []
-        current = await self._storage.get_chunk_index_state(Path(source_key), as_stored=True)
+        current = await self._stored_chunk_state(source_keys)
         if set(current) != {only}:
             return []
         sources = await self._storage.get_consolidation_sources(list(deleted))
@@ -3079,6 +3205,7 @@ class IndexEngine:
         written_source: WrittenSource | None = None,
         opened: IO[bytes] | None = None,
         read_key: str | None = None,
+        aliases: dict[str, StoredSpelling] | None = None,
         on_mutation: Callable[[], None] | None = None,
         missing_only: bool = False,
     ) -> IndexFileResult:
@@ -3294,12 +3421,14 @@ class IndexEngine:
             )
         except OSError as exc:
             held = await self._hold_waiting(file_path, f"read_error:{exc.errno}", key=hold_key)
+            message = f"{file_path.name}: cannot be read ({exc.strerror or type(exc).__name__})"
             return {
                 "total": 0,
                 "indexed": 0,
                 "skipped": 0,
                 "deleted": 0,
                 "errors": [],
+                "unread": message,
                 "mutated": held,
             }
 
@@ -3318,6 +3447,19 @@ class IndexEngine:
             _decision_path(file_path) if written_source is None else written_source.source_path
         )
         source_key = fold_path_form(str(decision_path))
+        folded = source_key != str(decision_path)
+        # Rebuilding stored aliases requires a verifiable inode. For an NFD-only
+        # source without one, the bound read still checks the resolved path and
+        # the collision check below requires the NFC entry to be absent.
+        expected_read = stat_result if aliases or (folded and stat_result.st_ino) else None
+
+        def check_read_source() -> None:
+            _require_same_source(file_path, source_key, expected=expected_read)
+            if folded:
+                _check_fold_collision(source_key, stat_result)
+
+        if aliases or folded:
+            check_read_source()
         if not _same_resolution(decision_path, guard_path):
             raise SourceRelinkedError("Source path changed after exclusion check; retry")
         # Reuse the roots resolved by exclusion. A root relinked while we
@@ -3434,9 +3576,16 @@ class IndexEngine:
         # ``stats.retryable_errors``. It sits ahead of the receipt gate because
         # ``namespace_target`` is part of the receipt policy: a reuse decision
         # must not be made against a namespace answer it never saw.
+        from memtomem.storage.legacy_source_keys import (
+            clear_rebuilt_source_state,
+            preserve_rebuilt_chunks,
+        )
+        from memtomem.storage.sqlite_backend import SqliteBackend
+
         ns_decision = await self._namespace_decision(
             decision_path,
             namespace,
+            aliases=aliases,
             source_key=source_key,
             resolved_roots=resolved_roots,
             force=force,
@@ -3447,14 +3596,18 @@ class IndexEngine:
         # Only ordinary, independently guarded indexing can reuse a receipt.
         # Namespace reassignment and trusted/bypassed ingress are never reused.
         from memtomem.indexing.source_receipt import content_hash, digest, reusable
-        from memtomem.storage.sqlite_backend import SqliteBackend
 
         # The source's stored scopes, read once under the lock and judged after
         # the diff below (#2923). Read here because a source held for losing
         # its scope must not take the receipt shortcut: an unchanged pass while
         # the tier was unregistered records a receipt under the new scope, and
         # reusing it would count as the clean pass that lifts the hold.
-        from memtomem.indexing.scope_guard import key_spellings, scope_change, scope_change_detail
+        from memtomem.indexing.scope_guard import (
+            ScopeChange,
+            key_spellings,
+            scope_change,
+            scope_change_detail,
+        )
         from memtomem.storage.source_holds import SCOPE_LOST_HOLD
 
         #
@@ -3477,11 +3630,19 @@ class IndexEngine:
         # A path relinked since the read is refused here, before the receipt
         # shortcut (#3173).
         _require_same_source(file_path, source_key)
-        stored_scopes = self._stored_scope_rows(key_spellings(source_key), db=scope_db)
+        if aliases and source_key != hold_key:
+            raise RetryableError("Source spelling changed during re-index. Retry the current file.")
+        # An unverified NFD entry can still contain project memory. Consult it
+        # for scope refusal without granting permission to hold or delete it.
+        scope_keys = [*key_spellings(source_key), *(aliases or ())]
+        stored_scopes = self._stored_scope_rows(scope_keys, db=scope_db)
         held_scope_lost = any(r[3] == SCOPE_LOST_HOLD for r in stored_scopes)
 
         # ADR-0051, read once for the receipt, the chunks and the result.
         entry_file = keeps_entry_file(decision_path, scope_val)
+        # Empty policy certifies only the snapshot this pass indexed (#3426).
+        # Dedup checks its bytes and rows afresh. Only a normal pass can
+        # produce a policy digest that lets a later pass skip chunking.
         receipt_policy = ""
         # Hash the text directly. ``digest()`` exists for structured policy
         # payloads and pushes its argument through ``json.dumps`` first, which
@@ -3563,7 +3724,8 @@ class IndexEngine:
                 receipt_policy,
                 self._embedder.dimension,
             )
-            if reused is not None:
+            if reused is not None and not aliases:
+                receipt_storage.check_source_aliases(source_key, {})
                 # Read with the receipt, under the scope read's wait: the
                 # checks below await, and nothing may suspend between them
                 # and the return, or the file could change after it was
@@ -3588,9 +3750,9 @@ class IndexEngine:
                 try:
                     unchanged = await self._source_unchanged(file_path, content)
                 except OSError:
-                    _require_same_source(file_path, source_key)
+                    check_read_source()
                     raise
-                _require_same_source(file_path, source_key)
+                check_read_source()
                 if not unchanged:
                     raise RetryableError(
                         "Source changed during receipt validation; retry latest generation"
@@ -3649,6 +3811,39 @@ class IndexEngine:
         if scope_val != "user" or project_root is not None:
             new_chunks = self._apply_scope(new_chunks, scope_val, project_root)
 
+        change = scope_change(
+            ((r[1], r[2]) for r in stored_scopes),
+            scope_val,
+            project_root,
+            allow_nested_shared_escalation=True,
+        )
+
+        async def refuse_scope_change(change: ScopeChange) -> IndexFileResult:
+            hold_keys = aliases or (source_key,)
+            held = await self._hold_stored_keys(hold_keys, SCOPE_LOST_HOLD)
+            logger.warning(
+                "Refusing to re-index %s: its %s rows would become %s",
+                file_path.name,
+                change.stored_scope,
+                change.new_scope,
+            )
+            return {
+                "total": 0,
+                "indexed": 0,
+                "skipped": 0,
+                "deleted": 0,
+                "errors": [scope_change_detail(change, str(file_path))],
+                # True only when every stored row is under a held key, so the
+                # source's memory really is hidden: surfaces tell the caller so.
+                "scope_held": bool(stored_scopes) and all(r[0] in hold_keys for r in stored_scopes),
+                "mutated": held,
+            }
+
+        # Reconciliation can remove another spelling even without an
+        # upsert. Check its ownership before the empty-file delete too.
+        if aliases and change is not None:
+            return await refuse_scope_change(change)
+
         if not new_chunks:
             # File exists but is empty / unparseable — delete stale chunks.
             # Ahead of the mixed-namespace refusal below on purpose: an
@@ -3656,7 +3851,19 @@ class IndexEngine:
             # collapse, and refusing here would strand its rows as
             # permanently searchable content for a file with no content.
             async with self._storage.transaction(wait=WRITER_WAIT_S):
-                deleted = await self._storage.delete_by_source(Path(source_key), as_stored=True)
+                if aliases or folded:
+                    check_read_source()
+                if isinstance(self._storage, SqliteBackend):
+                    self._storage.check_source_aliases(source_key, aliases or {})
+                if aliases and scope_db is not None:
+                    _require_unlinked_chunks(
+                        scope_db, (row[0] for spelling in aliases.values() for row in spelling.rows)
+                    )
+                deleted = 0
+                for key in aliases or (source_key,):
+                    deleted += await self._storage.delete_by_source(Path(key), as_stored=True)
+                if aliases and scope_db is not None:
+                    clear_rebuilt_source_state(scope_db, source_key, aliases)
             return {
                 "total": 0,
                 "indexed": 0,
@@ -3675,7 +3882,7 @@ class IndexEngine:
             # absolute path goes to the log and stays out of the raised message:
             # the web complete event forwards bulk error strings verbatim.
             logger.error(
-                "Refusing forced re-index of %s: chunks span namespaces %s",
+                "Refusing full re-index of %s: chunks span namespaces %s",
                 file_path,
                 ", ".join(sorted(ns_decision.stored)),
             )
@@ -3685,18 +3892,25 @@ class IndexEngine:
             # exception type itself, which names the file in the log above.
             # Each sentence is pinned by a test. The last one is worded after
             # ``print_missing_vector_advisory``, whose remedy leads back here.
+            operation = (
+                "a forced re-index" if force else "rebuilding this file under one Unicode spelling"
+            )
             raise NamespaceMixedUnderForceError(
                 f"chunks span several namespaces "
-                f"({', '.join(sorted(ns_decision.stored))}) and a forced re-index "
+                f"({', '.join(sorted(ns_decision.stored))}) and {operation} "
                 "would put every current chunk in one namespace, so this file was "
                 "skipped. To do that on purpose, run "
                 "`mm index --force --namespace <name> <file>`, or "
                 "`mm index --reassign-namespaces <file>` to use the namespace the "
                 "current rules give. With embeddings enabled, a successful run of "
-                "either command also re-embeds the file. A forced re-index that "
-                "keeps the namespaces apart needs a separate file for each. A plain "
-                "`mm index <file>` does not restore missing vectors for chunks it "
-                "reports as unchanged."
+                "either command also re-embeds the file. "
+                + (
+                    "A forced re-index that keeps the namespaces apart needs a separate "
+                    "file for each. A plain `mm index <file>` does not restore missing "
+                    "vectors for chunks it reports as unchanged."
+                    if force
+                    else "To keep the namespaces apart, use a separate file for each."
+                )
             )
 
         # Always run hash-aware diff: ``compute_diff`` reuses existing chunk
@@ -3717,16 +3931,19 @@ class IndexEngine:
                 self._llm,
                 cast("SqliteBackend", self._storage),
                 source_key=source_key,
-                check_source=lambda: _require_same_source(file_path, source_key),
+                check_source=check_read_source,
             )
-        existing_state = await self._storage.get_chunk_index_state(Path(source_key), as_stored=True)
+        source_keys = tuple(aliases) if aliases else (source_key,)
+        existing_state = await self._stored_chunk_state(source_keys)
         diff_result = compute_diff(existing_state, new_chunks)
         chunk_positions = {id(chunk): index + 1 for index, chunk in enumerate(new_chunks)}
         # ``new_chunk_ids`` in the return shape is documented as "freshly
         # created chunks" — callers like ``mem_consolidate_apply`` rely on
         # this distinction. Capture before any force-promotion so the
         # field stays accurate even when force re-embeds unchanged chunks.
-        truly_new_chunk_ids = [c.id for c in diff_result.to_upsert]
+        truly_new_chunk_ids = [
+            c.id for c in diff_result.to_upsert if not aliases or str(c.id) not in existing_state
+        ]
 
         # Ids of the chunks already in the store that this file matched by
         # content hash (#2115). Captured before force promotion empties the
@@ -3756,7 +3973,14 @@ class IndexEngine:
             else []
         )
 
-        if force and (diff_result.unchanged or diff_result.metadata_only):
+        if aliases:
+            # Rebuild at final line numbers. A legacy row can share the same
+            # hash and old line with a destination row (#3409). Keep the
+            # diff's one-to-one ID assignments, never move either row in place.
+            diff_result = DiffResult(
+                to_upsert=new_chunks, to_delete=diff_result.to_delete, unchanged=[]
+            )
+        elif force and (diff_result.unchanged or diff_result.metadata_only):
             # A forced run re-embeds every matched chunk, and ``upsert_chunks``
             # writes the fresh metadata along with the content, so the
             # metadata-only bucket has nothing left to do on this path.
@@ -3768,48 +3992,9 @@ class IndexEngine:
                 unchanged=[],
             )
 
-        # Project rows keep their scope and root (#2923). ``scope_val`` was
-        # classified against the tiers registered now; once a tier is
-        # unregistered it says ``user``, and writing that would make the rows
-        # readable from every project. Judged only where rows would be
-        # written, so an unchanged file whose receipt the unregistration
-        # invalidated is left alone — and on every pass while the source is
-        # already held for this, because a clean pass would lift the hold.
-        # Same ``scope_val`` as ``_apply_scope`` above, under the same lock: a
-        # tier unregistered after this point was not seen by either.
-        change = scope_change(
-            ((r[1], r[2]) for r in stored_scopes),
-            scope_val,
-            project_root,
-            allow_nested_shared_escalation=True,
-        )
+        # A single spelling retains the existing unchanged-file exception (#2923).
         if change is not None and (diff_result.to_upsert or held_scope_lost):
-            # Held under the key this pass writes and ``_index_file_locked``
-            # releases. Rows stored only under a legacy NFD spelling are
-            # judged above but not held: no index pass releases that key. They
-            # keep their stored project scope, readable only there, but stay
-            # searchable with the content they were indexed from. Opening the
-            # store moves a source stored only under such a key to the folded
-            # key, so this is left to one it could not move (#2926).
-            key = source_key
-            held = await self._hold_waiting(file_path, SCOPE_LOST_HOLD, key=key)
-            logger.warning(
-                "Refusing to re-index %s: its %s rows would become %s",
-                file_path.name,
-                change.stored_scope,
-                change.new_scope,
-            )
-            return {
-                "total": 0,
-                "indexed": 0,
-                "skipped": 0,
-                "deleted": 0,
-                "errors": [scope_change_detail(change, str(file_path))],
-                # True only when every stored row is under the held key, so the
-                # source's memory really is hidden: surfaces tell the caller so.
-                "scope_held": bool(stored_scopes) and all(r[0] == key for r in stored_scopes),
-                "mutated": held,
-            }
+            return await refuse_scope_change(change)
 
         # Embed BEFORE any deletion — if embedding fails, DB stays untouched.
         # Refuse to silently produce BM25-only chunks when the configured
@@ -3933,27 +4118,16 @@ class IndexEngine:
             # during the embedding or the writer wait as their own refusal.
             _require_same_source(file_path, source_key)
             await self._validate_source_commit(file_path)
+            if aliases or folded:
+                check_read_source()
+            if isinstance(self._storage, SqliteBackend):
+                self._storage.check_source_aliases(source_key, aliases or {})
             carried_sources = await self._summary_coverage_to_carry(
-                source_key, decision_path, existing_state, diff_result
+                source_keys, decision_path, existing_state, diff_result
             )
             if diff_result.to_delete:
-                if isinstance(self._storage, SqliteBackend):
-                    deleted_ids = json.dumps([str(i) for i in diff_result.to_delete])
-                    linked = (
-                        self._storage._get_db()
-                        .execute(
-                            "SELECT 1 FROM chunk_links WHERE "
-                            "source_id IN (SELECT value FROM json_each(?)) OR "
-                            "target_id IN (SELECT value FROM json_each(?)) LIMIT 1",
-                            (deleted_ids, deleted_ids),
-                        )
-                        .fetchone()
-                    )
-                    if linked:
-                        raise ValueError(
-                            "Reindex would remove linked chunk identities; "
-                            "explicit link migration is required"
-                        )
+                if scope_db is not None:
+                    _require_unlinked_chunks(scope_db, (str(i) for i in diff_result.to_delete))
                 await self._storage.delete_chunks(diff_result.to_delete)
 
             # Both buckets keep their stored vector, and a sibling edit can have
@@ -3972,11 +4146,25 @@ class IndexEngine:
                     diff_result.metadata_only
                 )
 
+            restore_state = None
+            if aliases and scope_db is not None:
+                matched = [c.id for c in new_chunks if str(c.id) in existing_state]
+                if matched:
+                    restore_state = preserve_rebuilt_chunks(scope_db, [str(i) for i in matched])
+                    await self._storage.delete_chunks(matched)
+                clear_rebuilt_source_state(scope_db, source_key, aliases)
+
             persisted_upserts: list[Chunk] = []
             if diff_result.to_upsert:
                 persisted_count = await self._storage.upsert_chunks(
                     diff_result.to_upsert, source_key=source_key
                 )
+                if aliases and persisted_count != len(diff_result.to_upsert):
+                    raise RetryableError(
+                        "Incomplete Unicode source rebuild. Retry the current file."
+                    )
+                if restore_state is not None:
+                    restore_state()
                 if persisted_count == len(diff_result.to_upsert):
                     persisted_upserts = diff_result.to_upsert
                 elif persisted_count:
@@ -3997,17 +4185,15 @@ class IndexEngine:
                         ]
                     else:
                         persisted_upserts = list(diff_result.to_upsert)
-                # Entities are rewritten with the chunk, inside the same
-                # transaction (#2145). Before this, ``chunk_entities`` was
-                # written only by ``mem_entity_scan``, so it was empty on a
-                # default install and decayed after a scan: an in-place chunk
-                # UPDATE leaves the old rows describing content that is gone,
-                # and a delete cascades them away with nothing to restore them.
-                # Extraction here is the regex path only — stdlib ``re``, no
-                # model, no I/O — so it is free next to the embedding call this
-                # same write already paid for.
-                if persisted_upserts:
-                    await self._extract_entities_for(persisted_upserts)
+                # Reinserted matches already have their original entities,
+                # including scan results that regex extraction would erase.
+                to_extract = (
+                    [c for c in persisted_upserts if str(c.id) not in existing_state]
+                    if aliases
+                    else persisted_upserts
+                )
+                if to_extract:
+                    await self._extract_entities_for(to_extract)
             if carried_sources:
                 await self._carry_summary_coverage(
                     file_path, new_chunks, hash_matched, persisted_upserts, carried_sources
@@ -4015,8 +4201,8 @@ class IndexEngine:
             await self._record_source_commit(file_path)
             # Refuse a lasting relink after the transaction's last await,
             # before comparing content (#3180).
-            _require_same_source(file_path, source_key)
-            if receipt_policy and receipt_storage is not None:
+            check_read_source()
+            if receipt_storage is not None:
                 from memtomem.indexing.source_receipt import record
 
                 # External writers do not hold our advisory lock. Never mark a
@@ -4029,7 +4215,10 @@ class IndexEngine:
                 # then finds the connection taken ("SQLite transaction is owned
                 # by another task"). The read is a bounded cost paid once per
                 # actually-mutated file.
-                if not _source_still_holds(file_path, content):
+                # A check-only receipt pins the input already read, including
+                # a CRUD write's bound descriptor. Do not reopen that path
+                # here: it may now name another file (#3320).
+                if receipt_policy and not _source_still_holds(file_path, content):
                     raise RetryableError("Source changed while indexing; retry latest generation")
                 if len(persisted_upserts) == len(diff_result.to_upsert):
                     record(
@@ -4043,7 +4232,11 @@ class IndexEngine:
         # Notify the bulk worker now that the transaction has committed, before
         # logging and the asynchronous summary refresh can lose the result.
         mutated = bool(
-            diff_result.to_delete or persisted_upserts or ranges_changed or metadata_changed
+            aliases
+            or diff_result.to_delete
+            or persisted_upserts
+            or ranges_changed
+            or metadata_changed
         )
         if mutated and on_mutation is not None:
             on_mutation()
@@ -4339,6 +4532,7 @@ class IndexEngine:
             retryable_errors: list[str] = []
             blocked_paths: list[str] = []
             exempted_paths: list[str] = []
+            unread_files: list[str] = []
             applied_namespaces: list[str | None] = []
 
             for i, fp in enumerate(files, start=1):
@@ -4470,6 +4664,8 @@ class IndexEngine:
                 unchanged_ids.extend(result.get("unchanged_chunk_ids", ()))
                 all_errors.extend(result.get("errors", []))
                 retryable_errors.extend(result.get("retryable_errors", []))
+                if "unread" in result:
+                    unread_files.append(result["unread"])
                 stream_decision = result.get("namespace_decision")
                 if stream_decision is not None:
                     tally.record(
@@ -4507,6 +4703,7 @@ class IndexEngine:
                 "duration_ms": round(duration, 1),
                 "errors": list(dict.fromkeys(all_errors)),
                 "retryable_errors": list(dict.fromkeys(retryable_errors)),
+                "unread_files": unread_files,
                 "resolved_namespaces": _distinct_sorted(echo_namespaces),
                 "applied_namespaces": _distinct_sorted(applied_namespaces),
                 "blocked_files": agg["blocked"],
@@ -4889,14 +5086,16 @@ class IndexEngine:
         """Why a by-id rewrite of the source stored as ``stored_key`` must not run (#2923).
 
         Asked under the caller's source locks, before it writes. ``None`` means
-        the rewrite may proceed. Three refusals: the key now resolves to another
+        the rewrite may proceed. Four refusals: the key now resolves to another
         file, so the write would land there; the file is also stored under
         another spelling of its path, whose rows would keep serving the lines
-        the rewrite removes (#3408); or re-indexing the file would store the
-        source's project rows under another scope or project root.
+        the rewrite removes (#3408); re-indexing the file would store the
+        source's project rows under another scope or project root; or it would
+        rebuild a file whose rows span several namespaces (#3409).
         """
         from memtomem.indexing.scope_guard import (
             key_spellings,
+            mixed_rebuild_detail,
             relinked_detail,
             scope_change,
             scope_change_detail,
@@ -4956,9 +5155,13 @@ class IndexEngine:
                 can_reindex_in_place=(scope_val == owning_tier),
             )
         change = scope_change(((r[1], r[2]) for r in rows), scope_val, project_root)
-        if change is None:
-            return None
-        return scope_change_detail(change, stored_key, op=op, surface=surface)
+        if change is not None:
+            return scope_change_detail(change, stored_key, op=op, surface=surface)
+        # A plain pass refuses a mixed file only when it has to rebuild it.
+        decision = await self._namespace_decision(decision_path)
+        if decision.reason == "mixed_force_refused":
+            return mixed_rebuild_detail(stored_key, decision.stored, op=op, surface=surface)
+        return None
 
     _EXCLUDED_DIRS = frozenset(
         {
@@ -5126,6 +5329,53 @@ def _heading_level(heading: str) -> int:
     return level
 
 
+_SYMBOL_CODE_CHUNK_TYPES: frozenset[ChunkType] = frozenset(
+    {
+        ChunkType.PYTHON_CLASS,
+        ChunkType.CODE_CLASS,
+        ChunkType.PYTHON_FUNCTION,
+        ChunkType.JS_FUNCTION,
+        ChunkType.CODE_FUNCTION,
+    }
+)
+
+
+def _is_code_chunk(chunk: Chunk) -> bool:
+    """True when *chunk* comes from a source-code file or carries a code ChunkType."""
+    return (
+        chunk.metadata.source_file.suffix.lower() in ALL_CODE_EXTENSIONS
+        or chunk.metadata.chunk_type in CODE_CHUNK_TYPES
+    )
+
+
+def _has_merged_code_symbols(chunk: Chunk) -> bool:
+    """True when *chunk* already collapsed sibling leaf symbol names into ``retrieval_context``."""
+    ctx = chunk.metadata.retrieval_context
+    if not ctx:
+        return False
+    from memtomem.chunking.base import split_source_lines
+
+    return any(line.strip().startswith("Symbols:") for line in split_source_lines(ctx))
+
+
+def _code_symbol_parent_scope(chunk: Chunk) -> tuple[str, ...]:
+    """Return the enclosing module/class scope of a symbol code chunk.
+
+    An unmerged function or class ``("m", "Sym")`` has parent ``("m",)`` and a
+    member ``("m", "A", "sym")`` has parent ``("m", "A")``. Once ``_merge_pair``
+    collapses two homogeneous siblings, ``heading_hierarchy`` already *is* that
+    common parent (``("m",)`` or ``("m", "A")``) and ``retrieval_context``
+    records ``Symbols: ...`` — returning ``h`` directly lets 3+ short sibling
+    functions or short sibling classes (e.g. one-line exception classes)
+    continue packing while preventing ``("m", "A")`` merged members from
+    crossing into a top-level ``("m", "Top")`` symbol.
+    """
+    h = chunk.metadata.heading_hierarchy
+    if _has_merged_code_symbols(chunk):
+        return h
+    return h[:-1] if len(h) >= 2 else h
+
+
 def _can_merge(current: Chunk, nxt: Chunk, *, current_is_short: bool = False) -> bool:
     """Check if two chunks can be merged.
 
@@ -5133,23 +5383,40 @@ def _can_merge(current: Chunk, nxt: Chunk, *, current_is_short: bool = False) ->
     hierarchy gate; larger chunks still need structural kinship
     (identical / headingless / sibling / same-path ancestor-descendant).
 
-    Short-chunk leniency tiers:
-
-    - **Identical top-level root** (``ch[0] == nh[0]``): cross-subsection
-      orphans rescued while distinct top-level entries (mem_add's
-      ``## Cache Decision`` vs ``## Database Decision``) stay separate.
-    - **Heading inversion** (``cur_level > nxt_level``): a short chunk
-      whose root is a deeper heading level than the next chunk's root is
-      structurally orphaned (the chunker saw ``## X`` before the doc's
-      real ``# Y`` root). Fold forward. Only markdown-style ``#`` headings
-      participate — plain-string hierarchies like ``("H1",)`` keep level 0
-      and so never trigger this, preserving mem_add protection.
-
-    ``current_is_short=True`` is set by Pass 1 and Pass 3 (tail sweep); Pass 2
-    (greedy packing) uses the strict kinship rules only.
+    For source-code chunks, merging obeys strict homogeneity invariants so
+    ``chunk_type`` filters and symbol hierarchies never degrade:
+    1. Distinct ``chunk_type`` values never merge (blocks ``CODE_BLOCK`` +
+       symbol and ``class`` + ``function`` cross-merges).
+    2. Homogeneous symbol chunks (classes with classes, functions with
+       functions) only merge within the same enclosing module/class scope
+       (:func:`_code_symbol_parent_scope`), preserving dropped names in
+       ``Symbols: ...`` and blocking cross-scope merges.
     """
     if current.metadata.source_file != nxt.metadata.source_file:
         return False
+    if _is_code_chunk(current) or _is_code_chunk(nxt):
+        if current.metadata.chunk_type != nxt.metadata.chunk_type:
+            return False
+        ch = current.metadata.heading_hierarchy
+        nh = nxt.metadata.heading_hierarchy
+        ctype = current.metadata.chunk_type
+        if ctype in _SYMBOL_CODE_CHUNK_TYPES:
+            if not ch or not nh:
+                return False
+            if (
+                ch == nh
+                and not _has_merged_code_symbols(current)
+                and not _has_merged_code_symbols(nxt)
+            ):
+                return True
+            cur_parent = _code_symbol_parent_scope(current)
+            nxt_parent = _code_symbol_parent_scope(nxt)
+            return bool(cur_parent) and cur_parent == nxt_parent
+        if ch == nh or not ch:
+            return True
+        if len(ch) >= 2 and len(nh) >= 2 and ch[:-1] == nh[:-1]:
+            return True
+        return bool(current_is_short and nh and ch[0] == nh[0])
     if current.metadata.heading_hierarchy == nxt.metadata.heading_hierarchy:
         return True
     # Allow headingless short chunk to merge forward into the next section
@@ -5214,20 +5481,271 @@ def _prepend_dropped_headings(content: str, dropped: tuple[str, ...]) -> str:
     return f"{header}\n\n{content}"
 
 
+def _strip_chunk_overlap_sides(
+    chunk: Chunk,
+    *,
+    strip_before: bool,
+    strip_after: bool,
+) -> tuple[str, tuple[int, ...]]:
+    """Strip borrowed ``overlap_before`` / ``overlap_after`` text and rebuild ``line_map``."""
+    content = chunk.content
+    src_map = chunk.source_line_map()
+    ob = chunk.metadata.overlap_before if strip_before else 0
+    oa = chunk.metadata.overlap_after if strip_after else 0
+    if ob <= 0 and oa <= 0:
+        return content, src_map
+    total = len(content)
+    start = max(0, min(ob, total))
+    end = max(start, total - max(0, oa))
+    if ob > 0:
+        while start < end and content[start] in ("\r", "\n"):
+            start += 1
+    if oa > 0:
+        while end > start and content[end - 1] in ("\r", "\n"):
+            end -= 1
+    stripped = content[start:end]
+    if not stripped:
+        return "", (0,)
+    first_line_idx = content.count("\n", 0, start)
+    kept_line_count = stripped.count("\n") + 1
+    rebuilt_map = src_map[first_line_idx : first_line_idx + kept_line_count]
+    if len(rebuilt_map) < kept_line_count:
+        rebuilt_map = rebuilt_map + (0,) * (kept_line_count - len(rebuilt_map))
+    return stripped, rebuilt_map
+
+
+def _build_merged_non_code_parts(
+    current: Chunk,
+    nxt: Chunk,
+    merged_hierarchy: tuple[str, ...],
+) -> tuple[str, tuple[int, ...], int, int, str]:
+    """Merge two non-code chunks while stripping interior or heading-displaced borrowed overlap.
+
+    Returns ``(content, line_map, overlap_before, overlap_after, open_code_fence)``.
+    Whenever a dropped heading is restored in front of ``current``, ``current``'s
+    borrowed ``overlap_before`` prefix is stripped before prepending the heading so
+    borrowed text (such as a trailing closing fence from a prior sub-chunk) never
+    becomes owned body content with ``overlap_before=0``. Interior ``current.overlap_after``
+    and ``nxt.overlap_before`` are likewise stripped at the merge seam.
+    """
+    ch = current.metadata.heading_hierarchy
+    nh = nxt.metadata.heading_hierarchy
+    dropped_cur = ch[len(merged_hierarchy) :]
+    dropped_nxt = nh[len(merged_hierarchy) :]
+
+    cur_body, cur_map = _strip_chunk_overlap_sides(
+        current,
+        strip_before=bool(dropped_cur),
+        strip_after=True,
+    )
+    if dropped_cur and current.metadata.open_code_fence:
+        if cur_body:
+            cur_body = f"{current.metadata.open_code_fence}\n{cur_body}"
+            cur_map = (0,) + cur_map
+        else:
+            cur_body = current.metadata.open_code_fence
+            cur_map = (0,)
+
+    left = _prepend_dropped_headings(cur_body, dropped_cur)
+    inherited_open_fence = "" if dropped_cur else current.metadata.open_code_fence
+
+    nxt_body, nxt_map = _strip_chunk_overlap_sides(
+        nxt,
+        strip_before=True,
+        strip_after=False,
+    )
+    if nxt.metadata.open_code_fence:
+        from memtomem.chunking.markdown import unclosed_fence
+
+        probe_left = f"{inherited_open_fence}\n{left}" if inherited_open_fence else left
+        if dropped_nxt or unclosed_fence(probe_left) is None:
+            if nxt_body:
+                nxt_body = f"{nxt.metadata.open_code_fence}\n{nxt_body}"
+                nxt_map = (0,) + nxt_map
+            else:
+                nxt_body = nxt.metadata.open_code_fence
+                nxt_map = (0,)
+
+    right = _prepend_dropped_headings(nxt_body, dropped_nxt)
+    content = f"{left}\n\n{right}"
+    labels = [
+        (0,) * ("\n".join(dropped).count("\n") + 2) if dropped else ()
+        for dropped in (dropped_cur, dropped_nxt)
+    ]
+    line_map = labels[0] + cur_map + (0,) + labels[1] + nxt_map
+    kept_ob = 0 if dropped_cur else current.metadata.overlap_before
+    kept_oa = nxt.metadata.overlap_after
+    return content, line_map, kept_ob, kept_oa, inherited_open_fence
+
+
 def _build_merged_content(current: Chunk, nxt: Chunk, merged_hierarchy: tuple[str, ...]) -> str:
     """Concatenate two chunks' bodies, restoring any headings dropped by
     hierarchy resolution so retrieval keeps the breadcrumb signal.
     """
-    ch = current.metadata.heading_hierarchy
-    nh = nxt.metadata.heading_hierarchy
-    dropped_ch = ch[len(merged_hierarchy) :]
-    dropped_nh = nh[len(merged_hierarchy) :]
-    left = _prepend_dropped_headings(current.content, dropped_ch)
-    right = _prepend_dropped_headings(nxt.content, dropped_nh)
-    return f"{left}\n\n{right}"
+    content, _, _, _, _ = _build_merged_non_code_parts(current, nxt, merged_hierarchy)
+    return content
 
 
-def _merge_pair(current: Chunk, nxt: Chunk) -> Chunk:
+def _merge_code_retrieval_context(
+    current: Chunk,
+    nxt: Chunk,
+    hierarchy: tuple[str, ...],
+    *,
+    cur_symbols: tuple[str, ...] = (),
+    nxt_symbols: tuple[str, ...] = (),
+) -> tuple[str, tuple[str, ...]]:
+    """Build ``retrieval_context`` and structured symbol list for a merged code chunk.
+
+    Carries merged symbol names as a structured ``tuple[str, ...]`` across
+    merge passes rather than re-parsing ``Symbols: ...`` text, so Rust
+    lifetimes (``Foo<'a>``), C++ operators (``operator<``), and multi-arg
+    generics (``Foo<A, B>``) deduplicate losslessly.
+    """
+    cur_dropped = tuple(s for s in current.metadata.heading_hierarchy[len(hierarchy) :] if s)
+    nxt_dropped = tuple(s for s in nxt.metadata.heading_hierarchy[len(hierarchy) :] if s)
+
+    existing_contexts = [
+        ctx.strip()
+        for ctx in (current.metadata.retrieval_context, nxt.metadata.retrieval_context)
+        if ctx and ctx.strip()
+    ]
+    if (
+        not cur_dropped
+        and not nxt_dropped
+        and not cur_symbols
+        and not nxt_symbols
+        and not existing_contexts
+    ):
+        return "", ()
+
+    from memtomem.chunking.base import split_source_lines
+
+    breadcrumb = " > ".join(hierarchy)
+    lines: list[str] = [breadcrumb] if breadcrumb else []
+    symbols: list[str] = []
+    for sym in (*cur_symbols, *cur_dropped, *nxt_symbols, *nxt_dropped):
+        if sym and sym not in symbols:
+            symbols.append(sym)
+    extra_lines: list[str] = []
+    for idx_ctx, raw_ctx in enumerate(
+        (current.metadata.retrieval_context, nxt.metadata.retrieval_context)
+    ):
+        if not raw_ctx or not raw_ctx.strip():
+            continue
+        has_structured = bool(cur_symbols if idx_ctx == 0 else nxt_symbols)
+        for raw_line in split_source_lines(raw_ctx.strip()):
+            stripped = raw_line.strip()
+            if not stripped or stripped == breadcrumb:
+                continue
+            if stripped.startswith("Symbols:"):
+                if not has_structured:
+                    for item in stripped.removeprefix("Symbols:").split(","):
+                        name = item.strip()
+                        if name and name not in symbols:
+                            symbols.append(name)
+            elif stripped not in extra_lines:
+                extra_lines.append(stripped)
+    if symbols:
+        lines.append(f"Symbols: {', '.join(symbols)}")
+    lines.extend(extra_lines)
+    return "\n".join(lines), tuple(symbols)
+
+
+def _merge_non_code_retrieval_context(
+    current: Chunk,
+    nxt: Chunk,
+    hierarchy: tuple[str, ...],
+    merged_content: str,
+    *,
+    overlap_before: int = 0,
+    overlap_after: int = 0,
+    open_code_fence: str = "",
+) -> str:
+    """Merge ``retrieval_context`` across two non-code chunks while refreshing breadcrumbs.
+
+    Returns ``""`` when neither chunk carries ``retrieval_context`` (default).
+    When Markdown code-fence enrichment populated either side, recomputes fence
+    cues directly over *merged_content* (with its retained outer *overlap_before* /
+    *overlap_after* stripped and *open_code_fence* honored) so enrichment always
+    matches the stored merged body, including synthesized fence openers inserted
+    when restoring dropped sibling headings.
+    """
+    cur_ctx = current.metadata.retrieval_context
+    nxt_ctx = nxt.metadata.retrieval_context
+    if not cur_ctx and not nxt_ctx:
+        return ""
+
+    from memtomem.chunking.base import split_source_lines
+    from memtomem.chunking.markdown import (
+        build_markdown_fence_retrieval_context,
+        is_markdown_fence_cue_line,
+        locate_markdown_fences_with_continuation,
+    )
+
+    old_breadcrumbs = {
+        " > ".join(h)
+        for h in (current.metadata.heading_hierarchy, nxt.metadata.heading_hierarchy)
+        if h
+    }
+    had_fence_cue = False
+    custom_lines: list[str] = []
+    for raw_ctx in (cur_ctx, nxt_ctx):
+        if not raw_ctx:
+            continue
+        for raw_line in split_source_lines(raw_ctx):
+            stripped = raw_line.strip()
+            if not stripped or stripped in old_breadcrumbs:
+                continue
+            if is_markdown_fence_cue_line(stripped):
+                had_fence_cue = True
+            elif stripped not in custom_lines:
+                custom_lines.append(stripped)
+
+    fence_ctx = ""
+    if had_fence_cue:
+        total = len(merged_content)
+        own_s = max(0, min(overlap_before, total))
+        own_e = max(own_s, total - max(0, overlap_after))
+        if overlap_before > 0:
+            while own_s < own_e and merged_content[own_s] in ("\r", "\n"):
+                own_s += 1
+        if overlap_after > 0:
+            while own_e > own_s and merged_content[own_e - 1] in ("\r", "\n"):
+                own_e -= 1
+        owned_merged = merged_content[own_s:own_e]
+        merged_fences = locate_markdown_fences_with_continuation(
+            owned_merged,
+            inherited_fence=open_code_fence,
+        )
+        fence_ctx = build_markdown_fence_retrieval_context(
+            owned_merged,
+            hierarchy,
+            precomputed_fences=merged_fences,
+        )
+    if fence_ctx and not custom_lines:
+        return fence_ctx
+    if not fence_ctx and not custom_lines:
+        return ""
+
+    breadcrumb = " > ".join(hierarchy)
+    lines: list[str] = []
+    if fence_ctx:
+        lines.extend(split_source_lines(fence_ctx))
+    elif breadcrumb:
+        lines.append(breadcrumb)
+    for line in custom_lines:
+        if line not in lines:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _merge_pair(
+    current: Chunk,
+    nxt: Chunk,
+    *,
+    symbol_store: dict[int, tuple[str, ...]] | None = None,
+    source_lines: Sequence[str] | None = None,
+) -> Chunk:
     """Produce a single Chunk by merging ``current`` and ``nxt``.
 
     Uses ``dataclasses.replace`` so any ``ChunkMetadata`` field added
@@ -5240,10 +5758,60 @@ def _merge_pair(current: Chunk, nxt: Chunk) -> Chunk:
     :meth:`_apply_namespace` / :meth:`_apply_scope`.
     """
     hierarchy = _merged_hierarchy(current, nxt)
-    content = _build_merged_content(current, nxt, hierarchy)
     entry_times = [
         t for t in (current.metadata.entry_created_at, nxt.metadata.entry_created_at) if t
     ]
+    if _is_code_chunk(current) or _is_code_chunk(nxt):
+        content = f"{current.content}\n\n{nxt.content}"
+        cur_syms = symbol_store.pop(id(current), ()) if symbol_store is not None else ()
+        nxt_syms = symbol_store.pop(id(nxt), ()) if symbol_store is not None else ()
+        merged_ctx, merged_syms = _merge_code_retrieval_context(
+            current,
+            nxt,
+            hierarchy,
+            cur_symbols=cur_syms,
+            nxt_symbols=nxt_syms,
+        )
+        omits_nonblank_gap = False
+        if (
+            source_lines is not None
+            and 1 <= current.metadata.end_line < nxt.metadata.start_line - 1
+        ):
+            gap = source_lines[
+                current.metadata.end_line : min(len(source_lines), nxt.metadata.start_line - 1)
+            ]
+            omits_nonblank_gap = any(line.strip() for line in gap)
+        new_meta = dataclasses.replace(
+            current.metadata,
+            heading_hierarchy=hierarchy,
+            end_line=nxt.metadata.end_line,
+            retrieval_context=merged_ctx,
+            tags=tuple(set(current.metadata.tags) | set(nxt.metadata.tags)),
+            source_read_only=(
+                current.metadata.source_read_only
+                or nxt.metadata.source_read_only
+                or omits_nonblank_gap
+            ),
+            entry_created_at=min(entry_times) if entry_times else None,
+        )
+        line_map = current.source_line_map() + (0,) + nxt.source_line_map()
+        merged_chunk = Chunk(content=content, metadata=new_meta, line_map=line_map)
+        if symbol_store is not None and merged_syms:
+            symbol_store[id(merged_chunk)] = merged_syms
+        return merged_chunk
+
+    content, line_map, kept_ob, kept_oa, kept_open_fence = _build_merged_non_code_parts(
+        current, nxt, hierarchy
+    )
+    merged_non_code_ctx = _merge_non_code_retrieval_context(
+        current,
+        nxt,
+        hierarchy,
+        content,
+        overlap_before=kept_ob,
+        overlap_after=kept_oa,
+        open_code_fence=kept_open_fence,
+    )
     new_meta = dataclasses.replace(
         current.metadata,
         heading_hierarchy=hierarchy,
@@ -5254,21 +5822,14 @@ def _merge_pair(current: Chunk, nxt: Chunk) -> Chunk:
             else None
         ),
         end_line=nxt.metadata.end_line,
+        retrieval_context=merged_non_code_ctx,
         tags=tuple(set(current.metadata.tags) | set(nxt.metadata.tags)),
+        overlap_before=kept_ob,
+        overlap_after=kept_oa,
+        open_code_fence=kept_open_fence,
         # A merged chunk was written when its earliest entry was (ADR-0043 §5).
         entry_created_at=min(entry_times) if entry_times else None,
     )
-    # Mirrors ``_build_merged_content``: a restored heading block is its lines
-    # plus one blank, and the two bodies are joined by one blank line. Count
-    # the rendered newlines: a decoded YAML key can span several lines.
-    labels = [
-        (0,) * ("\n".join(dropped).count("\n") + 2) if dropped else ()
-        for dropped in (
-            current.metadata.heading_hierarchy[len(hierarchy) :],
-            nxt.metadata.heading_hierarchy[len(hierarchy) :],
-        )
-    ]
-    line_map = labels[0] + current.source_line_map() + (0,) + labels[1] + nxt.source_line_map()
     return Chunk(content=content, metadata=new_meta, line_map=line_map)
 
 
@@ -5296,6 +5857,8 @@ def _merge_short_chunks(
     min_tokens: int,
     max_tokens: int = 0,
     target_tokens: int = 0,
+    *,
+    source_lines: Sequence[str] | None = None,
 ) -> list[Chunk]:
     """Merge consecutive same-source chunks into semantically coherent groups.
 
@@ -5317,21 +5880,22 @@ def _merge_short_chunks(
     if max_tokens <= min_tokens:
         max_tokens = max(min_tokens * 4, 512)
 
-    # A path with multiple pieces can be one split section or repeated
-    # occurrences. Protect both from packing with a neighbour, including a
-    # sibling or preamble that would otherwise swallow the first piece.
-    path_counts = Counter(
-        (c.metadata.source_file, c.metadata.heading_hierarchy)
-        for c in chunks
-        if c.metadata.section_start_line is not None
-    )
+    # Keep the pieces of a heading path that occurs more than once apart from
+    # their neighbours, including a sibling or preamble that would otherwise
+    # swallow the first one. One long section split into pieces is not that: its
+    # short tail still packs with the next section.
+    path_starts: dict[tuple[Path, tuple[str, ...]], set[int]] = {}
+    for c in chunks:
+        if c.metadata.section_start_line is not None:
+            path = (c.metadata.source_file, c.metadata.heading_hierarchy)
+            path_starts.setdefault(path, set()).add(c.metadata.section_start_line)
 
     def has_repeated_path(meta: ChunkMetadata) -> bool:
         # Packed siblings inherit their parent's path without belonging to
         # any one occurrence of that parent.
         return (
             meta.section_start_line is not None
-            and path_counts[meta.source_file, meta.heading_hierarchy] > 1
+            and len(path_starts[meta.source_file, meta.heading_hierarchy]) > 1
         )
 
     def can_pack(left: Chunk, right: Chunk, *, current_is_short: bool = False) -> bool:
@@ -5341,6 +5905,8 @@ def _merge_short_chunks(
         ):
             return False
         return _can_merge(left, right, current_is_short=current_is_short)
+
+    symbol_store: dict[int, tuple[str, ...]] = {}
 
     # ---- Pass 1: min enforcement (hierarchy-agnostic) ----
     pass1: list[Chunk] = []
@@ -5364,7 +5930,7 @@ def _merge_short_chunks(
             # worsen the chunk size, and preserves the orphan's context.
             if merged_tokens > max_tokens and nxt_tokens <= max_tokens:
                 break
-            c = _merge_pair(c, nxt)
+            c = _merge_pair(c, nxt, symbol_store=symbol_store, source_lines=source_lines)
             cur_tokens = _estimate_tokens(c.content)
             i += 1
         pass1.append(c)
@@ -5382,7 +5948,7 @@ def _merge_short_chunks(
                 merged_tokens = cur_tokens + _estimate_tokens(nxt.content) + 1
                 if merged_tokens > max_tokens:
                     break
-                c = _merge_pair(c, nxt)
+                c = _merge_pair(c, nxt, symbol_store=symbol_store, source_lines=source_lines)
                 cur_tokens = _estimate_tokens(c.content)
                 i += 1
             pass2.append(c)
@@ -5402,7 +5968,9 @@ def _merge_short_chunks(
             # already above max, absorbing the tail orphan is fine.
             within_ceiling = combined <= max_tokens or prev_tokens > max_tokens
             if within_ceiling and can_pack(prev, last, current_is_short=True):
-                pass2[-2] = _merge_pair(prev, last)
+                pass2[-2] = _merge_pair(
+                    prev, last, symbol_store=symbol_store, source_lines=source_lines
+                )
                 pass2.pop()
 
     return pass2
@@ -5464,12 +6032,34 @@ def _add_overlap(chunks: list[Chunk], overlap_tokens: int) -> list[Chunk]:
             parts.append(suffix)
 
         new_content = "\n".join(parts)
+        body_len = len(c.content)
+        prev_ob = max(0, min(c.metadata.overlap_before, body_len))
+        prev_oa = max(0, min(c.metadata.overlap_after, body_len - prev_ob))
+        if prev_ob > 0:
+            inner_sep = 0
+            while prev_ob + inner_sep < body_len - prev_oa and c.content[prev_ob + inner_sep] in (
+                "\r",
+                "\n",
+            ):
+                inner_sep += 1
+            total_ob = (ob + 1 + prev_ob + inner_sep) if ob > 0 else prev_ob
+        else:
+            total_ob = ob
+        if prev_oa > 0:
+            inner_tail_sep = 0
+            while body_len - prev_oa - inner_tail_sep > prev_ob and c.content[
+                body_len - prev_oa - inner_tail_sep - 1
+            ] in ("\r", "\n"):
+                inner_tail_sep += 1
+            total_oa = (oa + 1 + prev_oa + inner_tail_sep) if oa > 0 else prev_oa
+        else:
+            total_oa = oa
         # ``dataclasses.replace`` so future ``ChunkMetadata`` fields
         # (scope / project_root / valid_from_unix / valid_to_unix /
         # next-RFC additions) carry through automatically. Explicit
         # constructor args would silently drop fields the merger
         # doesn't know about — same rationale as :meth:`_merge_pair`.
-        new_meta = dataclasses.replace(c.metadata, overlap_before=ob, overlap_after=oa)
+        new_meta = dataclasses.replace(c.metadata, overlap_before=total_ob, overlap_after=total_oa)
         # Borrowed lines keep the source lines they came from, negated.
         line_map = prefix_map + c.source_line_map() + suffix_map
         result.append(Chunk(content=new_content, metadata=new_meta, line_map=line_map))

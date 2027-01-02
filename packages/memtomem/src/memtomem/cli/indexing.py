@@ -289,6 +289,7 @@ async def _index(
         print_missing_vector_advisory,
         print_namespace_advisory,
         run_with_progress,
+        unsupported_file_message,
     )
     from memtomem.storage.sqlite_helpers import resolve_path
 
@@ -327,6 +328,12 @@ async def _index(
     # non-``.md`` indexes).
     if agg["bar_rendered"]:
         click.echo()
+    if agg["unsupported"]:
+        for file in agg["unsupported"]:
+            click.secho(unsupported_file_message(file), fg="yellow", err=True)
+        if agg["deleted"]:
+            click.echo(f"Removed {agg['deleted']} chunk(s) that an earlier run stored for it.")
+        raise click.exceptions.Exit(1)
     click.echo(
         f"Indexed {agg['total_files']} file(s): "
         f"{agg['indexed']} new, {agg['skipped']} unchanged, "
@@ -369,7 +376,7 @@ async def _index(
     print_index_errors(
         agg["errors"],
         retryable_errors=agg["retryable_errors"],
-        retry_hint="re-run the same `mm index` command once the chunk store is reachable.",
+        retry_hint="re-run the same `mm index` command once the cause is gone.",
     )
     if agg["errors"] or agg["blocked"]:
         raise click.exceptions.Exit(1)
@@ -520,19 +527,23 @@ def _make_indexer(comp):
                 namespace=namespace,
                 path_scope="explicit",
             )
-        if stats.blocked_files or stats.errors:
+        unread = getattr(stats, "unread_files", ())
+        if stats.blocked_files or stats.errors or unread:
             # ``stats.errors`` holds the redaction_blocked message(s) for the
             # blocked file(s); surface them (never the matched bytes).
             raise _IndexingStatsError(
-                "; ".join(stats.errors) or "indexing blocked",
+                "; ".join([*stats.errors, *unread]) or "indexing blocked",
                 # A directory can return permanent and retryable failures in
                 # one pass. Retain it while any child still warrants retry;
                 # once that child succeeds a permanent remainder drops next.
-                retryable=bool(stats.retryable_errors),
+                retryable=bool(stats.retryable_errors or unread),
             )
         if stats.total_files == 0 or (
             not existed_as_file and stats.deleted_chunks == 0 and not target.is_dir()
         ):
+            return "skipped"
+        is_unsupported = getattr(comp.index_engine, "is_unsupported_file", None)
+        if is_unsupported is not None and is_unsupported(target):
             return "skipped"
         return "indexed"
 
@@ -594,7 +605,7 @@ def _print_drain_result(result, *, as_json: bool, label: str) -> None:
             click.echo(click.style(f"    ERROR (retryable): {p}: {m}", fg="yellow"))
         if retryable_errors:
             click.secho(
-                "  → Retry once the chunk store is reachable; queued entries will drain later.",
+                "  → These stay queued. Fix the cause named above; the next drain retries them.",
                 fg="yellow",
             )
     if result.dropped:
@@ -615,8 +626,7 @@ def _print_drain_result(result, *, as_json: bool, label: str) -> None:
         for p, m in retryable_dropped:
             click.echo(
                 click.style(
-                    f"    ERROR (retryable): {p}: {m} — once the chunk store is reachable: "
-                    f"mm index {p}",
+                    f"    ERROR (retryable): {p}: {m} — fix the cause, then: mm index {p}",
                     fg="yellow",
                 )
             )

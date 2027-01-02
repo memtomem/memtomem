@@ -10137,7 +10137,7 @@ class TestInitialSeedThreshold:
     """Opt-in initial-seed prompt at wizard end.
 
     Two-axis threshold (file count AND total bytes) classifies the dir as
-    small vs large; **both** cases prompt (TTY only, default No), but the
+    small vs large; **both** cases prompt (TTY only, default Yes), but the
     large case gets a provider-specific advisory first so the user sees
     an ETA expectation before committing. The seed itself runs via
     ``index_path_stream`` with a click progress bar so minutes-long
@@ -10155,20 +10155,21 @@ class TestInitialSeedThreshold:
         f.write_text(body, encoding="utf-8", newline="")
         return f
 
-    def test_collect_seed_scale_counts_md_only_and_sums_bytes(self, tmp_path: Path) -> None:
-        """`.md` files count toward both axes; `.json` / other extensions
-        don't (threshold is tuned for markdown embedding cost)."""
+    def test_collect_seed_scale_counts_indexable_files_and_sums_bytes(self, tmp_path: Path) -> None:
+        """Every type the seed indexes counts, or a folder of JSON or code
+        would be called empty and then indexed."""
         from memtomem.cli.init_cmd import _collect_seed_scale
 
         memory_dir = tmp_path / "memories"
         memory_dir.mkdir()
         self._write_md(memory_dir, "a.md", "hello world\n")
         self._write_md(memory_dir, "b.md", "x" * 100)
-        (memory_dir / "ignored.json").write_text('{"k": 1}', encoding="utf-8")
+        (memory_dir / "data.json").write_text('{"k": 1}', encoding="utf-8")
+        (memory_dir / "ignored.bin").write_bytes(b"x" * 1000)
 
         count, total = _collect_seed_scale(memory_dir)
-        assert count == 2
-        assert total == len("hello world\n") + 100
+        assert count == 3
+        assert total == len("hello world\n") + 100 + len('{"k": 1}')
 
     def test_collect_seed_scale_missing_dir_returns_zero(self, tmp_path: Path) -> None:
         """Non-existent memory_dir → (0, 0). The caller uses count==0 to
@@ -10220,7 +10221,7 @@ class TestInitialSeedThreshold:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """11 files (>_SEED_MAX_FILES) → advisory + prompt, default No.
+        """11 files (>_SEED_MAX_FILES) → advisory + prompt, default Yes.
         Regression guard: pre-#375-followup version skipped large cases
         silently; now users always get a choice (with a visible progress
         bar under the hood) so "파일 많을 때 수동만 가능" UX gap is closed."""
@@ -10232,15 +10233,15 @@ class TestInitialSeedThreshold:
             self._write_md(memory_dir, f"m{i}.md", f"memo {i}")
 
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-        confirm_fired = {"yes": False}
+        defaults: list[object] = []
         monkeypatch.setattr(
             "click.confirm",
-            lambda *a, **kw: confirm_fired.__setitem__("yes", True) or False,
+            lambda *a, **kw: defaults.append(kw["default"]) or False,
         )
 
         state = {"provider": "onnx"}
         assert init_cmd._maybe_seed_initial_index([memory_dir], state) is False
-        assert confirm_fired["yes"] is True  # prompt DID fire this time
+        assert defaults == [True]
         out = capsys.readouterr().out
         assert "11 file(s)" in out
         assert "Local ONNX" in out  # provider-specific advisory
@@ -10262,15 +10263,15 @@ class TestInitialSeedThreshold:
             self._write_md(memory_dir, f"big{i}.md", "x" * 20_000)  # 100 KB total
 
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-        confirm_fired = {"yes": False}
+        defaults: list[object] = []
         monkeypatch.setattr(
             "click.confirm",
-            lambda *a, **kw: confirm_fired.__setitem__("yes", True) or False,
+            lambda *a, **kw: defaults.append(kw["default"]) or False,
         )
 
         state = {"provider": "ollama"}
         assert init_cmd._maybe_seed_initial_index([memory_dir], state) is False
-        assert confirm_fired["yes"] is True
+        assert defaults == [True]
         out = capsys.readouterr().out
         assert "5 file(s)" in out
         assert "Ollama" in out  # provider advisory reflects state["provider"]
@@ -10446,7 +10447,7 @@ class TestInitialSeedThreshold:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Stream processes files but lands 0 chunks → yellow warning,
-        return False. Known trigger: provider=none (NoopEmbedder dim=0)
+        return None. Known trigger: provider=none (NoopEmbedder dim=0)
         leaves ``chunks_vec`` vtable uncreated, ``upsert_chunks`` rolls
         back every insert. Wizard previously printed green "Seeded N
         file(s), 0 new chunk(s), 0 unchanged" — misleading success.
@@ -10488,6 +10489,7 @@ class TestInitialSeedThreshold:
                     "skipped_chunks": 0,
                     "deleted_chunks": 0,
                     "duration_ms": 1.0,
+                    "errors": ["a.md: vector table is missing"],
                 }
 
         class _FakeComp:
@@ -10499,7 +10501,7 @@ class TestInitialSeedThreshold:
 
         monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", _fake_components)
 
-        assert init_cmd._seed_with_progress([memory_dir]) is False
+        assert init_cmd._seed_with_progress([memory_dir]) is None
         out = capsys.readouterr().out
         assert "0 chunks were indexed" in out
         assert "embedding-reset" in out
@@ -10688,8 +10690,7 @@ class TestInitialSeedThreshold:
         assert f"ERROR: {permanent}" in out
         assert f"ERROR (retryable): {retryable}" in out
         assert out.count(retryable) == 1
-        assert f"resume with mm index {memory_dir}" in out
-        assert "once the chunk store is reachable" in out
+        assert f"resume with mm index {memory_dir} once the cause is gone" in out
 
     def test_seed_with_progress_labels_a_retryable_raise_before_any_stats(
         self,
@@ -10739,7 +10740,7 @@ class TestInitialSeedThreshold:
         used to fall into the zero-chunks branch and print "check logs for
         upsert errors" + the embedding-reset hint — the wrong diagnosis for
         a redaction block. The blocked summary is the diagnosis now; the
-        seed still returns False so Next-steps step 1 stays unmarked."""
+        seed returns None: a first note is offered, and step 1 stays unmarked."""
         from contextlib import asynccontextmanager
 
         from memtomem.cli import init_cmd
@@ -10783,7 +10784,7 @@ class TestInitialSeedThreshold:
 
         monkeypatch.setattr("memtomem.cli._bootstrap.cli_components", _fake_components)
 
-        assert init_cmd._seed_with_progress([memory_dir]) is False
+        assert init_cmd._seed_with_progress([memory_dir]) is None
         out = capsys.readouterr().out
         assert "1 file(s) blocked by redaction guard:" in out
         assert str(leak) in out
@@ -12409,7 +12410,7 @@ class TestStepHeaderPosition:
         assert "8. Language" in out
         assert "9. Claude Code Hooks" in out
         assert "10. Connect to AI Editor" in out
-        assert "Select [1]: 3" in out
+        assert "Select [5]: 3" in out
         assert not (tmp_path / ".mcp.json").exists()
 
     def test_default_preset_flow_renumbers_from_picker(

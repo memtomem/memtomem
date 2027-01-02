@@ -41,6 +41,7 @@ _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "search": ("memtomem.cli.search", "search"),
     "serve": ("memtomem.cli.serve_cmd", "serve"),
     "session": ("memtomem.cli.session_cmd", "session"),
+    "setup": ("memtomem.cli.setup_cmd", "setup"),
     "shell": ("memtomem.cli.shell", "shell"),
     "status": ("memtomem.cli.status_cmd", "status"),
     "sync-doctor": ("memtomem.cli.sync_doctor_cmd", "sync_doctor"),

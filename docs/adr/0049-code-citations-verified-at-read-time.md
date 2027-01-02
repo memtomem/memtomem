@@ -50,6 +50,17 @@ repository, a proposed file and "removed `src/old.py`" are all absent paths, and
 none of them is stale. A question Git failed to answer is `unverifiable` too, never
 a definite verdict.
 
+For `path::name`, `name` is the trailing segment after `::` or `.`. In Python
+files (`.py`, `.pyi`), both the worktree copy and the baseline blob are checked
+with Python's `tokenize` stream and `ast` docstring spans: `#` comments and
+module, class, or function docstring literals do not count as mentioning `name`,
+whereas any `NAME` token or word-boundary match inside a non-docstring string
+literal (including f-strings, `__all__`, forward annotations, and dispatch
+tables) keeps the citation live. Non-Python files, and any pair where either
+side fails Python parsing or tokenization, fall back symmetrically to a
+word-boundary text search so unparsed syntax never produces a false
+`symbol_gone`.
+
 A cited path is relative to the registered project's root, in a linked worktree to
 the same place below its own top, and to the worktree's top outside every project.
 The directory the check runs in does not matter.

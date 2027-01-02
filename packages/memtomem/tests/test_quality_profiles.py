@@ -407,7 +407,7 @@ def test_v1_document_may_not_carry_a_v2_section():
 
 def test_unsupported_schema_version_is_rejected():
     with pytest.raises(EvalCaseValidationError, match="schema_version"):
-        load_profile_document(_versioned_doc(4))
+        load_profile_document(_versioned_doc(5))
 
 
 def test_v1_apply_leaves_entity_boost_at_ambient():
@@ -520,3 +520,97 @@ def test_a_trailing_newline_is_not_part_of_the_allowed_shape(doc):
 def test_plain_name_and_model_are_still_accepted():
     doc = load_profile_document(_doc({"rerank": {"model": "org/model-v2.1"}}, name="p1"))
     assert doc.name == "p1"
+
+
+def test_v4_code_ranking_knobs_load_and_apply():
+    """v4 introduces decay.exempt_code_chunks and entity_boost symbol-boost knobs."""
+    doc = load_profile_document(
+        _versioned_doc(
+            4,
+            {
+                "decay": {"enabled": True, "half_life_days": 21.0, "exempt_code_chunks": True},
+                "entity_boost": {
+                    "enabled": False,
+                    "symbol_boost_enabled": True,
+                    "symbol_max_boost": 1.6,
+                },
+            },
+        )
+    )
+    canonical = canonicalize_profile(doc)
+    assert canonical["decay"]["exempt_code_chunks"] is True
+    assert canonical["entity_boost"]["symbol_boost_enabled"] is True
+    assert canonical["entity_boost"]["symbol_max_boost"] == pytest.approx(1.6)
+
+    applied = apply_profile(Mem2MemConfig(), doc)
+    assert applied.decay.exempt_code_chunks is True
+    assert applied.entity_boost.symbol_boost_enabled is True
+    assert applied.entity_boost.symbol_max_boost == pytest.approx(1.6)
+
+
+@pytest.mark.parametrize(
+    ("sv", "knobs", "field_pattern"),
+    [
+        (
+            1,
+            {"decay": {"exempt_code_chunks": True}},
+            r"decay\.exempt_code_chunks.*schema_version 4",
+        ),
+        (
+            2,
+            {"decay": {"exempt_code_chunks": True}},
+            r"decay\.exempt_code_chunks.*schema_version 4",
+        ),
+        (
+            3,
+            {"decay": {"exempt_code_chunks": True}},
+            r"decay\.exempt_code_chunks.*schema_version 4",
+        ),
+        (
+            2,
+            {"entity_boost": {"symbol_boost_enabled": True}},
+            r"entity_boost\.symbol_boost_enabled.*schema_version 4",
+        ),
+        (
+            3,
+            {"entity_boost": {"symbol_max_boost": 1.5}},
+            r"entity_boost\.symbol_max_boost.*schema_version 4",
+        ),
+    ],
+)
+def test_pre_v4_documents_reject_v4_fields_not_dropped(sv, knobs, field_pattern):
+    with pytest.raises(EvalCaseValidationError, match=field_pattern):
+        load_profile_document(_versioned_doc(sv, knobs))
+
+
+def test_pre_v4_canonical_shapes_and_ambient_pinning_preserved():
+    """v1/v2/v3 canonical dicts exclude v4 fields, and v3 leaves v4 knobs at ambient."""
+    for sv in (1, 2, 3):
+        canonical = canonicalize_profile(load_profile_document(_versioned_doc(sv)))
+        assert set(canonical["decay"]) == {"enabled", "half_life_days"}
+        if sv >= 2:
+            assert set(canonical["entity_boost"]) == {
+                "enabled",
+                "max_boost",
+                "query_entity_types",
+                "min_confidence",
+            }
+
+    ambient = Mem2MemConfig()
+    ambient.decay.exempt_code_chunks = True
+    ambient.entity_boost.symbol_boost_enabled = True
+    ambient.entity_boost.symbol_max_boost = 1.8
+    applied_v3 = apply_profile(ambient, load_profile_document(_versioned_doc(3)))
+    assert applied_v3.decay.exempt_code_chunks is True
+    assert applied_v3.entity_boost.symbol_boost_enabled is True
+    assert applied_v3.entity_boost.symbol_max_boost == pytest.approx(1.8)
+
+
+@pytest.mark.parametrize("bad_boost", [0.8, float("nan"), float("inf"), True])
+def test_v4_rejects_invalid_symbol_max_boost(bad_boost):
+    with pytest.raises(EvalCaseValidationError):
+        load_profile_document(
+            _versioned_doc(
+                4, {"entity_boost": {"symbol_boost_enabled": True, "symbol_max_boost": bad_boost}}
+            )
+        )

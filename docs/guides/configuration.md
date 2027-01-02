@@ -27,8 +27,9 @@ logged once at INFO, so the unprefixed variables above have no effect in
 ([MCP client setup](mcp-clients.md#11-environment-variable-overrides)).
 `PYTHON_DOTENV_DISABLED=1` turns the file off; the Hermes plugin's bundled
 server entry sets it, so under Hermes a `.env` does not configure that server.
-The same entry sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` and holds `huggingface-hub` at 1.20 or
-later, so under Hermes model downloads use neither a saved Hugging Face login nor `HF_TOKEN`.
+The same entry sets `HF_HUB_DISABLE_IMPLICIT_TOKEN=1`, and the `onnx` extra it installs requires
+`huggingface-hub` 1.20 or later, so under Hermes model downloads use neither a saved Hugging
+Face login nor `HF_TOKEN`.
 
 ```bash
 # Example: switch from Ollama to OpenAI
@@ -141,6 +142,30 @@ This means:
 - `mm config set ...` or a manual editor save while the server is running
   becomes visible on the next UI interaction (or when the tab regains
   focus), without a restart.
+- The `search`, `decay`, `mmr` and `rerank` values read this way apply to the next search, with two
+  exceptions. A new `search.tokenizer` applies once the keyword index is rebuilt for it. A new
+  reranker applies once it is loaded:
+  - A reranker that sends text to a remote provider is turned off before its replacement is built.
+    Searches run without reranking until the replacement is loaded, and stay without it when the
+    load fails or is interrupted; the server logs a failed load.
+  - A local reranker stays in use until its replacement is loaded, and after a failed load.
+  - A load that failed or was interrupted is not tried again when you edit other settings. Change
+    the `rerank` settings, turn reranking off and on again, or restart `mm web`. After a restart a
+    local model is loaded by the first search that uses it, not at startup.
+  - While the configured reranker is not the one in use, the Reranker card in Settings says so.
+    `GET /api/config` reports it as `config_rerank_live`: whether the reranker in use matches the
+    config, whether one is in use, and its provider and model. An open page shows the state of its
+    last request, so reopen Settings to see whether a load has ended.
+  - The list of remote inference endpoints on Home includes a remote reranker that is still in use,
+    also when the config no longer asks for it.
+  - A search that has already taken its reranker at that moment still uses it, so it can still
+    send its text to the previous provider.
+  - When the reload fails before it reaches the reranker, for example in the file watcher update,
+    the previous reranker stays in use until a later reload succeeds.
+- The server keeps the embedding model and the LLM client it started with, and also the `access`,
+  `importance`, `entity_boost`, `query_expansion`, `context_window` and `session_summary` values.
+  Restart `mm web` after you change any of these. When you move `embedding` or `llm` to another
+  endpoint, restart before you search: until then queries can still go to the old one.
 - A subsequent UI save merges against the *current* disk state rather
   than overwriting the external change with a stale in-memory copy.
 - If `config.json` is truncated or otherwise invalid when the server
@@ -521,7 +546,9 @@ To see which endpoints your configuration sends text to, run `mm status` (or
 call `mem_status`): its "Remote inference endpoints" block lists each configured
 embedding, LLM, and reranker endpoint that is not on a loopback address. The
 server also logs a warning the first time it connects to one, and `mm init`
-lists them after writing the config. That list covers these inference
+lists them after writing the config. Home in `mm web` lists them too. `mm web` keeps the
+embedder and the LLM client it started with until you restart it, so after you change or turn
+off one of them in the config, Home still lists the remote endpoint in use. That list covers these inference
 endpoints only, not Langfuse, webhooks, or what the MCP client does with the
 results it receives.
 
@@ -799,7 +826,7 @@ store with different tokenizers, each can miss the notes the other one indexed. 
 of `kiwipiepy`, such as 0.25 and 0.26, are different tokenizers too: each splits some Korean words
 its own way. Two patch versions are treated as the same.
 
-From the release after 0.8.0, the store records which tokenizers have written to its keyword index
+From 0.8.1, the store records which tokenizers have written to its keyword index
 since it was last empty or rebuilt. Status reports `keyword_index_tokenizer_mismatch` when they are
 not exactly the one the reporting process uses. Beside a `tokenizer_fallback` warning it is left
 out, because that warning's remedy already ends in a rebuild. No warning does not prove that the
@@ -1133,6 +1160,7 @@ is no in-place retarget.
 | `MEMTOMEM_INDEXING__CHUNK_CONTEXT_TOKENS` | `512` | Separate heading/description budget |
 | `MEMTOMEM_INDEXING__CHUNK_MODEL_TOKENS` | `8192` | Composed retrieval input ceiling, including special tokens |
 | `MEMTOMEM_INDEXING__ENRICH_CHUNK_CONTEXT` | `false` | Optional cached LLM descriptions; requires hard-budget mode |
+| `MEMTOMEM_INDEXING__ENRICH_MARKDOWN_CODE_FENCES` | `false` | Opt-in Markdown code-fence enrichment: records the section's `# H1 > ## H2` breadcrumb plus normalized fence languages (`py` → `python`), declared `Symbols:`, and referenced compound `Identifiers:` in `retrieval_context` (re-index with `mm index` after toggling) |
 | `MEMTOMEM_INDEXING__MIN_CHUNK_TOKENS` | `128` | Merge threshold for short chunks |
 | `MEMTOMEM_INDEXING__CHUNK_OVERLAP_TOKENS` | `0` | Token overlap between adjacent chunks |
 | `MEMTOMEM_INDEXING__STRUCTURED_CHUNK_MODE` | `original` | JSON/YAML/TOML chunking: `original` or `recursive` |
@@ -1517,12 +1545,19 @@ Limits to know:
 - **One list of handoffs.** All worktrees that share a project share its
   handoffs. Resume asks before it acts on one saved in another checkout.
 
-### Provider memory folders (opt-in via `mm init`)
+### Provider memory folders
 
-memtomem can index AI tool memory folders alongside `~/.memtomem/memories`,
-but only when you explicitly opt in during `mm init`. The wizard's
-"Provider memory folders" step lists the folders found on your machine.
-Choose which categories to include.
+memtomem can index AI tool memory folders alongside your notes directory. Which
+command and preset you run decides whether it does:
+
+- `mm setup` includes every category it finds, with either preset.
+- `mm init` with the English or Korean preset includes every category it finds.
+- `mm init --preset minimal` includes none, unless you name one with
+  `--include-provider <category>`.
+- `mm init --advanced` lists the folders it finds and asks about each category.
+
+To leave them out, run `mm init --preset minimal` or `mm init --advanced` instead
+of `mm setup`.
 
 | Category | Source | Scope |
 |----------|--------|-------|
@@ -1717,6 +1752,8 @@ The composite score (0–1) maps to a boost of `[1.0, max_boost]`. Runs as Stage
 | `MEMTOMEM_ENTITY_BOOST__MAX_BOOST` | `1.5` | Maximum score multiplier (must be ≥ 1.0) |
 | `MEMTOMEM_ENTITY_BOOST__QUERY_ENTITY_TYPES` | `["technology", "person", "date"]` | Entity types extracted from the query |
 | `MEMTOMEM_ENTITY_BOOST__MIN_CONFIDENCE` | `0.0` | Ignore stored entities below this confidence (0.0–1.0) |
+| `MEMTOMEM_ENTITY_BOOST__SYMBOL_BOOST_ENABLED` | `false` | Opt-in Stage-7b code-symbol boost for code chunks and fenced-code Markdown sections matching code symbols in the query (works independently of `chunk_entities`) |
+| `MEMTOMEM_ENTITY_BOOST__SYMBOL_MAX_BOOST` | `1.35` | Maximum score multiplier for the code-symbol boost (must be ≥ 1.0; declared symbols receive full weight, in-code/fence references receive half weight, and plain prose is untouched) |
 
 Entities are extracted from the **query** (regex only — never the LLM, which would
 add latency to every search) and matched against the entities stored for each
@@ -1778,6 +1815,7 @@ PascalCase technology guesses (0.5) while keeping known-term matches (0.9).
 |----------|---------|-------------|
 | `MEMTOMEM_DECAY__ENABLED` | `false` | Enable time-based score decay |
 | `MEMTOMEM_DECAY__HALF_LIFE_DAYS` | `30.0` | Days until decay factor = 0.5 |
+| `MEMTOMEM_DECAY__EXEMPT_CODE_CHUNKS` | `false` | When `true`, code chunks keep decay factor `1.0` so stable source symbols do not age out alongside prose notes |
 
 ## MMR (Maximal Marginal Relevance)
 
