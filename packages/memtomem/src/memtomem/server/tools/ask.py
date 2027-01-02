@@ -18,6 +18,7 @@ from memtomem.services.search_service import (
     run_search,
     validate_scope_vocabulary,
 )
+from memtomem.storage.base import parse_chunk_type_filter, parse_language_filter
 from memtomem.tools.temporal import format_source_name
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,9 @@ async def mem_ask(
     as_of: str | None = None,
     scope: str | None = None,
     ctx: CtxType = None,
+    *,
+    chunk_type: str | None = None,
+    language: str | None = None,
 ) -> str:
     """Ask a question and get an answer grounded in your memories.
 
@@ -61,6 +65,10 @@ async def mem_ask(
             applies: inside a project ``user`` + that project's tiers, outside
             one ``user`` only. Pass ``project_shared`` from outside a project to
             search across projects.
+        chunk_type: Filter by chunk types or aliases (``code``, ``doc``,
+            ``class``, ``function``).
+        language: Filter by code languages or extensions
+            (``python``, ``.ts``, ``rust``, ``code``).
     """
     if not question.strip():
         return "Error: question cannot be empty."
@@ -77,6 +85,8 @@ async def mem_ask(
         parse_as_of_bound(as_of)
         scope = validate_scope_vocabulary(scope)
         ScopeFilter.parse(scope)
+        parse_chunk_type_filter(chunk_type)
+        parse_language_filter(language)
     except (InvalidTemporalBoundError, InvalidFilterSyntaxError) as e:
         return f"Error: {e}"
 
@@ -99,6 +109,8 @@ async def mem_ask(
         top_k=top_k,
         source_filter=source_filter,
         tag_filter=tag_filter,
+        chunk_type=chunk_type,
+        language=language,
         namespace=namespace,
         current_namespace=app.current_namespace,
         as_of=as_of,

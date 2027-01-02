@@ -63,6 +63,7 @@ const _CONFIG_META_FIELDS = new Set([
   'config_mtime_ns',
   'config_reload_error',
   'config_load_warnings',
+  'config_rerank_live',
 ]);
 const _CONFIG_SECTION_STORAGE_KEY = 'm2m-config-section';
 const _CONFIG_ALL_SECTION = '__all__';
@@ -327,6 +328,7 @@ window.addEventListener('langchange', () => {
   // relocalize on the next tab render instead. Documented deferral, #1436.)
   _syncDecayStatus();
   _syncNamespaceInfo();
+  _syncRerankLiveNote();
   const configSections = Array.from(document.querySelectorAll('.config-card[data-section]'), (card) => card.dataset.section);
   if (configSections.length) {
     _renderConfigSectionSwitcher(configSections);
@@ -493,7 +495,10 @@ function _syncSearchConfig() {
     textParts.push(t('search.status_hybrid'));
   }
   const rerank = STATE.serverConfig?.rerank;
-  if (rerank?.enabled) textParts.push(t('search.status_rerank_on'));
+  // What searches use, not what the config asks for: the two differ while a
+  // reranker loads and after a failed load (#4642).
+  const rerankLive = STATE.serverConfig?.config_rerank_live;
+  if (rerankLive ? rerankLive.active : rerank?.enabled) textParts.push(t('search.status_rerank_on'));
 
   // Non-default settings (shown as clickable badges)
   const badges = [];
@@ -506,7 +511,8 @@ function _syncSearchConfig() {
   if (dc?.enabled) badges.push({ label: `Decay ${dc.half_life_days}d`, section: 'decay' });
   const mmr = STATE.serverConfig?.mmr;
   if (mmr?.enabled) badges.push({ label: `MMR λ=${mmr.lambda_param}`, section: 'mmr' });
-  if (rerank?.enabled) {
+  // The pool sizes come from the config, so they say nothing on a mismatch.
+  if (rerank?.enabled && rerankLive?.matches_config !== false) {
     badges.push({
       label: `Pool ${rerank.min_pool}-${rerank.max_pool} ×${rerank.oversample}`,
       section: 'rerank',
@@ -590,6 +596,24 @@ function _syncConfigToUI() {
   _syncIndexHints();
   _syncDecayStatus();
   _syncNamespaceInfo();
+  _syncRerankLiveNote();
+}
+
+// The Reranker card's note that the configured reranker is not the one in use.
+// Fills the host that loadConfig puts in the card, and touches no form field,
+// so it can follow a refetch while the user edits. The host is a live region:
+// it stays in the page while empty, and its text is set only when it changes.
+function _syncRerankLiveNote() {
+  const el = qs('config-rerank-live-note');
+  if (!el) return;
+  const live = STATE.serverConfig?.config_rerank_live;
+  let text = '';
+  if (live && !live.matches_config) {
+    text = live.active
+      ? t('settings.config.rerank_live_previous', { provider: live.provider, model: live.model })
+      : t('settings.config.rerank_live_off');
+  }
+  if (el.textContent !== text) el.textContent = text;
 }
 
 async function loadConfig() {
@@ -604,12 +628,12 @@ async function loadConfig() {
     // ``config.json`` override (defaults + env + fragments), powering the per-
     // field ↺ button below. Missing it is non-fatal — reset buttons simply
     // stay disabled.
-    const [live, defaults] = await Promise.all([
-      api('GET', '/api/config'),
-      api('GET', '/api/config/defaults').catch(() => null),
-    ]);
-    STATE.serverConfig = live;
-    STATE.serverDefaults = defaults;
+    // The live config is published as soon as it arrives: a refetch can end
+    // while the defaults are still on their way, and its answer is the newer one.
+    const defaults = api('GET', '/api/config/defaults').catch(() => null);
+    STATE.serverConfig = await api('GET', '/api/config');
+    _syncSearchConfig();
+    STATE.serverDefaults = await defaults;
     contentEl.innerHTML = '';
     _renderReloadBanner(STATE.serverConfig);
 
@@ -644,6 +668,14 @@ async function loadConfig() {
         header.appendChild(saveBtn);
       }
       card.appendChild(header);
+
+      if (section === 'rerank') {
+        const note = document.createElement('div');
+        note.id = 'config-rerank-live-note';
+        note.className = 'config-live-note';
+        note.setAttribute('role', 'status');
+        card.appendChild(note);
+      }
 
       const table = document.createElement('table');
       table.className = 'config-table';
@@ -751,6 +783,9 @@ async function loadConfig() {
 
     hide(loadingEl);
     show(contentEl);
+    // Filled once the card is on screen: a live region that arrives with its
+    // text already set is often not announced.
+    setTimeout(_syncRerankLiveNote, 0);
   } catch (err) {
     loadingEl.innerHTML = emptyState('⚙', t('settings.config.load_failed', { error: err.message }));
   }

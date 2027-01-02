@@ -15,10 +15,11 @@ visited — so a chunk with no matching entities keeps its score exactly
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
+from dataclasses import replace as dataclass_replace
+import re
 
-from memtomem.models import SearchResult
+from memtomem.models import CODE_CHUNK_TYPES, Chunk, ChunkType, SearchResult
 from memtomem.search.access import boosted_score
 
 # Deterministic cap on the query-side entity set. Bounds both the SQL OR-clause
@@ -136,18 +137,489 @@ def apply_entity_boost(
     for r in results:
         matched = len(matches.get(str(r.chunk.id), ()))
         factor = entity_boost_factor(matched, total_query_entities, max_boost)
+        boosted.append(dataclass_replace(r, score=boosted_score(r.score, factor)))
+
+    boosted.sort(key=lambda r: r.score, reverse=True)
+
+    return [dataclass_replace(r, score=r.score, rank=i + 1) for i, r in enumerate(boosted)]
+
+
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+_QUALIFIED_DOUBLE_COLON_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_./\\-])[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+"
+    r"|"
+    r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*"
+    r")"
+    r"(?:::[A-Za-z_][A-Za-z0-9_]*)+"
+)
+_DOTTED_IDENT_RE = re.compile(
+    r"(?<![/\w.\\])([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)(?![/\w])"
+)
+_EMPTY_CALL_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\(\)")
+_ASCII_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])")
+_CODE_DEF_LINE_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
+    r"(?:def|class|function|interface|enum|type|struct|trait|fn|func|sub)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)",
+    re.MULTILINE,
+)
+_JS_CONST_FN_DEF_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=",
+    re.MULTILINE,
+)
+
+# Common file/domain suffixes excluded when deciding whether ``A.b`` is a code
+# member reference (``CodeVerifier.check``) versus a filename or domain
+# (``pipeline.py``, ``example.com``).
+_NON_SYMBOL_DOT_TAILS: frozenset[str] = frozenset(
+    {
+        "bak",
+        "bash",
+        "c",
+        "cc",
+        "cfg",
+        "cjs",
+        "com",
+        "conf",
+        "cpp",
+        "cs",
+        "css",
+        "cts",
+        "cxx",
+        "db",
+        "dev",
+        "env",
+        "go",
+        "h",
+        "hh",
+        "hpp",
+        "htm",
+        "html",
+        "hxx",
+        "ini",
+        "io",
+        "java",
+        "js",
+        "json",
+        "jsx",
+        "kt",
+        "kts",
+        "lock",
+        "log",
+        "lua",
+        "markdown",
+        "md",
+        "mjs",
+        "mts",
+        "net",
+        "org",
+        "php",
+        "pl",
+        "proto",
+        "ps1",
+        "py",
+        "pyi",
+        "r",
+        "rb",
+        "rs",
+        "rst",
+        "scala",
+        "scss",
+        "sh",
+        "sql",
+        "svg",
+        "swift",
+        "tmp",
+        "toml",
+        "ts",
+        "tsx",
+        "txt",
+        "vue",
+        "xml",
+        "yaml",
+        "yml",
+        "zsh",
+    }
+)
+
+_PROSE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "catch",
+        "do",
+        "elif",
+        "else",
+        "for",
+        "from",
+        "how",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "return",
+        "switch",
+        "the",
+        "this",
+        "to",
+        "use",
+        "using",
+        "what",
+        "when",
+        "where",
+        "while",
+        "why",
+        "with",
+    }
+)
+
+
+def _is_compound_code_identifier(ident: str) -> bool:
+    """True when *ident* has unambiguous code-identifier structure.
+
+    Accepts ``snake_case`` / ``_private`` / ``SCREAMING_SNAKE`` (contains ``_``
+    plus at least one ASCII letter) and multi-segment ``camelCase`` /
+    ``PascalCase`` / ``ACRONYMCase`` (2+ segments under ``extract_camel_subtokens``).
+    Plain single-word prose tokens (``"How"``, ``"Fix"``, ``"memory"``) return
+    ``False`` so natural-language prose queries never trigger false symbol boosts.
+    """
+    if len(ident) < 2 or not any(ch.isalpha() for ch in ident):
+        return False
+    if "_" in ident:
+        return True
+    from memtomem.storage.fts_tokenizer import extract_camel_subtokens
+
+    return bool(extract_camel_subtokens(ident))
+
+
+def extract_query_code_symbols(
+    query: str,
+    max_symbols: int = _MAX_QUERY_ENTITIES,
+) -> list[str]:
+    """Extract deterministic ASCII-lowercased code symbol names from *query*.
+
+    Recognizes four unambiguous code-symbol forms without firing on plain prose:
+    1. ``::``-qualified symbol suffixes (``path.py::Class::method``, ``Mod::sym``).
+    2. Backticked code identifiers / calls / member accesses (```` `retry` ````,
+       ```` `store.get()` ````).
+    3. Call-syntax identifiers (``retry()``) and dotted member identifiers
+       (``CodeVerifier.check``, excluding file extensions and domain suffixes).
+    4. Compound identifiers anywhere in the query (``snake_case``, ``_private``,
+       ``SCREAMING_SNAKE_CASE``, ``camelCase``, ``PascalCase``, ``ACRONYMCase``).
+    """
+    if not query or max_symbols <= 0:
+        return []
+
+    from memtomem.storage import sqlite_helpers as _sh
+
+    scrubbed = _URL_RE.sub(lambda m: " " * len(m.group(0)), query)
+    citation_probe = _sh._QUERY_MD_EMPH_RE.sub(
+        lambda m: " " * len(m[1]) + m[2] + " " * len(m[1]),
+        scrubbed,
+    )
+    citation_probe = _sh._QUERY_FILE_PREFIX_RE.sub(lambda m: " " * len(m[0]), citation_probe)
+    known_exts = _sh.QUERY_CITATION_EXTENSIONS | _NON_SYMBOL_DOT_TAILS
+
+    candidates: list[tuple[int, str]] = []
+    masked_spans: list[tuple[int, int]] = []
+
+    def _record(pos: int, raw: str, *, allow_simple: bool) -> None:
+        cleaned = raw.strip("_")
+        if not cleaned or not any(ch.isalpha() for ch in raw):
+            return
+        folded = raw.lower()
+        if not allow_simple and not _is_compound_code_identifier(raw):
+            return
+        if allow_simple and (len(raw) < 2 or folded in _PROSE_STOPWORDS):
+            return
+        candidates.append((pos, folded))
+
+    def _in_masked(pos: int, end_pos: int | None = None) -> bool:
+        stop = pos + 1 if end_pos is None else end_pos
+        return any(start < stop and pos < end for start, end in masked_spans)
+
+    def _extend_past_pytest_param(end_idx: int) -> int:
+        if end_idx < len(scrubbed) and scrubbed[end_idx] == "[":
+            close_bracket = scrubbed.find("]", end_idx + 1)
+            if close_bracket != -1 and "\n" not in scrubbed[end_idx : close_bracket + 1]:
+                return close_bracket + 1
+        return end_idx
+
+    # 0. Whole file/path citations (POSIX ``/``, Windows ``\``, ``@``, ``~/``,
+    # ``file:``, ``:line``, ``#L10``, Korean postpositions like ``code_refs.py를``):
+    # mask the entire path+coordinate span and record only ``::Symbol`` segments.
+    for m in _sh._QUERY_CITATION_RE.finditer(citation_probe):
+        if m["ext"].lower() not in known_exts:
+            continue
+        span_start = m.start()
+        if (
+            span_start >= 5
+            and scrubbed[span_start - 5 : span_start].lower() == "file:"
+            and citation_probe[span_start - 5 : span_start] == "     "
+        ):
+            span_start -= 5
+        span_end = _extend_past_pytest_param(m.end())
+        masked_spans.append((span_start, span_end))
+        sym_raw = m["symbol"]
+        if sym_raw:
+            sym_offset = m.start("symbol")
+            for seg in re.split(r"(?:::|\.)", sym_raw):
+                if seg:
+                    _record(sym_offset, seg, allow_simple=True)
+                    sym_offset += len(seg) + 1
+
+    # 1. Remaining ``Namespace::Symbol`` qualifiers without a file extension.
+    if "::" in scrubbed:
+        for m in _QUALIFIED_DOUBLE_COLON_RE.finditer(scrubbed):
+            if _in_masked(m.start(), m.end()):
+                continue
+            full = m.group(0)
+            masked_spans.append((m.start(), _extend_past_pytest_param(m.end())))
+            parts = full.split("::")
+            offset = m.start()
+            for idx, part in enumerate(parts):
+                if idx == 0:
+                    if re.fullmatch(
+                        r"[A-Za-z_][A-Za-z0-9_]*", part
+                    ) and _is_compound_code_identifier(part):
+                        _record(offset, part, allow_simple=False)
+                else:
+                    _record(offset, part, allow_simple=True)
+                offset += len(part) + 2
+
+    # 2. Backticked code spans: `` `retry` ``, `` `CodeVerifier.check()` ``.
+    for m in _BACKTICK_SPAN_RE.finditer(scrubbed):
+        raw_inner = m.group(1)
+        lead_ws = len(raw_inner) - len(raw_inner.lstrip())
+        inner = raw_inner.strip()
+        inner_offset = m.start() + 1 + lead_ws
+        if "/" not in inner and "\\" not in inner:
+            for sub in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", inner):
+                abs_start = inner_offset + sub.start()
+                abs_end = inner_offset + sub.end()
+                if _in_masked(abs_start, abs_end):
+                    continue
+                _record(abs_start, sub.group(0), allow_simple=True)
+        masked_spans.append((m.start(), m.end()))
+
+    # 3a. Empty-parens call-syntax identifiers: ``retry()``, ``get_user()``.
+    # Unquoted non-empty ``word(...)`` is deliberately excluded here so English
+    # prose plurals/parentheticals (``file(s)``, ``error(s)``, ``item(1)``)
+    # never become simple symbols; compound calls like ``get_user(req)`` are
+    # picked up in Step 4 and backticked `` `retry(req)` `` in Step 2.
+    for m in _EMPTY_CALL_IDENT_RE.finditer(scrubbed):
+        if not _in_masked(m.start(1), m.end(1)):
+            _record(m.start(1), m.group(1), allow_simple=True)
+
+    # 3b. Dotted member identifiers: ``CodeVerifier.check``, ``self._check_symbol``.
+    for m in _DOTTED_IDENT_RE.finditer(scrubbed):
+        if _in_masked(m.start(1), m.end(1)):
+            continue
+        dotted = m.group(1)
+        segs = dotted.split(".")
+        if segs[-1].lower() in known_exts:
+            masked_spans.append((m.start(1), m.end(1)))
+            continue
+        offset = m.start(1)
+        for idx, seg in enumerate(segs):
+            if seg.lower() not in {"self", "cls", "this", "super"}:
+                _record(offset, seg, allow_simple=(idx > 0))
+            offset += len(seg) + 1
+
+    # 4. Compound identifiers anywhere else in the query.
+    for m in _ASCII_IDENT_RE.finditer(scrubbed):
+        if _in_masked(m.start(1), m.end(1)):
+            continue
+        _record(m.start(1), m.group(1), allow_simple=False)
+
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda item: item)
+    result: list[str] = []
+    seen: set[str] = set()
+    for _pos, sym in candidates:
+        if sym in seen:
+            continue
+        seen.add(sym)
+        result.append(sym)
+        if len(result) >= max_symbols:
+            break
+    return result
+
+
+def _owned_chunk_content(chunk: Chunk) -> str:
+    """Return *chunk*'s body with borrowed ``overlap_before`` / ``overlap_after`` stripped."""
+    content = chunk.content
+    if not content:
+        return ""
+    from memtomem.storage.sqlite_helpers import coerce_nonneg_int_overlap, strip_text_overlap
+
+    meta = chunk.metadata
+    ob, _ = coerce_nonneg_int_overlap(meta.overlap_before)
+    oa, _ = coerce_nonneg_int_overlap(meta.overlap_after)
+    if ob <= 0 and oa <= 0:
+        return content
+    if chunk.line_map is not None:
+        from memtomem.chunking.base import split_source_lines
+
+        lines = split_source_lines(content)
+        if len(lines) == len(chunk.line_map):
+            owned_lines = [ln for ln, line_no in zip(lines, chunk.line_map) if line_no > 0]
+            if owned_lines:
+                return "\n".join(owned_lines)
+    return strip_text_overlap(content, ob, oa)
+
+
+def _extract_markdown_fenced_bodies(
+    owned_content: str,
+    *,
+    open_code_fence: str = "",
+) -> list[str]:
+    """Extract fenced code bodies from a ``MARKDOWN_SECTION`` chunk's owned text.
+
+    Uses explicit ``ChunkMetadata.open_code_fence`` provenance (set by
+    ``MarkdownChunker._split_section`` and ``bound_chunks`` from parent fence
+    offsets and delimiter runs) rather than inferring continuation state from
+    ``source_read_only`` or fragment numbers, so intact read-only or masked
+    Markdown sections remain unaffected while mid-fence and closing-fence
+    continuation fragments boost only fenced code.
+    """
+    if not owned_content:
+        return []
+    from memtomem.chunking.markdown import locate_markdown_fences_with_continuation
+
+    fences = locate_markdown_fences_with_continuation(
+        owned_content,
+        inherited_fence=open_code_fence,
+    )
+    return [
+        owned_content[f.inner_char_start : f.inner_char_end]
+        for f in fences
+        if f.inner_char_start < f.inner_char_end
+        and owned_content[f.inner_char_start : f.inner_char_end].strip()
+    ]
+
+
+def _chunk_code_symbol_weights(chunk: Chunk) -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(defined_symbols, referenced_symbols)`` lowercased for *chunk*.
+
+    - ``defined_symbols`` (weight 1.0): symbol names owned by a code chunk's
+      ``heading_hierarchy[1:]``, homogeneous merged code ``Symbols:`` lines, or
+      declaration headers inside code / fenced code blocks.
+    - ``referenced_symbols`` (weight 0.5): identifier tokens inside a code
+      chunk's body or inside Markdown fenced code blocks.
+
+    Non-code ``retrieval_context`` (Markdown headings/breadcrumbs, bounded
+    ``File:``/``Fragment`` descriptions, or prose enrichment) is never parsed as
+    symbol provenance so plain prose headings containing ``Symbols:`` or
+    ``Identifiers:`` receive 0.0 boost.
+    """
+    from memtomem.chunking.code_languages import ALL_CODE_EXTENSIONS
+
+    meta = chunk.metadata
+    is_code = (
+        meta.chunk_type in CODE_CHUNK_TYPES
+        or meta.source_file.suffix.lower() in ALL_CODE_EXTENSIONS
+    )
+    defined: set[str] = set()
+    referenced: set[str] = set()
+
+    if is_code and len(meta.heading_hierarchy) >= 2:
+        for entry in meta.heading_hierarchy[1:]:
+            for sub in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", entry):
+                defined.add(sub.lower())
+
+    if is_code and meta.retrieval_context:
+        from memtomem.chunking.base import split_source_lines
+
+        breadcrumb = " > ".join(meta.heading_hierarchy)
+        ctx_lines = [ln.strip() for ln in split_source_lines(meta.retrieval_context) if ln.strip()]
+        cue_idx = 1 if (ctx_lines and breadcrumb and ctx_lines[0] == breadcrumb) else 0
+        if cue_idx < len(ctx_lines) and ctx_lines[cue_idx].startswith("Symbols:"):
+            for sub in re.findall(
+                r"[A-Za-z_][A-Za-z0-9_]*", ctx_lines[cue_idx].removeprefix("Symbols:")
+            ):
+                defined.add(sub.lower())
+
+    from memtomem.chunking.markdown import extract_sql_declared_symbols
+
+    owned_content = _owned_chunk_content(chunk)
+    code_bodies: list[str] = []
+    if is_code:
+        code_bodies.append(owned_content)
+    elif meta.chunk_type == ChunkType.MARKDOWN_SECTION:
+        code_bodies.extend(
+            _extract_markdown_fenced_bodies(
+                owned_content,
+                open_code_fence=meta.open_code_fence,
+            )
+        )
+
+    for body in code_bodies:
+        for m in _CODE_DEF_LINE_RE.finditer(body):
+            defined.add(m.group(1).lower())
+        for m in _JS_CONST_FN_DEF_RE.finditer(body):
+            defined.add(m.group(1).lower())
+        for sql_sym in extract_sql_declared_symbols(body):
+            defined.add(sql_sym.lower())
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", body):
+            referenced.add(tok.lower())
+
+    return frozenset(defined), frozenset(referenced)
+
+
+def apply_symbol_boost(
+    results: list[SearchResult],
+    query_symbols: Sequence[str],
+    max_boost: float = 1.35,
+) -> list[SearchResult]:
+    """Boost code and fenced-code chunks matching *query_symbols* and re-sort.
+
+    Definitions / owned symbol hierarchies count at full weight (``1.0`` per
+    query symbol) while in-code identifier references count at half weight
+    (``0.5`` per query symbol). Plain prose chunks without code fences receive
+    factor ``1.0`` (never penalized).
+    """
+    if not results or not query_symbols or max_boost <= 1.0:
+        return results
+
+    unique_symbols = list(dict.fromkeys(s.lower() for s in query_symbols if s))
+    total = len(unique_symbols)
+    if total <= 0:
+        return results
+
+    boosted: list[SearchResult] = []
+    for r in results:
+        defined, referenced = _chunk_code_symbol_weights(r.chunk)
+        matched_weight = 0.0
+        for sym in unique_symbols:
+            if sym in defined:
+                matched_weight += 1.0
+            elif sym in referenced:
+                matched_weight += 0.5
+        coverage = min(matched_weight, float(total)) / float(total)
+        factor = 1.0 + (max_boost - 1.0) * coverage if coverage > 0.0 else 1.0
         boosted.append(
-            SearchResult(
-                chunk=r.chunk,
+            dataclass_replace(
+                r,
                 score=boosted_score(r.score, factor),
-                rank=r.rank,
-                source=r.source,
             )
         )
 
     boosted.sort(key=lambda r: r.score, reverse=True)
-
-    return [
-        SearchResult(chunk=r.chunk, score=r.score, rank=i + 1, source=r.source)
-        for i, r in enumerate(boosted)
-    ]
+    return [dataclass_replace(r, score=r.score, rank=i + 1) for i, r in enumerate(boosted)]

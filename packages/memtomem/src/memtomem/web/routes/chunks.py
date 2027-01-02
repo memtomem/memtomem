@@ -88,6 +88,7 @@ from memtomem.web.routes._errors import (
     EDIT_ROLLBACK_UNVERIFIED_DETAIL,
     EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL,
     EDIT_SOURCE_REPLACED_AFTER_WRITE_DETAIL,
+    MEMORY_FILE_LOCKED_DETAIL,
     NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL,
     SOURCE_REMOVED_DURING_WRITE_DETAIL,
     SOURCE_REPLACED_DURING_WRITE_DETAIL,
@@ -366,9 +367,7 @@ async def edit_chunk(
             # Refused before acquiring as well.
             raise HTTPException(status_code=409, detail=UNMANAGED_SOURCE_DETAIL)
         if reason == "locked":
-            raise HTTPException(
-                status_code=503, detail="Memory file is locked by another writer; try again."
-            )
+            raise HTTPException(status_code=503, detail=MEMORY_FILE_LOCKED_DETAIL)
         if reason == "writer_busy":
             # Refused before the route judged or changed anything; the sidecar
             # lock file the helper took is lock infrastructure, not memory data.
@@ -794,9 +793,7 @@ async def delete_chunk(
             # Refused before acquiring as well.
             raise HTTPException(status_code=409, detail=UNMANAGED_SOURCE_DETAIL)
         if reason == "locked":
-            raise HTTPException(
-                status_code=503, detail="Memory file is locked by another writer; try again."
-            )
+            raise HTTPException(status_code=503, detail=MEMORY_FILE_LOCKED_DETAIL)
         if reason == "writer_busy":
             # Refused before the route judged or changed anything; the sidecar
             # lock file the helper took is lock infrastructure, not memory data.

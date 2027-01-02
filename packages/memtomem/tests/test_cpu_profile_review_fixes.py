@@ -245,8 +245,9 @@ _CHUNKS_DDL = """CREATE TABLE chunks (
     id TEXT PRIMARY KEY, source_file TEXT, content TEXT, content_hash TEXT,
     heading_hierarchy TEXT, retrieval_context TEXT, namespace TEXT, tags TEXT,
     valid_from_unix INTEGER, valid_to_unix INTEGER, scope TEXT, project_root TEXT,
-    start_line INTEGER, end_line INTEGER, source_read_only INTEGER,
-    source_span_hash TEXT, redaction_count INTEGER
+    start_line INTEGER, end_line INTEGER, chunk_type TEXT, language TEXT,
+    source_read_only INTEGER, source_span_hash TEXT, redaction_count INTEGER,
+    overlap_before INTEGER, overlap_after INTEGER, open_code_fence TEXT
 )"""
 
 
@@ -311,7 +312,8 @@ def test_state_hash_excludes_the_completeness_column(tmp_path):
     rows = db.execute(
         "SELECT rowid, id, content_hash, heading_hierarchy, retrieval_context,"
         " namespace, tags, valid_from_unix, valid_to_unix, scope, project_root, start_line,"
-        " end_line, source_read_only, source_span_hash, redaction_count"
+        " end_line, chunk_type, language, source_read_only, source_span_hash, redaction_count,"
+        " overlap_before, overlap_after, open_code_fence"
         " FROM chunks WHERE source_file=? ORDER BY id",
         (norm_path(source),),
     ).fetchall()

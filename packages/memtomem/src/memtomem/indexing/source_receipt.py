@@ -173,8 +173,9 @@ def state_as_stored(db: Any, source_key: str, dimension: int) -> tuple[str, int]
     rows = db.execute(
         f"""SELECT c.rowid, c.id, c.content_hash, c.heading_hierarchy,
         c.retrieval_context, c.namespace, c.tags, c.valid_from_unix, c.valid_to_unix,
-        c.scope, c.project_root, c.start_line, c.end_line, c.source_read_only,
-        c.source_span_hash, c.redaction_count,
+        c.scope, c.project_root, c.start_line, c.end_line, c.chunk_type, c.language,
+        c.source_read_only, c.source_span_hash, c.redaction_count,
+        c.overlap_before, c.overlap_after, c.open_code_fence,
         (NOT EXISTS (SELECT 1 FROM chunks_fts f WHERE f.rowid=c.rowid){vector_term})
         AS incomplete
         FROM chunks c WHERE c.source_file=? ORDER BY c.id""",  # nosec B608 - see above
@@ -215,6 +216,8 @@ def reusable(db: Any, source_key: str, source_hash: str, policy: str, dimension:
     the policy already differs after the upgrade, but its code identity is only
     the version when the source fingerprint is unavailable (#4002).
     """
+    if not policy:  # Check-only receipts must never short-circuit an index pass.
+        return None
     with read_snapshot(db):
         row = db.execute(
             "SELECT source_hash, policy, state_hash, keyed_by_pass FROM source_index_receipts"

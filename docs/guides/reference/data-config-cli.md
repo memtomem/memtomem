@@ -492,12 +492,13 @@ all modes initialize storage and may create or initialize the database.
 
 ## CLI Reference
 
-The complete v0.8.0 top-level command catalog is grouped below. Run `mm
+The complete v0.8.1 top-level command catalog is grouped below, with `setup`,
+which is new since that release. Run `mm
 <command> --help` for its subcommands and flags.
 
 | Area | Top-level commands |
 |---|---|
-| First use and core memory | `init`, `status`, `add`, `index`, `search`, `recall`, `memory`, `mem`, `pinned`, `review` |
+| First use and core memory | `setup`, `init`, `status`, `add`, `index`, `search`, `recall`, `memory`, `mem`, `pinned`, `review` |
 | Configuration and lifecycle | `config`, `embedding-reset`, `warmup`, `version`, `upgrade`, `daemon`, `reset`, `purge`, `gc`, `uninstall`, `doctor` |
 | Organization and automation | `tags`, `agent`, `session`, `activity`, `schedule`, `watchdog` |
 | Retrieval quality | `quality` |
@@ -598,7 +599,7 @@ mm reset --backup                      # snapshot the DB to <db>.pre-reset-<ts>.
 mm reset --force                       # bypass only the stale pid/web/DB-lock heuristics (not registry or barrier evidence)
 mm reset --json                        # emit a machine-readable ack instead of prose (also on mm add / mm purge)
 mm upgrade                             # uv-tool installs: on POSIX stop every MCP server and Web UI, reinstall, then recycle respawns
-mm upgrade --version 0.8.0 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
+mm upgrade --version 0.8.1 --dry-run  # preview an exact uv-tool reinstall (also: --grace, --extras, -y/--yes, --json)
 # upgrade re-passes the extras in uv's tool receipt; if it is missing or unreadable, --dry-run shows "Extras: none detected" — pass --extras (e.g. all or onnx,web)
 # upgrade --json: dry runs add inventory_complete/warnings; a post-install partial failure adds cleanup_complete:false
 # when the first inventory refuses, a dry run's JSON would_kill/would_remove are empty; on macOS and Linux the text plan lists detected server and Web UI locks as not stopped

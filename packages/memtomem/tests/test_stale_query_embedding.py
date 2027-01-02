@@ -226,12 +226,22 @@ class _HookedConnection:
     def __init__(self, conn, nth, before):
         self._conn, self._nth, self._before, self.matches = conn, nth, before, 0
 
+    @property
+    def in_transaction(self) -> bool:
+        return self._conn.in_transaction
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
     def execute(self, sql, *args):
         if "embedding MATCH" in sql:
             self.matches += 1
             if self.matches == self._nth:
                 self._before()
         return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
 
 
 class TestRaces:

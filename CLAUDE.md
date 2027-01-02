@@ -54,9 +54,11 @@ for `memtomem` and both resolve to `memtomem.cli:cli`.
   `packages/memtomem/pyproject.toml` resolve to `memtomem.cli:cli` — keep them
   in sync, don't diverge behavior or add flags to only one name.
 - **Search pipeline order is fixed**: query expansion → BM25 + dense (parallel,
-  both carrying the scope-context, tag and source filters) → RRF fusion →
+  both carrying the scope-context, tag and source filters; BM25 also pushes down
+  `as_of_unix` temporal validity and `exclude_source_roots`) → RRF fusion →
   cross-encoder rerank (optional) → source filter (defensive recheck) →
-  validity filter → time-decay → access-freq boost → importance boost →
+  validity filter (filters dense rows; defensive recheck for BM25 rows) →
+  time-decay → access-freq boost → importance boost →
   entity-match boost → MMR → context-window expansion. Don't reorder stages in
   `packages/memtomem/src/memtomem/search/pipeline.py` without updating the
   Stage comments in that file. Filters that select at retrieval belong on
@@ -64,7 +66,11 @@ for `memtomem` and both resolve to `memtomem.cli:cli`.
   that leg's reaction to selectivity — `dense_search`'s adaptive KNN
   over-fetch escalates to a full vector scan on a sparse filter, which is why
   `tags_any` and `source_filter` are SQL for BM25/recall but post-KNN Python
-  inside `dense_search` (a match outside the KNN pool is not seen).
+  inside `dense_search` (neither triggers an exact fallback on its own, nor
+  does `namespace`; only when an indexed `SearchMetadataFilter` SQL predicate
+  leaves adaptive KNN short of `top_k` above `VEC_MAX_KNN_K` and matches
+  `<= 1,024` visible `chunks` rows does `dense_search` seek `chunks_vec` by
+  `rowid`).
 - **MCP tools go through the registry.** New tools use `@register` from
   `server/tool_registry.py` + `@tool_handler`. The core-9 tools (`mem_search`,
   `mem_add`, `mem_index`, `mem_recall`, `mem_status`, `mem_stats`, `mem_list`,

@@ -143,3 +143,12 @@ def scope_sort_priority_case(column_alias: str = "") -> str:
         "WHEN 'project_shared' THEN 1 "
         "ELSE 2 END"
     )
+
+
+def scope_sort_priority(scope: str | None) -> int:
+    """Python counterpart of :func:`scope_sort_priority_case` for cross-batch merges."""
+    if scope == "project_local":
+        return 0
+    if scope == "project_shared":
+        return 1
+    return 2

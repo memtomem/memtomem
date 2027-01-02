@@ -1,4 +1,4 @@
-"""Deduplication scan and merge endpoints."""
+"""Deduplication scan, merge and checked removal endpoints."""
 
 from __future__ import annotations
 
@@ -7,15 +7,30 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from memtomem.errors import RetryableError
+from memtomem.runtime.components import Components
 from memtomem.search.dedup import parse_scan_cursor
-from memtomem.web.deps import get_dedup_scanner, get_search_pipeline
+from memtomem.server.context import AppContext
+from memtomem.server.tools.dedup_decay import remove_duplicate
+from memtomem.server.tools.memory_crud import ChunkDeletion
+from memtomem.tools.memory_writer import RestoreOutcome
+from memtomem.web.deps import (
+    get_config,
+    get_dedup_scanner,
+    get_embedder,
+    get_index_engine,
+    get_search_pipeline,
+    get_storage,
+)
+from memtomem.web.routes._errors import MEMORY_FILE_LOCKED_DETAIL
 from memtomem.web.schemas import (
     DedupCandidateOut,
+    DedupRemoveRequest,
     DedupScanResponse,
     MergeRequest,
     MergeResponse,
 )
-from memtomem.web.schemas.core import chunk_to_out
+from memtomem.web.schemas.core import DeleteResponse, chunk_to_out
 
 router = APIRouter(prefix="/dedup", tags=["dedup"])
 
@@ -120,3 +135,105 @@ async def merge_duplicates(
         # on this path too.
         search_pipeline.invalidate_cache()
     return MergeResponse(deleted=deleted, kept_id=body.keep_id)
+
+
+# Only fixed web details cross this boundary. The MCP explanations can contain
+# absolute paths, command names and the exception that triggered a rollback.
+_REMOVAL_ERRORS = {
+    "not_found": (404, "Chunk not found"),
+    "locked": (503, MEMORY_FILE_LOCKED_DETAIL),
+    "moving": (503, "The source file is being moved. Refresh and try again."),
+    "embedding_mismatch": (
+        409,
+        "The embedding settings do not match the index. No lines were removed. "
+        "Resolve the mismatch before removing duplicates.",
+    ),
+    "index_unconfirmed": (
+        500,
+        "The source file was restored, but the index may be out of date. "
+        "Reindex the source before retrying.",
+    ),
+    "stale": (
+        409,
+        "The index may be out of date. No lines were removed. "
+        "Reindex both files and scan for duplicates again.",
+    ),
+    "refused": (
+        409,
+        "The safety checks blocked removal. Review both files and scan for duplicates again.",
+    ),
+    RestoreOutcome.restored: (
+        409,
+        "Removal failed and was rolled back. Check both files and scan for duplicates again.",
+    ),
+    RestoreOutcome.failed: (
+        500,
+        "Removal failed and the rollback failed too. "
+        "Lines may be missing from the source file. Check the file and server log before retrying.",
+    ),
+    RestoreOutcome.source_replaced: (
+        409,
+        "The source file was replaced during removal. The replacement was left untouched. "
+        "Check both files and reindex before retrying.",
+    ),
+    RestoreOutcome.source_removed: (
+        503,
+        "The source file was removed or moved during removal. It was not recreated. "
+        "Check for a moved copy before retrying.",
+    ),
+    RestoreOutcome.restored_unverified: (
+        503,
+        "Removal failed. The original contents were written back, "
+        "but the restored file's identity could not be verified. Check both files before retrying.",
+    ),
+}
+
+
+@router.post("/remove", response_model=DeleteResponse)
+async def remove_duplicate_from_file(
+    body: DedupRemoveRequest,
+    storage=Depends(get_storage),
+    index_engine=Depends(get_index_engine),
+    config=Depends(get_config),
+    search_pipeline=Depends(get_search_pipeline),
+    embedder=Depends(get_embedder),
+) -> DeleteResponse:
+    """Remove a duplicate from its file, rechecking the keeper before committing."""
+    if body.keep_id == body.remove_id:
+        raise HTTPException(status_code=422, detail="Choose two different chunks.")
+
+    # Borrow the web server's live dependencies. This context starts no services
+    # and does not own the handles. The shared rewrite takes the source sidecar.
+    app = AppContext.from_components(
+        Components(config, storage, embedder, index_engine, search_pipeline)
+    )
+    surface = "web_api_dedup_remove"
+    try:
+        result = await remove_duplicate(
+            app,
+            str(body.remove_id),
+            str(body.keep_id),
+            body.confirm_project_shared,
+            surface=surface,
+            mechanism="request",
+        )
+    except RetryableError as exc:
+        raise HTTPException(
+            status_code=503,
+            # After a rollback the restored section can have a new ID.
+            detail="Removal is temporarily unavailable. Please try again. "
+            "If the chunk is no longer found, scan for duplicates again.",
+        ) from exc
+    if isinstance(result, ChunkDeletion):
+        return DeleteResponse(deleted=1, warning="\n".join(result.notices) or None)
+    if result.kind == "confirmation":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "detail": "blocked_project_shared",
+                "surface": surface,
+                "message": "Confirm deletion of this shared project memory to proceed.",
+            },
+        )
+    status, detail = _REMOVAL_ERRORS[result.kind]
+    raise HTTPException(status_code=status, detail=detail)
