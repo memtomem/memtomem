@@ -744,6 +744,19 @@ async def _mixed(comp, root: Path, *, second_key: str, first_key: str = "nfc") -
     return path
 
 
+def _link_nfd(path: Path) -> tuple[Path, bool]:
+    """``path`` under its NFD spelling, and whether a hard link had to be made for it.
+
+    A volume that keeps the two forms apart has no such entry, and a delete
+    through the legacy key would then find its source missing.
+    """
+    nfd = Path(unicodedata.normalize("NFD", str(path)))
+    if nfd.exists():
+        return nfd, False
+    nfd.hardlink_to(path)
+    return nfd, True
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("folds_unicode_forms")
 @pytest.mark.parametrize("surface", ["mcp", "batch", "cli", "web", "langgraph"])
@@ -831,6 +844,7 @@ async def test_a_rewrite_that_would_rebuild_a_mixed_file_is_refused_first(
 ):
     comp, root = bm25_only_components
     path = await _mixed(comp, root, first_key="nfd", second_key="nfd")
+    _link_nfd(path)
     db = comp.storage._get_db()
     sql = "SELECT id, source_file, namespace, content FROM chunks ORDER BY id"
     before, data = [tuple(row) for row in db.execute(sql)], path.read_bytes()
@@ -864,13 +878,45 @@ async def test_a_rewrite_that_would_rebuild_a_mixed_file_is_refused_first(
 
 
 @pytest.mark.asyncio
+async def test_web_delete_answers_503_when_the_rewrite_check_cannot_read_the_namespace(
+    bm25_only_components, monkeypatch
+):
+    from memtomem.indexing.engine import NamespaceResolutionError
+
+    comp, root = bm25_only_components
+    path = root / "a.md"
+    path.write_text(_NOTE, encoding="utf-8")
+    await comp.index_engine.index_file(path)
+    data, counts = path.read_bytes(), _counts(comp)
+
+    async def unavailable(*args, **kwargs):
+        raise NamespaceResolutionError("the store did not answer")
+
+    monkeypatch.setattr(comp.index_engine, "rewrite_refusal", unavailable)
+    async with _web_client(comp) as client:
+        response = await client.delete(f"/api/chunks/{_chunk_id(comp, str(path))}")
+    assert response.status_code == 503, response.text
+    assert "nothing was deleted" in response.json()["detail"]
+    assert path.read_bytes() == data and _counts(comp) == counts
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("folds_unicode_forms")
 async def test_the_command_in_the_mixed_refusal_makes_the_edit_possible(bm25_only_components):
     comp, root = bm25_only_components
     path = await _mixed(comp, root, first_key="nfd", second_key="nfd")
-    await comp.index_engine.index_file(path, force=True, namespace="work")
-    rows = await comp.storage.list_chunks_by_source(path)
+    quoted, linked = _link_nfd(path)
+    rows = await comp.storage.list_chunks_by_source(quoted, as_stored=True)
     chunk = next(row for row in rows if "second" in row.content)
     ctx = StubCtx(AppContext.from_components(comp))
+    refusal = await mem_edit(str(chunk.id), "osprey", ctx=ctx)
+    assert "mm index --force --namespace <name>" in refusal and str(quoted) in refusal
+
+    await comp.index_engine.index_file(quoted, force=True, namespace="work")
+    assert _counts(comp) == {sqlite_helpers.norm_path(path): 2}
+    if linked:  # A source with two hard links is refused for another reason.
+        quoted.unlink()
+    rows = await comp.storage.list_chunks_by_source(path)
+    chunk = next(row for row in rows if "second" in row.content)
     answer = await mem_edit(str(chunk.id), "osprey", ctx=ctx)
     assert answer.startswith("Memory updated"), answer

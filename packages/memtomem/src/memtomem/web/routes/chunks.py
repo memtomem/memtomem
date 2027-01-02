@@ -136,6 +136,11 @@ def _similar_mismatch_detail(mismatch: dict) -> str:
     )
 
 
+_DELETE_NAMESPACE_UNAVAILABLE_DETAIL = (
+    "Could not determine the source file's namespace; nothing was deleted. "
+    "Retry once the chunk store is reachable."
+)
+
 _SIMILAR_STALE_DETAIL = (
     "This chunk has no stored vector, and another process changed the index's embedding "
     "settings while this server was running, so similar chunks cannot be computed. "
@@ -1019,11 +1024,7 @@ async def delete_chunk(
                     # as a transient failure and invite the caller to keep retrying.
                     logger.warning("Namespace lookup failed for %s: %s", source, exc)
                     raise HTTPException(
-                        status_code=503,
-                        detail=(
-                            "Could not determine the source file's namespace; nothing was "
-                            "deleted. Retry once the chunk store is reachable."
-                        ),
+                        status_code=503, detail=_DELETE_NAMESPACE_UNAVAILABLE_DETAIL
                     ) from exc
                 if decision.reason == "mixed_force_refused":
                     # Before the file edit below: refusing after it would leave the
@@ -1068,9 +1069,15 @@ async def delete_chunk(
                 # now names another file (#2923). Asked before the pre-image is
                 # read: through a relinked key the read, the privacy preflight
                 # and its hold would all act on the other file.
-                refusal = await index_engine.rewrite_refusal(
-                    str(source), op="delete", surface="web"
-                )
+                try:
+                    refusal = await index_engine.rewrite_refusal(
+                        str(source), op="delete", surface="web"
+                    )
+                except NamespaceResolutionError as exc:
+                    logger.warning("Namespace lookup failed for %s: %s", source, exc)
+                    raise HTTPException(
+                        status_code=503, detail=_DELETE_NAMESPACE_UNAVAILABLE_DETAIL
+                    ) from exc
                 if refusal is not None:
                     raise index_blocked_http(refusal)
                 # The re-index below judges the whole file, so a file whose
