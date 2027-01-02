@@ -383,6 +383,7 @@ class SqliteBackend(
         # (#3205).
         self._bm25_path_fallback = bm25_path_fallback
         self._chunk_budget_config = chunk_budget_config
+        self._configured_dimension = dimension
         self._dimension = dimension
         self._chunk_column_positions: dict[str, int] = {}
         self._embedding_provider = embedding_provider
@@ -422,6 +423,10 @@ class SqliteBackend(
         # whether a refused write then found others (#4444). See
         # ``_stamp_left_baseline``.
         self._stamp_baseline: dict[str, str] = {}
+        # Full stamp snapshot from the open or last refused write (#4466), so
+        # ``embedding_mismatch["stored"]`` reflects one coherent store state
+        # rather than mixing fields across opens/refusals.
+        self._stored_stamp: dict[str, str] | None = None
         self._mismatch_changed_while_open = False
         self._meta: MetaManager | None = None
         self._holds: SourceHoldOps | None = None
@@ -585,8 +590,10 @@ class SqliteBackend(
 
             # A second ``initialize()`` on one instance reports this open only.
             self.clear_embedding_mismatch()
+            self._dimension = self._configured_dimension
             if self._adopt_unpopulated_embedding_stamp:
                 self._adopt_unpopulated_embedding_stamp_if_eligible()
+            stamp: dict[str, str] = {}
             self._dimension, self._dim_mismatch, self._model_mismatch = create_tables(
                 self._db,
                 self._meta,
@@ -596,30 +603,22 @@ class SqliteBackend(
                 embedding_policy_fingerprint=self._embedding_policy_fingerprint,
                 embedding_max_sequence_tokens=self._embedding_max_sequence_tokens,
                 strict_dim_check=self._strict_dim_check,
+                stamp_out=stamp,
             )
-            # After the open's own stamping, and before anything yields.
-            self._stamp_baseline = self._identity_rows(self._read_stamp_rows(self._db))
-            stored_provider = self._meta.get_meta("embedding_provider")
-            stored_model = self._meta.get_meta("embedding_model")
-            if stored_provider is not None or stored_model is not None:
-                self._stored_identity = (stored_provider or "", stored_model or "")
+            # Captured inside create_tables()'s snapshot transaction (#4466).
+            self._stamp_baseline = self._identity_rows(stamp)
+            self._record_stored_stamp(stamp)
             # Main and bounded-chunking installations appended different columns
             # at position 24. SELECT * readers must follow this DB's actual order.
             self._chunk_column_positions = {
                 column[1]: column[0] for column in self._db.execute("PRAGMA table_info(chunks)")
             }
-            stored_policy = self._meta.get_meta("embedding_policy_fingerprint")
-            self._stored_policy_recorded = stored_policy is not None
-            stored_max_raw = self._meta.get_meta("embedding_max_sequence_tokens")
+            stored_policy = stamp.get("embedding_policy_fingerprint")
+            stored_max_raw = stamp.get("embedding_max_sequence_tokens")
             stored_max = int(stored_max_raw) if stored_max_raw is not None else None
             if self._policy_differs(stored_policy):
                 self._set_policy_mismatch(stored_policy, stored_max)
-            self._has_vec_table = (
-                self._db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_vec'"
-                ).fetchone()
-                is not None
-            )
+            self._has_vec_table = self._dimension > 0
             # Every open, not once: keys written unfolded later (by a build
             # from before folding, or on a platform that does not fold) are
             # moved the next time this one opens the store (#2926).
@@ -645,6 +644,18 @@ class SqliteBackend(
         mismatch, and neither is a ``max_sequence_tokens``-only difference.
         """
         return _policies_differ(stored_policy, self._embedding_policy_fingerprint)
+
+    def _record_stored_stamp(self, rows: Mapping[str, str]) -> None:
+        """Record the stored stamp snapshot read at open or on a fence refusal (#4466)."""
+        self._stored_stamp = dict(rows)
+        stored_provider = rows.get("embedding_provider")
+        stored_model = rows.get("embedding_model")
+        self._stored_identity = (
+            (stored_provider or "", stored_model or "")
+            if (stored_provider is not None or stored_model is not None)
+            else None
+        )
+        self._stored_policy_recorded = rows.get("embedding_policy_fingerprint") is not None
 
     def _set_policy_mismatch(self, stored_policy: str, stored_max: int | None) -> None:
         self._policy_mismatch = (
@@ -803,7 +814,7 @@ class SqliteBackend(
         """
         rows = self._read_stamp_rows(db)
 
-        cfg_dim = self._dim_mismatch[1] if self._dim_mismatch is not None else self._dimension
+        cfg_dim = self._configured_dimension
         stored_dim = _stamp_int(rows, "embedding_dimension")
         dim_mismatch = (
             (stored_dim, cfg_dim) if stored_dim is not None and stored_dim != cfg_dim else None
@@ -831,15 +842,39 @@ class SqliteBackend(
             policy_mismatch = None
 
         if dim_mismatch is None and model_mismatch is None and policy_mismatch is None:
+            if (
+                self._dim_mismatch is not None
+                or self._model_mismatch is not None
+                or self._policy_mismatch is not None
+            ):
+                # Another process resolved the mismatch to match this backend's
+                # identity (#4466): clear the stale mismatch record and re-anchor
+                # the baseline/dimension to the stamp we are now writing under.
+                # Require present matching rows for any kind that had mismatched
+                # so deleting meta rows cannot falsely clear an active mismatch.
+                dim_resolved = self._dim_mismatch is None or stored_dim == cfg_dim
+                model_resolved = (
+                    self._model_mismatch is None
+                    or rows.get("embedding_provider") is not None
+                    or rows.get("embedding_model") is not None
+                )
+                policy_resolved = self._policy_mismatch is None or stored_policy is not None
+                stamp_moved_to_match = self._stored_stamp is not None and self._identity_rows(
+                    rows
+                ) != self._identity_rows(self._stored_stamp)
+                if dim_resolved and model_resolved and policy_resolved and stamp_moved_to_match:
+                    self._dimension = cfg_dim
+                    self._has_vec_table = self._dimension > 0
+                    self.clear_embedding_mismatch()
+                    self._stored_policy_recorded = stored_policy is not None
+                    self._stamp_baseline = self._identity_rows(rows)
             return
 
         self._mismatch_changed_while_open = self._stamp_left_baseline(rows)
-        if dim_mismatch is not None:
-            self._dim_mismatch = dim_mismatch
-        if model_mismatch is not None:
-            self._model_mismatch = model_mismatch
-        if policy_mismatch is not None:
-            self._policy_mismatch = policy_mismatch
+        self._dim_mismatch = dim_mismatch
+        self._model_mismatch = model_mismatch
+        self._policy_mismatch = policy_mismatch
+        self._record_stored_stamp(rows)
 
         not_written = (
             "The stored embedding identity or policy differs from the one this process "
@@ -1660,36 +1695,49 @@ class SqliteBackend(
             and self._policy_mismatch is None
         ):
             return None
-        stored_dim = self._dim_mismatch[0] if self._dim_mismatch else self._dimension
-        cfg_dim = self._dim_mismatch[1] if self._dim_mismatch else self._dimension
-        stored_prov, stored_model = (
-            self._model_mismatch[:2]
-            if self._model_mismatch
-            else self._stored_identity or (self._embedding_provider, self._embedding_model)
-        )
+        stored_stamp = self._stored_stamp
+        if self._dim_mismatch is not None:
+            stored_dim: int | None = self._dim_mismatch[0]
+        elif stored_stamp is not None:
+            stored_dim = _stamp_int(stored_stamp, "embedding_dimension")
+        else:
+            stored_dim = self._dimension
+        cfg_dim = self._dim_mismatch[1] if self._dim_mismatch else self._configured_dimension
+
+        if self._model_mismatch is not None:
+            stored_prov, stored_model = self._model_mismatch[:2]
+        elif self._stored_identity is not None:
+            stored_prov, stored_model = self._stored_identity
+        elif stored_stamp is not None:
+            stored_prov, stored_model = "", ""
+        else:
+            stored_prov, stored_model = self._embedding_provider, self._embedding_model
         cfg_prov = self._model_mismatch[2] if self._model_mismatch else self._embedding_provider
         cfg_model = self._model_mismatch[3] if self._model_mismatch else self._embedding_model
         # Without a policy mismatch the stored row equals the configured
         # policy, or was missing at open; a missing row is reported as unknown
-        # (#2619). The open-time snapshot, not a live read: this property is
-        # read on the search path, where a live read would take the writer
-        # connection another task may own, and a row another process wrote
-        # since would be reported as this backend's own policy.
-        policy_recorded = self._policy_mismatch is not None or self._stored_policy_recorded
-        stored_policy = (
-            self._policy_mismatch[0]
-            if self._policy_mismatch
-            else (self._embedding_policy_fingerprint if policy_recorded else None)
-        )
+        # (#2619). The open-time or last-refusal snapshot, not a live read:
+        # this property is read on the search path, where a live read would take
+        # the writer connection another task may own, and a row another process
+        # wrote since would be reported as this backend's own policy.
+        if self._policy_mismatch is not None:
+            stored_policy: str | None = self._policy_mismatch[0]
+            stored_max: int | None = self._policy_mismatch[2]
+        elif stored_stamp is not None:
+            stored_policy = stored_stamp.get("embedding_policy_fingerprint")
+            stored_max = (
+                _stamp_int(stored_stamp, "embedding_max_sequence_tokens")
+                if stored_policy is not None
+                else None
+            )
+        else:
+            policy_recorded = self._stored_policy_recorded
+            stored_policy = self._embedding_policy_fingerprint if policy_recorded else None
+            stored_max = self._embedding_max_sequence_tokens if policy_recorded else None
         cfg_policy = (
             self._policy_mismatch[1]
             if self._policy_mismatch
             else self._embedding_policy_fingerprint
-        )
-        stored_max = (
-            self._policy_mismatch[2]
-            if self._policy_mismatch
-            else (self._embedding_max_sequence_tokens if policy_recorded else None)
         )
         cfg_max = (
             self._policy_mismatch[3]
@@ -1738,6 +1786,7 @@ class SqliteBackend(
         self._model_mismatch = None
         self._policy_mismatch = None
         self._stored_identity = None
+        self._stored_stamp = None
         self._mismatch_changed_while_open = False
 
     def _adopt_unpopulated_embedding_stamp_if_eligible(self) -> bool:
@@ -1883,6 +1932,7 @@ class SqliteBackend(
             )
         prior_state = (
             self._dimension,
+            self._configured_dimension,
             self._embedding_provider,
             self._embedding_model,
             self._embedding_policy_fingerprint,
@@ -1908,6 +1958,7 @@ class SqliteBackend(
             db.execute("DROP TABLE IF EXISTS chunks_vec")
             db.execute("DROP TABLE IF EXISTS chunks_vec_info")
             self._dimension = dimension
+            self._configured_dimension = dimension
             self._meta.reset_embedding_meta(
                 dimension,
                 provider,
@@ -1940,6 +1991,7 @@ class SqliteBackend(
         except BaseException:
             (
                 self._dimension,
+                self._configured_dimension,
                 self._embedding_provider,
                 self._embedding_model,
                 self._embedding_policy_fingerprint,

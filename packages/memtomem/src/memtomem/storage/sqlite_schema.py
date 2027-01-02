@@ -199,6 +199,7 @@ def create_tables(
     embedding_policy_fingerprint: str = "",
     embedding_max_sequence_tokens: int | None = None,
     strict_dim_check: bool = True,
+    stamp_out: dict[str, str] | None = None,
 ) -> tuple[int, tuple[int, int] | None, tuple[str, str, str, str] | None]:
     """Create all required tables and return effective (dimension, dim_mismatch, model_mismatch).
 
@@ -462,107 +463,159 @@ def create_tables(
 
     db.execute(CREATE_CHUNKS_FTS_SQL)
 
-    # Determine effective dimension: stored meta > config
-    stored_dim = meta.get_stored_dimension()
-    vec_exists = (
-        db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_vec'"
-        ).fetchone()
-        is not None
-    )
+    # Read and backfill the embedding stamp under one transaction so a peer
+    # reset cannot commit between dimension, provider/model, policy, and the
+    # backend's baseline snapshot (#4466). Writes go inline rather than through
+    # ``meta.set_meta`` / ``meta.store_dimension``, which commit on standalone
+    # connections.
+    owns_stamp_txn = not db.in_transaction
+    if owns_stamp_txn:
+        db.execute("BEGIN IMMEDIATE")
+    try:
+        # Determine effective dimension: stored meta > config
+        stored_dim = meta.get_stored_dimension()
+        vec_exists = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_vec'"
+            ).fetchone()
+            is not None
+        )
 
-    if stored_dim is not None:
-        # DB already has a recorded dimension — honour it to preserve data
-        if stored_dim != dimension:
-            logger.warning(
-                "Stored embedding dimension %d differs from configured %d — "
-                "using stored dimension to preserve indexed data. "
-                "Run 'mm embedding-reset' (CLI) or mem_embedding_reset (MCP) to change.",
-                stored_dim,
-                dimension,
+        def _write_stamp_meta(key: str, value: str) -> None:
+            db.execute(
+                "INSERT OR REPLACE INTO _memtomem_meta(key, value) VALUES (?, ?)",
+                (key, value),
             )
-            dim_mismatch = (stored_dim, dimension)
-        dimension = stored_dim
-    elif vec_exists:
-        # Legacy DB: vec table exists but no meta row yet.
-        existing_vec_sql = db.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_vec'"
-        ).fetchone()
-        m = re.search(r"float\[(\d+)\]", (existing_vec_sql[0] or "") if existing_vec_sql else "")
-        if m:
-            legacy_dim = int(m.group(1))
-            if legacy_dim != dimension:
+
+        if stored_dim is not None:
+            # DB already has a recorded dimension — honour it to preserve data
+            if stored_dim != dimension:
                 logger.warning(
-                    "Legacy DB: chunks_vec dimension %d differs from configured %d — "
-                    "using stored dimension to preserve indexed data.",
-                    legacy_dim,
+                    "Stored embedding dimension %d differs from configured %d — "
+                    "using stored dimension to preserve indexed data. "
+                    "Run 'mm embedding-reset' (CLI) or mem_embedding_reset (MCP) to change.",
+                    stored_dim,
                     dimension,
                 )
-            dimension = legacy_dim
-            meta.store_dimension(legacy_dim)
-    else:
-        # Fresh DB — store the configured dimension
-        meta.store_dimension(dimension)
-
-    # ---- embedding provider/model validation ----------------------------
-    stored_provider = meta.get_meta("embedding_provider")
-    stored_model = meta.get_meta("embedding_model")
-
-    model_mismatch = model_mismatch_for_stamp(
-        stored_provider, stored_model, embedding_provider, embedding_model
-    )
-    if model_mismatch is not None:
-        logger.warning(
-            "Stored embedding model %s/%s is incomplete or differs from configured %s/%s. "
-            "Search quality may be degraded. "
-            "Run 'mm embedding-reset' (CLI) or mem_embedding_reset (MCP) to resolve.",
-            scrub_text(model_mismatch[0] or "unknown"),
-            scrub_text(
-                model_mismatch[1] or ("" if model_mismatch[0].lower() == "none" else "unknown")
-            ),
-            scrub_text(embedding_provider),
-            scrub_text(embedding_model),
-        )
-    elif stored_provider is None and stored_model is None:
-        # Neither row exists: retain new/legacy DB initialization.
-        if embedding_provider:
-            meta.set_meta("embedding_provider", embedding_provider)
-        if embedding_model:
-            meta.set_meta("embedding_model", embedding_model)
-
-    # ---- embedding policy validation -----------------------------------
-    # Pre-policy ONNX databases contain vectors generated at the model's
-    # native limit. Record that legacy policy as cap=0 instead of silently
-    # claiming the newly configured safety cap. Fresh DBs and non-ONNX
-    # legacy DBs can safely adopt the current policy metadata.
-    #
-    # The row is the only record of the policy the stored vectors were built
-    # with, so it is written only by an opener that matches their recorded
-    # identity (#2619). A populated store whose identity rows name another
-    # provider, or are only half there, keeps the row missing until a matching
-    # opener or ``embedding-reset --mode apply-current`` writes it. Rows a
-    # mismatched opener already wrote cannot be told from genuine ones and are
-    # left alone.
-    if embedding_policy_fingerprint:
-        stored_policy = meta.get_meta("embedding_policy_fingerprint")
-        recorded_provider = meta.get_meta("embedding_provider")
-        recorded_model = meta.get_meta("embedding_model")
-        identity_recorded = recorded_provider is not None or recorded_model is not None
-        opener_mismatch = identity_recorded and (
-            not embedding_identity_complete(recorded_provider, recorded_model)
-            or (recorded_provider or "").strip().lower()
-            != (embedding_provider or "").strip().lower()
-        )
-        if stored_policy is None and not (vec_exists and opener_mismatch):
-            if vec_exists and (embedding_provider or "").lower() == "onnx":
-                meta.set_meta("embedding_policy_fingerprint", "onnx:v1:max_sequence_tokens=0")
-                meta.set_meta("embedding_max_sequence_tokens", "0")
-            else:
-                meta.set_meta("embedding_policy_fingerprint", embedding_policy_fingerprint)
-                if embedding_max_sequence_tokens is not None:
-                    meta.set_meta(
-                        "embedding_max_sequence_tokens", str(embedding_max_sequence_tokens)
+                dim_mismatch = (stored_dim, dimension)
+            dimension = stored_dim
+        elif vec_exists:
+            # Legacy DB: vec table exists but no meta row yet.
+            existing_vec_sql = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_vec'"
+            ).fetchone()
+            m = re.search(
+                r"float\[(\d+)\]", (existing_vec_sql[0] or "") if existing_vec_sql else ""
+            )
+            if m:
+                legacy_dim = int(m.group(1))
+                if legacy_dim != dimension:
+                    logger.warning(
+                        "Legacy DB: chunks_vec dimension %d differs from configured %d — "
+                        "using stored dimension to preserve indexed data.",
+                        legacy_dim,
+                        dimension,
                     )
+                dimension = legacy_dim
+                _write_stamp_meta("embedding_dimension", str(legacy_dim))
+        else:
+            # Fresh DB — store the configured dimension
+            _write_stamp_meta("embedding_dimension", str(dimension))
+
+        # ---- embedding provider/model validation ----------------------------
+        stored_provider = meta.get_meta("embedding_provider")
+        stored_model = meta.get_meta("embedding_model")
+
+        model_mismatch = model_mismatch_for_stamp(
+            stored_provider, stored_model, embedding_provider, embedding_model
+        )
+        if model_mismatch is not None:
+            logger.warning(
+                "Stored embedding model %s/%s is incomplete or differs from configured %s/%s. "
+                "Search quality may be degraded. "
+                "Run 'mm embedding-reset' (CLI) or mem_embedding_reset (MCP) to resolve.",
+                scrub_text(model_mismatch[0] or "unknown"),
+                scrub_text(
+                    model_mismatch[1] or ("" if model_mismatch[0].lower() == "none" else "unknown")
+                ),
+                scrub_text(embedding_provider),
+                scrub_text(embedding_model),
+            )
+        elif stored_provider is None and stored_model is None:
+            # Neither row exists: retain new/legacy DB initialization.
+            if embedding_provider:
+                _write_stamp_meta("embedding_provider", embedding_provider)
+            if embedding_model:
+                _write_stamp_meta("embedding_model", embedding_model)
+
+        # ---- embedding policy validation -----------------------------------
+        # Pre-policy ONNX databases contain vectors generated at the model's
+        # native limit. Record that legacy policy as cap=0 instead of silently
+        # claiming the newly configured safety cap. Fresh DBs and non-ONNX
+        # legacy DBs can safely adopt the current policy metadata.
+        #
+        # The row is the only record of the policy the stored vectors were built
+        # with, so it is written only by an opener that matches their recorded
+        # identity (#2619). A populated store whose identity rows name another
+        # provider, or are only half there, keeps the row missing until a matching
+        # opener or ``embedding-reset --mode apply-current`` writes it. Rows a
+        # mismatched opener already wrote cannot be told from genuine ones and are
+        # left alone.
+        if embedding_policy_fingerprint:
+            stored_policy = meta.get_meta("embedding_policy_fingerprint")
+            recorded_provider = meta.get_meta("embedding_provider")
+            recorded_model = meta.get_meta("embedding_model")
+            identity_recorded = recorded_provider is not None or recorded_model is not None
+            opener_mismatch = identity_recorded and (
+                not embedding_identity_complete(recorded_provider, recorded_model)
+                or (recorded_provider or "").strip().lower()
+                != (embedding_provider or "").strip().lower()
+            )
+            if stored_policy is None and not (vec_exists and opener_mismatch):
+                if vec_exists and (embedding_provider or "").lower() == "onnx":
+                    _write_stamp_meta(
+                        "embedding_policy_fingerprint", "onnx:v1:max_sequence_tokens=0"
+                    )
+                    _write_stamp_meta("embedding_max_sequence_tokens", "0")
+                else:
+                    _write_stamp_meta("embedding_policy_fingerprint", embedding_policy_fingerprint)
+                    if embedding_max_sequence_tokens is not None:
+                        _write_stamp_meta(
+                            "embedding_max_sequence_tokens", str(embedding_max_sequence_tokens)
+                        )
+
+        if dimension > 0:
+            db.execute(f"""
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec
+                USING vec0(embedding float[{dimension}])
+            """)
+
+        has_vec_table = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_vec'"
+            ).fetchone()
+            is not None
+        )
+        if stamp_out is not None:
+            stamp_out.clear()
+            stamp_out.update(
+                db.execute(
+                    "SELECT key, value FROM _memtomem_meta WHERE key IN (?,?,?,?,?)",
+                    (
+                        "embedding_dimension",
+                        "embedding_provider",
+                        "embedding_model",
+                        "embedding_policy_fingerprint",
+                        "embedding_max_sequence_tokens",
+                    ),
+                ).fetchall()
+            )
+        if owns_stamp_txn:
+            db.commit()
+    except BaseException:
+        if owns_stamp_txn and db.in_transaction:
+            db.rollback()
+        raise
 
     # ---- dim=0 / real-provider mismatch -- fail fast at startup ---------
     # Catches the legacy NoopEmbedder → real-provider switch: stored
@@ -570,6 +623,8 @@ def create_tables(
     # embedder is configured to produce real vectors. Without this gate,
     # startup succeeds and every subsequent ``upsert_chunks`` crashes with
     # ``no such table: chunks_vec``. See issue #298.
+    # Checked after committing the initial stamp so a fresh dim=0 store
+    # retains its stamped metadata when startup refuses it (#4466 / #2416).
     if dimension == 0 and (embedding_provider or "").lower() not in ("", "none"):
         config_fix = identity_config_fix(embedding_provider, embedding_model)
         if strict_dim_check:
@@ -596,24 +651,12 @@ def create_tables(
             else "Run 'mm embedding-reset --mode apply-current' to fix.",
         )
 
-    if dimension > 0:
-        db.execute(f"""
-            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec
-            USING vec0(embedding float[{dimension}])
-        """)
-
     # Idempotent migration (#691): collapse duplicate-hash rows and add a
     # UNIQUE constraint so multi-process indexing (mm web watcher + mm CLI /
     # MCP) cannot insert ghost rows that share
     # ``(namespace, source_file, content_hash, start_line)``. The cleanup
     # only runs once — its presence/absence is gated by
     # ``idx_chunks_unique_content`` so subsequent startups are a no-op.
-    has_vec_table = (
-        db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_vec'"
-        ).fetchone()
-        is not None
-    )
     _migrate_chunks_uniqueness(db, has_vec_table=has_vec_table)
 
     db.execute("""
@@ -2063,7 +2106,9 @@ def _migrate_chunks_uniqueness(db: sqlite3.Connection, *, has_vec_table: bool) -
     ):
         return
 
-    db.execute("BEGIN IMMEDIATE")
+    owns_txn = not db.in_transaction
+    if owns_txn:
+        db.execute("BEGIN IMMEDIATE")
     try:
         # Re-check inside the transaction in case another startup beat us
         # to the index between our fast-path check and the lock acquisition.
@@ -2074,7 +2119,8 @@ def _migrate_chunks_uniqueness(db: sqlite3.Connection, *, has_vec_table: bool) -
             ).fetchone()
             is not None
         ):
-            db.execute("COMMIT")
+            if owns_txn:
+                db.execute("COMMIT")
             return
 
         # Collect rowids of duplicate losers in one pass. ``ROW_NUMBER()``
@@ -2130,9 +2176,11 @@ def _migrate_chunks_uniqueness(db: sqlite3.Connection, *, has_vec_table: bool) -
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_unique_content "
             "ON chunks(namespace, source_file, content_hash, start_line)"
         )
-        db.execute("COMMIT")
+        if owns_txn:
+            db.execute("COMMIT")
     except Exception:
-        db.execute("ROLLBACK")
+        if owns_txn:
+            db.execute("ROLLBACK")
         raise
 
 
