@@ -219,7 +219,10 @@ async def remove_duplicate_from_file(
         )
     except RetryableError as exc:
         raise HTTPException(
-            status_code=503, detail="Removal is temporarily unavailable. Please try again."
+            status_code=503,
+            # After a rollback the restored section can have a new ID.
+            detail="Removal is temporarily unavailable. Please try again. "
+            "If the chunk is no longer found, scan for duplicates again.",
         ) from exc
     if isinstance(result, ChunkDeletion):
         return DeleteResponse(deleted=1, warning="\n".join(result.notices) or None)

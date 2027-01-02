@@ -647,17 +647,11 @@ _WRITER_BUSY_ROLLED_BACK = (
 )
 
 
-async def _rows_on_writer(app: AppContext, chunk: Chunk, busy: str) -> list[Chunk]:
-    """Every row of ``chunk``'s source, read on the writer; ``busy`` words a held writer."""
-    try:
-        async with app.storage.transaction(wait=WRITER_WAIT_S):
-            return await app.storage.list_chunks_by_source(
-                chunk.metadata.source_file, limit=None, as_stored=True
-            )
-    except StorageError as exc:
-        if not is_writer_busy(exc):
-            raise
-        raise RetryableError(busy) from exc
+async def _source_rows(app: AppContext, chunk: Chunk) -> list[Chunk]:
+    """Every row of ``chunk``'s source; inside ``transaction()`` this reads the writer."""
+    return await app.storage.list_chunks_by_source(
+        chunk.metadata.source_file, limit=None, as_stored=True
+    )
 
 
 def _equal_rows(rows: list[Chunk], chunk: Chunk) -> int:
@@ -1021,10 +1015,8 @@ async def _mutate_file_and_reindex(
             raise AssertionError("explain_read_only_span returned")
         copies_before = 0
         if verify_removed is not None:
-            copies_before = _equal_rows(
-                await _rows_on_writer(app, verify_removed, _WRITER_BUSY_NOTHING_CHANGED),
-                verify_removed,
-            )
+            async with _gated_delete_transaction(app):
+                copies_before = _equal_rows(await _source_rows(app, verify_removed), verify_removed)
         mutation_completed = False
         cancelled = None
         if replacement is not None:
@@ -1088,7 +1080,8 @@ async def _mutate_file_and_reindex(
             # index_file may report errors or do no work without raising.
             # Verify under the same locks while the pre-image is still available.
             if verify_removed is not None and not stats.scope_held and not stats.relinked_files:
-                rows = await _rows_on_writer(app, verify_removed, _WRITER_BUSY_ROLLED_BACK)
+                async with app.storage.transaction(wait=WRITER_WAIT_S):
+                    rows = await _source_rows(app, verify_removed)
                 if (
                     any(row.id == verify_removed.id for row in rows)
                     and _equal_rows(rows, verify_removed) >= copies_before
@@ -1198,6 +1191,13 @@ async def _mutate_file_and_reindex(
                     "Reindex the source before retrying.",
                     "index_unconfirmed",
                 )
+            if (
+                verify_removed is not None
+                and outcome is RestoreOutcome.restored
+                and is_writer_busy(exc)
+            ):
+                # The index pass or the check after it met a held writer.
+                raise RetryableError(_WRITER_BUSY_ROLLED_BACK) from exc
             if outcome is RestoreOutcome.restored and isinstance(exc, RetryableError):
                 # Rolled back cleanly, and the cause was transient — re-raise so
                 # ``tool_handler`` labels it ``Error (retryable):``. Flattening it

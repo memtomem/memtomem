@@ -47,9 +47,6 @@ _ALLOWED: dict[tuple[str, str, str], int] = {
     # Post-delete cleanup: checks that the index row is gone and deletes it if
     # not. A held row must be found here, or it would survive the delete.
     ("web/routes/chunks.py", "delete_chunk.ensure_index_row_absent", "get_chunk"): 2,
-    # Checked duplicate removal uses only row existence to decide whether to
-    # roll back. Screening a newly withheld row would mistake it for a deletion.
-    ("server/tools/memory_crud.py", "_mutate_file_and_reindex", "get_chunk"): 1,
 }
 
 

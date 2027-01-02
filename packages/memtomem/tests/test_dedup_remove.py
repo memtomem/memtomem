@@ -970,46 +970,54 @@ async def test_equal_sections_still_roll_back_when_nothing_was_indexed(twin_sect
 
 
 @pytest.mark.parametrize("surface", ["web", "mcp"])
-@pytest.mark.parametrize("when", ["before_write", "after_index"])
-async def test_busy_writer_at_the_removal_check_is_retryable(pair, monkeypatch, surface, when):
+@pytest.mark.parametrize("when", ["before_write", "in_index", "after_index"])
+async def test_busy_writer_during_a_checked_removal_is_retryable(pair, monkeypatch, surface, when):
     from memtomem.errors import TransactionOwnedError
     from memtomem.server.tools import memory_crud
 
     comp, a, b, removed, kept = pair
     before = _snapshot(comp, a, b)
-    rows_on_writer = memory_crud._rows_on_writer
-    calls = 0
+    index, source_rows = comp.index_engine.index_file, memory_crud._source_rows
+    reads = refused = 0
 
-    async def busy(app, chunk, message):
-        nonlocal calls
-        calls += 1
-        if calls != (1 if when == "before_write" else 2):
-            return await rows_on_writer(app, chunk, message)
-        # Only this read meets the held writer; the rollback pass finds it free.
+    def owned(*args, **kwargs):
+        nonlocal refused
+        refused += 1
+        raise TransactionOwnedError("busy")
+
+    async def rows(app, chunk):
+        nonlocal reads
+        reads += 1
+        if when == ("before_write" if reads == 1 else "after_index"):
+            owned()
+        return await source_rows(app, chunk)
+
+    async def index_file(*args, **kwargs):
+        if when != "in_index" or not kwargs.get("written_source"):
+            return await index(*args, **kwargs)
+        # Only this pass meets the held writer; the rollback pass finds it free.
         with monkeypatch.context() as patch:
-
-            def owned(*args, **kwargs):
-                raise TransactionOwnedError("busy")
-
             patch.setattr(comp.storage, "transaction", owned)
-            return await rows_on_writer(app, chunk, message)
+            return await index(*args, **kwargs)
 
-    monkeypatch.setattr(memory_crud, "_rows_on_writer", busy)
+    monkeypatch.setattr(memory_crud, "_source_rows", rows)
+    monkeypatch.setattr(comp.index_engine, "index_file", index_file)
     if surface == "web":
         response = await _web_remove(comp, removed.id, kept.id)
         assert response.status_code == 503, response.text
+        assert "scan for duplicates again" in response.json()["detail"]
     else:
         result = await _remove(comp, removed.id, kept.id)
         assert result.startswith("Error (retryable): "), result
         expected = "nothing was changed" if when == "before_write" else "rolled back"
         assert expected in result, result
-    assert calls == (1 if when == "before_write" else 2)
-    if when == "before_write":
-        assert _snapshot(comp, a, b) == before
-    else:
+    assert refused == 1
+    if when == "after_index":
         # The rollback's index pass stores the restored section under a new ID.
         assert _snapshot(comp, a, b)[0] == before[0]
         assert (await _alarm_chunk(comp, a)).content_hash == removed.content_hash
+    else:
+        assert _snapshot(comp, a, b) == before
 
 
 async def test_web_removal_warns_when_index_reports_errors_after_deleting_row(pair, monkeypatch):
