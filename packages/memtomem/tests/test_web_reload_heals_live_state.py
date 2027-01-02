@@ -6,7 +6,8 @@ returns rerankers that count their calls, loads and closes, and it records
 whether a reranker was in use at the moment it was called.
 
 The last part covers what ``GET /api/config``, the inference endpoint list and
-the model readiness report about the reranker in use.
+the model readiness report about the reranker in use, and the last two also about
+the embedder and the LLM client, which a reload does not replace (#4646).
 
 ``GET /api/config`` catches what a reload raises, so a test that needs to know
 how a reload ended awaits ``reload_if_stale`` itself.
@@ -248,12 +249,13 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Server:
 
 
 @asynccontextmanager
-async def _serving(server: _Server):
+async def _serving(server: _Server, *, index: bool = True):
     app = web_app.create_app(lifespan=None, mode="dev")
     app.state.csrf_enforce = False
     async with web_app._lifespan(app):
         server.factory.pipeline = app.state.search_pipeline
-        await app.state.index_engine.index_path(server.notes)
+        if index:
+            await app.state.index_engine.index_path(server.notes)
         try:
             yield app
         finally:
@@ -1200,3 +1202,144 @@ async def test_readiness_skips_a_configured_reranker_that_is_not_in_use(server: 
         assert (candidate.loads, candidate.closes) == (1, 1)
         assert app.state.search_pipeline.live_rerank_config is None
         assert await _readiness(app) == ("skipped", "fastembed", "local-1")
+
+
+# -- the embedder and the LLM client, which stay until a restart (#4646) ------
+
+NO_EMBEDDER = {"provider": "none", "model": "", "dimension": 0}
+EMBEDDER_A = {
+    "provider": "openai",
+    "model": "m-a",
+    "dimension": 8,
+    "base_url": "https://emb-a.example",
+}
+EMBEDDER_B = {**EMBEDDER_A, "base_url": "https://emb-b.example"}
+LOCAL_EMBEDDER = {"provider": "ollama", "model": "m-l", "dimension": 8}
+LLM_A = {"enabled": True, "provider": "openai", "base_url": "https://llm-a.example"}
+LLM_B = {**LLM_A, "base_url": "https://llm-b.example"}
+LOCAL_LLM = {"enabled": True, "provider": "ollama", "base_url": "http://localhost:11434"}
+MINILM = {"provider": "onnx", "model": "all-MiniLM-L6-v2", "dimension": 384}
+BGE = {"provider": "onnx", "model": "bge-small-en-v1.5", "dimension": 384}
+
+AT_EMBEDDER_A = ("embedding", "openai", "emb-a.example", True)
+AT_LLM_A = ("llm", "openai", "llm-a.example", True)
+
+
+@pytest.fixture
+def no_requests(monkeypatch: pytest.MonkeyPatch):
+    """Fail a test whose real clients send something."""
+    sent: list[str] = []
+
+    async def refuse(_self, request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        raise httpx.ConnectError("no network in this test")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", refuse)
+    yield
+    assert sent == []
+
+
+async def _edit(app, server: _Server, **sections: object) -> None:
+    """Edit the file and reload it, and check that the new config was installed."""
+    before = app.state.config
+    clients = app.state.embedder, app.state.llm
+    server.write(**sections)
+    await _get_config(app)
+    assert app.state.config is not before
+    for name, section in sections.items():
+        installed = getattr(app.state.config, name)
+        assert {key: getattr(installed, key) for key in section} == section
+    assert (app.state.embedder, app.state.llm) == clients
+
+
+async def _hosts(app) -> list[tuple[str, str, str, bool]]:
+    data = await _get(app, "/api/inference-endpoints")
+    return [(e["component"], e["provider"], e["host"], e["remote"]) for e in data["endpoints"]]
+
+
+@pytest.mark.parametrize(
+    ("started", "edited", "listed"),
+    [
+        ({"embedding": EMBEDDER_A}, {"embedding": NO_EMBEDDER}, [AT_EMBEDDER_A]),
+        ({"embedding": EMBEDDER_A}, {"embedding": EMBEDDER_B}, [AT_EMBEDDER_A]),
+        ({"embedding": EMBEDDER_A}, {"embedding": LOCAL_EMBEDDER}, [AT_EMBEDDER_A]),
+        ({"llm": LLM_A}, {"llm": {**LLM_A, **OFF}}, [AT_LLM_A]),
+        ({"llm": LLM_A}, {"llm": LLM_B}, [AT_LLM_A]),
+        ({"llm": LLM_A}, {"llm": LOCAL_LLM}, [AT_LLM_A]),
+        (
+            {"embedding": EMBEDDER_A, "llm": LLM_A},
+            {"embedding": NO_EMBEDDER, "llm": {**LLM_A, **OFF}},
+            [AT_EMBEDDER_A, AT_LLM_A],
+        ),
+        # Nothing remote in use: the list keeps what the config asks for.
+        ({"embedding": NO_EMBEDDER}, {"embedding": EMBEDDER_A}, [AT_EMBEDDER_A]),
+        ({"embedding": LOCAL_EMBEDDER}, {"embedding": EMBEDDER_A}, [AT_EMBEDDER_A]),
+        ({"llm": {**LLM_A, **OFF}}, {"llm": LLM_A}, [AT_LLM_A]),
+        ({"llm": LOCAL_LLM}, {"llm": LLM_A}, [AT_LLM_A]),
+        # In use and configured: one entry each.
+        (
+            {"embedding": EMBEDDER_A, "llm": LLM_A},
+            {"embedding": EMBEDDER_A, "llm": LLM_A},
+            [AT_EMBEDDER_A, AT_LLM_A],
+        ),
+    ],
+    ids=[
+        "embedder-off",
+        "embedder-moved",
+        "embedder-to-local",
+        "llm-off",
+        "llm-moved",
+        "llm-to-local",
+        "both-off",
+        "embedder-on",
+        "embedder-from-local",
+        "llm-on",
+        "llm-from-local",
+        "unchanged",
+    ],
+)
+async def test_the_endpoint_list_has_a_remote_client_in_use_or_configured(
+    server: _Server,
+    no_requests: None,
+    started: dict[str, object],
+    edited: dict[str, object],
+    listed: list[tuple[str, str, str, bool]],
+) -> None:
+    server.write(**started)
+    async with _serving(server, index=False) as app:
+        await _edit(app, server, **edited)
+        assert await _hosts(app) == listed
+
+
+@pytest.mark.parametrize(
+    ("started", "edited"),
+    [(MINILM, BGE), (MINILM, NO_EMBEDDER), ({**MINILM, "provider": "ONNX"}, MINILM)],
+    ids=["other-model", "off", "other-case"],
+)
+async def test_readiness_names_the_embedding_model_in_use(
+    server: _Server,
+    no_requests: None,
+    monkeypatch: pytest.MonkeyPatch,
+    started: dict[str, object],
+    edited: dict[str, object],
+) -> None:
+    server.write(embedding=started)
+    async with _serving(server, index=False) as app:
+        with monkeypatch.context() as loaded:
+            loaded.setattr(app.state.embedder, "_model", object())
+            await _edit(app, server, embedding=edited)
+            component = (await _get(app, "/api/system/model-readiness"))["embedder"]
+    got = component["state"], component["provider"], component["model"]
+    assert got == ("ready", "onnx", "all-MiniLM-L6-v2")
+
+
+async def test_readiness_names_no_model_for_keyword_search(server: _Server) -> None:
+    server.write(embedding={**NO_EMBEDDER, "model": "left-over"})
+    async with _serving(server, index=False) as app:
+        assert app.state.live_embedding_config.model == "left-over"
+        component = (await _get(app, "/api/system/model-readiness"))["embedder"]
+    assert (component["state"], component["provider"], component["model"]) == (
+        "skipped",
+        "none",
+        None,
+    )

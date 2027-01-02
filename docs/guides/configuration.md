@@ -546,7 +546,9 @@ To see which endpoints your configuration sends text to, run `mm status` (or
 call `mem_status`): its "Remote inference endpoints" block lists each configured
 embedding, LLM, and reranker endpoint that is not on a loopback address. The
 server also logs a warning the first time it connects to one, and `mm init`
-lists them after writing the config. That list covers these inference
+lists them after writing the config. Home in `mm web` lists them too. `mm web` keeps the
+embedder and the LLM client it started with until you restart it, so after you change or turn
+off one of them in the config, Home still lists the remote endpoint in use. That list covers these inference
 endpoints only, not Langfuse, webhooks, or what the MCP client does with the
 results it receives.
 

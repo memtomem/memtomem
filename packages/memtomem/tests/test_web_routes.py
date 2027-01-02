@@ -27,7 +27,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from memtomem.config import IndexingConfig, SearchConfig, TargetScope
+from memtomem.config import EmbeddingConfig, IndexingConfig, SearchConfig, TargetScope
 from memtomem.context.projects import KnownProjectsStore
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats, SearchResult
 from memtomem.search.pipeline import RetrievalStats
@@ -381,6 +381,8 @@ def app(_isolated_config_paths: Path):
     # configured / no regen job running. Tests that exercise the
     # bulk-regenerate flow override ``app.state.llm`` directly.
     application.state.llm = None
+    application.state.live_llm_config = None
+    application.state.live_embedding_config = EmbeddingConfig()
     application.state.summary_regen = None
     cfg = FakeConfig()
     # ``cfg.indexing`` is built fresh per ``FakeConfig()`` (see its ``__init__``),

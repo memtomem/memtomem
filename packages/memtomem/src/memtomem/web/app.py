@@ -643,6 +643,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         live_embedding = copy.copy(comp.config.embedding)
         live_embedding.provider = built_provider
         live_embedding_identity = EmbeddingIdentity.from_config(live_embedding)
+        # Likewise for the LLM client: a reload replaces the config, not the
+        # client (#4646).
+        live_llm = None if comp.llm is None else copy.copy(comp.config.llm)
 
         # Ensure memory_dirs exist
         for d in comp.config.indexing.memory_dirs:
@@ -697,6 +700,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.storage = comp.storage
         app.state.embedder = comp.embedder
         app.state.live_embedding_identity = live_embedding_identity
+        app.state.live_embedding_config = live_embedding
+        app.state.live_llm_config = live_llm
         app.state.search_pipeline = comp.search_pipeline
         app.state.index_engine = comp.index_engine
         app.state.dedup_scanner = DedupScanner(comp.storage)
@@ -812,6 +817,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "storage",
                 "embedder",
                 "live_embedding_identity",
+                "live_embedding_config",
+                "live_llm_config",
                 "search_pipeline",
                 "index_engine",
                 "dedup_scanner",
