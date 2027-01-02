@@ -66,9 +66,10 @@ async def mem_ns_delete(
     async with untracked_write(app) as provenance_session_id:
         deleted = await app.storage.delete_by_namespace(namespace)
         if deleted:
+            # Before the flag's await: a search during it, or a cancellation
+            # out of it, must not leave the deleted rows in the cache.
+            app.search_pipeline.invalidate_cache()
             await flag_untracked_write(app, provenance_session_id)
-    if deleted:
-        app.search_pipeline.invalidate_cache()
     return f"Deleted {deleted} chunks from namespace '{namespace}'"
 
 
@@ -233,14 +234,15 @@ async def mem_ns_rename(
                     reason_code=exc.reason_code,
                 ) from exc
             raise
+        if result.chunks_moved or result.duplicates_dropped:
+            # Before the flag's await, as in mem_ns_delete.
+            app.search_pipeline.invalidate_cache()
         if result.duplicates_dropped:
             await flag_untracked_write(app, provenance_session_id)
     if not (result.chunks_moved or result.metadata_renamed or result.merged):
         # Nothing to move: a namespace is its chunks and its metadata row, and
         # this one had neither. Saying "Renamed" would be a lie.
         return f"Namespace '{old}' not found — nothing renamed."
-    if result.chunks_moved or result.duplicates_dropped:
-        app.search_pipeline.invalidate_cache()
     if result.merged:
         detail = f"merged into existing '{new}'"
         if result.duplicates_dropped:
@@ -343,10 +345,11 @@ async def mem_ns_assign(
                     reason_code=exc.reason_code,
                 ) from exc
             raise
+        if result.chunks_moved or result.duplicates_dropped:
+            # Before the flag's await, as in mem_ns_delete.
+            app.search_pipeline.invalidate_cache()
         if result.duplicates_dropped:
             await flag_untracked_write(app, provenance_session_id)
-    if result.chunks_moved or result.duplicates_dropped:
-        app.search_pipeline.invalidate_cache()
     filters = []
     if source_filter:
         filters.append(f"source={source_filter!r}")

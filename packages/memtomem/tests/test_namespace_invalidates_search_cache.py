@@ -9,6 +9,8 @@ already deleted from the index.
 
 from __future__ import annotations
 
+import asyncio
+
 from httpx import ASGITransport, AsyncClient
 import pytest
 
@@ -17,6 +19,7 @@ from memtomem.server.context import AppContext
 from memtomem.server.tools.meta import mem_do
 from memtomem.server.tools.namespace import mem_ns_assign, mem_ns_delete, mem_ns_rename
 from memtomem.server.tools.search import mem_search
+from memtomem.server.tools.session import mem_session_start
 from memtomem.web.app import create_app
 from memtomem.web.deps import require_configured
 
@@ -47,6 +50,20 @@ def _web_app(comp):
     app.state.config = comp.config
     app.dependency_overrides[require_configured] = lambda: None
     return app
+
+
+def _web_client(comp) -> AsyncClient:
+    """Client whose searches use the result cache.
+
+    ``GET /api/search`` without the CSRF token runs with ``record=False``, which
+    neither reads nor fills the cache: a stale answer could not show up there.
+    """
+    app = _web_app(comp)
+    return AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Memtomem-CSRF": app.state.csrf_token},
+    )
 
 
 async def _search_ns(pipeline, query: str, namespace: str):
@@ -176,15 +193,65 @@ class TestMcpNamespaceCacheInvalidation:
         assert "Assigned 0 chunks" in out
         assert counter["calls"] == 0
 
+    @pytest.mark.parametrize("cancel", [False, True], ids=["search-during-flag", "cancelled"])
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda ctx: mem_ns_delete(namespace="src-ns", ctx=ctx), id="delete"),
+            pytest.param(
+                lambda ctx: mem_ns_rename(old="src-ns", new="dst-ns", merge=True, ctx=ctx),
+                id="rename-merge",
+            ),
+            pytest.param(
+                lambda ctx: mem_ns_assign(
+                    namespace="dst-ns", old_namespace="src-ns", merge=True, ctx=ctx
+                ),
+                id="assign-merge",
+            ),
+        ],
+    )
+    async def test_cache_is_cleared_before_the_provenance_flag_is_written(
+        self, mcp_env, monkeypatch, call, cancel
+    ):
+        """The rows are gone once the flag's write starts, so the cache must be too."""
+        app, comp, _mem_dir, _counter = mcp_env
+        src = make_chunk(content="cobalt flag order", namespace="src-ns", source="shared.md")
+        dst = make_chunk(content="cobalt flag order", namespace="dst-ns", source="shared.md")
+        dst.content_hash = src.content_hash
+        await comp.storage.upsert_chunks([src, dst])
+        ctx = StubCtx(app)
+        await mem_session_start(ctx=ctx)
+        assert await _search_ns(comp.search_pipeline, "cobalt", "src-ns")
+
+        entered, release = asyncio.Event(), asyncio.Event()
+        real_update = comp.storage.update_session_metadata
+
+        async def held_update(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await real_update(*args, **kwargs)
+
+        monkeypatch.setattr(comp.storage, "update_session_metadata", held_update)
+        task = asyncio.create_task(call(ctx))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            if cancel:
+                task.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert not await _search_ns(comp.search_pipeline, "cobalt", "src-ns")
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
 
 class TestWebNamespaceCacheInvalidation:
     async def test_web_delete_namespace_invalidates_warmed_search_cache(self, mcp_env):
         _app, comp, mem_dir, counter = mcp_env
         await _index_note(comp, mem_dir, "web_del.md", "# WebDel\n\nzephyr web delete\n", "wdel")
 
-        async with AsyncClient(
-            transport=ASGITransport(app=_web_app(comp)), base_url="http://test"
-        ) as client:
+        async with _web_client(comp) as client:
             before = await client.get("/api/search", params={"q": "zephyr", "namespace": "wdel"})
             assert before.status_code == 200
             assert len(before.json()["results"]) == 1
@@ -201,9 +268,7 @@ class TestWebNamespaceCacheInvalidation:
     async def test_web_delete_missing_namespace_does_not_invalidate_cache(self, mcp_env):
         _app, comp, _mem_dir, counter = mcp_env
 
-        async with AsyncClient(
-            transport=ASGITransport(app=_web_app(comp)), base_url="http://test"
-        ) as client:
+        async with _web_client(comp) as client:
             resp = await client.delete("/api/namespaces/missing")
             assert resp.status_code == 200
             assert resp.json()["deleted"] == 0
@@ -213,9 +278,7 @@ class TestWebNamespaceCacheInvalidation:
         _app, comp, mem_dir, counter = mcp_env
         await _index_note(comp, mem_dir, "web_ren.md", "# WebRen\n\nberyl web rename\n", "wsrc")
 
-        async with AsyncClient(
-            transport=ASGITransport(app=_web_app(comp)), base_url="http://test"
-        ) as client:
+        async with _web_client(comp) as client:
             before_old = await client.get("/api/search", params={"q": "beryl", "namespace": "wsrc"})
             before_new = await client.get("/api/search", params={"q": "beryl", "namespace": "wdst"})
             assert len(before_old.json()["results"]) == 1
@@ -237,9 +300,7 @@ class TestWebNamespaceCacheInvalidation:
         dst.content_hash = src.content_hash
         await comp.storage.upsert_chunks([src, dst])
 
-        async with AsyncClient(
-            transport=ASGITransport(app=_web_app(comp)), base_url="http://test"
-        ) as client:
+        async with _web_client(comp) as client:
             before = await client.get("/api/search", params={"q": "saffron", "namespace": "wsrc"})
             assert len(before.json()["results"]) == 1
 
