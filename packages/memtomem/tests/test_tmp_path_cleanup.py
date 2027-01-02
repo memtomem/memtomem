@@ -65,7 +65,7 @@ def test_patches_os(tmp_path, monkeypatch):
 def test_fails(tmp_path):
     assert False
 
-def test_setup_error(breaks_at_setup):
+def test_setup_error(tmp_path, breaks_at_setup):
     pass
 
 def test_teardown_error(breaks_at_teardown):
