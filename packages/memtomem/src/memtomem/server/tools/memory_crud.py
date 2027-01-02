@@ -640,6 +640,28 @@ async def _locked_chunk(
 
 
 _WRITER_BUSY_NOTHING_CHANGED = "the store's writer is busy; nothing was changed. Retry."
+# The rollback's index pass can store the restored lines under a new ID.
+_WRITER_BUSY_ROLLED_BACK = (
+    "the store's writer is busy; the removal was rolled back. "
+    "Find the duplicate again, since its ID may have changed, then retry."
+)
+
+
+async def _rows_on_writer(app: AppContext, chunk: Chunk, busy: str) -> list[Chunk]:
+    """Every row of ``chunk``'s source, read on the writer; ``busy`` words a held writer."""
+    try:
+        async with app.storage.transaction(wait=WRITER_WAIT_S):
+            return await app.storage.list_chunks_by_source(
+                chunk.metadata.source_file, limit=None, as_stored=True
+            )
+    except StorageError as exc:
+        if not is_writer_busy(exc):
+            raise
+        raise RetryableError(busy) from exc
+
+
+def _equal_rows(rows: list[Chunk], chunk: Chunk) -> int:
+    return sum(row.content_hash == chunk.content_hash for row in rows)
 
 
 @asynccontextmanager
@@ -852,7 +874,7 @@ async def _mutate_file_and_reindex(
     force_unsafe: bool = False,
     stored: ChunkMetadata | None = None,
     postcheck: _Postcheck | None = None,
-    verify_removed_id: UUID | None = None,
+    verify_removed: Chunk | None = None,
     replacement: EntryReplacement | None = None,
 ) -> tuple[IndexingStats | None, ChunkFailure | None]:
     """Backup-read → ``mutate`` → incremental re-index, rolling back on failure.
@@ -912,9 +934,12 @@ async def _mutate_file_and_reindex(
     answers and nothing is rolled back for it. ``postcheck`` is not for it:
     ``mem_dedup_remove`` refuses such a file.
 
-    For checked duplicate removal, ``verify_removed_id`` names the row that
-    must disappear before the rewrite commits. A deliberate hold keeps rows
-    and has its own notice.
+    For checked duplicate removal, ``verify_removed`` is the row that must
+    disappear before the rewrite commits. Its ID alone cannot tell: the indexer
+    matches equal chunks by content, so an equal section left in the file can
+    take the ID over. The removal failed only if the ID is still there and the
+    source holds as many rows with that content as before. A deliberate hold
+    keeps rows and has its own notice.
 
     Returns ``(stats, None)`` on success or ``(None, error_message)`` after
     a refusal or a rollback; ``op`` ("edit"/"delete") only shapes the messages.
@@ -994,6 +1019,12 @@ async def _mutate_file_and_reindex(
             except StoredReadOnlyError:
                 return None, ChunkFailure(f"Error: {SOURCE_READ_ONLY_DETAIL}")
             raise AssertionError("explain_read_only_span returned")
+        copies_before = 0
+        if verify_removed is not None:
+            copies_before = _equal_rows(
+                await _rows_on_writer(app, verify_removed, _WRITER_BUSY_NOTHING_CHANGED),
+                verify_removed,
+            )
         mutation_completed = False
         cancelled = None
         if replacement is not None:
@@ -1056,13 +1087,13 @@ async def _mutate_file_and_reindex(
             )
             # index_file may report errors or do no work without raising.
             # Verify under the same locks while the pre-image is still available.
-            if (
-                verify_removed_id is not None
-                and not stats.scope_held
-                and not stats.relinked_files
-                and await app.storage.get_chunk(verify_removed_id, read_writer=True) is not None
-            ):
-                raise IndexingError("The duplicate is still in the index after re-indexing.")
+            if verify_removed is not None and not stats.scope_held and not stats.relinked_files:
+                rows = await _rows_on_writer(app, verify_removed, _WRITER_BUSY_ROLLED_BACK)
+                if (
+                    any(row.id == verify_removed.id for row in rows)
+                    and _equal_rows(rows, verify_removed) >= copies_before
+                ):
+                    raise IndexingError("The duplicate is still in the index after re-indexing.")
             app.search_pipeline.invalidate_cache()
             await flag_untracked_write(app, provenance_session_id)
             return stats, None
@@ -1161,11 +1192,7 @@ async def _mutate_file_and_reindex(
                 exc,
                 exc_info=True,
             )
-            if (
-                verify_removed_id is not None
-                and outcome is RestoreOutcome.restored
-                and not reconciled
-            ):
+            if verify_removed is not None and outcome is RestoreOutcome.restored and not reconciled:
                 return None, ChunkFailure(
                     "Error: the source file was restored, but the index may be out of date. "
                     "Reindex the source before retrying.",
@@ -2812,7 +2839,7 @@ async def _delete_chunk(
             op="delete",
             stored=meta,
             postcheck=postcheck,
-            verify_removed_id=uid if precheck is not None else None,
+            verify_removed=chunk if precheck is not None else None,
             replacement=replacement,
         )
         if mutate_err:

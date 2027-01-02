@@ -920,6 +920,98 @@ async def test_web_removal_rolls_back_if_the_row_survives(pair, monkeypatch, fai
     assert _snapshot(comp, a, b) == before
 
 
+@pytest.fixture
+async def twin_sections(bm25_only_components):
+    """``a.md`` holds the section twice, each a chunk of its own; ``b.md`` holds it once."""
+    comp, mem_dir = bm25_only_components
+    comp.config.indexing.min_chunk_tokens = 0
+    a, b = mem_dir / "a.md", mem_dir / "b.md"
+    other = "## Other\n\nDoor is closed.\n"
+    a.write_text(f"## Alarm\n\n{BODY}\n## Alarm\n\n{BODY}\n{other}", encoding="utf-8")
+    b.write_text(f"## Alarm\n\n{BODY}\n{other}", encoding="utf-8")
+    for source in (a, b):
+        await _index(comp, source)
+    rows = await comp.storage.list_chunks_by_source(a)
+    twins = [c for c in rows if c.metadata.heading_hierarchy[-1:] == ("## Alarm",)]
+    assert len(twins) == 2 and twins[0].content_hash == twins[1].content_hash
+    return comp, a, b, twins, await _alarm_chunk(comp, b)
+
+
+@pytest.mark.parametrize("which", [0, 1])
+async def test_one_of_two_equal_sections_can_be_removed(twin_sections, which):
+    """The section left behind may take over the removed row's ID."""
+    comp, a, b, twins, kept = twin_sections
+    kept_bytes = b.read_bytes()
+
+    result = await _remove(comp, twins[which].id, kept.id)
+
+    assert result.startswith(f"Memory deleted from {a}"), result
+    assert a.read_text(encoding="utf-8").count(BODY) == 1
+    assert (await _alarm_chunk(comp, a)).content_hash == kept.content_hash
+    assert b.read_bytes() == kept_bytes
+
+
+async def test_equal_sections_still_roll_back_when_nothing_was_indexed(twin_sections, monkeypatch):
+    from memtomem.models import IndexingStats
+
+    comp, a, b, twins, kept = twin_sections
+    before = _snapshot(comp, a, b)
+    index = comp.index_engine.index_file
+
+    async def no_work(*args, **kwargs):
+        if kwargs.get("written_source"):
+            return IndexingStats(0, 0, 0, 0, 0, 0.0)
+        return await index(*args, **kwargs)
+
+    monkeypatch.setattr(comp.index_engine, "index_file", no_work)
+    result = await _remove(comp, twins[0].id, kept.id)
+    assert result.startswith("Error:") and "still in the index" in result, result
+    assert _snapshot(comp, a, b) == before
+
+
+@pytest.mark.parametrize("surface", ["web", "mcp"])
+@pytest.mark.parametrize("when", ["before_write", "after_index"])
+async def test_busy_writer_at_the_removal_check_is_retryable(pair, monkeypatch, surface, when):
+    from memtomem.errors import TransactionOwnedError
+    from memtomem.server.tools import memory_crud
+
+    comp, a, b, removed, kept = pair
+    before = _snapshot(comp, a, b)
+    rows_on_writer = memory_crud._rows_on_writer
+    calls = 0
+
+    async def busy(app, chunk, message):
+        nonlocal calls
+        calls += 1
+        if calls != (1 if when == "before_write" else 2):
+            return await rows_on_writer(app, chunk, message)
+        # Only this read meets the held writer; the rollback pass finds it free.
+        with monkeypatch.context() as patch:
+
+            def owned(*args, **kwargs):
+                raise TransactionOwnedError("busy")
+
+            patch.setattr(comp.storage, "transaction", owned)
+            return await rows_on_writer(app, chunk, message)
+
+    monkeypatch.setattr(memory_crud, "_rows_on_writer", busy)
+    if surface == "web":
+        response = await _web_remove(comp, removed.id, kept.id)
+        assert response.status_code == 503, response.text
+    else:
+        result = await _remove(comp, removed.id, kept.id)
+        assert result.startswith("Error (retryable): "), result
+        expected = "nothing was changed" if when == "before_write" else "rolled back"
+        assert expected in result, result
+    assert calls == (1 if when == "before_write" else 2)
+    if when == "before_write":
+        assert _snapshot(comp, a, b) == before
+    else:
+        # The rollback's index pass stores the restored section under a new ID.
+        assert _snapshot(comp, a, b)[0] == before[0]
+        assert (await _alarm_chunk(comp, a)).content_hash == removed.content_hash
+
+
 async def test_web_removal_warns_when_index_reports_errors_after_deleting_row(pair, monkeypatch):
     from dataclasses import replace
 
