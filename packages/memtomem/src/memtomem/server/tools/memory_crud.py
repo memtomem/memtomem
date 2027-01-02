@@ -28,6 +28,7 @@ from memtomem.memory_scope import (
     MemoryScopeError,
     entry_file_exists_refusal,
     entry_is_link,
+    namespace_for_append,
 )
 from memtomem.memory_scope import NS_RETARGET_EXHAUSTED_ERROR as _NS_RETARGET_EXHAUSTED
 from memtomem.server import mcp
@@ -1955,6 +1956,9 @@ async def _mem_add_core(
                         )
                         if mix_err is not None:
                             return await refused(mix_err)
+                        index_ns = await namespace_for_append(
+                            index_engine=app.index_engine, target=target, effective_ns=effective_ns
+                        )
                         # The re-index after the append judges the whole file, so a
                         # file whose content may not be indexed is refused here,
                         # before anything durable — and, like the mix refusal, before
@@ -2056,7 +2060,7 @@ async def _mem_add_core(
                         try:
                             stats = await app.index_engine.index_file(
                                 target,
-                                namespace=effective_ns,
+                                namespace=index_ns,
                                 ingress_guarded=True,
                                 force_unsafe=needs_valve,
                                 # Bound to the judged file plus this append: the
@@ -3729,6 +3733,9 @@ async def mem_batch_add(
                         )
                         if mix_err is not None:
                             return await refused(mix_err)
+                        index_ns = await namespace_for_append(
+                            index_engine=app.index_engine, target=target, effective_ns=effective_ns
+                        )
                         # The re-index after the append judges the whole file, so a
                         # file whose content may not be indexed is refused here,
                         # before anything durable — and, like the mix refusal, before
@@ -3800,7 +3807,7 @@ async def mem_batch_add(
                         try:
                             stats = await app.index_engine.index_file(
                                 target,
-                                namespace=effective_ns,
+                                namespace=index_ns,
                                 ingress_guarded=True,
                                 force_unsafe=needs_valve,
                                 # Bound to the judged file plus this append: the
