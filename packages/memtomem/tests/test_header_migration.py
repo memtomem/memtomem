@@ -17,6 +17,7 @@ from memtomem.chunking.markdown import MarkdownChunker
 from memtomem.cli import cli
 from memtomem.config import IndexingConfig
 from memtomem.embedding.noop import NoopEmbedder
+from memtomem.errors import TransactionOwnedError
 from memtomem.indexing.engine import IndexEngine
 from memtomem.tools.header_migration import (
     MIGRATION_IMPACT_NOTE,
@@ -388,6 +389,33 @@ class TestPreviewApplyAndInvariants:
         with pytest.raises(RuntimeError, match="index exploded"):
             await apply_header_migrations(comp.index_engine, surface="cli")
         assert rw_note.read_text(encoding="utf-8") == ro_content
+
+
+async def test_a_busy_writer_is_one_files_error(bm25_only_components) -> None:
+    """The batch goes on, and the error says what the file holds now (#4648)."""
+    comp, mem_dir = bm25_only_components
+    original = f"alpha\n\n> created: {T2}\n\n## Mine\n\nbeta\n"
+    busy, fine = mem_dir / "a.md", mem_dir / "b.md"
+    for note in (busy, fine):
+        note.write_text(original, encoding="utf-8")
+    index, held = comp.index_engine.index_file, True
+
+    async def index_file(path, *args, **kwargs):
+        nonlocal held
+        if Path(path).name == busy.name and held:
+            held = False
+            raise TransactionOwnedError("busy")
+        return await index(path, *args, **kwargs)
+
+    comp.index_engine.index_file = index_file
+
+    report = await apply_header_migrations(comp.index_engine, surface="cli")
+
+    assert [r.path.name for r in report.files] == [fine.name]
+    (error,) = report.errors
+    assert error.path.name == busy.name
+    assert "the change was rolled back" in error.error
+    assert busy.read_text(encoding="utf-8") == original
 
 
 class TestMigrateHeadersCLI:

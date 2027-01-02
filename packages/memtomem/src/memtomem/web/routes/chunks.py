@@ -14,12 +14,13 @@ from memtomem._settlement import drain_thread_write, settle_thread_write
 
 from memtomem.embedding.identity import embedder_identity, embedding_mismatch_config_fix
 from memtomem.embedding.probe import embed_document_probe
-from memtomem.errors import NamespaceResolutionError, StaleQueryEmbeddingError
+from memtomem.errors import NamespaceResolutionError, StaleQueryEmbeddingError, StorageError
 from memtomem.indexing.scope_guard import path_changed_detail, scope_held_notice
 from memtomem.memory_scope import MemoryScopeError
 from memtomem.models import InvalidFilterSyntaxError, NamespaceFilter
 from memtomem.search.visibility import resolve_visible_chunk
 from memtomem.storage.base import WRITER_WAIT_S
+from memtomem.storage.sqlite_errors import is_writer_busy
 from memtomem.storage.sqlite_visibility import source_hidden
 from memtomem.server.tools.search import _resolve_project_context_from_dirs
 from memtomem.services import tag_management as tag_svc
@@ -84,10 +85,12 @@ from memtomem.web.routes._writer_wait import (
 )
 from memtomem.web.routes._errors import (
     DEGRADED_SOURCE_EDIT_DETAIL,
+    EDIT_INDEX_UNCONFIRMED_DETAIL,
     EDIT_ROLLBACK_FAILED_DETAIL,
     EDIT_ROLLBACK_UNVERIFIED_DETAIL,
     EDIT_SOURCE_REMOVED_AFTER_WRITE_DETAIL,
     EDIT_SOURCE_REPLACED_AFTER_WRITE_DETAIL,
+    EDIT_WRITER_BUSY_ROLLED_BACK_DETAIL,
     MEMORY_FILE_LOCKED_DETAIL,
     NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL,
     SOURCE_REMOVED_DURING_WRITE_DETAIL,
@@ -344,7 +347,11 @@ async def edit_chunk(
         raise HTTPException(status_code=409, detail=UNMANAGED_SOURCE_DETAIL)
 
     from memtomem import privacy
-    from memtomem.tools.memory_mutation import locked_source_chunk, mutate_source_and_reindex
+    from memtomem.tools.memory_mutation import (
+        MutationWriterBusyError,
+        locked_source_chunk,
+        mutate_source_and_reindex,
+    )
 
     # #1587: hold the source file's cross-process sidecar (L2) across the whole
     # read → rewrite → reindex → rollback span and re-fetch the chunk fresh under
@@ -697,6 +704,19 @@ async def edit_chunk(
             raise HTTPException(
                 status_code=503, detail=NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL
             ) from exc
+        except MutationWriterBusyError as exc:
+            logger.warning("Chunk edit %s met a busy writer (%s)", chunk_id, exc.outcome)
+            if exc.outcome == "not_written":
+                raise HTTPException(
+                    status_code=503, detail=WRITER_BUSY_NOTHING_CHANGED_DETAIL
+                ) from exc
+            # The rollback's index pass is a write, as in the generic branch below.
+            search_pipeline.invalidate_cache()
+            if exc.outcome == "rolled_back":
+                raise HTTPException(
+                    status_code=503, detail=EDIT_WRITER_BUSY_ROLLED_BACK_DETAIL
+                ) from exc
+            raise HTTPException(status_code=500, detail=EDIT_INDEX_UNCONFIRMED_DETAIL) from exc
         except asyncio.CancelledError:
             search_pipeline.invalidate_cache()
             raise
@@ -838,9 +858,19 @@ async def delete_chunk(
                     # only ``finalize_emptied`` keeps the emptied-source cleanup
                     # the standalone delete runs. The check after it reads the
                     # pool, so it runs once this has committed.
-                    async with storage.transaction(wait=WRITER_WAIT_S):
-                        await storage.delete_chunks([chunk_id], finalize_emptied=True)
+                    try:
+                        async with storage.transaction(wait=WRITER_WAIT_S):
+                            await storage.delete_chunks([chunk_id], finalize_emptied=True)
+                    except StorageError as exc:
+                        # Rolled back, so with the source untouched nothing changed (#4648).
+                        if source_line_removed or not is_writer_busy(exc):
+                            raise
+                        raise HTTPException(
+                            status_code=503, detail=WRITER_BUSY_NOTHING_CHANGED_DETAIL
+                        ) from exc
                     remaining = await storage.get_chunk(chunk_id)
+            except HTTPException:
+                raise
             except Exception as exc:
                 logger.error("Index cleanup failed for deleted chunk %s", chunk_id, exc_info=True)
                 raise HTTPException(status_code=500, detail=failure_detail) from exc
@@ -1070,9 +1100,10 @@ async def delete_chunk(
                 # read: through a relinked key the read, the privacy preflight
                 # and its hold would all act on the other file.
                 try:
-                    refusal = await index_engine.rewrite_refusal(
-                        str(source), op="delete", surface="web"
-                    )
+                    with writer_busy_as_503(WRITER_BUSY_NOTHING_CHANGED_DETAIL):
+                        refusal = await index_engine.rewrite_refusal(
+                            str(source), op="delete", surface="web"
+                        )
                 except NamespaceResolutionError as exc:
                     logger.warning("Namespace lookup failed for %s: %s", source, exc)
                     raise HTTPException(

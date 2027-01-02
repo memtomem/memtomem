@@ -191,6 +191,19 @@ EDIT_ROLLBACK_UNVERIFIED_DETAIL = (
     "restored could not be verified. If another process replaced the file, the "
     "moved file may still hold the edit."
 )
+#: Re-indexing the edit met a held writer (#4648), and the file and its index
+#: rows are both confirmed to be back. The rollback's index pass can store the
+#: restored lines under a new chunk ID.
+EDIT_WRITER_BUSY_ROLLED_BACK_DETAIL = (
+    "Another write was still in progress, so the edit was rolled back. "
+    "Refresh before saving again, since the chunk's ID may have changed."
+)
+#: The same, where the rollback's index pass did not confirm the rows.
+EDIT_INDEX_UNCONFIRMED_DETAIL = (
+    "Another write was still in progress, so the edit was rolled back. The source "
+    "file was restored, but the index may be out of date. Reindex the source before "
+    "retrying."
+)
 
 
 def _classify_exception(exc: BaseException) -> str:

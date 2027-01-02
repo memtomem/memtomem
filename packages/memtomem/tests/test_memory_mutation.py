@@ -12,6 +12,7 @@ import logging
 import os
 import shutil
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -25,9 +26,14 @@ from memtomem.context._atomic import (
     async_file_lock,
     async_memory_file_lock,
 )
+from memtomem.errors import TransactionOwnedError
 from memtomem.models import IndexingStats
 from memtomem.tools import memory_mutation
-from memtomem.tools.memory_mutation import locked_source_chunk, mutate_source_and_reindex
+from memtomem.tools.memory_mutation import (
+    MutationWriterBusyError,
+    locked_source_chunk,
+    mutate_source_and_reindex,
+)
 from memtomem.tools.memory_writer import RestoreOutcome, SourceRemovedError
 
 
@@ -579,3 +585,70 @@ async def test_a_refusal_after_the_write_landed_is_still_rolled_back(tmp_path):
         await mutate_source_and_reindex(engine, src, mutate)
 
     assert src.read_text(encoding="utf-8") == "orig\n"  # restored, not skipped
+
+
+def _indexed(**over) -> IndexingStats:
+    return replace(_stats(), **{"current_files": 1, **over})
+
+
+@pytest.mark.parametrize(
+    ("refusal", "passes", "outcome"),
+    [
+        (TransactionOwnedError("busy"), [], "not_written"),
+        (None, [TransactionOwnedError("busy"), _indexed()], "rolled_back"),
+        (None, [TransactionOwnedError("busy"), TransactionOwnedError("busy")], "index_unconfirmed"),
+        (None, [TransactionOwnedError("busy"), _indexed(errors=("x",))], "index_unconfirmed"),
+        (None, [TransactionOwnedError("busy"), _indexed(current_files=0)], "index_unconfirmed"),
+    ],
+)
+async def test_a_busy_writer_is_raised_with_what_it_left(tmp_path, refusal, passes, outcome):
+    """#4648: the caller may only call it retryable when nothing is left changed."""
+    src = tmp_path / "n.md"
+    src.write_text("orig\n", encoding="utf-8")
+    engine = AsyncMock()
+    engine.is_excluded = MagicMock(return_value=False)
+    engine.is_read_only_source = MagicMock(return_value=False)
+    engine.is_managed_source = MagicMock(return_value=True)
+    engine.preflight_mutation = MagicMock(side_effect=clean_preflight)
+    engine.rewrite_refusal = AsyncMock(side_effect=refusal, return_value=None)
+    engine.index_file = AsyncMock(side_effect=passes)
+
+    with pytest.raises(MutationWriterBusyError) as info:
+        await mutate_source_and_reindex(
+            engine, src, lambda _pre: src.write_text("mutated\n", encoding="utf-8")
+        )
+
+    assert info.value.outcome == outcome
+    assert isinstance(info.value.__cause__, TransactionOwnedError)
+    assert src.read_text(encoding="utf-8") == "orig\n"
+    assert engine.index_file.await_count == len(passes)
+
+
+async def test_a_busy_writer_over_a_removed_source_keeps_its_own_error(tmp_path):
+    """The file is not back, so none of the outcomes above is true."""
+    src = tmp_path / "n.md"
+    src.write_text("orig\n", encoding="utf-8")
+    engine = AsyncMock()
+    engine.is_excluded = MagicMock(return_value=False)
+    engine.is_read_only_source = MagicMock(return_value=False)
+    engine.is_managed_source = MagicMock(return_value=True)
+    engine.preflight_mutation = MagicMock(side_effect=clean_preflight)
+    engine.rewrite_refusal = AsyncMock(return_value=None)
+    passes = 0
+
+    async def index_file(*args, **kwargs):
+        nonlocal passes
+        passes += 1
+        if passes == 1:
+            src.unlink()
+            raise TransactionOwnedError("busy")
+        return _indexed()
+
+    engine.index_file = index_file
+
+    with pytest.raises(TransactionOwnedError, match="busy"):
+        await mutate_source_and_reindex(
+            engine, src, lambda _pre: src.write_text("mutated\n", encoding="utf-8")
+        )
+    assert passes == 2
+    assert not src.exists()

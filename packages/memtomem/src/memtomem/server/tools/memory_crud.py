@@ -664,6 +664,14 @@ _WRITER_BUSY_ROLLED_BACK = (
 )
 
 
+def _writer_busy_rolled_back(op: str) -> str:
+    """:data:`_WRITER_BUSY_ROLLED_BACK` for ``mem_edit`` and ``mem_delete`` (#4648)."""
+    return (
+        f"the store's writer is busy; the {op} was rolled back. "
+        "Search for the chunk again, since its ID may have changed, then retry."
+    )
+
+
 async def _source_rows(app: AppContext, chunk: Chunk) -> list[Chunk]:
     """Every row of ``chunk``'s source; inside ``transaction()`` this reads the writer."""
     return await app.storage.list_chunks_by_source(
@@ -703,11 +711,18 @@ async def _scope_loss_refusal(app: AppContext, chunk: Chunk, chunk_id: str) -> s
     back as ``user``, readable from every project (#2920). A key that became a
     symlink would send the write into another file (#2923). Judged by the
     engine, under the locks the rewrite holds; the re-index holds the source
-    rather than rewrite it if the registry changes after this check.
+    rather than rewrite it if the registry changes after this check. The check
+    reads the store's writer, and nothing is written yet when that is busy
+    (#4648).
     """
-    detail = await app.index_engine.rewrite_refusal(
-        str(chunk.metadata.source_file), op=f"chunk {chunk_id} rewrite", surface="mcp"
-    )
+    try:
+        detail = await app.index_engine.rewrite_refusal(
+            str(chunk.metadata.source_file), op=f"chunk {chunk_id} rewrite", surface="mcp"
+        )
+    except StorageError as exc:
+        if not is_writer_busy(exc):
+            raise
+        raise RetryableError(_WRITER_BUSY_NOTHING_CHANGED) from exc
     return None if detail is None else f"Error: {detail}"
 
 
@@ -921,7 +936,9 @@ async def _mutate_file_and_reindex(
     deleted while this ran, and its own failure is logged under the body's
     exception rather than over it (#2347, the rule #2229 set on the lock's
     release path). Only a ``restored`` outcome leaves the pre-state the caller
-    assumed, so only that one re-raises a ``RetryableError``.
+    assumed, so only that one re-raises a ``RetryableError``. A busy writer is
+    retryable only when the rollback's index pass also says the restored file's
+    rows are current (#4648).
 
     ``mutate`` receives the pre-image so its own write can be refused on that
     same identity (#2367) — the forward twin of the rule above, since a plain
@@ -1163,6 +1180,7 @@ async def _mutate_file_and_reindex(
                 )
                 return None, ChunkFailure(detail, outcome)
             reconciled = True
+            indexed = False
             held = False
             try:
                 rollback_stats = await app.index_engine.index_file(
@@ -1177,6 +1195,9 @@ async def _mutate_file_and_reindex(
                 # so reading only the exception would call an oversized or
                 # unreadable replacement a clean reconcile.
                 reconciled = not rollback_stats.errors
+                # Only this count says the restored file's rows are current: a
+                # file that could not be read reports no error (#3168).
+                indexed = reconciled and rollback_stats.current_files == 1
             if outcome is RestoreOutcome.source_removed and reconciled:
                 # A clean return is not proof of a purge. Missing sources now keep
                 # their chunks under a visibility hold; verify whether rows were
@@ -1202,19 +1223,22 @@ async def _mutate_file_and_reindex(
                 exc,
                 exc_info=True,
             )
-            if verify_removed is not None and outcome is RestoreOutcome.restored and not reconciled:
+            # A held writer: met by the index pass or by a check after it (#4648).
+            writer_busy = is_writer_busy(exc)
+            if outcome is RestoreOutcome.restored and (
+                not indexed if writer_busy else verify_removed is not None and not reconciled
+            ):
                 return None, ChunkFailure(
                     "Error: the source file was restored, but the index may be out of date. "
                     "Reindex the source before retrying.",
                     "index_unconfirmed",
                 )
-            if (
-                verify_removed is not None
-                and outcome is RestoreOutcome.restored
-                and is_writer_busy(exc)
-            ):
-                # The index pass or the check after it met a held writer.
-                raise RetryableError(_WRITER_BUSY_ROLLED_BACK) from exc
+            if outcome is RestoreOutcome.restored and writer_busy:
+                raise RetryableError(
+                    _WRITER_BUSY_ROLLED_BACK
+                    if verify_removed is not None
+                    else _writer_busy_rolled_back(op)
+                ) from exc
             if outcome is RestoreOutcome.restored and isinstance(exc, RetryableError):
                 # Rolled back cleanly, and the cause was transient — re-raise so
                 # ``tool_handler`` labels it ``Error (retryable):``. Flattening it
