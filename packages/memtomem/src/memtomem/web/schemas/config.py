@@ -117,6 +117,21 @@ class ConfigRerankOut(BaseModel):
     timeout_s: float
 
 
+class ConfigRerankLiveOut(BaseModel):
+    """The reranker in use, next to the configured one in ``rerank`` (#4642).
+
+    ``active`` means that one is installed, not that its model is loaded: a
+    local reranker built at startup loads at its first search. ``provider`` and
+    ``model`` are null when none is installed. ``matches_config`` compares every
+    rerank setting, so it can be false while provider and model are the same.
+    """
+
+    matches_config: bool
+    active: bool
+    provider: str | None = None
+    model: str | None = None
+
+
 class ConfigNamespaceOut(BaseModel):
     default_namespace: str
     enable_auto_ns: bool
@@ -153,6 +168,9 @@ class ConfigResponse(BaseModel):
     # that one means a re-read failed and the runtime kept the previous
     # config, this one means the running config itself is missing a layer.
     config_load_warnings: list[ConfigLoadWarningOut] = []
+    # Null where no running server is described (``/config/defaults``). Top
+    # level, because Settings renders every key inside a section as a row.
+    config_rerank_live: ConfigRerankLiveOut | None = None
 
 
 class ConfigPatchRequest(BaseModel):

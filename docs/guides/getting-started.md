@@ -10,6 +10,7 @@ or connected AI editor for the first success.
 - [What is memtomem?](#what-is-memtomem)
 - [Prerequisites](#prerequisites)
 - [Install](#install)
+- [Setup without questions](#setup-without-questions)
 - [Setup wizard](#setup-wizard)
 - [First use](#first-use)
 - [Connect to your AI editor](#connect-to-your-ai-editor-manual)
@@ -79,7 +80,7 @@ uv cannot download Python even if the packages are already cached.
 Install Python 3.12 first (`uv python install 3.12` can download it with
 `"manual"` but not with `"never"`), or change `3.12` in the install command
 to the Python you have. For example, run
-`uv tool install --python 3.13 'memtomem[all]==0.8.0'`).
+`uv tool install --python 3.13 'memtomem[all]==0.8.1'`).
 
 The Quickstart installs the `all` extra so every documented path is available.
 For the smallest installation, omit `[all]`: it searches by keyword (BM25)
@@ -164,9 +165,51 @@ uv run mm --help
 
 Source checkouts also use the `uv run mm ...` form.
 
+## Setup without questions
+
+```bash
+mm setup
+```
+
+`mm setup` creates the store with the wizard's defaults, indexes the Claude Code and
+Codex memory files it finds (or writes one first note), connects the coding agents
+installed on this machine, and ends with a real search. It exits 1 when that search
+finds nothing. Run it again whenever you install another agent: an existing store
+keeps its settings, and an agent that already has memtomem is left alone.
+
+| Agent | How `mm setup` connects it |
+|---|---|
+| Claude Code, Codex CLI, Antigravity CLI | Installs the memtomem plugin with the agent's own command. If that fails, it registers the plugin's server without the workflow skills |
+| Hermes Agent | Installs the memtomem plugin from the Hermes catalog |
+| OpenClaw | `openclaw mcp set memtomem` |
+| Cursor, OpenCode, Kimi Code | Adds one `memtomem` entry to the agent's MCP file |
+
+Before it edits an MCP file (Cursor, OpenCode, Kimi Code), it copies the file beside itself
+as `<name>.mm-backup-<time>`. `mm setup --undo` removes the `memtomem` entry from those
+files, unless you changed the entry since. For the other agents it prints the command to
+run, for example `claude plugin uninstall memtomem@memtomem`. It keeps your memories and
+settings, and the copies. `--preset minimal` skips the model download, and `--no-agents` leaves every
+agent alone.
+
+When the model for semantic search cannot be downloaded, `mm setup` and `mm init` say
+so, set up keyword search, and print the commands that turn semantic search on later. For
+`mm setup` with the notes directory in its default place they are:
+
+```bash
+mm init --non-interactive --preset english
+mm embedding-reset --mode apply-current     # asks first; answer y
+mm index --force ~/memories     # one line for each memory folder it found
+```
+
+Close your agents and `mm web` first, and run them once the model host (`huggingface.co`) can
+be reached. If one fails, stop and start again from the first. `mm init` sets the database path
+and the memory folders again, so if you changed those since, follow
+[Switching models on an existing index](embeddings.md#switching-models-on-an-existing-index)
+instead.
+
 ## Setup wizard
 
-Run:
+To choose the settings yourself, run:
 
 ```bash
 mm init
@@ -221,14 +264,16 @@ rather than run their prompts against EOF.
 
 ## First use
 
-### 1. Check the empty store
+### 1. Check the store
 
 ```bash
 mm status
 ```
 
-A new store reports zero chunks. This confirms that the config and database
-can be opened before you write anything.
+This confirms that the config and database can be opened. After `mm setup`, or
+`mm init` with its defaults accepted, the store already holds your existing notes
+or one first note. After `mm init --non-interactive`, or if you declined indexing,
+it reports zero chunks.
 
 ### 2. Add one memory
 
@@ -310,7 +355,7 @@ which the plugins' `harvest` workflow needs outside `topic` mode (see
 
 This reuses the persistent `memtomem[all]` environment installed above. For a
 one-off setup without a persistent install, use `uvx --python 3.12 --isolated
---from "memtomem[all]==0.8.0" memtomem-server`; like the install, it needs a copy of
+--from "memtomem[all]==0.8.1" memtomem-server`; like the install, it needs a copy of
 Python 3.12 that uv can find or download ([Prerequisites](#prerequisites)).
 Claude Code users can instead
 install the [memtomem plugin](integrations/claude-code.md#mcp-server-setup),

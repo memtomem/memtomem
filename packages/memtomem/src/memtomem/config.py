@@ -506,6 +506,12 @@ class IndexingConfig(ConfigModel):
     chunk_context_tokens: int = Field(default=512, ge=1)
     chunk_model_tokens: int = Field(default=8192, ge=1)
     enrich_chunk_context: bool = False
+    # Opt-in Markdown code-fence enrichment: disabled by default so upgrades
+    # incur zero re-embedding and keep minimal structured payloads unchanged.
+    # When enabled, Markdown sections containing fenced code blocks record
+    # ``" > ".join(heading_hierarchy)`` on line 1 of ``retrieval_context``
+    # followed by normalized fence languages and extracted symbol cues.
+    enrich_markdown_code_fences: bool = False
     min_chunk_tokens: int = 128
     # Soft goal for semantic packing: merge adjacent short siblings while
     # cur < target and combined <= max. Set to 0 to disable Pass 2 packing.
@@ -780,6 +786,7 @@ class IndexingConfig(ConfigModel):
 class DecayConfig(ConfigModel):
     enabled: bool = False
     half_life_days: float = 30.0
+    exempt_code_chunks: bool = False
 
     @field_validator("half_life_days")
     @classmethod
@@ -801,7 +808,7 @@ class MMRConfig(ConfigModel):
         return v
 
 
-def _validated_max_boost(v: float) -> float:
+def _validated_max_boost(v: float, field_name: str = "max_boost") -> float:
     """Shared guard for every boost stage's ``max_boost``.
 
     ``NaN`` slips past a bare ``v < 1.0`` (every comparison against NaN is
@@ -810,9 +817,9 @@ def _validated_max_boost(v: float) -> float:
     unserializable. Both are rejected before they can reach a ranking stage.
     """
     if not math.isfinite(v):
-        raise ValueError("max_boost must be a finite number")
+        raise ValueError(f"{field_name} must be a finite number")
     if v < 1.0:
-        raise ValueError("max_boost must be >= 1.0")
+        raise ValueError(f"{field_name} must be >= 1.0")
     return v
 
 
@@ -1094,11 +1101,15 @@ class EntityBoostConfig(ConfigModel):
     # so it filters classes of row (0.6 drops PascalCase technology guesses),
     # it does not rank.
     min_confidence: float = 0.0
+    # Opt-in code-symbol boost (Stage 7b): boosts code/fenced-code chunks whose
+    # defined or referenced identifiers match code symbols in the query.
+    symbol_boost_enabled: bool = False
+    symbol_max_boost: float = 1.35
 
-    @field_validator("max_boost")
+    @field_validator("max_boost", "symbol_max_boost")
     @classmethod
-    def must_be_at_least_one(cls, v: float) -> float:
-        return _validated_max_boost(v)
+    def must_be_at_least_one(cls, v: float, info: ValidationInfo) -> float:
+        return _validated_max_boost(v, info.field_name or "max_boost")
 
     @field_validator("query_entity_types")
     @classmethod
@@ -1504,6 +1515,8 @@ class Mem2MemConfig(BaseSettings):
     _override_sets_memory_dirs: bool = PrivateAttr(default=False)
     # ``memory_dirs`` as a deferred ``auto_discover`` migration left it in memory.
     _deferred_memory_dirs: tuple[Path, ...] | None = PrivateAttr(default=None)
+    # mtime of the ``config.json`` that this load's ``auto_discover`` migration wrote.
+    _migration_mtime_ns: int | None = PrivateAttr(default=None)
 
     @property
     def load_diagnostics(self) -> tuple[ConfigLoadDiagnostic, ...]:
@@ -4239,13 +4252,15 @@ def _has_ignored_fragment_for_indexing(config: object) -> bool:
     )
 
 
-@dataclass(frozen=True)
+@dataclass
 class _AutoDiscoverMigration:
-    """What the migration adds to a config loaded from *snapshot*, not yet saved or applied."""
+    """What the migration adds to a config loaded from *snapshot*, not yet applied."""
 
     snapshot: _ConfigFileSnapshot
     new_dirs: list[Path]
     protected_count: int
+    #: Set by the save: the mtime of the file it wrote.
+    saved_mtime_ns: int | None = None
 
 
 def _migrate_auto_discover_once(config: Mem2MemConfig, snapshot: _ConfigFileSnapshot) -> bool:
@@ -4388,6 +4403,7 @@ def _apply_auto_discover_migration(
     config.indexing.memory_dirs.extend(migration.new_dirs)
     config.indexing.auto_discover = False
     if outcome == "saved":
+        config._migration_mtime_ns = migration.saved_mtime_ns
         import logging
 
         logging.getLogger(__name__).info(
@@ -4461,7 +4477,7 @@ def _persist_auto_discover_migration(
 
             _relativize_config_paths_in_place(existing)
             try:
-                _atomic_write_json(config_path, existing)
+                migration.saved_mtime_ns = _atomic_write_json(config_path, existing)
             except UnusableConfigFileError as exc:
                 _log.warning("Skipped saving the auto_discover migration: %s", exc)
                 return "unsaved"
@@ -4685,7 +4701,7 @@ def refuse_nonfinite_numbers(data: Mapping[str, object], path: Path) -> None:
     )
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _atomic_write_json(path: Path, data: dict) -> int:
     """Write JSON atomically via tempfile in the same directory + os.replace.
 
     Prevents partial writes from corrupting config.json when the process
@@ -4698,6 +4714,9 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     route through this helper. Atomic replace covers crash-mid-write; concurrent
     writers are serialized by ``_config_write_lock``, which callers hold across
     their read-modify-write.
+
+    Returns the mtime in ns of the file written. It is read before the replace,
+    so it can never be that of an edit made right after it.
 
     Raises :class:`UnusableConfigFileError`, before it creates anything, when
     *data* holds a number that JSON cannot (#4462).
@@ -4718,10 +4737,12 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
             f.write(text)
+        mtime_ns = tmp_path.stat().st_mtime_ns
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+    return mtime_ns
 
 
 def build_comparand(

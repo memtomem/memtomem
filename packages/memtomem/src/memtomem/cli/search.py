@@ -84,6 +84,23 @@ Examples:
 @click.option("--source-filter", "-s", default=None, help="Source file filter")
 @click.option("--tag-filter", "-t", default=None, help="Tag filter (comma-separated)")
 @click.option(
+    "--chunk-type",
+    "chunk_type",
+    default=None,
+    help=(
+        "Chunk type filter (comma-separated): ChunkType values or aliases "
+        "(code, doc, prose, class, function)."
+    ),
+)
+@click.option(
+    "--language",
+    "language",
+    default=None,
+    help=(
+        "Language filter (comma-separated): language names, file extensions (.py, .ts), or 'code'."
+    ),
+)
+@click.option(
     "--namespace",
     "-n",
     default=None,
@@ -154,6 +171,8 @@ def search(
     top_k: int,
     source_filter: str | None,
     tag_filter: str | None,
+    chunk_type: str | None,
+    language: str | None,
     namespace: str | None,
     scope: str | None,
     as_of: str | None,
@@ -176,6 +195,8 @@ def search(
                 scope,
                 as_of,
                 fmt,
+                chunk_type=chunk_type,
+                language=language,
                 rerank=False if no_rerank else None,
                 translate_to=translate_to,
             )
@@ -197,9 +218,13 @@ async def _search(
     fmt: str,
     rerank: bool | None = None,
     translate_to: str | None = None,
+    *,
+    chunk_type: str | None = None,
+    language: str | None = None,
 ) -> None:
     from memtomem.cli._bootstrap import cli_components
     from memtomem.models import (
+        InvalidFilterSyntaxError,
         InvalidNamespaceFilterError,
         InvalidScopeFilterError,
         NamespaceFilter,
@@ -210,6 +235,7 @@ async def _search(
         parse_as_of_bound,
         validate_scope_vocabulary,
     )
+    from memtomem.storage.base import parse_chunk_type_filter, parse_language_filter
 
     # Validate before any component setup: a malformed bound must not pay for
     # opening the DB. ``parse_as_of_bound`` is exposed for exactly this, but
@@ -244,6 +270,14 @@ async def _search(
         ScopeFilter.parse(effective_scope)
     except InvalidScopeFilterError as e:
         raise click.ClickException(f"invalid --scope value '{scope}': {e}") from None
+    try:
+        parse_chunk_type_filter(chunk_type)
+    except InvalidFilterSyntaxError as e:
+        raise click.ClickException(f"invalid --chunk-type value '{chunk_type}': {e}") from None
+    try:
+        parse_language_filter(language)
+    except InvalidFilterSyntaxError as e:
+        raise click.ClickException(f"invalid --language value '{language}': {e}") from None
 
     async with cli_components() as comp:
         payload = await _search_with_components(
@@ -252,6 +286,8 @@ async def _search(
             top_k=top_k,
             source_filter=source_filter,
             tag_filter=tag_filter,
+            chunk_type=chunk_type,
+            language=language,
             namespace=namespace,
             scope=effective_scope,
             as_of=as_of,
@@ -261,6 +297,8 @@ async def _search(
                 for flag, value in (
                     ("--source-filter", source_filter),
                     ("--tag-filter", tag_filter),
+                    ("--chunk-type", chunk_type),
+                    ("--language", language),
                     ("--namespace", namespace),
                     ("--scope", scope),
                     ("--as-of", as_of),
@@ -282,6 +320,8 @@ async def _search_with_components(
     top_k: int,
     source_filter: str | None,
     tag_filter: str | None,
+    chunk_type: str | None = None,
+    language: str | None = None,
     namespace: str | None,
     scope: str | None,
     as_of: str | None,
@@ -329,6 +369,8 @@ async def _search_with_components(
         top_k=top_k,
         source_filter=source_filter,
         tag_filter=tag_filter,
+        chunk_type=chunk_type,
+        language=language,
         namespace=namespace,
         current_namespace=None,
         as_of=as_of,
@@ -352,6 +394,8 @@ async def _search_with_components(
                 top_k=top_k,
                 source_filter=source_filter,
                 tag_filter=tag_filter,
+                chunk_type=chunk_type,
+                language=language,
                 namespace=namespace,
                 current_namespace=None,
                 as_of=as_of,

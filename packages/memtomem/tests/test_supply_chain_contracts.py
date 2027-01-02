@@ -316,13 +316,9 @@ def test_hermes_plugin_matches_contract() -> None:
     # Also pinned here: huggingface-hub 1.20.0 is the first release that checks
     # HF_HUB_DISABLE_IMPLICIT_TOKEN before it opens a saved login (with the flag set and
     # an unreadable token file, 1.19.0 raised PermissionError and 1.20.0 did not). A
-    # lower floor brings back the read the flag is there to prevent.
-    hub_floor = "huggingface-hub>=1.20"
-    assert contract["hermes"]["hub_floor"] == hub_floor
-    # The onnx extra declares the same floor (#3369), compared whole: one requirement,
-    # on every platform, with exactly this range. The launch keeps `--with` while it pins
-    # a published release whose extra still allows older huggingface-hub; it can go once
-    # the pinned release is one that declares this floor.
+    # lower floor brings back the read the flag is there to prevent. The floor comes from
+    # the onnx extra the launch installs (#3369), compared whole: one requirement, on
+    # every platform, with exactly this range. The launch line carries no floor of its own.
     assert core["mcp_extras"] == ["onnx"]
     with (_ROOT / "packages/memtomem/pyproject.toml").open("rb") as handle:
         onnx = tomllib.load(handle)["project"]["optional-dependencies"]["onnx"]
@@ -340,8 +336,6 @@ def test_hermes_plugin_matches_contract() -> None:
         "3.12",
         "--from",
         requirement,
-        "--with",
-        hub_floor,
         "memtomem-server",
     ]
 
@@ -373,8 +367,7 @@ def test_hermes_plugin_matches_contract() -> None:
     # one elsewhere passes a whole-file `in`. Each line is compared whole with the line
     # the argument list spells, so the order, the shell quoting and anything else on the
     # line are part of the comparison: uvx passes an option written after
-    # `memtomem-server` to the server, and a POSIX shell reads an unquoted `>=1.20` as a
-    # redirection. Either way the huggingface-hub floor would not apply.
+    # `memtomem-server` to the server.
     # The Korean entry is the same launch with the korean extra added.
     korean_requirement = f"memtomem[{','.join([*core['mcp_extras'], 'korean'])}]=={core['version']}"
     korean_args = [korean_requirement if arg == requirement else arg for arg in launch_args]
@@ -548,8 +541,8 @@ def test_openclaw_bundle_matches_contract() -> None:
     }
     # Both hosts start the server in the plugin directory, where it would otherwise read
     # ~/.env, so the bundle shares the Hermes launch env except for the one key that
-    # answers a Hermes catalog rule (no saved Hugging Face login), and its launch line
-    # carries no huggingface-hub floor. No Agent Plugins `type` key either.
+    # answers a Hermes catalog rule (no saved Hugging Face login). No Agent Plugins
+    # `type` key either.
     hermes_server = _json("packages/memtomem-hermes-plugin/mcp.json")["mcpServers"]["memtomem"]
     hermes_only = {"HF_HUB_DISABLE_IMPLICIT_TOKEN"}
     assert hermes_only <= set(hermes_server["env"])

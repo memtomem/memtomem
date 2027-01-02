@@ -123,11 +123,19 @@ def build_chunker_registry(
     generic_chunker = GenericCodeChunker(indexing_config=indexing_config, config_provider=provider)
     return ChunkerRegistry(
         [
-            MarkdownChunker(indexing_config=indexing_config),
+            MarkdownChunker(indexing_config=indexing_config, config_provider=provider),
             StructuredChunker(indexing_config=indexing_config),
             ReStructuredTextChunker(),
-            PythonChunker(),
-            JavaScriptChunker(),
+            PythonChunker(
+                indexing_config=indexing_config,
+                config_provider=provider,
+                fallback_chunker=generic_chunker,
+            ),
+            JavaScriptChunker(
+                indexing_config=indexing_config,
+                config_provider=provider,
+                fallback_chunker=generic_chunker,
+            ),
             TreeSitterCodeChunker(
                 indexing_config=indexing_config,
                 config_provider=provider,

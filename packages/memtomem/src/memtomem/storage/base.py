@@ -174,10 +174,21 @@ class SearchMetadataFilter:
     ``tags_any`` is the one field whose *enforcement point* differs per
     retriever (#2191). BM25 and recall compile it into SQL, so a matching
     chunk is reachable regardless of how it ranks. ``dense_search`` applies
-    it in Python after its bounded KNN pass instead: pushing a sparse tag
-    into the KNN subquery would make the adaptive over-fetch escalate to a
-    full vector-table scan (#2184/#2221). Every retriever therefore returns
-    only matching rows, but dense cannot see a match outside its KNN pool.
+    it in Python after vector retrieval instead: pushing a sparse tag into
+    the KNN subquery would make adaptive over-fetch escalate to a full
+    vector-table scan (#2184/#2221). ``tags_any`` or ``source_filter`` alone
+    never triggers an exact vector fallback, so tag-only/source-only dense
+    matches outside the KNN pool remain unseen.
+
+    ``chunk_types`` and ``languages`` are pushed into SQL across BM25, recall,
+    and ``dense_search`` (and re-checked in Python by ``_matches_metadata``).
+    When an indexed ``SearchMetadataFilter`` SQL predicate leaves adaptive KNN
+    under ``top_k`` on a store above ``VEC_MAX_KNN_K`` (4,096) and matches at
+    most ``EXACT_FALLBACK_MAX_CANDIDATES`` (1,024) visible ``chunks`` rows,
+    ``dense_search`` computes ``vec_distance_L2`` via ``chunks CROSS JOIN
+    chunks_vec`` rowid point-lookups; ``namespace`` filters and broader
+    predicates above 1,024 matching rows remain bounded by the ``VEC_MAX_KNN_K``
+    KNN pool.
     """
 
     source_exact: tuple[str, ...] = ()
@@ -188,6 +199,140 @@ class SearchMetadataFilter:
     # Byte-exact, case-sensitive — SQLite compares json_each values under
     # BINARY collation, matching Python's set intersection.
     tags_any: tuple[str, ...] = ()
+    languages: tuple[str, ...] = ()
+
+
+def _chunk_type_aliases() -> dict[str, tuple[str, ...]]:
+    from memtomem.models import CODE_CHUNK_TYPES
+
+    code_values = tuple(ct.value for ct in (sorted(CODE_CHUNK_TYPES, key=lambda item: item.value)))
+    return {
+        "code": code_values,
+        "doc": ("markdown_section", "rst_section", "raw_text", "procedure"),
+        "prose": ("markdown_section", "rst_section", "raw_text", "procedure"),
+        "class": ("python_class", "code_class"),
+        "function": ("python_function", "js_function", "code_function"),
+    }
+
+
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "c++": "cpp",
+    "c#": "csharp",
+    "golang": "go",
+    "js": "javascript",
+    "kt": "kotlin",
+    "py": "python",
+    "rb": "ruby",
+    "rs": "rust",
+    "sh": "bash",
+    "shell": "bash",
+    "ts": "typescript",
+}
+
+
+def _iter_filter_tokens(raw: str | Sequence[str] | None) -> list[str]:
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    tokens: list[str] = []
+    for item in items:
+        for piece in item.split(","):
+            cleaned = piece.strip()
+            if cleaned:
+                tokens.append(cleaned)
+    return tokens
+
+
+def parse_chunk_type_filter(raw: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Parse comma-separated or repeatable ``chunk_type`` filters and aliases."""
+    from memtomem.models import ChunkType, InvalidFilterSyntaxError
+
+    tokens = _iter_filter_tokens(raw)
+    if not tokens:
+        return ()
+    valid_types = {ct.value for ct in ChunkType}
+    aliases = _chunk_type_aliases()
+    out: list[str] = []
+    for token in tokens:
+        if "\x00" in token:
+            raise InvalidFilterSyntaxError(f"chunk_type {token!r} contains a NUL character.")
+        key = token.lower()
+        if key in aliases:
+            for expanded in aliases[key]:
+                if expanded not in out:
+                    out.append(expanded)
+            continue
+        if key in valid_types:
+            if key not in out:
+                out.append(key)
+            continue
+        allowed = ", ".join(sorted([*valid_types, *aliases]))
+        raise InvalidFilterSyntaxError(
+            f"chunk_type {token!r} is not a recognized chunk type or alias. "
+            f"Accepted values: {allowed}."
+        )
+    return tuple(out)
+
+
+def parse_language_filter(raw: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Parse comma-separated or repeatable ``language`` filters and extension aliases.
+
+    Expands ``.h`` / ``h`` to ``("c", "cpp")`` because ``.h`` headers are stored
+    as either ``c`` or ``cpp`` depending on header content, and rejects unknown
+    dot-extensions (such as ``.md``) or misspelled language names (such as
+    ``pyhton``) with :class:`InvalidFilterSyntaxError`.
+    """
+    from memtomem.chunking.code_languages import (
+        ALL_CODE_EXTENSIONS,
+        ALL_CODE_LANGUAGES,
+        language_for_extension,
+    )
+    from memtomem.models import InvalidFilterSyntaxError
+
+    tokens = _iter_filter_tokens(raw)
+    if not tokens:
+        return ()
+    valid_names = ALL_CODE_LANGUAGES
+    out: list[str] = []
+
+    def _add(lang: str) -> None:
+        if lang not in out:
+            out.append(lang)
+
+    for token in tokens:
+        if "\x00" in token:
+            raise InvalidFilterSyntaxError(f"language {token!r} contains a NUL character.")
+        key = token.lower()
+        if key == "code":
+            for lang in sorted(ALL_CODE_LANGUAGES):
+                _add(lang)
+            continue
+        if key in {".h", "h"}:
+            _add("c")
+            _add("cpp")
+            continue
+        if key.startswith("."):
+            if key not in ALL_CODE_EXTENSIONS:
+                raise InvalidFilterSyntaxError(
+                    f"language extension {token!r} is not a supported code extension. "
+                    "Use chunk_type='doc' or source_filter for document files."
+                )
+            _add(language_for_extension(key))
+            continue
+        if key in _LANGUAGE_ALIASES:
+            _add(_LANGUAGE_ALIASES[key])
+            continue
+        if f".{key}" in ALL_CODE_EXTENSIONS:
+            _add(language_for_extension(f".{key}"))
+            continue
+        if key in valid_names:
+            _add(key)
+            continue
+        raise InvalidFilterSyntaxError(
+            f"language {token!r} is not a recognized language, code extension, or alias. "
+            "Prose natural language is not indexed; use chunk_type='doc' for prose notes."
+        )
+    return tuple(out)
 
 
 def parse_tag_filter(tag_filter: str | None) -> tuple[str, ...]:
@@ -321,6 +466,13 @@ class StorageBackend(Protocol):
     @property
     def dense_enabled(self) -> bool: ...
 
+    # When ``as_of_unix`` is an explicit integer (as ``SearchPipeline.search``
+    # always supplies), both ordinary and cited-path BM25 reads filter validity
+    # windows before truncation. When ``as_of_unix`` is ``None`` on a direct
+    # storage call, ordinary FTS reads remain unfiltered so raw validity
+    # metadata round-trips intact (PR #533), whereas cited-path candidate
+    # resolution evaluates at wall-clock ``time.time()`` so expired files never
+    # shadow active caseless matches.
     async def bm25_search(
         self,
         query: str,
@@ -332,6 +484,8 @@ class StorageBackend(Protocol):
         source_filter: str | None = None,
         *,
         probe_namespace: bool = False,
+        as_of_unix: int | None = None,
+        exclude_source_roots: tuple[Path, ...] | None = None,
         any_word: bool = False,
         deadline: float | None = None,
     ) -> list[SearchResult]: ...

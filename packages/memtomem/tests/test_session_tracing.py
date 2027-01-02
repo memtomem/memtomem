@@ -977,13 +977,15 @@ class TestConfigSaveValidationAndRollback:
         # returns a mock that cannot be awaited.
         storage_mock = MagicMock()
         storage_mock.configure_chunk_budget = AsyncMock()
+        # No reranker in use; a mock attribute would read as one to turn off.
+        pipeline_mock = MagicMock(live_rerank_config=None)
         with patch("memtomem.web.routes.system.save_config_overrides") as save:
             resp = await patch_config(
                 request=request_mock,
                 req=req,
                 persist=True,
                 storage=storage_mock,
-                search_pipeline=MagicMock(),
+                search_pipeline=pipeline_mock,
             )
         save.assert_not_called()
         assert resp.applied == []

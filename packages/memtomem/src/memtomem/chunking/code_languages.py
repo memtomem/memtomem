@@ -470,3 +470,8 @@ def language_for_extension(suffix: str) -> str:
         return generic
     stripped = ext.lstrip(".")
     return stripped if stripped else "text"
+
+
+ALL_CODE_LANGUAGES: frozenset[str] = frozenset(
+    language_for_extension(ext) for ext in ALL_CODE_EXTENSIONS
+)

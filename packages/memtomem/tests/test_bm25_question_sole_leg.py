@@ -110,6 +110,57 @@ async def test_a_japanese_or_chinese_question(storage, query, whole, part):
     assert await _found(storage, query, any_word=True) == {whole, part}
 
 
+async def test_a_question_that_names_a_file_the_store_does_not_hold(storage):
+    """``missing.py`` reads as a cited path. With no such file it is a question like any other."""
+    chance, part = "Does missing.py retry? Nobody knew.", "The retry settings live in config."
+    await storage.upsert_chunks(
+        [make_chunk(chance, source="a.md"), make_chunk(part, source="b.md")]
+    )
+    query = "Does missing.py retry?"
+    assert is_question(query)
+    assert await _found(storage, query) == {chance}
+    assert await _found(storage, query, any_word=True) == {chance, part}
+
+
+async def test_a_question_that_names_a_file_the_store_holds(storage):
+    """The file's chunks are found by its path. The notes still match by any word."""
+    note, code, other = "Does present.py retry? It does.", "def retry(): ...", "retry settings"
+    await storage.upsert_chunks(
+        [
+            make_chunk(note, source="a.md"),
+            make_chunk(code, source="src/present.py"),
+            make_chunk(other, source="b.md"),
+        ]
+    )
+    query = "Does present.py retry?"
+    assert await _found(storage, query) == {note, code}
+    assert await _found(storage, query, any_word=True) == {note, code, other}
+
+
+async def test_a_question_that_is_only_a_file_name_matches_no_note_by_its_words(storage):
+    """``Update plan.md?`` names a file. ``update`` in a note is not what was asked for."""
+    cited, note = "milestones", "Update the changelog before the release."
+    await storage.upsert_chunks(
+        [make_chunk(cited, source="docs/Update plan.md"), make_chunk(note, source="b.md")]
+    )
+    query = "Update plan.md?"
+    assert is_question(query)
+    assert await _found(storage, query, any_word=True) == {cited}
+
+
+async def test_a_question_does_not_match_the_words_of_the_file_name_it_cites(storage):
+    """``My plan.md timeout?``: ``My`` is part of the name, ``timeout`` is what is asked."""
+    cited, diary, answer = "milestones", "My personal diary", "The timeout is ten seconds."
+    await storage.upsert_chunks(
+        [
+            make_chunk(cited, source="docs/My plan.md"),
+            make_chunk(diary, source="a.md"),
+            make_chunk(answer, source="b.md"),
+        ]
+    )
+    assert await _found(storage, "My plan.md timeout?", any_word=True) == {cited, answer}
+
+
 async def test_a_file_name_still_needs_every_word(storage):
     chunks = [make_chunk("unrelated", source="my-plan.md"), make_chunk("x", source="my-other.md")]
     await storage.upsert_chunks(chunks)

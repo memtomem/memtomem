@@ -262,3 +262,24 @@ async def test_explicit_scope_screens_targets_like_retrieval(store, target_scope
 
     check = _assert_boosted if target_scope == "project_shared" else _assert_not_boosted
     await check(storage, sibling, scope="project_shared")
+
+
+async def test_temporally_expired_target_does_not_boost_active_sibling(store):
+    """A summary linked solely to an expired chunk cannot promote an active sibling at as_of."""
+    from dataclasses import replace
+
+    storage, base = store
+    path = base / "mixed.md"
+    base_target = _chunk(path, f"{QUERY} superseded row")
+    target = replace(
+        base_target,
+        metadata=replace(base_target.metadata, valid_from_unix=1000, valid_to_unix=2000),
+    )
+    sibling = _chunk(path, f"{QUERY} active sibling row")
+    await storage.upsert_chunks([sibling])
+    await _summarize(storage, _summary(base), [target])
+
+    # Inside target's validity window, rescue promotes the shared source file.
+    await _assert_boosted(storage, sibling, as_of_unix=1500)
+    # Past target's valid_to_unix, recall_chunks hydration drops the expired target.
+    await _assert_not_boosted(storage, sibling, as_of_unix=3000)

@@ -201,14 +201,16 @@ jobs:
       group: ci-test-windows-shard-${{ matrix.shard }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: windows-latest
-    # 35, matching the Linux and macOS shards, and a hang guard (#1642) that
-    # still fires long before the 6-hour default. Three shards, not two
+    # 50, a hang guard (#1642) that still fires long before the 6-hour
+    # default. Above the 35 of the Linux and macOS shards: the heaviest
+    # Windows shard runs 20-30 minutes, and on slow runners it was cut off at
+    # 35 twice in a row, 95% and 97% done. Three shards, not two
     # (#2720): with two, the heavier shard's job ran 25-28 minutes, and a
     # Windows runner 1.4x slow pushed one past 35 at 96% done. Four, not
     # three, once Linux and macOS were sharded: at three the heaviest Windows
     # shard (16-19 minutes) became the run's critical path. Keep the shard
     # list and --shard-count below in step.
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

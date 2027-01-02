@@ -1,6 +1,6 @@
 {
   "name": "opencode-memtomem",
-  "version": "0.3.49",
+  "version": "0.3.50",
   "description": "Safe memtomem MCP, commands, and read skills for OpenCode",
   "type": "module",
   "sideEffects": false,
@@ -44,6 +44,8 @@
     "provenance": true
   },
   "overrides": {
-    "cross-spawn": "^7.1.0"
+    "cross-spawn": "^7.1.0",
+    "effect": "^4.0.0",
+    "zod": "^4.6.6"
   }
 }
