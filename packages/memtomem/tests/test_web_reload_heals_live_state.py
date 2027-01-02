@@ -5,7 +5,8 @@ Only the file watcher and the reranker factory are stubbed: the factory
 returns rerankers that count their calls, loads and closes, and it records
 whether a reranker was in use at the moment it was called.
 
-The last part covers what ``GET /api/config`` reports about the reranker in use.
+The last part covers what ``GET /api/config``, the inference endpoint list and
+the model readiness report about the reranker in use.
 
 ``GET /api/config`` catches what a reload raises, so a test that needs to know
 how a reload ended awaits ``reload_if_stale`` itself.
@@ -1090,3 +1091,112 @@ async def test_the_default_config_describes_no_running_reranker(server: _Server)
             data = (await client.get("/api/config/defaults")).json()
         assert "config_rerank_live" in data
         assert data["config_rerank_live"] is None
+
+
+async def _get(app, path: str) -> dict[str, Any]:
+    async with _client(app) as client:
+        response = await client.get(path)
+    assert response.status_code == 200
+    return response.json()
+
+
+async def _endpoints(app) -> list[tuple[str, str, bool]]:
+    data = await _get(app, "/api/inference-endpoints")
+    return [(e["component"], e["provider"], e["remote"]) for e in data["endpoints"]]
+
+
+async def _readiness(app) -> tuple[str, str, str | None]:
+    reranker = (await _get(app, "/api/system/model-readiness"))["reranker"]
+    return reranker["state"], reranker["provider"], reranker["model"]
+
+
+COHERE_ENDPOINT = ("rerank", "cohere", True)
+
+
+@pytest.mark.parametrize(
+    ("previous", "wanted"),
+    [
+        (COHERE, {**COHERE, **OFF}),
+        (COHERE, LOCAL),
+        (COHERE, {**COHERE, "provider": "unknown"}),
+        (LOCAL, COHERE),
+    ],
+    ids=["turned-off", "to-local", "to-unknown", "from-local"],
+)
+async def test_the_endpoint_list_has_a_remote_reranker_in_use_or_configured(
+    server: _Server, previous: dict[str, object], wanted: dict[str, object]
+) -> None:
+    server.write(rerank=previous)
+    async with _serving(server) as app:
+        server.fail_watcher_once()
+        server.write(rerank=wanted)
+        await _get_config(app)
+
+        assert app.state.config.rerank.provider == wanted["provider"]
+        assert app.state.config.rerank.enabled is wanted["enabled"]
+        assert app.state.search_pipeline.live_rerank_config.provider == previous["provider"]
+        assert await _endpoints(app) == [COHERE_ENDPOINT]
+
+
+async def test_the_endpoint_list_follows_a_completed_reload(server: _Server) -> None:
+    server.write(rerank=COHERE)
+    async with _serving(server) as app:
+        assert await _endpoints(app) == [COHERE_ENDPOINT]
+        server.write(rerank={**COHERE, **OFF})
+        await _get_config(app)
+        assert await _endpoints(app) == []
+
+
+async def test_readiness_names_the_loaded_model_after_a_failed_load(server: _Server) -> None:
+    server.write(rerank=LOCAL)
+    server.factory.loads["local-2"] = _refuse
+    async with _serving(server) as app:
+        app.state.search_pipeline._reranker._model = object()
+        assert await _readiness(app) == ("ready", "fastembed", "local-1")
+        server.write(rerank={**LOCAL, "model": "local-2"})
+        await _get_config(app)
+
+        assert app.state.config.rerank.model == "local-2"
+        candidate = server.factory.last("local-2")
+        assert (candidate.loads, candidate.closes) == (1, 1)
+        assert await _readiness(app) == ("ready", "fastembed", "local-1")
+
+
+@pytest.mark.parametrize("wanted", [{**LOCAL, **OFF}, COHERE], ids=["turned-off", "to-remote"])
+async def test_readiness_describes_a_local_reranker_that_should_be_gone(
+    server: _Server, wanted: dict[str, object]
+) -> None:
+    server.write(rerank=LOCAL)
+    async with _serving(server) as app:
+        app.state.search_pipeline._reranker._model = object()
+        server.fail_watcher_once()
+        server.write(rerank=wanted)
+        await _get_config(app)
+
+        section = app.state.config.rerank
+        assert {key: getattr(section, key) for key in wanted} == wanted
+        assert await _readiness(app) == ("ready", "fastembed", "local-1")
+
+
+async def test_readiness_describes_a_remote_reranker_that_should_be_gone(server: _Server) -> None:
+    server.write(rerank=COHERE)
+    async with _serving(server) as app:
+        server.fail_watcher_once()
+        server.write(rerank=LOCAL)
+        await _get_config(app)
+
+        assert app.state.config.rerank.provider == "fastembed"
+        assert await _readiness(app) == ("skipped", "cohere", "remote-1")
+
+
+async def test_readiness_skips_a_configured_reranker_that_is_not_in_use(server: _Server) -> None:
+    server.write(rerank=COHERE)
+    server.factory.loads["local-1"] = _refuse
+    async with _serving(server) as app:
+        server.write(rerank=LOCAL)
+        await _get_config(app)
+
+        candidate = server.factory.last("local-1")
+        assert (candidate.loads, candidate.closes) == (1, 1)
+        assert app.state.search_pipeline.live_rerank_config is None
+        assert await _readiness(app) == ("skipped", "fastembed", "local-1")

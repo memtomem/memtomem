@@ -156,6 +156,8 @@ This means:
     `GET /api/config` reports it as `config_rerank_live`: whether the reranker in use matches the
     config, whether one is in use, and its provider and model. An open page shows the state of its
     last request, so reopen Settings to see whether a load has ended.
+  - The list of remote inference endpoints on Home includes a remote reranker that is still in use,
+    also when the config no longer asks for it.
   - A search that has already taken its reranker at that moment still uses it, so it can still
     send its text to the previous provider.
   - When the reload fails before it reaches the reranker, for example in the file watcher update,

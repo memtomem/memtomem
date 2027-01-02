@@ -58,9 +58,12 @@ def _make_app(config: SimpleNamespace, embedder: _StubLoader, reranker: _StubLoa
     app = create_app(lifespan=None, mode="prod")
     app.state.config = config
     app.state.embedder = embedder
-    # The reranker lives on ``search_pipeline._reranker`` in production.
-    # Build a stub pipeline carrying just that attribute.
-    pipeline_stub = SimpleNamespace(_reranker=reranker)
+    # The reranker lives on the search pipeline in production, next to the
+    # config it was installed with.
+    pipeline_stub = SimpleNamespace(
+        _reranker=reranker,
+        live_rerank_config=None if reranker is None else config.rerank,
+    )
     app.state.search_pipeline = pipeline_stub
     # Bypass the require_configured gate (no real ``~/.memtomem/config.json``).
     app.dependency_overrides[require_configured] = lambda: None
