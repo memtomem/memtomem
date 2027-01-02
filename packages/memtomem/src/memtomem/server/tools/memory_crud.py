@@ -154,17 +154,25 @@ async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
 
     # Only inspect the physical successor for an entry boundary. An anchor
     # lost to reindexing is inconclusive.
-    windows = await storage.get_context_windows(
-        chunk.metadata.source_file,
-        [chunk.id],
-        1,
-        ns_filter=None,
-        system_prefixes=(),
-        scope_filter=None,
-        project_context_root=None,
-        as_of_unix=None,
-        hide_unavailable=True,
-    )
+    try:
+        windows = await storage.get_context_windows(
+            chunk.metadata.source_file,
+            [chunk.id],
+            1,
+            ns_filter=None,
+            system_prefixes=(),
+            scope_filter=None,
+            project_context_root=None,
+            as_of_unix=None,
+            hide_unavailable=True,
+        )
+    except Exception:
+        logger.warning(
+            "Repost entry-boundary lookup failed for chunk %s",
+            chunk.id,
+            exc_info=True,
+        )
+        return False
     window = windows.get(chunk.id)
     if window is None:
         return False
@@ -174,13 +182,17 @@ async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
     # repeats the title. A heading-only entry can end at the timestamp.
     following = window.after[0]
     headings = following.metadata.heading_hierarchy
-    if not headings or not headings[-1].startswith("## "):
+    if not headings:
         return False
-    if _UNTAGGED_ENTRY_HEADER.match(following.content):
+    if headings[-1].startswith("## ") and _UNTAGGED_ENTRY_HEADER.match(following.content):
         return True
     # The chunker strips a tagged entry's entire header. Look for a tag
-    # introduced at this H2, ignoring tags shared through file frontmatter.
-    return bool(set(following.metadata.tags).difference(chunk.metadata.tags))
+    # introduced at this H2, ignoring tags shared through file frontmatter;
+    # if the entry opens with a sub-heading, the empty H2 section is dropped
+    # and its tags are inherited onto that sub-section chunk.
+    if any(h.startswith("## ") for h in headings):
+        return bool(set(following.metadata.tags).difference(chunk.metadata.tags))
+    return False
 
 
 def _degraded_source_error(chunk_id: str) -> str:
@@ -2068,6 +2080,7 @@ async def _mem_add_core(
             # genuine in-project duplicates would slip through.
             import time
 
+            from memtomem.chunking.markdown import resolve_wikilinks
             from memtomem.models import NamespaceFilter
             from memtomem.search.dedup import nearest_stored_neighbours
             from memtomem.server.tools.search import _resolve_project_context_root
@@ -2094,6 +2107,7 @@ async def _mem_add_core(
             body = content.strip()
             if body.startswith("## "):
                 _, body = _split_leading_h2(body)
+            body = resolve_wikilinks(body.replace("\r\n", "\n").replace("\r", "\n"))
             dupes = []
             for n in similar:
                 if n.score >= _DUPLICATE_DENSE_MIN or await _is_repost(app.storage, n.chunk, body):

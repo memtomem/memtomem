@@ -239,6 +239,12 @@ class TestRealNeighboursAreReported:
             pytest.param(
                 "Check every Monday.", {"title": "Stock", "tags": ["ops"]}, 2, id="tagged"
             ),
+            pytest.param(
+                "### Inventory\n\nCheck every Monday.",
+                {"title": "Stock", "tags": ["ops"]},
+                2,
+                id="tagged-subheading",
+            ),
         ],
     )
     async def test_next_entry_in_same_file_does_not_hide_a_repost(
@@ -252,6 +258,91 @@ class TestRealNeighboursAreReported:
         assert await comp.storage.count_chunks_by_source(mem_dir / "day.md") == chunks
         result = await _add(comp, body, title="vecmarkFAR", file="second.md")
         (warning,) = _warned(result)
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
+    async def test_tagged_subheading_successor_with_default_min_chunk_tokens(self, stack):
+        comp, mem_dir = stack
+        body = "Deploys bake five minutes before the next rollout."
+        await _add(comp, body, title="vecmarkALPHA", file="day.md")
+        await _add(
+            comp,
+            "### Inventory\n\nCheck every Monday.",
+            title="Stock",
+            tags=["ops"],
+            file="day.md",
+        )
+        assert await comp.storage.count_chunks_by_source(mem_dir / "day.md") == 2
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        (warning,) = _warned(result)
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_body", "repost_body"),
+        [
+            pytest.param(
+                "See [[Deploy Policy]] before rolling out the release.",
+                "See [[Deploy Policy]] before rolling out the release.",
+                id="both-wikilink",
+            ),
+            pytest.param(
+                "See [[Deploy Policy|the deploy policy]] before rolling out the release.",
+                "See [[Deploy Policy|the deploy policy]] before rolling out the release.",
+                id="aliased-wikilink",
+            ),
+            pytest.param(
+                "See [[Deploy Policy]] before rolling out the release.",
+                "See Deploy Policy before rolling out the release.",
+                id="stored-wikilink-plain-repost",
+            ),
+            pytest.param(
+                "See Deploy Policy before rolling out the release.",
+                "See [[Deploy Policy]] before rolling out the release.",
+                id="stored-plain-wikilink-repost",
+            ),
+            pytest.param(
+                "## vecmarkALPHA\n\nSee [[Deploy Policy]] before rolling out the release.",
+                "## vecmarkFAR\n\nSee [[Deploy Policy]] before rolling out the release.",
+                id="inline-heading-wikilink",
+            ),
+        ],
+    )
+    async def test_wikilink_repost_below_cutoff(self, stack, first_body, repost_body):
+        comp, _ = stack
+        kwargs = {} if first_body.startswith("## ") else {"title": "vecmarkALPHA"}
+        await _add(comp, first_body, file="first.md", **kwargs)
+        repost_kwargs = {} if repost_body.startswith("## ") else {"title": "vecmarkFAR"}
+        result = await _add(comp, repost_body, file="second.md", **repost_kwargs)
+        (warning,) = _warned(result)
+        assert "before rolling out" in warning
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
+    async def test_repost_lookup_failure_keeps_other_warnings(self, stack, monkeypatch):
+        from memtomem.errors import StorageError
+
+        comp, mem_dir = stack
+        body = "Deploys bake five minutes before the next rollout."
+        await _add(comp, body, title="vecmarkFAR", file="working.md")
+        await _add(comp, body, title="vecmarkFAR", file="broken.md")
+
+        real_get_windows = comp.storage.get_context_windows
+        broken_source = (mem_dir / "broken.md").resolve()
+        broken_calls = 0
+
+        async def fail_for_broken(source_file, *args, **kwargs):
+            nonlocal broken_calls
+            if Path(source_file).resolve() == broken_source:
+                broken_calls += 1
+                raise StorageError("window lookup failed")
+            return await real_get_windows(source_file, *args, **kwargs)
+
+        monkeypatch.setattr(comp.storage, "get_context_windows", fail_for_broken)
+        result = await _add(comp, body, title="vecmarkALPHA", file="second.md")
+        assert broken_calls == 1
+        (warning,) = _warned(result)
+        assert "Deploys bake five minutes" in warning
         assert "(dense 0.80)" in warning
 
     @pytest.mark.asyncio
@@ -269,6 +360,37 @@ class TestRealNeighboursAreReported:
         )
         chunks = await comp.storage.list_chunks_by_source(path)
         assert [c.metadata.tags for c in chunks[-2:]] == [("ops",), ("ops",)]
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        assert not _warned(result), result
+
+    @pytest.mark.asyncio
+    async def test_file_tags_do_not_turn_an_internal_subheading_into_a_successor(self, stack):
+        comp, mem_dir = stack
+        comp.config.indexing.min_chunk_tokens = 0
+        path = mem_dir / "first.md"
+        path.write_text("---\ntags: [ops]\n---\n", encoding="utf-8")
+        body = "Deploys bake five minutes before the next rollout."
+        await _add(
+            comp,
+            body + "\n\n### Exceptions\n\nSkip emergencies.",
+            title="vecmarkALPHA",
+            file=path.name,
+        )
+        chunks = await comp.storage.list_chunks_by_source(path)
+        assert [c.metadata.tags for c in chunks[-2:]] == [("ops",), ("ops",)]
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        assert not _warned(result), result
+
+    @pytest.mark.asyncio
+    async def test_internal_subheading_with_writer_timestamp_is_not_a_successor(self, stack):
+        comp, mem_dir = stack
+        comp.config.indexing.min_chunk_tokens = 0
+        body = "Deploys bake five minutes before the next rollout."
+        longer = (
+            body + "\n\n### Exceptions\n\n> created: 2026-01-01T00:00:00+00:00\n\nSkip emergencies."
+        )
+        await _add(comp, longer, title="vecmarkALPHA", file="first.md")
+        assert await comp.storage.count_chunks_by_source(mem_dir / "first.md") == 2
         result = await _add(comp, body, title="vecmarkFAR", file="second.md")
         assert not _warned(result), result
 
