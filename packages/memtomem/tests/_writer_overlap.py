@@ -16,8 +16,13 @@ The owner is any object with ``task`` (``None`` until it is started) and
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
+
+from memtomem.errors import TransactionOwnedError
+from memtomem.models import IndexingStats
 
 # How long a watched call may take to reach the writer, to be collected after
 # the owner is released, or an owner to take the writer. This only stops a hung
@@ -173,3 +178,33 @@ class HeldDuringRewrite:
 
     async def finish(self) -> None:
         await self._writer.finish()
+
+
+SOMEBODY_ELSES = "# Other\n\nsomebody else's text\n"
+
+
+def change_after_restore(engine, note: Path, how: str) -> list[IndexingStats]:
+    """Busy in the index pass; another program changes ``note`` before the rollback's pass.
+
+    The restore has succeeded by then, and the pass indexes what it finds. ``how``
+    is ``replaced`` (another file at the path) or ``edited`` (the same file).
+    Returns a list that gets the rollback pass's stats.
+    """
+    index, forward, rollback = engine.index_file, True, []
+
+    async def index_file(*args, **kwargs):
+        nonlocal forward
+        if forward:
+            forward = False
+            raise TransactionOwnedError("busy")
+        if how == "replaced":
+            other = note.with_name("other.tmp")
+            other.write_text(SOMEBODY_ELSES, encoding="utf-8")
+            os.replace(other, note)
+        else:
+            note.write_text(SOMEBODY_ELSES, encoding="utf-8")
+        rollback.append(await index(*args, **kwargs))
+        return rollback[-1]
+
+    engine.index_file = index_file
+    return rollback

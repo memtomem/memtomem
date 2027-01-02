@@ -47,6 +47,7 @@ from memtomem.tools.memory_writer import (
     StoredReadOnlyError,
     WrittenSource,
     explain_read_only_span,
+    holds_pre_image,
     read_bound_pre_image,
     restore_pre_image_quietly,
 )
@@ -413,8 +414,13 @@ async def mutate_source_and_reindex(
                 # Not ``errors`` alone: a file that could not be read reports none (#3168).
                 indexed = not stats.errors and stats.current_files == 1
             if outcome is RestoreOutcome.restored and is_writer_busy(exc):
+                # The pass indexed the file it found, which another program can
+                # have changed or replaced since the restore.
+                confirmed = indexed and await asyncio.to_thread(
+                    holds_pre_image, source_path, pre_image
+                )
                 raise MutationWriterBusyError(
-                    "rolled_back" if indexed else "index_unconfirmed"
+                    "rolled_back" if confirmed else "index_unconfirmed"
                 ) from exc
         if outcome is RestoreOutcome.failed:
             logger.error(

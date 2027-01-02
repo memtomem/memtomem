@@ -75,6 +75,7 @@ from memtomem.tools.memory_writer import (
     WrittenSource,
     append_size_refusal,
     explain_read_only_span,
+    holds_pre_image,
     non_lf_line_break_refusal,
     open_fence_delete_refusal,
     open_fence_edit_refusal,
@@ -937,8 +938,8 @@ async def _mutate_file_and_reindex(
     exception rather than over it (#2347, the rule #2229 set on the lock's
     release path). Only a ``restored`` outcome leaves the pre-state the caller
     assumed, so only that one re-raises a ``RetryableError``. A busy writer is
-    retryable only when the rollback's index pass also says the restored file's
-    rows are current (#4648).
+    retryable only when the rollback's index pass also says the file's rows are
+    current and the restored file is still the one there (#4648).
 
     ``mutate`` receives the pre-image so its own write can be refused on that
     same identity (#2367) — the forward twin of the rule above, since a plain
@@ -1225,8 +1226,16 @@ async def _mutate_file_and_reindex(
             )
             # A held writer: met by the index pass or by a check after it (#4648).
             writer_busy = is_writer_busy(exc)
+            # The pass indexed the file it found, which another program can have
+            # changed or replaced since the restore.
+            confirmed = (
+                writer_busy
+                and outcome is RestoreOutcome.restored
+                and indexed
+                and await asyncio.to_thread(holds_pre_image, source_path, pre_image)
+            )
             if outcome is RestoreOutcome.restored and (
-                not indexed if writer_busy else verify_removed is not None and not reconciled
+                not confirmed if writer_busy else verify_removed is not None and not reconciled
             ):
                 return None, ChunkFailure(
                     "Error: the source file was restored, but the index may be out of date. "

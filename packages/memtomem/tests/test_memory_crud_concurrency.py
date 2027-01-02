@@ -34,7 +34,7 @@ from memtomem.server.tools import memory_crud
 from memtomem.tools import memory_writer
 from memtomem.tools.memory_writer import RestoreOutcome, SourceRemovedError
 
-from ._writer_overlap import HeldDuringRewrite
+from ._writer_overlap import SOMEBODY_ELSES, HeldDuringRewrite, change_after_restore
 
 
 async def _chunks_by_start_line(comp, path):
@@ -1041,3 +1041,18 @@ class TestBusyWriterAfterTheLockedReread:
         out = await self._run(op, chunks[0], ctx)
 
         assert out.startswith("Error: ") and "removed by another process" in out, out
+
+    @pytest.mark.parametrize("how", ["replaced", "edited"])
+    async def test_a_file_changed_after_the_restore_is_not_called_rolled_back(
+        self, bm25_only_components, op, how
+    ):
+        """The rollback's pass says some file is indexed, not that it is the restored one."""
+        comp, ctx, f, chunks = await self._noted(bm25_only_components)
+        rollback = change_after_restore(comp.index_engine, f, how)
+
+        out = await self._run(op, chunks[0], ctx)
+
+        (stats,) = rollback
+        assert stats.current_files == 1 and not stats.errors
+        assert out.startswith("Error: the source file was restored, but the index"), out
+        assert f.read_text(encoding="utf-8") == SOMEBODY_ELSES

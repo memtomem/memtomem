@@ -675,3 +675,36 @@ class TestAppendStillCreates:
 
         assert target.exists()
         assert "fresh note" in target.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("change", "held"),
+    [("none", True), ("longer", False), ("same_bytes_elsewhere", False), ("gone", False)],
+)
+def test_holds_pre_image_means_the_same_file_with_the_same_bytes(tmp_path, change, held):
+    """#4648: a rollback is confirmed only for the file the pre-image came from."""
+    from memtomem.tools.memory_writer import holds_pre_image, read_bound_pre_image
+
+    note = (tmp_path / "note.md").resolve()
+    note.write_bytes(b"one\n")
+    pre_image, source_path = read_bound_pre_image(note)
+    if change == "longer":
+        with note.open("ab") as handle:
+            handle.write(b"two\n")
+    elif change == "same_bytes_elsewhere":
+        other = tmp_path / "other.md"
+        other.write_bytes(b"one\n")
+        os.replace(other, note)
+    elif change == "gone":
+        note.unlink()
+
+    assert holds_pre_image(source_path, pre_image) is held
+
+
+def test_holds_pre_image_confirms_nothing_without_an_identity(tmp_path):
+    from memtomem.tools.memory_writer import PreImage, holds_pre_image
+
+    note = (tmp_path / "note.md").resolve()
+    note.write_bytes(b"one\n")
+
+    assert not holds_pre_image(note, PreImage(data=b"one\n", identity=None))

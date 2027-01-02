@@ -777,6 +777,25 @@ def open_written(source: WrittenSource) -> IO[bytes]:
     )
 
 
+def holds_pre_image(source_path: Path, pre_image: PreImage) -> bool:
+    """Whether the file ``pre_image`` was read from is at the path and holds its bytes.
+
+    Asked after a rollback's index pass, which reads whatever file is at the path
+    then: one put there after the restore is indexed as well as the restored one
+    (#4648). Opened by identity (:func:`open_written`). Without one, or when the
+    file cannot be read, nothing is confirmed. Never raises: the caller is
+    already handling the failure it rolled back.
+    """
+    if pre_image.identity is None:
+        return False
+    try:
+        with open_written(WrittenSource(source_path, pre_image.identity)) as handle:
+            return handle.read(len(pre_image.data) + 1) == pre_image.data
+    except Exception:
+        logger.warning("could not confirm the restored %s", source_path, exc_info=True)
+        return False
+
+
 def _require_resolves_to(file_path: Path, source_path: Path, refusal: _Refusal) -> None:
     try:
         resolved = resolve_path(file_path)

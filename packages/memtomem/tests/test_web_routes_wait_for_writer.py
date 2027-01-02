@@ -52,8 +52,10 @@ from memtomem.web.routes._writer_wait import (
 
 from ._writer_overlap import (
     CEILING_S,
+    SOMEBODY_ELSES,
     WRITERS,
     HeldDuringRewrite,
+    change_after_restore,
     queued_on_writer,
     until_queued,
 )
@@ -881,3 +883,14 @@ async def test_a_writer_busy_after_the_line_was_removed_is_not_a_503(env, monkey
     assert resp.status_code == 500, resp.text
     assert resp.json()["detail"].startswith("The source entry was removed, but index cleanup")
     assert "alpha falcon body" not in env.note.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", ["replaced", "edited"])
+async def test_chunk_edit_over_a_file_changed_after_the_restore_is_not_a_503(env, how):
+    """The rollback's pass says some file is indexed, not that it is the restored one."""
+    rollback = change_after_restore(env.comp.index_engine, env.note, how)
+    resp = await env.client.patch(f"/api/chunks/{env.chunk_id}", **_chunk_request("PATCH"))
+    (stats,) = rollback
+    assert stats.current_files == 1 and not stats.errors
+    assert (resp.status_code, resp.json()["detail"]) == (500, EDIT_INDEX_UNCONFIRMED_DETAIL)
+    assert env.note.read_text(encoding="utf-8") == SOMEBODY_ELSES
