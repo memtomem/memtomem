@@ -91,6 +91,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   use. Now it does, until the restart. `GET /api/system/model-readiness` also names the embedding
   model in use; it reported a newly configured model as ready although another one was loaded.
 
+- **An edit or delete that meets another running write is reported as retryable whenever a retry is
+  safe (#4648).** `mem_edit` and `mem_delete` said so only for their first read of the store. A
+  writer that was busy in the check before the rewrite, or while the file was re-indexed after it,
+  ended in a plain `Error:`. Now both say `Error (retryable):` when nothing was changed, or when the
+  file and its index rows are confirmed to be restored. When only the file is, the answer says to
+  reindex it first. In the Web UI, the same edits, and deletes refused before anything was changed,
+  answer 503 instead of 500. `mem_dedup_remove` and its page also answer a writer that is busy in
+  the check before the rewrite as retryable.
+
 ### Security
 
 - **The `onnx` extra requires pillow 13.1.0 or later, and the lockfile moves to it.** 13.1.0 fixes

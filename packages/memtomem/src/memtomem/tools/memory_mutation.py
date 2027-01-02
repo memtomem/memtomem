@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from memtomem._settlement import drain_thread_write, settle_thread_write
 from memtomem.context import _atomic
@@ -47,6 +47,7 @@ from memtomem.tools.memory_writer import (
     StoredReadOnlyError,
     WrittenSource,
     explain_read_only_span,
+    holds_pre_image,
     read_bound_pre_image,
     restore_pre_image_quietly,
 )
@@ -63,6 +64,31 @@ if TYPE_CHECKING:
     from memtomem.tools.memory_writer import Appended, JudgedSource, PreImage
 
 logger = logging.getLogger(__name__)
+
+
+class MutationWriterBusyError(StorageError):
+    """:func:`mutate_source_and_reindex` met a held writer (#4648).
+
+    ``outcome`` is what it left. ``not_written``: nothing was changed.
+    ``rolled_back``: the file is restored and its index rows are confirmed.
+    ``index_unconfirmed``: the file is restored and the rows are not, so a retry
+    needs a reindex first. A ``StorageError``, because a batch caller records
+    that type as one file's error and goes on.
+    """
+
+    def __init__(self, outcome: Literal["not_written", "rolled_back", "index_unconfirmed"]) -> None:
+        super().__init__(
+            {
+                "not_written": "the store's writer is busy; nothing was changed. Retry.",
+                "rolled_back": "the store's writer is busy; the change was rolled back. Retry.",
+                "index_unconfirmed": (
+                    "the store's writer is busy; the change was rolled back and the source file "
+                    "restored, but the index may be out of date. Reindex the source before "
+                    "retrying."
+                ),
+            }[outcome]
+        )
+        self.outcome = outcome
 
 
 @asynccontextmanager
@@ -245,7 +271,9 @@ async def mutate_source_and_reindex(
     :class:`~memtomem.errors.NamespaceResolutionError` from past the write
     carries the restore's :class:`RestoreOutcome` as ``restore_outcome``, so
     the route can tell a restored file from one it may not have restored
-    (#4033).
+    (#4033). A held writer, met by the scope check or by the re-index, is raised
+    as :class:`MutationWriterBusyError` with what it left, unless the restore did
+    not put the file back; then the original error is re-raised (#4648).
 
     ``mutate=None`` is for a chunk stored ``source_read_only`` (#3793), as in
     the MCP twin: every gate above runs, and in place of the write
@@ -270,7 +298,12 @@ async def mutate_source_and_reindex(
     # that now names another file (#2923). Asked before the pre-image is read:
     # through a relinked key the read, the privacy preflight and its hold would
     # all act on the other file.
-    refusal = await index_engine.rewrite_refusal(str(source_file), op=op, surface=surface)
+    try:
+        refusal = await index_engine.rewrite_refusal(str(source_file), op=op, surface=surface)
+    except StorageError as exc:
+        if not is_writer_busy(exc):
+            raise
+        raise MutationWriterBusyError("not_written") from exc
     if refusal is not None:
         raise MutationBlockedError(refusal)
     try:
@@ -370,10 +403,25 @@ async def mutate_source_and_reindex(
             if isinstance(exc, NamespaceResolutionError):
                 # The route says "nothing was changed" only after a restore (#4033).
                 exc.restore_outcome = outcome
+            indexed = False
             try:
-                await index_engine.index_file(source_file, ingress_guarded=True, lock_held=True)
+                stats = await index_engine.index_file(
+                    source_file, ingress_guarded=True, lock_held=True
+                )
             except Exception:
                 logger.warning("Rollback re-index also failed", exc_info=True)
+            else:
+                # Not ``errors`` alone: a file that could not be read reports none (#3168).
+                indexed = not stats.errors and stats.current_files == 1
+            if outcome is RestoreOutcome.restored and is_writer_busy(exc):
+                # The pass indexed the file it found, which another program can
+                # have changed or replaced since the restore.
+                confirmed = indexed and await asyncio.to_thread(
+                    holds_pre_image, source_path, pre_image
+                )
+                raise MutationWriterBusyError(
+                    "rolled_back" if confirmed else "index_unconfirmed"
+                ) from exc
         if outcome is RestoreOutcome.failed:
             logger.error(
                 "%s: the rollback failed after %s; the file may still hold the partial edit",

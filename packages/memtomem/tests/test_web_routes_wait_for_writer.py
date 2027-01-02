@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -35,17 +36,29 @@ import memtomem.storage.sqlite_backend as backend_mod
 import memtomem.web.routes._writer_wait as writer_wait_mod
 from helpers import isolate_config_paths
 from memtomem.embedding.identity import EmbeddingIdentity
-from memtomem.errors import StorageError
+from memtomem.errors import StorageError, TransactionOwnedError
 from memtomem.web import hot_reload
 from memtomem.web.app import create_app
 from memtomem.web.deps import require_configured
+from memtomem.web.routes._errors import (
+    EDIT_INDEX_UNCONFIRMED_DETAIL,
+    EDIT_WRITER_BUSY_ROLLED_BACK_DETAIL,
+)
 from memtomem.web.routes._writer_wait import (
     WRITER_BUSY_NOTHING_CHANGED_DETAIL,
     WRITER_BUSY_READ_DETAIL,
     WRITER_BUSY_REFUSED_NOTHING_CHANGED_DETAIL,
 )
 
-from ._writer_overlap import CEILING_S, queued_on_writer, until_queued
+from ._writer_overlap import (
+    CEILING_S,
+    SOMEBODY_ELSES,
+    WRITERS,
+    HeldDuringRewrite,
+    change_after_restore,
+    queued_on_writer,
+    until_queued,
+)
 
 _NOTE = "## Alpha\n\nalpha falcon body\n\n## Beta\n\nbeta heron body\n"
 _WAIT_MODULES = (
@@ -741,3 +754,143 @@ async def test_chunk_writer_busy_at_the_locked_reread_is_the_busy_503(env, short
     assert resp.json()["detail"] == WRITER_BUSY_NOTHING_CHANGED_DETAIL
     assert env.note.read_text(encoding="utf-8") == text_before
     assert await _count(env) == before
+
+
+@pytest.fixture
+def invalidations(env, monkeypatch):
+    """Counts the search cache invalidations of a request."""
+    calls: list[None] = []
+    real = env.comp.search_pipeline.invalidate_cache
+
+    def invalidate(*args, **kwargs):
+        calls.append(None)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(env.comp.search_pipeline, "invalidate_cache", invalidate)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("method", "when", "writer", "status", "detail"),
+    [
+        ("PATCH", "scope", "task", 503, WRITER_BUSY_NOTHING_CHANGED_DETAIL),
+        ("DELETE", "scope", "task", 503, WRITER_BUSY_NOTHING_CHANGED_DETAIL),
+        ("PATCH", "index", "task", 503, EDIT_WRITER_BUSY_ROLLED_BACK_DETAIL),
+        ("PATCH", "index", "connection", 503, EDIT_WRITER_BUSY_ROLLED_BACK_DETAIL),
+        ("PATCH", "index_and_rollback", "task", 500, EDIT_INDEX_UNCONFIRMED_DETAIL),
+        ("PATCH", "index_and_rollback", "connection", 500, EDIT_INDEX_UNCONFIRMED_DETAIL),
+    ],
+)
+async def test_chunk_writer_busy_past_the_locked_reread(
+    env, monkeypatch, invalidations, method, when, writer, status, detail
+):
+    """#4648: the check before the rewrite and the index pass after it also meet the writer."""
+    monkeypatch.setattr("memtomem.indexing.engine.WRITER_WAIT_S", 0.05)
+    text_before, before = env.note.read_bytes(), await _count(env)
+    held = HeldDuringRewrite(env.comp.index_engine, env.storage, when, writer)
+    try:
+        resp = await env.client.request(
+            method, f"/api/chunks/{env.chunk_id}", **_chunk_request(method)
+        )
+    finally:
+        await held.finish()
+    assert held.reached
+    assert (resp.status_code, resp.json()["detail"]) == (status, detail)
+    assert env.note.read_bytes() == text_before
+    assert await _count(env) == before
+    assert bool(invalidations) == (when != "scope")
+
+
+async def test_chunk_edit_with_an_unconfirmed_rollback_is_not_a_503(env, monkeypatch):
+    """A rollback pass can index nothing and report no error (#3168), so it is not proof."""
+    index, passes = env.comp.index_engine.index_file, 0
+
+    async def index_file(*args, **kwargs):
+        nonlocal passes
+        passes += 1
+        if passes == 1:
+            raise TransactionOwnedError("busy")
+        return replace(await index(*args, **kwargs), current_files=0)
+
+    monkeypatch.setattr(env.comp.index_engine, "index_file", index_file)
+    resp = await env.client.patch(f"/api/chunks/{env.chunk_id}", **_chunk_request("PATCH"))
+    assert passes == 2
+    assert (resp.status_code, resp.json()["detail"]) == (500, EDIT_INDEX_UNCONFIRMED_DETAIL)
+
+
+@pytest.mark.parametrize("writer", sorted(WRITERS))
+async def test_deleting_a_row_of_a_missing_source_past_the_wait_is_the_busy_503(
+    env, monkeypatch, writer
+):
+    env.note.unlink()
+    before = await _count(env)
+    monkeypatch.setattr("memtomem.web.routes.chunks.WRITER_WAIT_S", 0.05)
+    holder = WRITERS[writer](env.storage)
+    get_chunk, reads = env.storage.get_chunk, 0
+
+    async def then_held(*args, **kwargs):
+        # The route reads the row before its own transaction, after the locked re-read.
+        nonlocal reads
+        chunk = await get_chunk(*args, **kwargs)
+        if not kwargs:
+            reads += 1
+            if reads == 1:
+                await holder.start()
+        return chunk
+
+    monkeypatch.setattr(env.storage, "get_chunk", then_held)
+    try:
+        resp = await env.client.delete(f"/api/chunks/{env.chunk_id}")
+    finally:
+        await holder.finish()
+    assert reads == 1
+    assert (resp.status_code, resp.json()["detail"]) == (503, WRITER_BUSY_NOTHING_CHANGED_DETAIL)
+    assert await _count(env) == before
+
+
+async def test_a_busy_read_after_the_row_was_deleted_is_not_a_503(env, monkeypatch):
+    """The delete is committed by then, so "nothing was changed" would be false."""
+    env.note.unlink()
+    before = await _count(env)
+    get_chunk, reads = env.storage.get_chunk, 0
+
+    async def busy_second(*args, **kwargs):
+        nonlocal reads
+        if not kwargs:
+            reads += 1
+            if reads == 2:
+                raise TransactionOwnedError("busy")
+        return await get_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(env.storage, "get_chunk", busy_second)
+    resp = await env.client.delete(f"/api/chunks/{env.chunk_id}")
+    assert reads == 2
+    assert resp.status_code == 500, resp.text
+    assert await _count(env) == before - 1
+
+
+@pytest.mark.parametrize("writer", sorted(WRITERS))
+async def test_a_writer_busy_after_the_line_was_removed_is_not_a_503(env, monkeypatch, writer):
+    """The line is out of the file by then, and its range is stale for a retry."""
+    monkeypatch.setattr("memtomem.indexing.engine.WRITER_WAIT_S", 0.05)
+    monkeypatch.setattr("memtomem.web.routes.chunks.WRITER_WAIT_S", 0.05)
+    held = HeldDuringRewrite(env.comp.index_engine, env.storage, "index_and_rollback", writer)
+    try:
+        resp = await env.client.delete(f"/api/chunks/{env.chunk_id}")
+    finally:
+        await held.finish()
+    assert held.reached
+    assert resp.status_code == 500, resp.text
+    assert resp.json()["detail"].startswith("The source entry was removed, but index cleanup")
+    assert "alpha falcon body" not in env.note.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", ["replaced", "edited"])
+async def test_chunk_edit_over_a_file_changed_after_the_restore_is_not_a_503(env, how):
+    """The rollback's pass says some file is indexed, not that it is the restored one."""
+    rollback = change_after_restore(env.comp.index_engine, env.note, how)
+    resp = await env.client.patch(f"/api/chunks/{env.chunk_id}", **_chunk_request("PATCH"))
+    (stats,) = rollback
+    assert stats.current_files == 1 and not stats.errors
+    assert (resp.status_code, resp.json()["detail"]) == (500, EDIT_INDEX_UNCONFIRMED_DETAIL)
+    assert env.note.read_text(encoding="utf-8") == SOMEBODY_ELSES

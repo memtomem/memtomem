@@ -27,12 +27,14 @@ from uuid import uuid4
 import pytest
 
 from helpers import StubCtx
-from memtomem.errors import NamespaceResolutionError
+from memtomem.errors import NamespaceResolutionError, StorageError, TransactionOwnedError
 from memtomem.models import Chunk, ChunkMetadata, IndexingStats
 from memtomem.server.context import AppContext
 from memtomem.server.tools import memory_crud
 from memtomem.tools import memory_writer
 from memtomem.tools.memory_writer import RestoreOutcome, SourceRemovedError
+
+from ._writer_overlap import SOMEBODY_ELSES, HeldDuringRewrite, change_after_restore
 
 
 async def _chunks_by_start_line(comp, path):
@@ -922,3 +924,135 @@ class TestForwardWriteAgainstExternalRemoval:
 
         assert f.read_text(encoding="utf-8") == before  # rolled back, not skipped
         assert "rolled back" in out
+
+
+_UNREAD_PASS = IndexingStats(
+    # What an index pass returns for a file it could not read: no error, not current (#3168).
+    total_files=1,
+    total_chunks=0,
+    indexed_chunks=0,
+    skipped_chunks=0,
+    deleted_chunks=0,
+    duration_ms=0.0,
+)
+
+
+@pytest.mark.parametrize("op", ["edit", "delete"])
+class TestBusyWriterAfterTheLockedReread:
+    """#4648: a held writer is retryable at every point of an edit or delete.
+
+    Only while that is true: nothing was written, or the file and its index rows
+    are both confirmed to be back.
+    """
+
+    @staticmethod
+    async def _noted(components):
+        comp, mem_dir = components
+        ctx = StubCtx(AppContext.from_components(comp))
+        for name in ("Alpha", "Beta"):
+            await memory_crud.mem_add(content=f"{name} body", title=name, file="d.md", ctx=ctx)
+        f = mem_dir / "d.md"
+        return comp, ctx, f, await _chunks_by_start_line(comp, f)
+
+    @staticmethod
+    async def _run(op, chunk, ctx) -> str:
+        if op == "edit":
+            return await memory_crud.mem_edit(chunk_id=str(chunk.id), new_content="EDIT", ctx=ctx)
+        return await memory_crud.mem_delete(chunk_id=str(chunk.id), ctx=ctx)
+
+    @staticmethod
+    def _rows(chunks):
+        return [(c.content, c.metadata.start_line, c.metadata.end_line) for c in chunks]
+
+    @pytest.mark.parametrize(
+        ("when", "writer", "expected"),
+        [
+            ("scope", "task", "Error (retryable): the store's writer is busy; nothing was changed"),
+            ("index", "task", "Error (retryable): the store's writer is busy; the {op} was rolled"),
+            (
+                "index",
+                "connection",
+                "Error (retryable): the store's writer is busy; the {op} was rolled",
+            ),
+            ("index_and_rollback", "task", "Error: the source file was restored, but the index"),
+            (
+                "index_and_rollback",
+                "connection",
+                "Error: the source file was restored, but the index",
+            ),
+        ],
+    )
+    async def test_the_answer_follows_what_was_restored(
+        self, bm25_only_components, monkeypatch, op, when, writer, expected
+    ):
+        comp, ctx, f, chunks = await self._noted(bm25_only_components)
+        before = f.read_bytes()
+        monkeypatch.setattr("memtomem.indexing.engine.WRITER_WAIT_S", 0.05)
+        held = HeldDuringRewrite(comp.index_engine, comp.storage, when, writer)
+        try:
+            out = await self._run(op, chunks[0], ctx)
+        finally:
+            await held.finish()
+
+        assert held.reached
+        assert held.passes == (0 if when == "scope" else 2)
+        assert out.startswith(expected.format(op=op)), out
+        assert f.read_bytes() == before
+        assert self._rows(await _chunks_by_start_line(comp, f)) == self._rows(chunks)
+
+    async def test_an_unconfirmed_index_is_not_retryable(self, bm25_only_components, op):
+        """A rollback pass without errors has not indexed the file unless it says so."""
+        comp, ctx, f, chunks = await self._noted(bm25_only_components)
+        comp.index_engine.index_file = AsyncMock(
+            side_effect=[TransactionOwnedError("busy"), _UNREAD_PASS]
+        )
+
+        out = await self._run(op, chunks[0], ctx)
+
+        assert out.startswith("Error: the source file was restored, but the index"), out
+
+    async def test_another_storage_failure_is_not_retryable(self, bm25_only_components, op):
+        comp, ctx, f, chunks = await self._noted(bm25_only_components)
+        real = comp.index_engine.index_file
+        comp.index_engine.index_file = AsyncMock(
+            side_effect=[StorageError("disk I/O error"), await real(f)]
+        )
+
+        out = await self._run(op, chunks[0], ctx)
+
+        assert out == f"Error: {op} failed and rolled back: disk I/O error"
+
+    async def test_a_source_removed_meanwhile_is_reported_as_removed(
+        self, bm25_only_components, op
+    ):
+        comp, ctx, f, chunks = await self._noted(bm25_only_components)
+        real, passes = comp.index_engine.index_file, 0
+
+        async def index_file(*args, **kwargs):
+            nonlocal passes
+            passes += 1
+            if passes == 1:
+                f.unlink()
+                raise TransactionOwnedError("busy")
+            return await real(*args, **kwargs)
+
+        comp.index_engine.index_file = index_file
+
+        out = await self._run(op, chunks[0], ctx)
+
+        assert out.startswith("Error: ") and "removed by another process" in out, out
+
+    @pytest.mark.parametrize("how", ["replaced", "edited"])
+    async def test_a_file_changed_after_the_restore_is_not_called_rolled_back(
+        self, bm25_only_components, op, how
+    ):
+        """The rollback's pass says some file is indexed, not that it is the restored one."""
+        comp, ctx, f, chunks = await self._noted(bm25_only_components)
+        rollback = change_after_restore(comp.index_engine, f, how)
+
+        out = await self._run(op, chunks[0], ctx)
+
+        (stats,) = rollback
+        assert stats.current_files == 1 and not stats.errors
+        assert out.startswith("Error: the source file was restored, but the index"), out
+        assert f.read_text(encoding="utf-8") == SOMEBODY_ELSES

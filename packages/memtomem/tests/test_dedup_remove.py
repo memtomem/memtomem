@@ -970,7 +970,7 @@ async def test_equal_sections_still_roll_back_when_nothing_was_indexed(twin_sect
 
 
 @pytest.mark.parametrize("surface", ["web", "mcp"])
-@pytest.mark.parametrize("when", ["before_write", "in_index", "after_index"])
+@pytest.mark.parametrize("when", ["scope_check", "before_write", "in_index", "after_index"])
 async def test_busy_writer_during_a_checked_removal_is_retryable(pair, monkeypatch, surface, when):
     from memtomem.errors import TransactionOwnedError
     from memtomem.server.tools import memory_crud
@@ -1000,6 +1000,11 @@ async def test_busy_writer_during_a_checked_removal_is_retryable(pair, monkeypat
             patch.setattr(comp.storage, "transaction", owned)
             return await index(*args, **kwargs)
 
+    async def refusal(*args, **kwargs):
+        owned()
+
+    if when == "scope_check":
+        monkeypatch.setattr(comp.index_engine, "rewrite_refusal", refusal)
     monkeypatch.setattr(memory_crud, "_source_rows", rows)
     monkeypatch.setattr(comp.index_engine, "index_file", index_file)
     if surface == "web":
@@ -1009,7 +1014,8 @@ async def test_busy_writer_during_a_checked_removal_is_retryable(pair, monkeypat
     else:
         result = await _remove(comp, removed.id, kept.id)
         assert result.startswith("Error (retryable): "), result
-        expected = "nothing was changed" if when == "before_write" else "rolled back"
+        unwritten = when in ("scope_check", "before_write")
+        expected = "nothing was changed" if unwritten else "rolled back"
         assert expected in result, result
     assert refused == 1
     if when == "after_index":
@@ -1223,3 +1229,49 @@ async def test_web_requires_a_visible_project_and_explicit_consent(
     assert confirmations[0]["surface"] == "web_api_dedup_remove"
     assert BODY not in a.read_text(encoding="utf-8")
     assert b.read_text(encoding="utf-8") == _note("Router-X")
+
+
+@pytest.mark.parametrize("surface", ["web", "mcp"])
+async def test_busy_writer_with_an_unconfirmed_rollback_is_not_retryable(
+    pair, monkeypatch, surface
+):
+    """A rollback pass can index nothing and report no error (#3168), so it is not proof."""
+    from dataclasses import replace
+
+    from memtomem.errors import TransactionOwnedError
+
+    comp, a, b, removed, kept = pair
+    before = _snapshot(comp, a, b)
+    index = comp.index_engine.index_file
+    passes = 0
+
+    async def index_file(*args, **kwargs):
+        nonlocal passes
+        passes += 1
+        if passes == 1:
+            raise TransactionOwnedError("busy")
+        return replace(await index(*args, **kwargs), current_files=0)
+
+    monkeypatch.setattr(comp.index_engine, "index_file", index_file)
+    if surface == "web":
+        response = await _web_remove(comp, removed.id, kept.id)
+        assert response.status_code == 500, response.text
+        assert "index may be out of date" in response.json()["detail"]
+    else:
+        result = await _remove(comp, removed.id, kept.id)
+        assert result.startswith("Error: the source file was restored, but the index"), result
+    assert passes == 2
+    assert _snapshot(comp, a, b) == before
+
+
+async def test_another_failure_with_a_failed_rollback_pass_asks_for_a_reindex(pair, monkeypatch):
+    comp, a, b, removed, kept = pair
+    before = _snapshot(comp, a, b)
+
+    async def index_file(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(comp.index_engine, "index_file", index_file)
+    result = await _remove(comp, removed.id, kept.id)
+    assert result.startswith("Error: the source file was restored, but the index"), result
+    assert _snapshot(comp, a, b) == before

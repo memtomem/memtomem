@@ -41,6 +41,7 @@ from memtomem.storage.source_holds import RELINKED_HOLD
 from memtomem.storage.sqlite_helpers import norm_path
 from memtomem.web.app import create_app
 from memtomem.web.deps import require_configured
+from memtomem.web.routes._writer_wait import WRITER_BUSY_NOTHING_CHANGED_DETAIL
 
 from ._writer_overlap import CEILING_S, until_queued
 from .helpers import isolate_config_paths
@@ -634,10 +635,8 @@ async def test_index_only_delete_waits_and_finalizes_the_emptied_source(
     assert row is None, "the emptied source's summary survived the delete"
 
 
-async def test_a_timed_out_index_only_delete_keeps_its_failure_detail(
-    components, memory_dir, monkeypatch
-):
-    """The existing 500 already states the post-condition; the row is still there."""
+async def test_a_timed_out_index_only_delete_is_the_busy_503(components, memory_dir, monkeypatch):
+    """The route changed no file and the row is still there, so a retry is safe (#4648)."""
     from memtomem.web.routes import chunks as chunks_route
 
     storage = components.storage
@@ -648,8 +647,8 @@ async def test_a_timed_out_index_only_delete_keeps_its_failure_detail(
     async with _client(components) as client:
         resp = await _timed_out(storage, owner, client.delete(f"/api/chunks/{chunk.id}"))
 
-    assert resp.status_code == 500, resp.text
-    assert "no source file was changed" in resp.json()["detail"]
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["detail"] == WRITER_BUSY_NOTHING_CHANGED_DETAIL
     assert await real_get(chunk.id) is not None
 
 
