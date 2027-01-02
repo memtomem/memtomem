@@ -66,6 +66,9 @@ async def mem_ns_delete(
     async with untracked_write(app) as provenance_session_id:
         deleted = await app.storage.delete_by_namespace(namespace)
         if deleted:
+            # Before the flag's await: a search during it, or a cancellation
+            # out of it, must not leave the deleted rows in the cache.
+            app.search_pipeline.invalidate_cache()
             await flag_untracked_write(app, provenance_session_id)
     return f"Deleted {deleted} chunks from namespace '{namespace}'"
 
@@ -231,6 +234,9 @@ async def mem_ns_rename(
                     reason_code=exc.reason_code,
                 ) from exc
             raise
+        if result.chunks_moved or result.duplicates_dropped:
+            # Before the flag's await, as in mem_ns_delete.
+            app.search_pipeline.invalidate_cache()
         if result.duplicates_dropped:
             await flag_untracked_write(app, provenance_session_id)
     if not (result.chunks_moved or result.metadata_renamed or result.merged):
@@ -339,6 +345,9 @@ async def mem_ns_assign(
                     reason_code=exc.reason_code,
                 ) from exc
             raise
+        if result.chunks_moved or result.duplicates_dropped:
+            # Before the flag's await, as in mem_ns_delete.
+            app.search_pipeline.invalidate_cache()
         if result.duplicates_dropped:
             await flag_untracked_write(app, provenance_session_id)
     filters = []

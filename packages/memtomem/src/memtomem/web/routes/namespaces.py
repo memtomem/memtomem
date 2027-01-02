@@ -25,7 +25,7 @@ from memtomem.errors import (
     NamespaceMutationLockError,
 )
 from memtomem.services import namespace_management
-from memtomem.web.deps import get_index_engine, get_storage
+from memtomem.web.deps import get_index_engine, get_search_pipeline, get_storage
 from memtomem.web.routes._writer_wait import (
     WRITER_BUSY_READ_DETAIL,
     writer_busy_as_503,
@@ -130,6 +130,7 @@ async def rename_namespace(
     body: RenameRequest,
     storage=Depends(get_storage),
     index_engine=Depends(get_index_engine),
+    search_pipeline=Depends(get_search_pipeline),
 ) -> NamespaceRenameResponse:
     """Rename a namespace.
 
@@ -204,6 +205,8 @@ async def rename_namespace(
         # answer 200 with the *target's* count and metadata — a rename that
         # never happened, presented as one that did. 404 matches the info GET.
         raise HTTPException(status_code=404, detail=f"Namespace '{namespace}' not found")
+    if result.chunks_moved or result.duplicates_dropped:
+        search_pipeline.invalidate_cache()
     # Report the target's resulting total, not the moved-row count: on a merge
     # the two differ, and the list / info endpoints would immediately
     # contradict a moved count. Listed, as those endpoints count (#3718), and
@@ -224,10 +227,16 @@ async def rename_namespace(
 
 
 @admin_router.delete("/{namespace}", response_model=DeleteResponse)
-async def delete_namespace(namespace: str, storage=Depends(get_storage)) -> DeleteResponse:
+async def delete_namespace(
+    namespace: str,
+    storage=Depends(get_storage),
+    search_pipeline=Depends(get_search_pipeline),
+) -> DeleteResponse:
     """Delete all chunks in a namespace."""
     async with writer_transaction(storage):
         deleted = await storage.delete_by_namespace(namespace)
+    if deleted:
+        search_pipeline.invalidate_cache()
     return DeleteResponse(deleted=deleted)
 
 
