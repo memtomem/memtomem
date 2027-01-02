@@ -129,6 +129,36 @@ def test_second(tmp_path):
     pytester.runpytest_subprocess().assert_outcomes(passed=2)
 
 
+def test_a_shared_directory_from_an_overridden_factory_is_left_alone(
+    pytester: pytest.Pytester,
+) -> None:
+    """pytest's own ``tmp_path`` is in use here, but what it returns is shared."""
+    pytester.makeconftest(_CONFTEST)
+    pytester.makepyfile("""
+import pytest
+
+class Shared:
+    def __init__(self, real):
+        self._retention_policy = real._retention_policy
+        self._path = real.mktemp("shared")
+
+    def mktemp(self, basename, numbered=True):
+        return self._path
+
+@pytest.fixture(scope="session")
+def tmp_path_factory(tmp_path_factory):
+    return Shared(tmp_path_factory)
+
+def test_first(tmp_path):
+    assert tmp_path.is_dir()
+
+def test_second(tmp_path):
+    assert tmp_path.is_dir()
+""")
+
+    pytester.runpytest_subprocess().assert_outcomes(passed=2)
+
+
 def test_this_suite_runs_the_hook(pytestconfig: pytest.Config) -> None:
     impls = pytestconfig.hook.pytest_runtest_makereport.get_hookimpls()
 

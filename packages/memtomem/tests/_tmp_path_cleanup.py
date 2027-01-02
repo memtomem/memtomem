@@ -21,10 +21,16 @@ _FAILED = pytest.StashKey[bool]()
 
 
 def _made_by_pytest(item: pytest.Item) -> bool:
-    """Whether ``tmp_path`` is pytest's own fixture; an override may return a shared path."""
+    """Whether ``tmp_path`` and its factory are pytest's own.
+
+    An override of either may return a directory that other tests share.
+    """
     info = getattr(item, "_fixtureinfo", None)
-    defs = info.name2fixturedefs.get("tmp_path") if info else None
-    return bool(defs) and defs[-1].func.__module__ == "_pytest.tmpdir"
+    defs = info.name2fixturedefs if info else {}
+    return all(
+        name in defs and defs[name][-1].func.__module__ == "_pytest.tmpdir"
+        for name in ("tmp_path", "tmp_path_factory")
+    )
 
 
 @pytest.hookimpl(wrapper=True)
