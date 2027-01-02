@@ -1311,11 +1311,19 @@ async def test_the_endpoint_list_has_a_remote_client_in_use_or_configured(
         assert await _hosts(app) == listed
 
 
-@pytest.mark.parametrize("edited", [BGE, NO_EMBEDDER], ids=["other-model", "off"])
+@pytest.mark.parametrize(
+    ("started", "edited"),
+    [(MINILM, BGE), (MINILM, NO_EMBEDDER), ({**MINILM, "provider": "ONNX"}, MINILM)],
+    ids=["other-model", "off", "other-case"],
+)
 async def test_readiness_names_the_embedding_model_in_use(
-    server: _Server, no_requests: None, monkeypatch: pytest.MonkeyPatch, edited: dict[str, object]
+    server: _Server,
+    no_requests: None,
+    monkeypatch: pytest.MonkeyPatch,
+    started: dict[str, object],
+    edited: dict[str, object],
 ) -> None:
-    server.write(embedding=MINILM)
+    server.write(embedding=started)
     async with _serving(server, index=False) as app:
         with monkeypatch.context() as loaded:
             loaded.setattr(app.state.embedder, "_model", object())

@@ -1939,10 +1939,11 @@ async def get_model_readiness(
     # The flags are those of the embedder in use, so the names are too: a reload
     # replaces the config but not the embedder (#4646). With ``none`` no model is
     # in use, though the section can hold the name of an earlier one.
-    embeds = live_embedding.provider.lower() != "none"
+    # The provider's case is ignored, as ``create_embedder`` ignores it.
+    provider = live_embedding.provider.lower()
     embedder_component = _component_for(
-        provider=live_embedding.provider,
-        model=live_embedding.model if embeds else None,
+        provider=provider,
+        model=live_embedding.model if provider != "none" else None,
         holder=embedder,
         enabled=True,
         artifact_path=live_embedding.onnx_artifact_path,

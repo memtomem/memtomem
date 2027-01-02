@@ -60,7 +60,11 @@ def get_live_embedding_identity(request: Request) -> EmbeddingIdentity:
 
 
 def get_live_embedding_config(request: Request) -> EmbeddingConfig:
-    """The settings ``app.state.embedder`` was built with, whatever a reload installed since."""
+    """The provider, model and endpoint ``app.state.embedder`` uses until a restart.
+
+    Taken once startup has adopted the store's model and dimension; the provider
+    is the one the embedder was built for.
+    """
     return _require_app_state(request, "live_embedding_config")
 
 
