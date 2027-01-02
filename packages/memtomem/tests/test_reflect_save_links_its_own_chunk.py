@@ -165,16 +165,18 @@ class TestLinksItsOwnChunk:
         assert rewritten.id != reused_id
 
     @pytest.mark.asyncio
-    async def test_a_short_entry_merged_into_the_previous_section_links_the_merge(self, stack):
+    async def test_repeated_reflection_headings_keep_both_links(self, stack):
         comp, mem_dir, ctx, related = stack
         await _save(ctx, "zqfirst short insight.", related)
         await _save(ctx, "zqsecond short insight.", related)
 
-        merged = await _chunk_holding(comp, mem_dir, "zqsecond")
-        assert "zqfirst" in merged.content
-        # The first save's chunk was replaced by the merge, and its edge went
-        # with it (relations follow chunk ids); that is not this fix's to change.
-        assert await _edges(comp, related) == [(merged.id, "informs_reflection")]
+        first = await _chunk_holding(comp, mem_dir, "zqfirst")
+        second = await _chunk_holding(comp, mem_dir, "zqsecond")
+        assert first.id != second.id
+        assert set(await _edges(comp, related)) == {
+            (first.id, "informs_reflection"),
+            (second.id, "informs_reflection"),
+        }
 
     @pytest.mark.asyncio
     async def test_a_merge_into_a_pending_section_links_it_and_flags_the_session(self, stack):
@@ -187,7 +189,7 @@ class TestLinksItsOwnChunk:
         app = ctx.request_context.lifespan_context
         await mem_session_start(ctx=ctx)  # type: ignore[arg-type]
         session_id = app.current_session_id
-        await _seed(comp, mem_dir, "## Reflection\n\nzqpending short.\n", index=False)
+        await _seed(comp, mem_dir, "# Entries\n## Pending\n\nzqpending short.\n", index=False)
 
         await _save(ctx, "zqmine short insight.", related)
 

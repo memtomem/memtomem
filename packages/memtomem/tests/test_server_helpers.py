@@ -299,10 +299,12 @@ class TestFormatStructuredResults:
             "content",
             "source_file",
             "heading_hierarchy",
+            "section_start_line",
             "start_line",
             "end_line",
         }
         assert set(item.keys()) == expected_keys
+        assert item["section_start_line"] is None
 
     def test_recall_payload_keeps_the_same_narrow_shape(self):
         """``_format_recall_structured`` had no key-set pin at all.
@@ -328,6 +330,7 @@ class TestFormatStructuredResults:
             "tags",
             "source_file",
             "heading_hierarchy",
+            "section_start_line",
             "start_line",
             "end_line",
         }

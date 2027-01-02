@@ -161,6 +161,7 @@ async def chunk_resource(chunk_id: str) -> str:
             "heading_hierarchy": list(meta.heading_hierarchy),
             "tags": list(meta.tags),
             "namespace": meta.namespace,
+            "section_start_line": meta.section_start_line,
             "start_line": meta.start_line,
             "end_line": meta.end_line,
             "created_at": chunk.created_at.isoformat(),

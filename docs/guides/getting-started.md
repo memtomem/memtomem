@@ -449,9 +449,9 @@ command with `--refresh`. pipx, project, and source installs use their own
 package-manager workflow. Detailed recovery commands live in
 [Data, config & CLI](reference/data-config-cli.md#cli-reference).
 
-0.6.5 migrates the database to schema version 3 the first time it opens it,
-and older releases cannot open it afterwards: an older `mm`, or a server an
-MCP entry pins to an older version, stops with `only supports up to 2`.
+Releases after 0.8.1 migrate the database to schema version 5 the first time
+they open it, and older releases cannot open it afterwards: an older `mm`, or a
+server an MCP entry pins to an older version, stops with `only supports up to 3`.
 Upgrade every copy to the same release. If the upgrade reports that running
 memtomem processes have the store open under the older schema, stop the
 processes it names and retry. See

@@ -130,7 +130,9 @@ _UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
 # writers also leave out what code search reads (#4604): the ``camelCase``
 # parts in the ``chunks_fts.content`` of code chunks, ``chunks.source_stem_cf``,
 # and ``source_read_only`` on chunks that share a physical line.
-SCHEMA_VERSION = 4
+# Writers before schema 5 update line ranges on hash matches without moving
+# section_start_line, leaving a plausible but stale section coordinate (#3003).
+SCHEMA_VERSION = 5
 
 _SCHEMA_VERSION_KEY = "schema_version"
 SCHEMA_MIGRATED_AT_KEY = "schema_migrated_at"
@@ -434,6 +436,14 @@ def create_tables(
 
     try:
         db.execute("ALTER TABLE chunks ADD COLUMN source_read_only INTEGER NOT NULL DEFAULT 0")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e).lower():
+            raise
+
+    # A split chunk may start partway through a section. Leave existing rows
+    # NULL until indexing can read the actual boundaries.
+    try:
+        db.execute("ALTER TABLE chunks ADD COLUMN section_start_line INTEGER")
     except sqlite3.OperationalError as e:
         if "duplicate column" not in str(e).lower():
             raise

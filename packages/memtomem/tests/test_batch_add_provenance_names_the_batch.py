@@ -173,12 +173,12 @@ class TestTheEventNamesTheBatch:
 class TestWhatTheEventCannotSay:
     @pytest.mark.asyncio
     async def test_a_merge_into_a_pending_section_flags_the_session(self, session):
-        # The first entry continues an unindexed section under the same heading,
+        # The first entry packs with an unindexed sibling,
         # in one chunk. Nothing is deleted, so no rule saw it before #3315.
         app, ctx, mem_dir, sid = session
         path = mem_dir / "a.md"
         await _indexed(app, path, "## Other\n\nzqother " + LONG + "\n")
-        _append_raw(path, "\n## Same\n\nzqpending short\n")
+        _append_raw(path, "\n# Entries\n## Pending\n\nzqpending short\n")
 
         await _batch(ctx, [{"key": "Same", "value": "zqown short"}], file="a.md")
 

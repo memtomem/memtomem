@@ -2379,7 +2379,7 @@ class SqliteBackend(
             if to_update:
                 db.executemany(
                     """UPDATE chunks SET content=?, content_hash=?, source_file=?, source_stem_cf=?,
-                       heading_hierarchy=?, chunk_type=?, start_line=?, end_line=?,
+                       heading_hierarchy=?, section_start_line=?, chunk_type=?, start_line=?, end_line=?,
                        language=?, tags=?, namespace=?, updated_at=?,
                        valid_from_unix=?, valid_to_unix=?,
                        scope=?, project_root=?, origin=?, source_span_hash=?, retrieval_context=?, redaction_count=?, overlap_before=?, overlap_after=?, source_read_only=?, open_code_fence=?
@@ -2391,6 +2391,7 @@ class SqliteBackend(
                             norm_sources[str(c.metadata.source_file)],
                             norm_stems[str(c.metadata.source_file)],
                             json.dumps(list(c.metadata.heading_hierarchy)),
+                            c.metadata.section_start_line,
                             c.metadata.chunk_type.value,
                             c.metadata.start_line,
                             c.metadata.end_line,
@@ -2477,13 +2478,13 @@ class SqliteBackend(
                 # are created for race losers.
                 db.executemany(
                     """INSERT OR IGNORE INTO chunks
-                       (id, content, content_hash, source_file, source_stem_cf, heading_hierarchy,
+                       (id, content, content_hash, source_file, source_stem_cf, heading_hierarchy, section_start_line,
                         chunk_type, start_line, end_line, language, tags,
                         namespace, created_at, updated_at,
                         overlap_before, overlap_after,
                         valid_from_unix, valid_to_unix,
                         scope, project_root, origin, source_span_hash, retrieval_context, redaction_count, source_read_only, open_code_fence)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     [
                         (
                             str(c.id),
@@ -2492,6 +2493,7 @@ class SqliteBackend(
                             norm_sources[str(c.metadata.source_file)],
                             norm_stems[str(c.metadata.source_file)],
                             json.dumps(list(c.metadata.heading_hierarchy)),
+                            c.metadata.section_start_line,
                             c.metadata.chunk_type.value,
                             c.metadata.start_line,
                             c.metadata.end_line,
@@ -2626,7 +2628,7 @@ class SqliteBackend(
 
         Incremental indexing reuses the stored UUID when content hashes match.
         A sibling edit can still shift that chunk's source lines, though, so the
-        diff path must refresh ``start_line`` / ``end_line`` while leaving
+        diff path must refresh the chunk range and section start while leaving
         vectors, timestamps, and personalization untouched (#1788). The keyword
         row is written again only when the chunk type changes between one that
         has name parts and one that has not. The original
@@ -2652,7 +2654,7 @@ class SqliteBackend(
                     db.execute(
                         f"SELECT id, rowid, start_line, end_line, source_span_hash, "
                         f"source_read_only, chunk_type, language, open_code_fence, "
-                        f"overlap_before, overlap_after "
+                        f"overlap_before, overlap_after, section_start_line "
                         f"FROM chunks WHERE id IN ({placeholders(len(id_batch))})",
                         id_batch,
                     ).fetchall()
@@ -2678,6 +2680,7 @@ class SqliteBackend(
                     or (row[8] or "") != chunk_by_id[row[0]].metadata.open_code_fence
                     or _overlap_differs(row[9], chunk_by_id[row[0]].metadata.overlap_before)
                     or _overlap_differs(row[10], chunk_by_id[row[0]].metadata.overlap_after)
+                    or row[11] != chunk_by_id[row[0]].metadata.section_start_line
                 )
             ]
             if not changed:
@@ -2690,7 +2693,7 @@ class SqliteBackend(
             db.executemany(
                 "UPDATE chunks SET start_line=?, end_line=?, source_span_hash=?, "
                 "source_read_only=?, chunk_type=?, language=?, open_code_fence=?, "
-                "overlap_before=?, overlap_after=? WHERE id=?",
+                "overlap_before=?, overlap_after=?, section_start_line=? WHERE id=?",
                 [
                     (
                         chunk.metadata.start_line,
@@ -2702,6 +2705,7 @@ class SqliteBackend(
                         chunk.metadata.open_code_fence,
                         chunk.metadata.overlap_before,
                         chunk.metadata.overlap_after,
+                        chunk.metadata.section_start_line,
                         str(chunk.id),
                     )
                     for chunk, _ in changed
@@ -4999,6 +5003,7 @@ class SqliteBackend(
         metadata = ChunkMetadata(
             source_file=Path(source_file),
             heading_hierarchy=hh,
+            section_start_line=extra.get("section_start_line"),
             chunk_type=ct,
             start_line=start_line,
             end_line=end_line,

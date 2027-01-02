@@ -401,6 +401,7 @@ def _chunk_to_dict(chunk: Chunk) -> dict:
         "redaction_count": meta.redaction_count,
         "source_read_only": meta.source_read_only,
         "chunk_type": meta.chunk_type.value,
+        "section_start_line": meta.section_start_line,
         "start_line": meta.start_line,
         "end_line": meta.end_line,
         "language": meta.language,
@@ -873,7 +874,8 @@ def _carry_local_metadata(chunk: Chunk, prior: Chunk, record: dict, *, legacy: b
         carry = {
             f.name: getattr(prior.metadata, f.name)
             for f in fields(ChunkMetadata)
-            if f.name not in record and f.name not in {"source_span_hash", "origin"}
+            if f.name not in record
+            and f.name not in {"source_span_hash", "origin", "section_start_line"}
         }
         chunk.metadata = replace(chunk.metadata, **carry)
         for key in ("created_at", "updated_at"):
@@ -1105,6 +1107,7 @@ def _dict_to_chunk(
         source_read_only=bool(record.get("source_read_only", False)),
         open_code_fence=open_code_fence,
         chunk_type=parsed_chunk_type,
+        section_start_line=record.get("section_start_line"),
         start_line=int(record.get("start_line", 0)),
         end_line=int(record.get("end_line", 0)),
         language=record.get("language", "en"),

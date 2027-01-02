@@ -3669,9 +3669,9 @@ class IndexEngine:
                     # Only for a file named like an entry file in a tier that
                     # keeps them (ADR-0051): whether the retired line counts
                     # there depends on the repository's marker, which is not in
-                    # the file. Every other receipt is what it was.
+                    # the file.
                     **({"entry_files": True} if entry_file else {}),
-                    "version": 2,  # Stored state pins content_hash in place of the chunk body.
+                    "version": 3,  # Re-chunk to populate Markdown section coordinates.
                     # Code identity. Without it a receipt hit returns before
                     # ``chunk_content`` ever runs, so a chunker fix shipped in
                     # a new release would never reach an unchanged source —
@@ -5815,6 +5815,12 @@ def _merge_pair(
     new_meta = dataclasses.replace(
         current.metadata,
         heading_hierarchy=hierarchy,
+        # Packing distinct sections gives the result no single occurrence.
+        section_start_line=(
+            current.metadata.section_start_line
+            if current.metadata.section_start_line == nxt.metadata.section_start_line
+            else None
+        ),
         end_line=nxt.metadata.end_line,
         retrieval_context=merged_non_code_ctx,
         tags=tuple(set(current.metadata.tags) | set(nxt.metadata.tags)),
@@ -5874,6 +5880,32 @@ def _merge_short_chunks(
     if max_tokens <= min_tokens:
         max_tokens = max(min_tokens * 4, 512)
 
+    # Keep the pieces of a heading path that occurs more than once apart from
+    # their neighbours, including a sibling or preamble that would otherwise
+    # swallow the first one. One long section split into pieces is not that: its
+    # short tail still packs with the next section.
+    path_starts: dict[tuple[Path, tuple[str, ...]], set[int]] = {}
+    for c in chunks:
+        if c.metadata.section_start_line is not None:
+            path = (c.metadata.source_file, c.metadata.heading_hierarchy)
+            path_starts.setdefault(path, set()).add(c.metadata.section_start_line)
+
+    def has_repeated_path(meta: ChunkMetadata) -> bool:
+        # Packed siblings inherit their parent's path without belonging to
+        # any one occurrence of that parent.
+        return (
+            meta.section_start_line is not None
+            and len(path_starts.get((meta.source_file, meta.heading_hierarchy), ())) > 1
+        )
+
+    def can_pack(left: Chunk, right: Chunk, *, current_is_short: bool = False) -> bool:
+        a, b = left.metadata, right.metadata
+        if a.section_start_line != b.section_start_line and (
+            has_repeated_path(a) or has_repeated_path(b)
+        ):
+            return False
+        return _can_merge(left, right, current_is_short=current_is_short)
+
     symbol_store: dict[int, tuple[str, ...]] = {}
 
     # ---- Pass 1: min enforcement (hierarchy-agnostic) ----
@@ -5885,7 +5917,7 @@ def _merge_short_chunks(
         while (
             cur_tokens < min_tokens
             and i + 1 < len(chunks)
-            and _can_merge(c, chunks[i + 1], current_is_short=True)
+            and can_pack(c, chunks[i + 1], current_is_short=True)
         ):
             nxt = chunks[i + 1]
             nxt_tokens = _estimate_tokens(nxt.content)
@@ -5911,7 +5943,7 @@ def _merge_short_chunks(
         while i < len(pass1):
             c = pass1[i]
             cur_tokens = _estimate_tokens(c.content)
-            while cur_tokens < target_tokens and i + 1 < len(pass1) and _can_merge(c, pass1[i + 1]):
+            while cur_tokens < target_tokens and i + 1 < len(pass1) and can_pack(c, pass1[i + 1]):
                 nxt = pass1[i + 1]
                 merged_tokens = cur_tokens + _estimate_tokens(nxt.content) + 1
                 if merged_tokens > max_tokens:
@@ -5935,7 +5967,7 @@ def _merge_short_chunks(
             # Broken-ceiling rescue (same rationale as Pass 1): if prev was
             # already above max, absorbing the tail orphan is fine.
             within_ceiling = combined <= max_tokens or prev_tokens > max_tokens
-            if within_ceiling and _can_merge(prev, last, current_is_short=True):
+            if within_ceiling and can_pack(prev, last, current_is_short=True):
                 pass2[-2] = _merge_pair(
                     prev, last, symbol_store=symbol_store, source_lines=source_lines
                 )

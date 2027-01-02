@@ -1297,6 +1297,7 @@ _ChunkDoctorState = tuple[
     int,
     int,
     str,
+    int | None,
 ]
 
 
@@ -1329,10 +1330,11 @@ def _read_chunk_states(
         ob_expr = "overlap_before" if "overlap_before" in col_names else "0"
         oa_expr = "overlap_after" if "overlap_after" in col_names else "0"
         of_expr = "open_code_fence" if "open_code_fence" in col_names else "''"
+        ss_expr = "section_start_line" if "section_start_line" in col_names else "NULL"
         rows = conn.execute(
             "SELECT source_file, id, content_hash, heading_hierarchy, start_line, end_line,"
             f" tags, valid_from_unix, valid_to_unix, chunk_type, language, {rc_expr},"
-            f" {ob_expr}, {oa_expr}, {of_expr}"  # nosec B608 - literals chosen above
+            f" {ob_expr}, {oa_expr}, {of_expr}, {ss_expr}"  # nosec B608 - literals chosen above
             " FROM chunks WHERE substr(source_file, 1, ?) = ?",
             (len(prefix), prefix),
         ).fetchall()
@@ -1358,6 +1360,7 @@ def _read_chunk_states(
         overlap_before,
         overlap_after,
         open_code_fence,
+        section_start_line,
     ) in rows:
         try:
             hierarchy = tuple(json.loads(heading_json))
@@ -1394,6 +1397,7 @@ def _read_chunk_states(
             ob_val,
             oa_val,
             str(open_code_fence or ""),
+            section_start_line if isinstance(section_start_line, int) else None,
         )
     for source_file in unreadable:
         states.pop(source_file, None)
@@ -1506,10 +1510,11 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
         ob_expr = "overlap_before" if "overlap_before" in col_names else "0"
         oa_expr = "overlap_after" if "overlap_after" in col_names else "0"
         of_expr = "open_code_fence" if "open_code_fence" in col_names else "''"
+        ss_expr = "section_start_line" if "section_start_line" in col_names else "NULL"
         rows = conn.execute(
             "SELECT id, content_hash, heading_hierarchy, start_line, end_line, tags,"
             f" valid_from_unix, valid_to_unix, chunk_type, language, {rc_expr},"
-            f" {ob_expr}, {oa_expr}, {of_expr}"  # nosec B608 - literals chosen above
+            f" {ob_expr}, {oa_expr}, {of_expr}, {ss_expr}"  # nosec B608 - literals chosen above
             " FROM chunks WHERE source_file = ?",
             (norm_path(Path(source_file)),),
         ).fetchall()
@@ -1533,6 +1538,7 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
         overlap_before,
         overlap_after,
         open_code_fence,
+        section_start_line,
     ) in rows:
         try:
             hierarchy = tuple(json.loads(heading_json))
@@ -1560,6 +1566,7 @@ def _read_source_state(db_path: Path, source_file: str) -> dict[str, _ChunkDocto
             ob_val,
             oa_val,
             str(open_code_fence or ""),
+            section_start_line if isinstance(section_start_line, int) else None,
         )
     return state
 
@@ -1775,6 +1782,15 @@ def _confirm_stale(
             chunk.metadata.overlap_before,
             chunk.metadata.overlap_after,
             chunk.metadata.open_code_fence,
+        ):
+            return "stale"
+        # NULL is a row no pass has filled since schema 5, which is every
+        # Markdown row right after the upgrade. The next index pass fills it, and
+        # no reader takes it for a position, so it is not drift to report.
+        if (
+            len(persisted) >= 13
+            and persisted[12] is not None
+            and persisted[12] != chunk.metadata.section_start_line
         ):
             return "stale"
         if (

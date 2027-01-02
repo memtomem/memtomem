@@ -171,13 +171,13 @@ class TestTheRecordNamesTheAppend:
 class TestTheSessionIsFlagged:
     @pytest.mark.asyncio
     async def test_a_merge_into_a_pending_section(self, session):
-        # The appended entry continues an unindexed section under the same
+        # The appended entry packs with an unindexed sibling under a shared
         # heading, in one chunk. Nothing is deleted, so before #3315 no rule
         # saw it and the record named the other writer's text as this one's.
         app, ctx, mem_dir, sid = session
         path = mem_dir / "a.md"
         await _add(ctx, content="zqone " + LONG, title="Other", file="a.md")
-        _append_raw(path, "\n## Same\n\nzqpending short\n")
+        _append_raw(path, "\n# Entries\n## Pending\n\nzqpending short\n")
 
         await _add(ctx, content="zqtwo short", title="Same", file="a.md")
 
