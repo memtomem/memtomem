@@ -27,6 +27,7 @@ from memtomem.server.component_factory import Components, create_components, clo
 from _wiki_fixtures import git_identity, unborn_wiki, wiki_root  # noqa: F401
 from helpers import ambient_memtomem_config_env
 import _home_guard as _home_guard
+from _tmp_path_cleanup import pytest_runtest_makereport  # noqa: F401
 
 
 # The Langfuse SDK's own env names. Sub-configs no longer bind bare env vars
