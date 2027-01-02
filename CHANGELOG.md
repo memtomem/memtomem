@@ -91,6 +91,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
   use. Now it does, until the restart. `GET /api/system/model-readiness` also names the embedding
   model in use; it reported a newly configured model as ready although another one was loaded.
 
+### Security
+
+- **The `onnx` extra requires pillow 13.1.0 or later, and the lockfile moves to it.** 13.1.0 fixes
+  one critical and six high advisories, many lower ones, and the ImageMath crash
+  (GHSA-rr9w-vmjp-9cg9) that had a recorded OSV exception, which is removed. fastembed still
+  accepts 13.0.0, so without the new floor an upgraded install could keep it. memtomem embeds text
+  and opens no images; pillow is installed because fastembed depends on it.
+
 ## [0.8.1] — 2027-01-01
 
 ### Upgrading

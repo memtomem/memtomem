@@ -132,8 +132,9 @@ onnx = [
     "huggingface-hub>=1.20,<2",
     "urllib3>=2.7.0",
     # Security floor for a fastembed dependency memtomem never imports:
-    # fastembed still accepts pillow 12, whose advisories are fixed only in 13.
-    "pillow>=13.0.0",
+    # fastembed still accepts older pillow releases with known advisories; 13.1.0 is the
+    # first without the ones in its release notes, some of which affect 13.0.0.
+    "pillow>=13.1.0",
 ]
 # The Ollama and OpenAI providers call their HTTP APIs through httpx, a base
 # dependency, and nothing imports the vendor SDKs (#2353). The names stay so
