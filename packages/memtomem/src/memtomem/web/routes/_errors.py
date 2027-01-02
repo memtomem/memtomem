@@ -105,6 +105,8 @@ NAMESPACE_LOOKUP_UNAVAILABLE_DETAIL = (
     "was changed. Retry once the chunk store is reachable."
 )
 
+MEMORY_FILE_LOCKED_DETAIL = "Memory file is locked by another writer; try again."
+
 #: A chunk edit refused because its span holds no cross-process lock (#2346).
 #:
 #: The source's directory was gone when the lock was taken, so the span runs

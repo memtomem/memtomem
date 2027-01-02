@@ -66,6 +66,7 @@ from memtomem.web.deps import (
     get_config,
     get_embedder,
     get_index_engine,
+    get_live_embedding_config,
     get_live_embedding_identity,
     get_search_pipeline,
     get_storage,
@@ -1923,6 +1924,7 @@ def _component_for(
 async def get_model_readiness(
     request: Request,
     embedder=Depends(get_embedder),
+    live_embedding=Depends(get_live_embedding_config),
     config=Depends(get_config),
     pipeline=Depends(get_search_pipeline),
 ) -> ModelReadinessResponse:
@@ -1934,25 +1936,29 @@ async def get_model_readiness(
     waiting for ``state="ready"`` so the user sees what's happening
     instead of a frozen Search button.
     """
-    emb_cfg = config.embedding
+    # The flags are those of the embedder in use, so the names are too: a reload
+    # replaces the config but not the embedder (#4646). With ``none`` no model is
+    # in use, though the section can hold the name of an earlier one.
+    # The provider's case is ignored, as ``create_embedder`` ignores it.
+    provider = live_embedding.provider.lower()
     embedder_component = _component_for(
-        provider=emb_cfg.provider,
-        model=emb_cfg.model,
+        provider=provider,
+        model=live_embedding.model if provider != "none" else None,
         holder=embedder,
         enabled=True,
-        artifact_path=getattr(emb_cfg, "onnx_artifact_path", ""),
+        artifact_path=live_embedding.onnx_artifact_path,
     )
 
-    # Reranker: lives on the SearchPipeline. ``app.state.search_pipeline``
-    # always exists (lifespan creates it), but ``_reranker`` is None when
-    # ``config.rerank.enabled is False`` — skip the readiness check then.
-    rerank_cfg = config.rerank
-    reranker_holder = getattr(pipeline, "_reranker", None) if pipeline else None
+    # The flags are those of the reranker in use, so its provider and model are
+    # too: the config can name another one after a reload that did not complete
+    # (#4645). With none in use the component is skipped.
+    live = pipeline.live_rerank_config
+    rerank_cfg = config.rerank if live is None else live
     reranker_component = _component_for(
         provider=rerank_cfg.provider,
-        model=rerank_cfg.model if rerank_cfg.enabled else None,
-        holder=reranker_holder,
-        enabled=rerank_cfg.enabled,
+        model=rerank_cfg.model if live is not None or rerank_cfg.enabled else None,
+        holder=pipeline._reranker,
+        enabled=live is not None,
     )
 
     return ModelReadinessResponse(

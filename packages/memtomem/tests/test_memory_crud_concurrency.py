@@ -410,7 +410,8 @@ class TestLockedChunkHelper:
         async with memory_crud._locked_chunk(app, uid, str(uid)) as (chunk, err, _held):
             assert chunk is None
             assert err is not None
-            assert "being moved concurrently" in err
+            assert err.kind == "moving"
+            assert "being moved concurrently" in str(err)
 
 
 class TestRollbackAgainstExternalRemoval:

@@ -169,22 +169,26 @@ function renderDedupCandidates(candidates, threshold) {
       <div class="dedup-row-msg status-msg" hidden></div>
     `;
 
-    row.querySelector('.keep-a-btn').addEventListener('click', async () => {
-      const ok = await showConfirm({
+    async function reviewPair(keep, remove, message) {
+      const { ok, extras } = await showConfirm({
         title: t('confirm.merge_dupe_title'),
-        message: t('confirm.merge_dupe_keep_a_msg'),
-        confirmText: t('common.merge'),
+        message,
+        warningText: t('confirm.dupe_index_only'),
+        confirmText: t('common.confirm'),
+        extraOption: {
+          id: 'fromFile',
+          label: t('confirm.dupe_from_file', {
+            path: remove.source_file, start: remove.start_line, end: remove.end_line,
+          }),
+          defaultChecked: false,
+        },
       });
-      if (ok) doMerge(row, c.chunk_a.id, [c.chunk_b.id]);
-    });
-    row.querySelector('.keep-b-btn').addEventListener('click', async () => {
-      const ok = await showConfirm({
-        title: t('confirm.merge_dupe_title'),
-        message: t('confirm.merge_dupe_keep_b_msg'),
-        confirmText: t('common.merge'),
-      });
-      if (ok) doMerge(row, c.chunk_b.id, [c.chunk_a.id]);
-    });
+      if (ok) await resolveDuplicate(row, keep.id, remove.id, extras.fromFile);
+    }
+    row.querySelector('.keep-a-btn').addEventListener('click', () =>
+      reviewPair(c.chunk_a, c.chunk_b, t('confirm.merge_dupe_keep_a_msg')));
+    row.querySelector('.keep-b-btn').addEventListener('click', () =>
+      reviewPair(c.chunk_b, c.chunk_a, t('confirm.merge_dupe_keep_b_msg')));
     row.querySelector('.skip-btn').addEventListener('click', () => row.remove());
 
     list.appendChild(row);
@@ -199,7 +203,7 @@ function renderDedupCandidates(candidates, threshold) {
 // "Found <strong>N</strong> candidate pairs…" — the count is a real
 // element and the surrounding translation is inserted as text nodes
 // around it. The pluralized key is derived from the count on every call:
-// doMerge lowers the count after the initial render, so a key stored at
+// resolveDuplicate lowers the count after the initial render, so a key stored at
 // render time would go stale (2→1 merge + langchange showed
 // "Found 1 candidate pairs").
 function _setDedupSummaryText(el, count) {
@@ -240,17 +244,40 @@ window.addEventListener('langchange', () => {
   }
 });
 
-async function doMerge(rowEl, keepId, deleteIds) {
+async function removeDuplicateFromFile(keepId, removeId) {
+  const body = { keep_id: keepId, remove_id: removeId };
+  try {
+    return await api('POST', '/api/dedup/remove', body);
+  } catch (err) {
+    if (!(err instanceof ProjectTierBlockedError)) throw err;
+    const agreed = await showConfirm({
+      title: t('confirm.chunk_delete_shared_title'),
+      message: t('confirm.chunk_delete_shared_msg'),
+      confirmText: t('common.delete'),
+    });
+    if (!agreed) return null;
+    return await api('POST', '/api/dedup/remove', { ...body, confirm_project_shared: true });
+  }
+}
+
+async function resolveDuplicate(rowEl, keepId, removeId, fromFile) {
   const btns = rowEl.querySelectorAll('button');
   btns.forEach(b => { b.disabled = true; });
 
   try {
-    await api('POST', '/api/dedup/merge', { keep_id: keepId, delete_ids: deleteIds });
-    showToast(t('toast.dupes_merged'), 'success');
+    if (fromFile) {
+      const result = await removeDuplicateFromFile(keepId, removeId);
+      if (!result) return; // Shared-tier confirmation cancelled.
+      if (result.warning) showToast(result.warning, 'warning');
+      else showToast(t('toast.chunk_deleted'), 'success');
+    } else {
+      await api('POST', '/api/dedup/merge', { keep_id: keepId, delete_ids: [removeId] });
+      showToast(t('toast.dupes_merged'), 'success');
+    }
     rowEl.classList.add('dedup-row-resolved');
     rowEl.style.opacity = '0.45';
     // Bug #5: remove deleted chunks from search results
-    STATE.lastResults = STATE.lastResults.filter(r => !deleteIds.includes(String(r.chunk.id)));
+    STATE.lastResults = STATE.lastResults.filter(r => String(r.chunk.id) !== removeId);
     renderResults(STATE.lastResults);
     _markDataStale();
     // Bug #12: update dedup summary count using unresolved rows so consecutive
@@ -262,8 +289,13 @@ async function doMerge(rowEl, keepId, deleteIds) {
     }
     loadStats();
   } catch (err) {
-    showToast(t('toast.merge_failed', { error: err.message }), 'error');
-    btns.forEach(b => { b.disabled = false; });
+    const message = fromFile ? t('toast.delete_failed', { error: err.message })
+      : t('toast.merge_failed', { error: err.message });
+    showToast(message, 'error');
+  } finally {
+    if (!rowEl.classList.contains('dedup-row-resolved')) {
+      btns.forEach(b => { b.disabled = false; });
+    }
   }
 }
 

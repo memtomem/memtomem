@@ -156,6 +156,8 @@ This means:
     `GET /api/config` reports it as `config_rerank_live`: whether the reranker in use matches the
     config, whether one is in use, and its provider and model. An open page shows the state of its
     last request, so reopen Settings to see whether a load has ended.
+  - The list of remote inference endpoints on Home includes a remote reranker that is still in use,
+    also when the config no longer asks for it.
   - A search that has already taken its reranker at that moment still uses it, so it can still
     send its text to the previous provider.
   - When the reload fails before it reaches the reranker, for example in the file watcher update,
@@ -544,7 +546,9 @@ To see which endpoints your configuration sends text to, run `mm status` (or
 call `mem_status`): its "Remote inference endpoints" block lists each configured
 embedding, LLM, and reranker endpoint that is not on a loopback address. The
 server also logs a warning the first time it connects to one, and `mm init`
-lists them after writing the config. That list covers these inference
+lists them after writing the config. Home in `mm web` lists them too. `mm web` keeps the
+embedder and the LLM client it started with until you restart it, so after you change or turn
+off one of them in the config, Home still lists the remote endpoint in use. That list covers these inference
 endpoints only, not Langfuse, webhooks, or what the MCP client does with the
 results it receives.
 

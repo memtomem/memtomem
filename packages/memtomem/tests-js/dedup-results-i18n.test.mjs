@@ -64,7 +64,7 @@ describe('dedup results — escaping', () => {
     expect(list.querySelector('.badge-danger').textContent)
       .toBe(window.t('settings.dedup.badge_exact'));
 
-    // Summary: real <strong> count node (doMerge rewrites it in place),
+    // Summary: real <strong> count node (resolveDuplicate rewrites it in place),
     // translation text around it, no leftover placeholder.
     const summary = list.querySelector('.dedup-summary');
     expect(summary.querySelector('strong').textContent).toBe('2');
@@ -121,7 +121,7 @@ describe('dedup results — langchange re-translation', () => {
 
     // Merge the first pair directly (the confirm dialog wraps this in the
     // UI); the fetch stub answers the POST with an empty 200.
-    await window.doMerge(list.querySelectorAll('.dedup-row')[0], '1', ['2']);
+    await window.resolveDuplicate(list.querySelectorAll('.dedup-row')[0], '1', '2', false);
     expect(summary.querySelector('strong').textContent).toBe('1');
     expect(summary.textContent).toBe(window.t('settings.dedup.summary_one', { count: '1' }));
 
