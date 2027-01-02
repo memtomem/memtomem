@@ -187,10 +187,14 @@ async def _is_repost(storage: StorageBackend, chunk: Chunk, body: str) -> bool:
     if headings[-1].startswith("## ") and _UNTAGGED_ENTRY_HEADER.match(following.content):
         return True
     # The chunker strips a tagged entry's entire header. Look for a tag
-    # introduced at this H2, ignoring tags shared through file frontmatter;
-    # if the entry opens with a sub-heading, the empty H2 section is dropped
-    # and its tags are inherited onto that sub-section chunk.
-    if any(h.startswith("## ") for h in headings):
+    # introduced at this H2, ignoring tags shared through file frontmatter.
+    # If the entry opens with a sub-heading, the empty H2 section is dropped
+    # and its tags are inherited onto that sub-section chunk. Only another H2
+    # tells it from a tagged sub-heading of the same entry, so a successor that
+    # repeats the title is missed there.
+    own_h2 = [h for h in chunk.metadata.heading_hierarchy if h.startswith("## ")]
+    next_h2 = [h for h in headings if h.startswith("## ")]
+    if headings[-1].startswith("## ") or (next_h2 and next_h2 != own_h2):
         return bool(set(following.metadata.tags).difference(chunk.metadata.tags))
     return False
 

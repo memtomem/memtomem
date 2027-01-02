@@ -382,6 +382,63 @@ class TestRealNeighboursAreReported:
         assert not _warned(result), result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("opening", "rest"),
+        [
+            pytest.param("", '### Exceptions\n\n> tags: ["ops"]', id="adjacent"),
+            pytest.param(
+                "", '### Exceptions\n\n#### Rollback\n\n> tags: ["ops"]', id="empty-parent"
+            ),
+            pytest.param("", '### Empty\n\n### Exceptions\n\n> tags: ["ops"]', id="empty-sibling"),
+            # Kept whole, such a section ends before its trailing blank line.
+            pytest.param(
+                "\n\n```\n" + "deploy --wait five\n" * 150 + "```",
+                '### Exceptions\n\n> tags: ["ops"]',
+                id="after-a-long-code-block",
+            ),
+        ],
+    )
+    async def test_a_tagged_internal_subheading_is_not_a_successor(self, stack, opening, rest):
+        comp, mem_dir = stack
+        comp.config.indexing.min_chunk_tokens = 0
+        body = "Deploys bake five minutes before the next rollout." + opening
+        await _add(
+            comp, f"{body}\n\n{rest}\n\nSkip emergencies.", title="vecmarkALPHA", file="first.md"
+        )
+        chunks = await comp.storage.list_chunks_by_source(mem_dir / "first.md")
+        assert [c.metadata.tags for c in chunks] == [()] * (len(chunks) - 1) + [("ops",)]
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        assert not _warned(result), result
+
+    @pytest.mark.asyncio
+    async def test_a_subheading_tagged_later_is_not_a_successor(self, stack):
+        comp, mem_dir = stack
+        comp.config.indexing.min_chunk_tokens = 0
+        body = "Deploys bake five minutes before the next rollout."
+        await _add(
+            comp,
+            f"{body}\n\n### Exceptions\n\nSkip emergencies.",
+            title="vecmarkALPHA",
+            file="first.md",
+        )
+        _, internal = await comp.storage.list_chunks_by_source(mem_dir / "first.md")
+        db = comp.storage._get_db()
+        db.execute("UPDATE chunks SET tags=? WHERE id=?", ('["ops"]', str(internal.id)))
+        db.commit()
+        result = await _add(comp, body, title="vecmarkFAR", file="second.md")
+        assert not _warned(result), result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("newline", ["\r\n", "\r"])
+    async def test_a_repost_with_other_line_endings_is_reported(self, stack, newline):
+        comp, _ = stack
+        body = "Deploys bake five minutes\nbefore the next rollout."
+        await _add(comp, body, title="vecmarkALPHA", file="first.md")
+        result = await _add(comp, body.replace("\n", newline), title="vecmarkFAR", file="second.md")
+        (warning,) = _warned(result)
+        assert "(dense 0.80)" in warning
+
+    @pytest.mark.asyncio
     async def test_internal_subheading_with_writer_timestamp_is_not_a_successor(self, stack):
         comp, mem_dir = stack
         comp.config.indexing.min_chunk_tokens = 0
