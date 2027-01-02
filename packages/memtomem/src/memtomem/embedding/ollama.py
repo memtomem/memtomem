@@ -8,11 +8,11 @@ from typing import Sequence
 
 import httpx
 
-from memtomem._http_urls import open_client, raise_for_status
+from memtomem._http_urls import open_endpoint_client, raise_for_status
 from memtomem.config import EmbeddingConfig
 from memtomem.embedding.retry import RateLimitError, parse_retry_after, with_retry
 from memtomem.errors import EmbeddingError, RetryableEmbeddingError
-from memtomem.inference_endpoints import announce_url, embedding_base_url, origin_of, split_query
+from memtomem.inference_endpoints import embedding_base_url, origin_of
 
 logger = logging.getLogger(__name__)
 
@@ -30,16 +30,13 @@ class OllamaEmbedder:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            resolved = embedding_base_url("ollama", self._config.base_url)
-            base, params = split_query(resolved)
-            self._client = open_client(
-                configured=self._config.base_url,
-                base_url=base,
-                params=params,
+            self._client = open_endpoint_client(
+                "embedding",
+                "ollama",
+                self._config.base_url,
+                embedding_base_url,
                 timeout=60.0,
             )
-            # After the client: it refuses a URL that is no http(s) origin, and this names the host.
-            announce_url("embedding", "ollama", resolved)
         return self._client
 
     @property

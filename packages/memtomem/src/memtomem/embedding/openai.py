@@ -8,11 +8,11 @@ from typing import Sequence
 
 import httpx
 
-from memtomem._http_urls import open_client, raise_for_status
+from memtomem._http_urls import open_endpoint_client, raise_for_status
 from memtomem.config import EmbeddingConfig
 from memtomem.embedding.retry import RateLimitError, parse_retry_after, with_retry
 from memtomem.errors import EmbeddingError, RetryableEmbeddingError
-from memtomem.inference_endpoints import announce_url, embedding_base_url, split_query
+from memtomem.inference_endpoints import embedding_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -43,20 +43,17 @@ class OpenAIEmbedder:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            resolved = embedding_base_url("openai", self._config.base_url)
-            base, params = split_query(resolved)
             headers: dict[str, str] = {}
             if self._config.api_key:
                 headers["Authorization"] = f"Bearer {self._config.api_key}"
-            self._client = open_client(
-                configured=self._config.base_url,
-                base_url=base,
-                params=params,
+            self._client = open_endpoint_client(
+                "embedding",
+                "openai",
+                self._config.base_url,
+                embedding_base_url,
                 headers=headers,
                 timeout=60.0,
             )
-            # After the client: it refuses a URL that is no http(s) origin, and this names the host.
-            announce_url("embedding", "openai", resolved)
         return self._client
 
     @with_retry(
