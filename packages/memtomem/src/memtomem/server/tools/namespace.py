@@ -67,6 +67,8 @@ async def mem_ns_delete(
         deleted = await app.storage.delete_by_namespace(namespace)
         if deleted:
             await flag_untracked_write(app, provenance_session_id)
+    if deleted:
+        app.search_pipeline.invalidate_cache()
     return f"Deleted {deleted} chunks from namespace '{namespace}'"
 
 
@@ -237,6 +239,8 @@ async def mem_ns_rename(
         # Nothing to move: a namespace is its chunks and its metadata row, and
         # this one had neither. Saying "Renamed" would be a lie.
         return f"Namespace '{old}' not found — nothing renamed."
+    if result.chunks_moved or result.duplicates_dropped:
+        app.search_pipeline.invalidate_cache()
     if result.merged:
         detail = f"merged into existing '{new}'"
         if result.duplicates_dropped:
@@ -341,6 +345,8 @@ async def mem_ns_assign(
             raise
         if result.duplicates_dropped:
             await flag_untracked_write(app, provenance_session_id)
+    if result.chunks_moved or result.duplicates_dropped:
+        app.search_pipeline.invalidate_cache()
     filters = []
     if source_filter:
         filters.append(f"source={source_filter!r}")
